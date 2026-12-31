@@ -52,11 +52,41 @@ jetgate must validate an expired response with the application server before usi
 
 - Responses with `Set-Cookie`, with `Cache-Control: private`, `no-store` or `no-cache`, or with `Vary: *`. An `X-Accel-Expires` header
   from the application server takes precedence over `Cache-Control`.
-- Responses to requests with `Authorization`, unless the application server sends `public`, `s-maxage` or `must-revalidate`.
+- Responses to requests with `Authorization`, unless the application server sends `public`, `s-maxage` or `must-revalidate`. The same applies
+  if jetgate sets this header with a value from the request, as in `app-header Authorization "Bearer {cookie.token}"`.
+- Responses to clients whose name jetgate has told the application server, even with `public`, unless the key contains this name. The name can
+  come from a [password](access.md#names-and-passwords), an [external authentication service](access.md#external-authentication), or a
+  [client certificate](certificates.md#client-certificates). `jetgate check` reports each block to which this applies.
 - Responses to methods other than `GET` and `HEAD`, partial responses, and responses that were interrupted.
 
-For a response with `Vary`, the cache stores one copy for each variant. Different spellings of `Accept-Encoding` do not create additional
-copies.
+## Which requests share a response
+
+Requests with the same key receive the same stored response. The key contains the scheme, the host, the path, the query and the application,
+or what `cache-key` names in their place. jetgate adds what the configuration itself decides about a request, also to a key of your own:
+
+- **Headers and other lines for the application**, if they depend on a condition, on a `map` or on `set`:
+
+  ```jetgate
+  example.com {
+    app 127.0.0.1:3000
+    cache 10m
+    if {cookie.role} is admin {
+      app-header X-Role admin
+    }
+  }
+  ```
+
+  Administrators and all others receive separate responses. No further line is needed.
+- **The way to the response.** A page for an error, a page that the application selects with `X-Accel-Redirect`, and a path that a condition
+  selects are stored separately. A client who receives the login page for `/report` with status 401 never receives the report from the cache.
+- **The port**, if sites with the same name on different ports use the same application or the same key.
+
+Values that come from the client, such as `{client}`, `{cookie.theme}` or `{header.x-device}`, are not part of the key, because most of them
+do not change the page. If the application responds differently to such a value, there are two ways to separate the responses:
+
+- The application sends `Vary` with the name of the header. The cache then stores one copy for each value of the header that the application
+  has received, also if jetgate has set it. Different spellings of `Accept-Encoding` do not create additional copies.
+- The key contains the value: `cache-key {host}{uri}{cookie.theme}`.
 
 ## Personalized content
 
@@ -74,8 +104,9 @@ jetgate purge https://example.com/news/today
 jetgate purge 'https://example.com/news/*'
 ```
 
-A trailing asterisk selects all addresses starting with the given text. `jetgate purge '*'` empties the cache. A purge affects every
-worker and, in an [Act-as-One Cluster](cluster.md), every server. The next client receives a fresh response.
+A trailing asterisk selects all addresses starting with the given text. `jetgate purge '*'` empties the cache. A purge removes all
+[separate responses](#which-requests-share-a-response) of an address together. It affects every worker and, in an
+[Act-as-One Cluster](cluster.md), every server. The next client receives a fresh response.
 
 To let an application purge the cache with an HTTP request, add the following line.
 
@@ -185,6 +216,8 @@ as the time and space limits allow.
 | Stop and start, for example when the machine restarts | The server writes the pages into a file when it ends, and reads them when it starts. |
 | Crash or power failure | A cache [on disk](#cache-on-disk) is available again at once. A cache in memory is empty and fills again. |
 
+- An upgrade from version 1.0.0 begins with an empty cache once, so that no page remains that was
+  [stored for others](#which-requests-share-a-response).
 - The pages requested most recently are transferred first. Each page keeps its time to live.
 - A page that is removed during the change does not return.
 - The file is in the folder `/var/lib/jetgate/cache`. Only the user who starts the server can read it, and it is deleted as soon as the next
@@ -199,7 +232,7 @@ as the time and space limits allow.
 | `cache 10m` | Time to live of responses that do not specify one. | responses are not stored |
 | `cache off` | Disables the cache for a part of the site. | |
 | `cache-private {cookie.session}` | Clients with one of these values receive responses of their own, which are not delivered to others. | |
-| `cache-key {host}{uri}` | The cache key, which determines which requests are equivalent. | scheme, host, path, query and application |
+| `cache-key {host}{uri}` | The cache key, which determines [which requests share a response](#which-requests-share-a-response). | scheme, host, path, query and application |
 | `cache-stale failure timeout updating 500` | Conditions for the delivery of stale content. `off` disables it. | `updating failure timeout` |
 | `cache-together 5s` | Maximum time for which requests wait for another request that fetches the same page. | `5s` |
 | `cache-ignore Set-Cookie` | Response headers that the cache disregards. The cookie itself is never stored. | |

@@ -60,6 +60,34 @@ example.com {
 }
 ```
 
+The access rules of a path also apply to its error pages. If `/staff/*` requires a login, `errors 404 /staff/lost` shows this page to clients
+that have logged in, and all others are asked for the password. A rule that has already been evaluated for the request is not evaluated
+again, so a page for 401 or 403 can explain how to get access.
+
+### Error pages from an application
+
+An application can provide the page for an error, with the path of a page or with a named block. The
+[firewall](firewall.md) checks the request before the application receives it, also if the request was refused before by an address rule, a
+login or a limit. Files, texts and redirects for an error need no such check.
+
+No application receives a request that the firewall has refused, and none is asked for a page in its place. The page for this status is
+therefore a file, a text or a redirect:
+
+```jetgate
+example.com {
+  app 127.0.0.1:3000
+  errors 403 @refused
+
+  @refused {
+    respond 403 "This request was refused. If this is a mistake, write to help@example.com."
+  }
+}
+```
+
+If only an application has the page, jetgate sends its default page. The same applies to a named block with an application if a part of the
+body is missing, for example with status 408 or 413. A path works in this case, as in `errors 413 /too-large`: jetgate requests this page
+with `GET` and without a body.
+
 ## Size of the request headers
 
 The headers of a request can have a total size of 32 KB, including the address and all cookies. Beyond this limit, jetgate responds with

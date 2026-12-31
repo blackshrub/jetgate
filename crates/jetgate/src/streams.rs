@@ -29,6 +29,8 @@ pub struct Stream {
     /// What has come of the body and was not used yet, and whether that is the end of it.
     body: RefCell<Vec<u8>>,
     is_whole: Cell<bool>,
+    /// How much of it is still to come, if the client has said how long it is.
+    left: Cell<Option<u64>>,
     /// The fields that came after it.
     after: RefCell<Option<Fields>>,
     /// The client does not want an answer any more, or has left.
@@ -43,8 +45,15 @@ pub struct Stream {
 }
 
 impl Stream {
-    /// Takes a piece of the request's body.
+    /// Takes a piece of the request's body. The protocol has seen to it that the length is right. If it ever has not, the request ends here: an
+    /// application would take the next one for the rest of this body, or the rest of this body for the next one.
     pub fn add(&self, bytes: &[u8], is_last: bool) {
+        if let Some(left) = self.left.get() {
+            match left.checked_sub(bytes.len() as u64).filter(|&left| left == 0 || !is_last) {
+                Some(left) => self.left.set(Some(left)),
+                None => return self.give_up(),
+            }
+        }
         self.body.borrow_mut().extend_from_slice(bytes);
         self.is_whole.set(self.is_whole.get() || is_last);
         self.bell.ring();
@@ -128,6 +137,7 @@ const MOST_RUNNING: usize = 256;
 pub fn start(carrier: Rc<dyn Carrier>, visitor: Rc<Visitor>, number: u128, request: Incoming) -> Rc<Stream> {
     let stream = Rc::new(Stream::default());
     stream.is_whole.set(request.is_whole);
+    stream.left.set(request.length.filter(|_| !request.is_whole));
     let client = Client::new(carrier, number, stream.clone());
     stream.task.set(here().spawn(answer(client, visitor, request)));
     stream
@@ -446,6 +456,48 @@ mod tests {
             .await;
         }
         seen
+    }
+
+    /// The requests that have not ended as they should. Each has a length that was announced, pieces of a body, and says whether that is right.
+    async fn wrong_ends() -> Vec<String> {
+        let mut wrong = Vec::new();
+        for (length, pieces, is_right) in [
+            (Some(5), &["hello"][..], true),
+            (Some(5), &["he", "llo"], true),
+            (Some(0), &[""], true),
+            (None, &["hello", "again"], true),
+            (Some(6), &["hello"], false),
+            (Some(4), &["hello"], false),
+            (Some(4), &["he", "llo"], false),
+            (Some(1), &[""], false),
+        ] {
+            for has_fields in [false, true] {
+                let stream = Rc::new(Stream::default());
+                stream.left.set(length);
+                let client = Client::new(Rc::new(Narrow::default()), 1, stream.clone());
+                for (number, piece) in pieces.iter().enumerate() {
+                    stream.add(piece.as_bytes(), !has_fields && number + 1 == pieces.len());
+                }
+                if has_fields {
+                    stream.end_with(Fields::default());
+                }
+                let is_whole = match client.body().await {
+                    Ok(whole) => {
+                        *whole == *pieces.concat().as_bytes() && (whole.is_empty() || client.body().await.is_ok_and(|end| end.is_empty()))
+                    }
+                    Err(_) => false,
+                };
+                if is_whole != is_right {
+                    wrong.push(format!("{length:?} {pieces:?} {has_fields}"));
+                }
+            }
+        }
+        wrong
+    }
+
+    #[test]
+    fn a_body_of_another_length_ends_its_request() {
+        assert_eq!(in_both(wrong_ends), [const { Vec::<String>::new() }; 2]);
     }
 
     #[test]

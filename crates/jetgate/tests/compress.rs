@@ -379,6 +379,100 @@ fn nobody_learns_from_its_length_what_an_answer_says() {
 }
 
 #[test]
+fn nobody_learns_from_the_length_of_a_part_either() {
+    let text = page(9_000);
+    let origin = Origin::new({
+        let text = text.clone();
+        move |_, _, stream| {
+            stream.set_nodelay(true).unwrap();
+            stream.write_all(format!("HTTP/1.1 200 Fine\r\n{HTML}Transfer-Encoding: chunked\r\n\r\n").as_bytes()).unwrap();
+            for part in text.as_bytes().chunks(3_000) {
+                stream.write_all(&[format!("{:x}\r\n", part.len()).as_bytes(), part, b"\r\n"].concat()).unwrap();
+                thread::sleep(Duration::from_millis(60));
+            }
+            stream.write_all(b"0\r\n\r\n").unwrap();
+        }
+    });
+    let server = before(&origin, "", true);
+    for coding in ["zstd", "br", "gzip"] {
+        let ask = |number| {
+            let answer = server.send(&request(&format!("/?{number}"), &format!("Accept-Encoding: {coding}\r\nConnection: close\r\n")));
+            let seen = Seen::of(&answer);
+            assert_eq!((seen.status, &*seen.coding), (200, coding), "{}", seen.head);
+            assert!(seen.text == text.as_bytes());
+            let (mut rest, mut lengths) = (&answer[seen.head.len()..], Vec::new());
+            while let Some(end) = rest.windows(2).position(|two| two == b"\r\n") {
+                let length = usize::from_str_radix(std::str::from_utf8(&rest[..end]).unwrap(), 16).unwrap();
+                rest = &rest[(end + 2 + length + 2).min(rest.len())..];
+                lengths.push(length);
+            }
+            lengths
+        };
+        let answers: Vec<_> = thread::scope(|scope| {
+            let all: Vec<_> = (0..20).map(|number| scope.spawn(move || ask(number))).collect();
+            all.into_iter().map(|one| one.join().unwrap()).collect()
+        });
+        for part in 0..3 {
+            // A busy machine may send two parts as one.
+            let lengths: std::collections::BTreeSet<_> = answers.iter().filter(|all| all.len() >= 4).map(|all| all[part]).collect();
+            assert!(lengths.len() >= 8, "part {part} in {coding}: {lengths:?}");
+        }
+    }
+}
+
+#[test]
+fn what_a_browser_asks_for_a_stranger_is_not_compressed() {
+    const OPEN: &str = "Access-Control-Allow-Origin: https://friend.example\r\nAccess-Control-Allow-Credentials: true\r\n";
+    let text = page(20_000);
+    let origin = Origin::new({
+        let text = text.clone();
+        move |head, _, stream| {
+            let lines = if target(head) == "/open" { OPEN } else { "" };
+            reply(stream, 200, &format!("{HTML}{lines}"), text.as_bytes());
+        }
+    });
+    let app = format!("app {}", origin.address);
+    let server = Server::with(
+        &format!(
+            "example.org {{\nlisten 127.0.0.1:0\nrules off\n{app}\n/told {{\n{app}\nheader Access-Control-Allow-Origin {{header.origin}}\n\
+             header Access-Control-Allow-Credentials true\n}}\n/same {{\n{app}\ncache 1m\n}}\n\
+             /own {{\n{app}\ncache 1m\ncache-private {{cookie.session}}\n}}\n}}\n"
+        ),
+        &[],
+    );
+    let (cross, cookie) = ("Sec-Fetch-Site: cross-site\r\n", "Cookie: session=1\r\n");
+    let (friend, enemy) = ("Origin: https://friend.example\r\n", "Origin: https://enemy.example\r\n");
+    for (path, lines, coding) in [
+        ("/", [cross, cookie, ""], ""),
+        ("/", [cross, "Authorization: Basic YTpi\r\n", ""], ""),
+        ("/", [cross, cookie, "Sec-Fetch-Dest: iframe\r\n"], ""),
+        // Nobody is known there, a script brings its own token, or the user sees each new page.
+        ("/", [cross, "", ""], "zstd"),
+        ("/", [cross, "Authorization: Bearer abc\r\n", ""], "zstd"),
+        ("/", [cross, cookie, "Sec-Fetch-Dest: document\r\n"], "zstd"),
+        // Its own pages ask, or a program that says nothing about it.
+        ("/", ["Sec-Fetch-Site: same-origin\r\n", cookie, ""], "zstd"),
+        ("/", ["Sec-Fetch-Site: same-site\r\n", cookie, ""], "zstd"),
+        ("/", ["", cookie, ""], "zstd"),
+        // Whoever may read the answer does not need its length.
+        ("/open", [cross, cookie, friend], "zstd"),
+        ("/open", [cross, cookie, enemy], ""),
+        ("/open", [cross, cookie, ""], ""),
+        ("/told", [cross, cookie, friend], "zstd"),
+        // Everybody gets the same.
+        ("/same", ["", cookie, ""], "zstd"),
+        ("/same", [cross, cookie, ""], "zstd"),
+        ("/own", ["", cookie, ""], "zstd"),
+        ("/own", [cross, cookie, ""], ""),
+    ] {
+        let seen = get(&server, path, &format!("{ALL}{}", lines.concat()));
+        assert_eq!((seen.status, &*seen.coding), (200, coding), "{path} {lines:?}\n{}", seen.head);
+        assert!(seen.text == text.as_bytes(), "{path} {lines:?}");
+        assert!(seen.head.to_ascii_lowercase().contains("vary: accept-encoding"), "{}", seen.head);
+    }
+}
+
+#[test]
 fn many_wait_for_the_same_form() {
     for has_ring in [true, false] {
         let text = page(400_000);

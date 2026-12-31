@@ -633,7 +633,8 @@ pub async fn encrypt(socket: &mut Socket, visitor: &mut Visitor, port: &Port, ca
     let first = if here().is_late() {
         None
     } else {
-        let connection = port.tls.connection(Some(visitor.reached().ip()));
+        // Nobody knows the site yet. Whoever names an address that they have not reached only gets to see another certificate.
+        let connection = port.tls.connection(Some(visitor.reached(None).ip()));
         socket.encrypt(connection, came).await.ok()
     };
     let Some(first) = first else {

@@ -17,6 +17,17 @@ const LARGEST_WINDOW: u32 = 22;
 /// From level 5 to 8 the library has no search of its own for windows shorter than this. What it takes instead needs ten times as long.
 const LEAST_WINDOW: u32 = 17;
 
+/// Fills this much between two whole bytes with blocks that hold nothing of the text. Their heads take two bytes.
+pub fn pad(room: &mut [u8]) {
+    for block in room.chunks_mut(2 + 256) {
+        // In front of the bytes that are skipped stands how many there are. The shortest block of this kind is a single byte without any.
+        block.fill(6);
+        if let Some(last) = block.len().checked_sub(3) {
+            block[..2].copy_from_slice(&(0b01_0110 | (last as u16) << 6).to_le_bytes());
+        }
+    }
+}
+
 impl Brotli {
     pub fn new(level: u8) -> Self {
         // Level 9 saves one byte in three hundred more than 8, and needs up to six times as long.
@@ -39,7 +50,7 @@ impl Brotli {
         }
     }
 
-    /// Writes a block about this long that holds nothing of the text.
+    /// Writes a block about this long that holds nothing of the text, also behind a head that does not fill its last byte.
     pub fn pad(&mut self, bytes: usize, out: &mut Vec<u8>) {
         // Its own head takes the rest.
         self.write(&vec![b'-'; bytes - 3], BrotliEncoderOperation::BROTLI_OPERATION_EMIT_METADATA, out);

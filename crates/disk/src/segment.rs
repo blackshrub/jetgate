@@ -20,7 +20,8 @@ use std::io::{self, ErrorKind, IoSlice, Write};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
-const MAGIC: &[u8; 4] = b"jgd1";
+/// The last sign is the number of the format. What has another one counts as lost.
+const MAGIC: &[u8; 4] = b"jgd2";
 pub const RECORD: u32 = 1;
 pub const NOTE: u32 = 2;
 const TABLE: u32 = 3;

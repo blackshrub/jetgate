@@ -442,6 +442,34 @@ fn where_tls_ends_here_the_text_is_counted() {
 }
 
 #[test]
+fn sessions_over_udp_are_counted_while_they_last() {
+    let app = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let site = format!("udp://127.0.0.1:{port}");
+    let text = format!("{site} {{\napp {}\ntimeout idle 1s\ndeny 127.0.0.3\n}}\n", app.local_addr().unwrap());
+    let server = Server::with(&(config("rules off\nrespond 200") + &text), &[]);
+    let of = |what: &str| format!("jetgate_stream_{what}{{site=\"{site}\"}}");
+    let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    client.connect(("127.0.0.1", port)).unwrap();
+    for socket in [&client, &app] {
+        socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+    }
+    for _ in 0..5 {
+        client.send(b"hello").unwrap();
+        let (length, from) = app.recv_from(&mut [0; 9]).unwrap();
+        app.send_to(b"answer", from).unwrap();
+        assert_eq!((length, client.recv(&mut [0; 9]).unwrap()), (5, 6));
+    }
+    let all = wait(&server, &of("sent_bytes_total"), 30.0);
+    check(&all, &[(&of("connections"), 1.0), (&of("received_bytes_total"), 25.0)]);
+    let ended = |end: &str| format!("jetgate_stream_connections_total{{site=\"{site}\",end=\"{end}\"}}");
+    // The application gets nothing from whoever is denied.
+    std::net::UdpSocket::bind("127.0.0.3:0").unwrap().send_to(b"hello", ("127.0.0.1", port)).unwrap();
+    check(&wait(&server, &ended("denied"), 1.0), &[(&of("received_bytes_total"), 25.0)]);
+    check(&wait(&server, &ended("idle"), 1.0), &[(&of("connections"), 0.0)]);
+}
+
+#[test]
 fn connections_that_are_sent_on_are_counted_while_they_last() {
     let echo = echo();
     let sent_on = |name: &str, lines: &str| format!("tcp://{name} {{\nlisten 127.0.0.1:0\n{lines}\n}}\n");

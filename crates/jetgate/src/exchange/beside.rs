@@ -2,7 +2,7 @@
 use super::{Client, Hold, MOST_HELD, Plan, answer, fault, hold_body, without};
 use crate::{
     http::{self, Body, write_field},
-    known::{CONDITIONS, Carried, Known, Visitor},
+    known::{CONDITIONS, Carried, Known, Visitor, clean, encode},
     part::{Part, Text},
     reuse::Reused,
     route::{self, Next},
@@ -100,18 +100,23 @@ impl Aside {
 /// Asks whether a request may pass. Returns what is done then, or nothing if the visitor has the answer of the one who was asked.
 pub async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, question: &'s Ask) -> io::Result<Option<Next<'s>>> {
     let known = &plan.known;
+    super::tell_about_front(known);
     let own = if question.is_short { &[][..] } else { &ABOUT_REQUESTS };
     // What the application does not believe from a visitor is not to be believed here either.
     let of_proxies = if known.area.settings.like_nginx || known.is_from_front() { &[][..] } else { &OF_PROXIES };
     let mut head =
         like(known, b"GET", |name| has(&ABOUT_BODIES, name) || has(&CONDITIONS, name) || has(own, name) || has(of_proxies, name));
     if !question.is_short {
+        // It judges the path that the block and the file are found by, and not another way to write it.
+        let (asked, mut uri) = (known.asked_path(), Vec::new());
+        encode(clean(asked).flatten().as_deref().unwrap_or(asked), &mut uri);
+        uri.extend_from_slice(&known.target()[asked.len()..]);
         let mut url = Vec::new();
         known.value(&Value::Scheme, &mut url);
         url.extend_from_slice(b"://");
         url.extend_from_slice(known.header(b"host").next().unwrap_or_default());
-        url.extend_from_slice(known.target());
-        for (name, value) in ABOUT_REQUESTS.iter().zip([known.method(), known.target(), known.method(), &url]) {
+        url.extend_from_slice(&uri);
+        for (name, value) in ABOUT_REQUESTS.iter().zip([known.method(), &uri, known.method(), &url]) {
             write_field(name.as_bytes(), value, &mut head);
         }
     }
@@ -136,6 +141,7 @@ pub async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, question: &'s
     let mut aside = Aside::default();
     let mut listener = if question.is_short { Client::Nobody } else { Client::Aside(&mut aside) };
     let result = answer(&mut listener, &mut asked).await;
+    asked.conclude();
     let (known, asked) = (&mut plan.known, &mut asked.known);
     known.learn(asked);
     for (slot, text) in &question.sets {
@@ -182,9 +188,16 @@ pub async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, question: &'s
         };
         fault::say(format!("{}: asked whether a request may pass, {why}", name(known, &question.who)), known);
     }
+    if route::asks_the_same(known) {
+        // It is the page for an error that came before anybody was asked, and that error stays.
+        return Ok(Some(Next::Refuse(status)));
+    }
     if !is_said {
         // The visitor learns how to show who it is.
         keep(&["www-authenticate"], &mut known.extra);
+        if known.is_page && is_no {
+            known.status = status;
+        }
         return Ok(Some(Next::Refuse(if question.is_short && !is_no { 500 } else { status })));
     }
     let (mut head, body) = aside.into_parts();
@@ -318,5 +331,6 @@ async fn send(
     };
     // What goes wrong with the second application is in the log already, and nobody else is told.
     let _ = answer(&mut Client::Nobody, &mut plan).await;
+    plan.conclude();
     mem::drop(plan);
 }

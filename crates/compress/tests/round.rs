@@ -128,9 +128,49 @@ fn padding_makes_answers_longer_and_nothing_else() {
         ];
         for parts in ways {
             let length = make(0, parts);
-            for padding in [LEAST_PADDING, 9, 10, 57, 107, 300] {
+            for padding in [LEAST_PADDING, 10, 11, 12, 13, 14, 57, 107, 300] {
                 let more = make(padding, parts) - length;
                 assert!(more.abs_diff(padding) <= usize::from(coding == Coding::Brotli) * 2, "{coding:?} {level}: {more} for {padding}");
+            }
+        }
+    }
+}
+
+#[test]
+fn each_part_can_have_a_padding_of_its_own() {
+    use Then::{More, Nothing, Pause};
+    // The long parts fill blocks, which then come out in the middle of a text.
+    let ways = [
+        &[(3000, Pause), (1, Pause), (0, Pause), (40_000, Pause), (20, Nothing)][..],
+        &[(200_000, More), (10, More), (150_000, More), (90_000, More), (5, Pause), (100_000, More), (0, Nothing)],
+        &[(0, More), (1, More), (70_000, More), (70_000, Nothing)],
+    ];
+    for (coding, level, mut encoder) in encoders() {
+        for parts in ways {
+            let text = page(parts.iter().map(|(length, _)| length).sum(), 11);
+            let mut make = |least: Option<usize>| {
+                let (mut out, mut rest, mut lengths) = (Vec::new(), &text[..], Vec::new());
+                encoder.begin(Some(text.len() as u64));
+                for (number, &(length, then)) in parts.iter().enumerate() {
+                    let (part, after) = rest.split_at(length);
+                    (rest, _) = (after, least.map(|least| encoder.pad(least + number)));
+                    let start = out.len();
+                    encoder.add(part, then, &mut out);
+                    assert!(then != Pause || so_far(coding, &out) == text.len() - rest.len(), "{coding:?} {level}");
+                    lengths.push(out.len() - start);
+                }
+                assert!(read(coding, &out) == text, "{coding:?} {level} with {least:?}");
+                lengths
+            };
+            let (none, plain) = (make(None), make(Some(LEAST_PADDING)));
+            assert!(none.iter().sum::<usize>() < plain.iter().sum());
+            for least in [10, 11, 57, 258, 300] {
+                for ((number, length), plain) in make(Some(least)).into_iter().enumerate().zip(&plain) {
+                    // Whatever comes out is longer by what was asked for, and nothing is as it was.
+                    let more = length - plain;
+                    let is_right = more.abs_diff(least - LEAST_PADDING) <= usize::from(coding == Coding::Brotli && number == 0) * 2;
+                    assert!(is_right || length == 0 && *plain == 0, "{coding:?} {level}, part {number}: {more} for {least}");
+                }
             }
         }
     }

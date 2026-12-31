@@ -93,8 +93,31 @@ impl Plan<'_> {
         self.held.len() <= TOGETHER && self.body == Body::Length(self.held.len() as u64)
     }
 
+    /// The start of the body as far as it is here, up to this size, for somebody who only reads it.
+    pub async fn start_of_body(&self, most: usize) -> io::Result<Vec<u8>> {
+        let mut start = Vec::new();
+        let mut add = |piece: &[u8]| {
+            start.extend_from_slice(&piece[..piece.len().min(most - start.len())]);
+            start.len() < most
+        };
+        let mut goes_on = add(&self.held) && self.more.iter().all(&mut add);
+        if let Some(filed) = &self.filed {
+            let mut at = 0;
+            while goes_on && at < filed.size {
+                let part = filed.spool.read(at..filed.size).await?;
+                if part.is_empty() {
+                    return Err(ErrorKind::UnexpectedEof.into());
+                }
+                at += part.len() as u64;
+                goes_on = add(&part);
+            }
+            let _ = goes_on && filed.after.iter().all(&mut add);
+        }
+        Ok(start)
+    }
+
     /// Keeps a part of the body in memory, behind what is here already.
-    fn keep(&mut self, part: Part, length: Option<u64>) {
+    pub fn keep(&mut self, part: Part, length: Option<u64>) {
         self.weight.add(part.len());
         if let Some(filed) = &mut self.filed {
             return filed.after.add(part);
@@ -127,7 +150,14 @@ pub struct Hold {
 
 /// Takes in a body before it goes anywhere. Returns whether all of it is here, or the status if it does not come as it should. What is
 /// missing still comes from the visitor.
-pub async fn hold_body(client: &mut Client<'_>, plan: &mut Plan<'_>, mut hold: Hold) -> io::Result<Result<bool, u16>> {
+pub async fn hold_body(client: &mut Client<'_>, plan: &mut Plan<'_>, hold: Hold) -> io::Result<Result<bool, u16>> {
+    let held = take_in(client, plan, hold).await?;
+    // Some of it is gone then, so nobody else can have it.
+    plan.is_spent |= held.is_err();
+    Ok(held)
+}
+
+async fn take_in(client: &mut Client<'_>, plan: &mut Plan<'_>, mut hold: Hold) -> io::Result<Result<bool, u16>> {
     let settings = plan.settings();
     let length = if let Body::Length(length) = plan.body { Some(length) } else { None };
     let mut size = plan.has_come();

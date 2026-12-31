@@ -124,8 +124,9 @@ impl<T: Default> Near<T> {
             return Look::Far(Found::Fresh(page));
         }
         let names = page.vary();
-        let text = names.map(|names| vary::text(names, ask.head)).unwrap_or_default();
-        let words = names.into_iter().flat_map(|names| vary::words(names, ask.head)).map(|word| word.map(Into::into)).collect();
+        let text = names.map(|names| vary::text(names, ask.head.for_names(names))).unwrap_or_default();
+        let words = names.into_iter().flat_map(|names| vary::words(names, ask.head.for_names(names)));
+        let words = words.map(|word| word.map(Into::into)).collect();
         let key = ask.key.into();
         let (changes, looked, used) = (changes.into(), now.into(), now.into());
         let held = Rc::new(Held { page, more: T::default(), key, text, words, changes, looked, used });
@@ -179,8 +180,11 @@ impl<T> Slot<T> {
 
 impl<T> Held<T> {
     fn is_for(&self, ask: &Ask) -> bool {
-        let says_the_same = |names| vary::words(names, ask.head).eq(self.words.iter().map(Option::as_deref));
-        *self.key == *ask.key && self.page.vary().is_none_or(|names| says_the_same(names) || vary::text(names, ask.head) == self.text)
+        let says_the_same = |names| {
+            let head = ask.head.for_names(names);
+            vary::words(names, head).eq(self.words.iter().map(Option::as_deref)) || vary::text(names, head) == self.text
+        };
+        *self.key == *ask.key && self.page.vary().is_none_or(says_the_same)
     }
 
     /// The store would say the same.
@@ -188,6 +192,6 @@ impl<T> Held<T> {
         self.changes.get() == changes
             && now.saturating_sub(self.looked.get()) < TRUST
             && self.page.is_fresh(now)
-            && !(ask.settings.obey_visitor && rules::wants_new(ask.head))
+            && !(ask.settings.obey_visitor && rules::wants_new(ask.head.sent))
     }
 }

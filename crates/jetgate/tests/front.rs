@@ -97,8 +97,12 @@ fn only_those_who_are_trusted_are_believed() {
     let says = "respond 200 \"{client}\"";
     let trusted = start(&format!("trust 127.0.0.0/8 from proxy\n{says}\n/in/* {{ allow 192.0.2.0/24 }}"));
     has(&come(&trusted, FIRST, ""), &["200 ", "\r\n\r\n192.0.2.7"]);
-    let other = start(&format!("trust 10.0.0.0/8 from proxy\n{says}"));
-    has(&come(&other, FIRST, ""), &["200 ", "\r\n\r\n127.0.0.1"]);
+    for nobody in ["trust 10.0.0.0/8 from proxy", "trust none from proxy", "trust none"] {
+        has(&come(&start(&format!("{nobody}\n{says}")), FIRST, ""), &["200 ", "\r\n\r\n127.0.0.1"]);
+    }
+    // The address that a stranger says to have reached counts as little as the one to come from.
+    let reached = start("trust 10.0.0.0/8 from proxy\nrespond 200 \"{front.address} {front.port} {front.client}\"");
+    has(&come(&reached, FIRST, ""), &["200 ", &format!("\r\n\r\n127.0.0.1 {} 192.0.2.7", reached.address.port())]);
     // Two servers stand in front. The outer one uses a header, and the inner one names the outer one.
     let both = start(&format!("trust 192.0.2.7 from X-Forwarded-For\n{says}"));
     has(&come(&both, FIRST, "X-Forwarded-For: 6.6.6.6, 203.0.113.9\r\n"), &["200 ", "\r\n\r\n203.0.113.9"]);
@@ -160,8 +164,44 @@ fn files_of_nginx_say_it_their_way() {
     // A header counts as soon as the server that the connection comes from is trusted, whoever the PROXY protocol names.
     let server = site("set_real_ip_from 127.0.0.1; real_ip_header X-Forwarded-For;", "$remote_addr $proxy_protocol_addr");
     has(&come(&server, FIRST, "X-Forwarded-For: 6.6.6.6, 203.0.113.9\r\n"), &["200 ", "\r\n\r\n203.0.113.9 192.0.2.7"]);
-    let server = site("set_real_ip_from 10.0.0.0/8; real_ip_header X-Forwarded-For;", "$remote_addr");
-    has(&come(&server, FIRST, "X-Forwarded-For: 203.0.113.9\r\n"), &["200 ", "\r\n\r\n192.0.2.7"]);
+    // Whom nobody trusts is taken for what they are, whatever they say. That decides about "allow" too.
+    let application = Application::start();
+    for lines in
+        ["", "set_real_ip_from 10.0.0.0/8; real_ip_header X-Forwarded-For;", "set_real_ip_from 10.0.0.0/8; real_ip_header proxy_protocol;"]
+    {
+        let server = site(lines, "$remote_addr $proxy_protocol_addr");
+        has(&come(&server, FIRST, "X-Forwarded-For: 203.0.113.9\r\n"), &["200 ", "\r\n\r\n127.0.0.1 192.0.2.7"]);
+        let inner = format!("allow 192.0.2.0/24; deny all; proxy_pass http://{};", application.address);
+        let own = format!("listen 127.0.0.1:0 proxy_protocol; server_name example.org; modsecurity off; {lines} location / {{ {inner} }}");
+        has(&come(&Server::with(&format!("events {{}}\nhttp {{\nserver {{ {own} }}\n}}\n"), &[]), FIRST, ""), &["403 "]);
+    }
+}
+
+/// The address of the visitor may itself be one of those that are trusted, for example in the network of a company. What such a visitor has
+/// written into the header stands before the address that the server in front has added.
+#[test]
+fn nobody_in_a_trusted_network_chooses_another_address() {
+    let two = |said: &str| format!("X-Forwarded-For: {said}\r\n");
+    let invented = [two("192.0.2.7, 10.0.0.5"), two("192.0.2.7") + &two("10.0.0.5")];
+    let from = "set_real_ip_from 10.0.0.0/8; set_real_ip_from 127.0.0.1; real_ip_header X-Forwarded-For;";
+    for (word, is_let_in) in [("", false), ("real_ip_recursive off;", false), ("real_ip_recursive on;", true)] {
+        let own = format!("listen 127.0.0.1:0; server_name example.org; modsecurity off; {from} {word}");
+        let inner = "location / { allow 192.0.2.7; deny all; try_files /none =404; } location /who { return 200 \"$remote_addr.\"; }";
+        let server = Server::with(&format!("events {{}}\nhttp {{\nserver {{ {own} {inner} }}\n}}\n"), &[]);
+        for said in &invented {
+            has(&ask(&server, "/", said), &[if is_let_in { "HTTP/1.1 404 " } else { "HTTP/1.1 403 " }]);
+            has(&ask(&server, "/who", said), &["200 ", if is_let_in { "\r\n\r\n192.0.2.7." } else { "\r\n\r\n10.0.0.5." }]);
+        }
+        // One address is the last one too.
+        has(&ask(&server, "/", &two("192.0.2.7")), &["HTTP/1.1 404 "]);
+        has(&ask(&server, "/", &two("192.0.2.7, no address")), &["HTTP/1.1 403 "]);
+    }
+    // The own language goes on until somebody is not trusted, unless the line says otherwise.
+    for (word, address) in [("", "192.0.2.7"), (" last", "10.0.0.5")] {
+        let own = format!("trust 10.0.0.0/8 127.0.0.0/8 from X-Forwarded-For{word}\nrespond 200 {{client}}.");
+        let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{own}\n}}"), &[]);
+        invented.iter().for_each(|said| has(&ask(&server, "/", said), &["200 ", &format!("\r\n\r\n{address}.")]));
+    }
 }
 
 #[test]

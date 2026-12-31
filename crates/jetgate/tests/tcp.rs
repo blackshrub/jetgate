@@ -164,6 +164,15 @@ fn a_greeting_may_come_in_small_pieces_but_not_forever() {
         silent.write_all(&bytes[..20]).unwrap();
         assert!(!matches!(silent.read(&mut [0]), Ok(1..)));
         assert!((4..30).contains(&start.elapsed().as_secs()), "{:?}", start.elapsed());
+        // All of it is read again with each piece, so nobody waits for hundreds of them.
+        let (start, mut crumbs) = (Instant::now(), front.connect());
+        crumbs.set_nodelay(true).unwrap();
+        let is_open = bytes.chunks(1).take(300).all(|piece| {
+            thread::sleep(Duration::from_millis(3));
+            crumbs.write_all(piece).is_ok()
+        });
+        assert!(!is_open || !matches!(crumbs.read(&mut [0]), Ok(1..)));
+        assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
     });
 }
 
@@ -336,6 +345,32 @@ fn the_application_hears_who_the_visitor_is() {
         let front = Server::begin(&config, &[], has_ring);
         let all = [&b"PROXY TCP4 192.0.2.7 198.51.100.1 50007 443\r\n"[..], &greeting("site.test")].concat();
         assert!(exchange(front.connect(), &all).unwrap() == all);
+    });
+}
+
+#[test]
+fn only_those_who_are_trusted_say_who_the_visitor_is() {
+    let said = &b"PROXY TCP4 192.0.2.7 198.51.100.1 50007 443\r\nhello"[..];
+    let (nobody_here, here) = ("trust 10.0.0.0/8 from proxy", "trust 127.0.0.0/8 from proxy");
+    both(|has_ring| {
+        // What a stranger gets who says to come from the office, and between whom the connection really is.
+        let ask = |above: &str, lines: &str| {
+            let port = nobody().port();
+            let config = format!("{above}\ntcp://:{port} {{\n listen 127.0.0.1:{port} proxy\n app {}\n {lines}\n}}\n", echo());
+            let _front = Server::begin(&config, &[], has_ring);
+            let stream = visit(([127, 0, 0, 1], port).into());
+            let real = format!("PROXY TCP4 127.0.0.1 127.0.0.1 {} {port}\r\nhello", stream.local_addr().unwrap().port());
+            (String::from_utf8(exchange(stream, said).unwrap_or_default()).unwrap(), real)
+        };
+        for (above, inside) in [(nobody_here, ""), ("", nobody_here), (here, nobody_here), (here, "trust none from proxy")] {
+            assert_eq!(ask(above, &format!("{inside}\nallow 192.0.2.0/24")).0, "", "{above}, {inside}");
+            let (heard, real) = ask(above, &format!("{inside}\napp-proxy v1"));
+            assert_eq!(heard, real, "{above}, {inside}");
+        }
+        for (above, inside) in [(here, ""), (nobody_here, here), ("", "")] {
+            assert_eq!(ask(above, &format!("{inside}\nallow 192.0.2.0/24")).0, "hello", "{above}, {inside}");
+            assert_eq!(ask(above, &format!("{inside}\napp-proxy v1")).0.as_bytes(), said, "{above}, {inside}");
+        }
     });
 }
 

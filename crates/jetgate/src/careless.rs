@@ -15,13 +15,15 @@ use config::{
 
 use crate::setup;
 
-/// The endings of files that somebody has put aside, and of copies of a database, keys and configurations.
-const LEFT: [&[u8]; 16] =
-    [b"bak", b"old", b"orig", b"save", b"swp", b"swo", b"sql", b"sqlite", b"key", b"pem", b"p12", b"pfx", b"ppk", b"jks", b"kdbx", b"conf"];
+/// The endings of copies of a database, of keys and of configurations.
+const SECRET: [&[u8]; 11] = [b"sql", b"sqlite", b"dump", b"key", b"pem", b"p12", b"pfx", b"ppk", b"jks", b"kdbx", b"conf"];
+/// The endings of files that somebody has put aside.
+const ASIDE: [&[u8]; 8] = [b"bak", b"backup", b"bkp", b"old", b"orig", b"save", b"swp", b"swo"];
 /// The endings of what a program has made smaller.
-const PACKED: [&[u8]; 5] = [b".gz", b".zip", b".xz", b".bz2", b".zst"];
+const PACKED: [&[u8]; 17] =
+    [b"gz", b"br", b"zip", b"xz", b"bz2", b"zst", b"7z", b"rar", b"lz", b"lz4", b"lzma", b"lzo", b"z", b"tar", b"tgz", b"tbz2", b"txz"];
 /// The names of private keys as `ssh-keygen` makes them.
-const KEYS: [&[u8]; 4] = [b"id_rsa", b"id_dsa", b"id_ecdsa", b"id_ed25519"];
+const KEYS: [&[u8]; 6] = [b"id_rsa", b"id_dsa", b"id_ecdsa", b"id_ed25519", b"id_ecdsa_sk", b"id_ed25519_sk"];
 /// So many names `jetgate check` looks at, so deep, and names so many of them.
 const MOST_NAMES: usize = 10_000;
 const DEEPEST: usize = 2;
@@ -42,30 +44,64 @@ pub fn is_script(path: &[u8]) -> bool {
         .any(|end| ends(path, end))
 }
 
-/// Whether a name looks like something that nobody wants to show: a backup, a key, a copy of a database.
+/// Whether a name looks like something that nobody wants to show: a backup, a key, a copy of a database. Neither packing it nor a number
+/// or a date behind it changes that, in whatever order: server.key.1.gz
 pub fn is_leftover(path: &[u8]) -> bool {
-    let name = last(path);
-    let packed = PACKED.iter().find(|end| ends(name, end));
-    let bare = packed.map_or(name, |end| &name[..name.len() - end.len()]);
-    let ending = |name: &[u8]| name.iter().rposition(|&c| c == b'.').map(|at| at + 1);
-    let is_left = ending(name).is_some_and(|at| LEFT.iter().any(|end| name[at..].eq_ignore_ascii_case(end)));
-    is_left
-        || name.ends_with(b"~")
-        || packed.is_some() && (is_script(bare) || ends(bare, b".sql") || ends(bare, b".sqlite"))
-        || KEYS.contains(&name)
-        || name.len() > 9 && name[..9].eq_ignore_ascii_case(b"wp-config") && !is_script(name)
-        || ends(name, b".php.txt")
+    let whole = last(path);
+    if whole.len() > 9 && whole[..9].eq_ignore_ascii_case(b"wp-config") && !is_script(whole) {
+        return true;
+    }
+    let mut name = whole;
+    loop {
+        // Editors mark the copies that they make themselves.
+        if matches!(name, [.., b'~' | b'#']) || KEYS.contains(&name) || name.len() < whole.len() && is_script(name) {
+            return true;
+        }
+        let (dot, mut small) = (name.iter().rposition(|&c| c == b'.'), [0; 16]);
+        let ending = dot.and_then(|dot| small.get_mut(..name.len() - dot - 1).map(|small| (small, &name[dot + 1..])));
+        let ending: &[u8] = ending.map_or(&[], |(small, ending)| {
+            small.copy_from_slice(ending);
+            small.make_ascii_lowercase();
+            small
+        });
+        // config.php_old
+        let mark = ending.rsplit(|c| matches!(c, b'-' | b'_')).next().unwrap_or_default();
+        if SECRET.contains(&ending) || ASIDE.contains(&mark) {
+            return true;
+        }
+        let bare = match dot {
+            Some(dot) if PACKED.contains(&ending) => &name[..dot],
+            // As a text or a copy, a program shows its source.
+            Some(dot) if matches!(ending, b"txt" | b"copy" | b"tmp" | b"temp" | b"new") && is_script(&name[..dot]) => return true,
+            // One number at a time, because some belong to the name: id_ed25519.1
+            _ => without(without(name, |c| c.is_ascii_digit()), |c| matches!(c, b'.' | b'-' | b'_')),
+        };
+        if bare.is_empty() || bare.len() == name.len() {
+            return false;
+        }
+        name = bare;
+    }
+}
+
+/// A name without those at its end that are of this kind.
+fn without(name: &[u8], is_one: impl Fn(u8) -> bool) -> &[u8] {
+    &name[..name.iter().rposition(|&c| !is_one(c)).map_or(0, |at| at + 1)]
 }
 
 /// Whether a path leads into a folder that visitors may fill, as nearly every application calls it. No program belongs there.
 pub fn is_uploaded(path: &[u8]) -> bool {
-    let mut folders = path.split(|&c| c == b'/').rev().skip(1);
-    folders.any(|name| name.eq_ignore_ascii_case(b"uploads") || name.eq_ignore_ascii_case(b"upload"))
+    let mut names: Vec<&[u8]> = path.split(|&c| c == b'/').collect();
+    names.pop();
+    let is = |name: &[u8], word: &str| name.eq_ignore_ascii_case(word.as_bytes());
+    // Drupal has a folder for each of its sites, as in `/sites/default/files/`.
+    names.iter().any(|name| is(name, "uploads") || is(name, "upload"))
+        || names.windows(3).any(|names| is(names[0], "sites") && is(names[2], "files"))
 }
 
-/// Whether this block keeps the file at this path to itself.
+/// Whether this block keeps the file at this path to itself. A file that the configuration names is meant to be sent, but not what a value
+/// of the request makes of its name.
 pub fn keeps(settings: &Settings, path: &[u8]) -> bool {
-    let is_named = settings.root.as_ref().is_some_and(|root| root.is_file);
+    let is_named = settings.root.as_ref().is_some_and(|root| root.is_file && root.root.as_fixed().is_some());
     if settings.guard == Guard::Off || settings.drive.is_some() || is_named {
         return false;
     }
@@ -315,7 +351,11 @@ mod tests {
     fn scripts_and_folders_for_uploads_are_known() {
         ["a.php", "/x/B.PHP", "/a.phtml"].iter().for_each(|path| assert!(is_script(path.as_bytes()), "{path}"));
         ["/.php.html", "/php", "/a.php/"].iter().for_each(|path| assert!(!is_script(path.as_bytes()), "{path}"));
-        ["/wp-content/uploads/2026/a.php", "/Upload/a.php"].iter().for_each(|path| assert!(is_uploaded(path.as_bytes()), "{path}"));
-        ["/uploads.php", "/upload", "/reuploads/a.php"].iter().for_each(|path| assert!(!is_uploaded(path.as_bytes()), "{path}"));
+        ["/wp-content/uploads/2026/a.php", "/Upload/a.php", "/sites/default/files/a.php"]
+            .iter()
+            .for_each(|path| assert!(is_uploaded(path.as_bytes()), "{path}"));
+        ["/uploads.php", "/upload", "/reuploads/a.php", "/sites/files/a.php", "/sites/default/files.php"]
+            .iter()
+            .for_each(|path| assert!(!is_uploaded(path.as_bytes()), "{path}"));
     }
 }

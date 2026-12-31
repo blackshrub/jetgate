@@ -21,8 +21,11 @@ jetgate [compresses](compression.md) responses and can [cache them](cache.md). C
 
 - **Uploaded files:** a path such as `/uploads/cat.jpg/x.php` does not run the uploaded file `cat.jpg` as a script. A script must exist
   under its own name. Otherwise jetgate responds with status 404, and PHP does not receive the request.
-- **Scripts in upload folders:** a script below a folder named `uploads` or `upload` does not run. [One line](access.md#files-that-stay-closed)
-  permits it.
+- **Scripts in upload folders:** a script below a folder named `uploads` or `upload` does not run, and neither does one in
+  `sites/default/files` of Drupal. [One line](access.md#files-that-stay-closed) permits it.
+- **Rules of a path:** a login, an address rule or a limit of a path also applies to its scripts, for example
+  `/admin/* login /etc/jetgate/users` or `/wp-login.php limit 5/m per client`. It still applies if something follows the name of the
+  script, as in `/wp-login.php/x`.
 - **New releases:** a release takes effect immediately. If the folder is a symbolic link, as with Deployer and Capistrano, jetgate passes
   the target directory to PHP. OPcache sees a new path for each release, so you can leave PHP-FPM running.
 - **Log entries:** if PHP has no `error_log` of its own, jetgate logs the request followed by the PHP message. If the request gets
@@ -34,6 +37,20 @@ jetgate [compresses](compression.md) responses and can [cache them](cache.md). C
   ```
 
 - **`httpoxy`:** the `Proxy` header of a client is never passed to a script as `HTTP_PROXY`.
+
+A path that only holds settings, such as `/media/* expires 1h`, runs scripts as the site does. This block keeps them off:
+
+```jetgate
+example.com {
+  files /var/www/example/public
+  php /run/php/php-fpm.sock
+
+  /media/* {
+    expires 1h
+    *.php deny all
+  }
+}
+```
 
 ## Access to the socket of PHP-FPM
 

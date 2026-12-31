@@ -104,11 +104,6 @@ fn what_cannot_be_read_is_a_mistake() {
             "jetgate writes down every connection of a site, and cannot leave some of them out yet".to_owned(),
         ),
         (
-            "server { listen 25 proxy_protocol; allow 10.0.0.2; deny all; proxy_pass 10.0.0.5:25; }",
-            "with \"proxy_protocol\", jetgate compares this with the visitor that the server in front names, and nginx with that server itself"
-                .to_owned(),
-        ),
-        (
             "server { listen 993 ssl; proxy_pass 10.0.0.5:143; }",
             "this server opens TLS, and it needs a certificate and its key for that".to_owned(),
         ),

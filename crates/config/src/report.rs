@@ -206,6 +206,7 @@ pub(crate) fn check_without(path: &Path, given: &str, without: &[At]) -> Checked
             Ok(said) => (new.lines, new.problems, new.notes) = (said.lines, said.problems, said.notes),
             Err(problem) => new.problems.push(problem),
         }
+        new.notes.extend(new.sources.left_out());
     } else {
         for file in files {
             let number = match new.sources.read(&file) {

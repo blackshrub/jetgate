@@ -40,7 +40,7 @@ The `check` directive in a group opens a TCP connection to the same port. DNS se
 | `answers 1` | A session ends after so many answers to each datagram. | only `timeout idle` ends it |
 | `timeout idle 5s` | A session ends when nothing has moved for so long. | 60 seconds |
 | `app-from 10.0.0.9` | Datagrams leave for the servers from this address of the machine. | the system chooses |
-| `log /var/log/jetgate/dns.log` | Writes a line for each session. | no log |
+| `log /var/log/jetgate/dns.log` | Writes a line for each session, and one a minute for each client that is refused. | no log |
 
 - `udp://10.0.0.1:53` opens the port on a single local address. Datagrams carry no hostname, so specifying one here is an error.
 - `tcp://:53, udp://:53` forwards both protocols to the same servers. DNS needs both because long responses use TCP.
@@ -60,7 +60,22 @@ A reload preserves existing sessions. During an upgrade, the port stays open so 
 their destinations. Each client's next datagram starts a new session, and the server sees a different source port on jetgate.
 DNS and WireGuard handle this change automatically. A game may ask players to reconnect.
 
-Each worker keeps up to 16,384 sessions. When it reaches that limit, jetgate removes the longest idle sessions first.
+## Many clients
+
+Each session needs a UDP port of this machine for the way to its server. jetgate uses at most three quarters of the ports, so that other
+programs can still look up names. With the ports that Linux provides by default, this means about 21,000 sessions, and up to 16,384 for each
+worker. `sysctl net.ipv4.ip_local_port_range` shows the range. A larger one allows more sessions.
+
+If all places are taken, the log says so, and a new session takes the place of another one:
+
+- A network that fills more than an eighth of the places gives up its own sessions. One client with thousands of ports therefore does not end
+  the sessions of others.
+- Clients who have sent something after an answer keep their sessions longer than all others. Whoever forges the sender of a datagram never
+  sees an answer, so a flood of forged datagrams does not reach that point.
+- Among equals, the session that has been silent for the longest time ends first.
+
+When a session has ended and its server could still answer, jetgate reserves its port for another 30 seconds. A late answer therefore does
+not reach another client. With `answers 1`, the port is free as soon as the answer has arrived.
 
 ## Migrating from nginx
 

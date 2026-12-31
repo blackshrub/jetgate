@@ -4,7 +4,7 @@ use crate::{
     load::{self, is_public},
     model::REQUEST_HEAD,
     texts::{behind, is_in, pairs},
-    tree::{At, Ends, Fix, Line, Problem, Sources, Word, as_value, nearest, sorted},
+    tree::{At, Ends, Fix, Line, Problem, Sources, Word, as_value, nearest, sorted, without},
     types,
     value::{self, Value},
 };
@@ -29,6 +29,9 @@ pub struct Translated {
     /// Sites that get names which nobody has, only because they come first.
     pub first_by_chance: Vec<At>,
 }
+
+/// What can keep others out here, for whoever has a line about that which is not known.
+const INSTEAD: &str = "auth_basic, auth_request, or allow and deny";
 
 /// Splits a file into the lines that nginx sees.
 pub fn parse(sources: &Sources, file: u32) -> Result<Vec<Line>, Problem> {
@@ -58,7 +61,7 @@ fn parse_lines(sources: &Sources, file: u32) -> Result<Vec<Line>, Problem> {
                 // Whoever can do without a line says so, and the file stays one that nginx can read.
                 if remark.replace(' ', "").eq_ignore_ascii_case("jetgate:skip") {
                     match lines.last().is_some_and(|last| words.is_empty() && last.at().line == line) {
-                        true => drop(lines.pop()),
+                        true => lines.pop().iter().for_each(|line| sources.leave_out(line, INSTEAD)),
                         false => skips = true,
                     }
                     continue;
@@ -83,8 +86,9 @@ fn parse_lines(sources: &Sources, file: u32) -> Result<Vec<Line>, Problem> {
                 }
                 let new = Line { words: std::mem::take(&mut words), block: None, remarks: std::mem::take(&mut remarks) };
                 if byte == b';' {
-                    if !std::mem::take(&mut skips) {
-                        lines.push(new);
+                    match std::mem::take(&mut skips) {
+                        true => sources.leave_out(&new, INSTEAD),
+                        false => lines.push(new),
                     }
                 } else if new.name().ends_with("_by_lua_block") {
                     // The inside is another language.
@@ -111,6 +115,7 @@ fn parse_lines(sources: &Sources, file: u32) -> Result<Vec<Line>, Problem> {
                 outer.block = Some(std::mem::replace(&mut lines, before));
                 if skipped.last() == Some(&open.len()) {
                     skipped.pop();
+                    sources.leave_out(&outer, INSTEAD);
                 } else {
                     lines.push(outer);
                 }
@@ -477,7 +482,7 @@ map_hash_max_size master_process max_headers max_ranges merge_slashes mgmt modse
 mp4_limit_rate mp4_limit_rate_after mp4_max_buffer_size mp4_start_key_frame msie_padding msie_refresh multi_accept ntlm
 open_file_cache open_file_cache_errors open_file_cache_min_uses open_file_cache_valid open_log_file_cache output_buffers pcre_jit
 port_in_redirect postpone_output quic_active_connection_id_limit quic_bpf quic_gso quic_host_key quic_retry read_ahead
-real_ip_recursive recursive_error_pages referer_hash_bucket_size referer_hash_max_size request_pool_size reset_timedout_connection
+recursive_error_pages referer_hash_bucket_size referer_hash_max_size request_pool_size reset_timedout_connection
 resolver_timeout rewrite_log send_lowat sendfile sendfile_max_chunk server_name_in_redirect server_names_hash_bucket_size
 server_names_hash_max_size server_tokens ssi_min_file_chunk ssi_silent_errors ssi_value_length ssl ssl_buffer_size
 ssl_certificate_cache ssl_certificate_compression ssl_ciphers ssl_conf_command ssl_dhparam ssl_dyn_rec_enable ssl_early_data
@@ -1142,10 +1147,12 @@ impl<'a> Translator<'a> {
             Fate::Counted => {
                 self.note(line.at(), format!("\"{name}\" is left out: the numbers of the server are where a line \"metrics\" stands"))
             }
-            Fate::Missing(why) => self.wrong(line.at(), format!("jetgate cannot do \"{name}\" yet: {why}"), Fix::Skip),
+            Fate::Missing(why) => {
+                self.wrong(line.at(), format!("jetgate cannot do \"{name}\" yet: {why}"), without(line, INSTEAD));
+            }
             Fate::Unknown => {
                 let known = [NOT_NEEDED, TRANSLATED, MAIN].into_iter().flat_map(str::split_ascii_whitespace);
-                let fix = nearest(name, known).map_or(Fix::Skip, |near| Fix::Here(near.to_owned()));
+                let fix = nearest(name, known).map_or_else(|| without(line, INSTEAD), |near| Fix::Here(near.to_owned()));
                 self.wrong(line.at(), format!("jetgate does not know the line \"{name}\""), fix);
             }
         }
@@ -1589,7 +1596,7 @@ fastcgi_pass scgi_pass memcached_pass uwsgi_pass geo grpc_pass grpc_read_timeout
 index internal keepalive_timeout limit_conn limit_conn_zone limit_except limit_rate limit_rate_after limit_req limit_req_zone
 listen location log_format map proxy_cache proxy_cache_key proxy_cache_path proxy_cache_valid proxy_bind proxy_connect_timeout
 proxy_cookie_domain proxy_cookie_flags proxy_cookie_path proxy_pass proxy_read_timeout proxy_redirect proxy_set_header
-real_ip_header return rewrite root satisfy server server_name set set_real_ip_from ssl_certificate ssl_certificate_key
+real_ip_header real_ip_recursive return rewrite root satisfy server server_name set set_real_ip_from ssl_certificate ssl_certificate_key
 ssl_ecdh_curve ssl_password_file ssl_protocols try_files types underscores_in_headers upstream charset_map override_charset
 source_charset slice
 ";
@@ -1830,7 +1837,8 @@ impl Translator<'_> {
                 let block = line.block.as_deref().unwrap_or_default();
                 let inner = Level { up: None, lines: block };
                 if let Some(line) = block.iter().find(|line| !matches!(line.name(), "allow" | "deny")) {
-                    self.wrong(line.at(), format!("jetgate cannot do \"{}\" in \"limit_except\" yet", line.name()), Fix::Skip);
+                    let text = format!("jetgate cannot do \"{}\" in \"limit_except\" yet", line.name());
+                    self.wrong(line.at(), text, without(line, "allow and deny in this block"));
                 }
                 out.push(Line { block: Some(access(&inner)), ..make(line, "except", line.words[1..].to_vec()) });
             }
@@ -1855,7 +1863,7 @@ impl Translator<'_> {
                     Fix::Do("Write these rules into a file, and name it here: modsecurity_rules_file /etc/nginx/own.conf;".to_owned());
                 self.wrong(line.at(), "jetgate reads rules only from files", fix);
             }
-            "set_real_ip_from" | "real_ip_header" if once("trust") => {
+            "set_real_ip_from" | "real_ip_header" | "real_ip_recursive" if once("trust") => {
                 let mut words: Vec<Word> = level.list(&["set_real_ip_from"]).iter().filter_map(|line| line.words.get(1).cloned()).collect();
                 if words.is_empty() {
                     return;
@@ -1864,6 +1872,10 @@ impl Translator<'_> {
                 words.iter_mut().filter(|word| word.text == "unix:").for_each(|word| word.text = "127.0.0.1".to_owned());
                 let header = level.word("real_ip_header").map_or("X-Real-IP", |word| &word.text);
                 words.extend([own("from"), own(if header == "proxy_protocol" { "proxy" } else { header })]);
+                // Without this line it takes the last address, also if that is one of those in front, and never looks at what stands before it.
+                if header != "proxy_protocol" && level.word("real_ip_recursive").is_none_or(|word| word.text != "on") {
+                    words.push(own("last"));
+                }
                 out.push(make(line, "trust", words));
             }
             "access_log" if once("logs") => self.logs(level, line, out),
@@ -2452,7 +2464,7 @@ impl Translator<'_> {
                 ("range", "$slice_range") => true,
                 // The defaults keep the original field. $host needs the normalized name without the port.
                 ("host" | "x-forwarded-host", "$http_host") => is_ours,
-                ("x-forwarded-for", "$proxy_add_x_forwarded_for") | ("x-forwarded-proto", "$scheme") => is_ours,
+                ("x-forwarded-for", "$remote_addr") | ("x-forwarded-proto", "$scheme") => is_ours,
                 _ => false,
             };
             if is_usual {
@@ -2761,10 +2773,11 @@ fn missing(level: &Level) -> &'static str {
 fn access(level: &Level) -> Vec<Line> {
     let lines = level.here(&["allow", "deny"]);
     let mut rules: Vec<Line> = lines.iter().map(|line| make(line, line.name(), line.words[1..].to_vec())).collect();
-    // Others may come in unless something keeps them out. Here it is the other way round once some are let in.
-    let is_open = lines.iter().any(|line| line.name() == "allow");
-    if let Some(last) = lines.last().filter(|line| is_open && line.words[1].text != "all") {
-        rules.push(make(last, "allow", vec![word(&last.words[0], "all")]));
+    // For nginx a list says nothing about others. Here nobody else gets in once some are let in. "allow all" would say too much: with
+    // "satisfy any" it lets in everybody, and nobody is asked for a password.
+    let lets_in = lines.iter().any(|line| line.name() == "allow");
+    if let Some(last) = lines.last().filter(|line| lets_in && line.words[1].text != "all") {
+        rules.push(make(last, "deny", vec![word(&last.words[0], "none")]));
     }
     rules
 }
@@ -2805,6 +2818,7 @@ fn is_done_with(name: &str) -> bool {
         "modsecurity_rules_file",
         "set_real_ip_from",
         "real_ip_header",
+        "real_ip_recursive",
         "access_log",
         "set_header",
         "hide_header",
@@ -3194,10 +3208,11 @@ impl Translator<'_> {
                 words.extend(flags.iter().filter(|(is_on, _)| *is_on).map(|(_, flag)| word(here, *flag)));
                 lines.push(make(line, "listen", words));
             }
-            if server.listens.iter().any(|listen| listen.proxy) && level.word("real_ip_header").is_none() {
-                let text = "$remote_addr is the visitor that the server in front names, also for limits and \"allow\". nginx takes the address of \
-                            that server without \"real_ip_header proxy_protocol\"";
-                self.note(line.at(), text);
+            // Without both of these lines, $remote_addr is the server in front, also for limits and "allow".
+            let is_told = level.word("real_ip_header").is_some_and(|header| header.text == "proxy_protocol")
+                && !level.list(&["set_real_ip_from"]).is_empty();
+            if server.listens.iter().any(|listen| listen.proxy) && !is_told {
+                lines.push(make(line, "trust", ["none", "from", "proxy"].map(|text| word(here, text)).to_vec()));
             }
             names.extend(server.names.iter().cloned());
             if names.is_empty() && server.listens.iter().any(|listen| listen.default) {
@@ -3450,6 +3465,16 @@ impl Translator<'_> {
             };
             if to.text.is_empty() {
                 to.text = "/".to_owned();
+            }
+            // nginx joins them as they stand: "alias /var/www/files" and "a.txt" are "/var/www/filesa.txt".
+            if is_alias && matches!(reach, Reach::Start(path) if path.ends_with('/')) && !line.words[1].text.ends_with('/') {
+                let folder = &to.text;
+                self.note(
+                    line.at(),
+                    format!(
+                        "the files in {folder} are delivered here. nginx finds none of them, because this path has no slash at its end"
+                    ),
+                );
             }
             out.push(make(line, name, vec![to]));
         }
@@ -3926,15 +3951,32 @@ mod tests {
     fn a_server_in_front_says_who_comes() {
         let with = |lines: &str| {
             let file = format!("server {{ listen 8080 proxy_protocol; server_name a.test; {lines} return 200; }}");
-            let (config, notes) = (good(&file).1, say(&file).2);
+            let config = good(&file).1;
             let settings = &config.sites[0].area.settings;
             assert!(config.listeners[0].proxy);
-            let is_told = notes.iter().any(|text| text.contains("that the server in front names"));
-            (settings.trust_front.len(), settings.trust.len(), settings.trust_header.clone(), is_told)
+            (settings.trust_front.as_ref().unwrap().len(), settings.trust.len(), settings.trust_header.clone())
         };
-        assert_eq!(with(""), (0, 0, None, true));
-        assert_eq!(with("set_real_ip_from 10.0.0.0/8; set_real_ip_from unix:; real_ip_header proxy_protocol;"), (2, 0, None, false));
-        assert_eq!(with("set_real_ip_from 10.0.0.0/8; real_ip_header X-Real-IP;"), (0, 1, Some("x-real-ip".to_owned()), false));
+        assert_eq!(with("set_real_ip_from 10.0.0.0/8; set_real_ip_from unix:; real_ip_header proxy_protocol;"), (2, 0, None));
+        // Everybody who reaches the port could say to be anybody, so nginx does not believe the PROXY protocol without both lines.
+        assert_eq!(with(""), (0, 0, None));
+        assert_eq!(with("real_ip_header proxy_protocol;"), (0, 0, None));
+        assert_eq!(with("set_real_ip_from 10.0.0.0/8; real_ip_header X-Real-IP;"), (0, 1, Some("x-real-ip".to_owned())));
+    }
+
+    #[test]
+    fn only_the_last_address_counts_unless_the_file_says_otherwise() {
+        let with = |above: &str, lines: &str| {
+            let inner = "real_ip_header X-Forwarded-For; set_real_ip_from 10.0.0.0/8;";
+            let file = format!("{above} server {{ listen 8080; server_name a.test; {inner} location / {{ {lines} return 200; }} }}");
+            let config = good(&file).1;
+            config.sites[0].find(b"/a").settings.trust_last
+        };
+        assert!(with("", "") && with("", "real_ip_recursive off;") && with("real_ip_recursive on;", "real_ip_recursive off;"));
+        assert!(
+            !with("real_ip_recursive on;", "")
+                && !with("", "real_ip_recursive on;")
+                && !with("real_ip_recursive off;", "real_ip_recursive on;")
+        );
     }
 
     #[test]

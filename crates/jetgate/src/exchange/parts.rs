@@ -238,7 +238,7 @@ pub fn begin<'s>(plan: &mut Plan<'s>, app: &'s App, mut source: Source, part: Pa
     let key = key(known, app);
     let name = File::name(&key, number, 0);
     // It has to be on its way before anybody looks for it.
-    let found = match store.find(&Ask { method: "GET", key: &name, head: b"", settings }, now) {
+    let found = match store.find(&Ask { method: "GET", key: &name, head: b""[..].into(), settings }, now) {
         Found::Behind(fill) => fill.arrive(None, now),
         found => found,
     };
@@ -272,7 +272,7 @@ async fn get(plan: &Plan<'_>, file: &File, place: u64) -> Option<Got> {
     let known = &plan.known;
     let (store, (_, settings)) = (store(known)?, parts(known)?);
     let name = File::name(&file.key, file.number, place);
-    let ask = Ask { method: "GET", key: &name, head: b"", settings };
+    let ask = Ask { method: "GET", key: &name, head: b""[..].into(), settings };
     let (mut tries, started) = (0, here().now());
     let mut found = store.find(&ask, here().time());
     loop {
@@ -316,7 +316,7 @@ fn prepare(known: &Known, file: &File, place: u64) {
     let (Some(store), Some((_, settings))) = (store(known), parts(known)) else { return };
     let name = File::name(&file.key, file.number, place);
     let section = Some(Box::new(file.part(place)));
-    match store.find(&Ask { method: "GET", key: &name, head: b"", settings }, here().time()) {
+    match store.find(&Ask { method: "GET", key: &name, head: b""[..].into(), settings }, here().time()) {
         Found::Fetch(fill) => renew(known, &file.key, None, ready(Some(fill)), section),
         Found::Behind(fill) => {
             let depot = known.setup.live.depots[known.store].clone();

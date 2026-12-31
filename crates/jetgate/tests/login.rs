@@ -2,7 +2,7 @@
 mod common;
 
 use common::{
-    bearer::house,
+    bearer::{CLAIMS, SECRET, house, keys, token},
     logins::*,
     origin::{Origin, reply, target},
     *,
@@ -196,6 +196,63 @@ fn a_site_like_nginx_asks_with_the_same_line() {
     fs::remove_file(users).unwrap();
 }
 
+/// With `satisfy any` one condition is enough, but a list of nginx says nothing about addresses that it does not name.
+#[test]
+fn whoever_a_list_of_nginx_does_not_name_is_asked_for_the_password() {
+    let (house, users, right) = (house(), file("unnamed"), basic("bob:bobs"));
+    let gate = Origin::new(|head, _, stream| reply(stream, if head.contains(&basic("bob:bobs")) { 200 } else { 401 }, "", b""));
+    let (app, word) = (format!("proxy_pass http://{};", house.address), format!("proxy_pass http://{};", gate.address));
+    let login = format!("auth_basic Staff; auth_basic_user_file {};", users.display());
+    // It makes no difference where the lines stand. The first word says what a stranger gets, and what somebody whose address is named.
+    let sites = |net: &str| {
+        let list = format!("allow {net};");
+        [
+            (401, 200, "all", format!("satisfy any; {list} {login} location / {{ {app} }}")),
+            (401, 200, "block", format!("location / {{ satisfy any; {list} {login} {app} }}")),
+            (401, 200, "list", format!("satisfy any; {login} location / {{ {list} {app} }}")),
+            (401, 200, "login", format!("satisfy any; {list} location / {{ {login} {app} }}")),
+            (401, 200, "any", format!("{list} {login} location / {{ satisfy any; {app} }}")),
+            (
+                401,
+                200,
+                "gate",
+                format!("location / {{ satisfy any; {list} auth_request /who; {app} }} location = /who {{ internal; {word} }}"),
+            ),
+            (401, 200, "token", format!("location / {{ satisfy any; {list} auth_jwt Staff; auth_jwt_key_file keys.json; {app} }}")),
+            (401, 200, "closed", format!("location / {{ satisfy any; {list} deny all; {login} {app} }}")),
+            // Here everybody needs the password, and nobody here.
+            (401, 401, "both", format!("location / {{ satisfy all; {list} {login} {app} }}")),
+            (200, 200, "open", format!("location / {{ satisfy any; {list} {app} }}")),
+        ]
+    };
+    let (far, near) = (sites("192.0.2.0/24"), sites("127.0.0.0/8"));
+    let mut servers = String::new();
+    for (kind, lines) in
+        far.iter().map(|site| (format!("far.{}", site.2), &site.3)).chain(near.iter().map(|site| (format!("near.{}", site.2), &site.3)))
+    {
+        servers += &format!("server {{ listen 127.0.0.1:0; server_name {kind}.test; {lines} }}\n");
+    }
+    let read = Server::with(&format!("events {{}}\nhttp {{\n{servers}}}\n"), &[("keys.json", &keys(&SECRET))]);
+    let new = Command::new(env!("CARGO_BIN_EXE_jetgate")).arg("convert").arg(read.folder.join("jetgate.conf")).output().unwrap();
+    let new = String::from_utf8(new.stdout).unwrap();
+    assert!(new.contains("deny none\n") && !new.contains("allow all\n"), "{new}");
+    // Version 1.0.0 has written this into the files that it made.
+    let older = new.replace("deny none\n", "allow all\n");
+    let [written, written_before] = [&new, &older].map(|text| Server::with(text, &[]));
+    for (server, how) in [(&read, "as it is"), (&written, "converted"), (&written_before, "converted by 1.0.0")] {
+        let status = |place: &str, kind: &str, who: &str| {
+            let line = if who.is_empty() { String::new() } else { format!("Authorization: {who}\r\n") };
+            parts(&server.send(&format!("GET / HTTP/1.1\r\nHost: {place}.{kind}.test\r\nConnection: close\r\n{line}\r\n"))).0
+        };
+        for (stranger, named, kind, _) in &far {
+            let right = if *kind == "token" { format!("Bearer {}", token(&SECRET, CLAIMS)) } else { right.clone() };
+            let seen = [status("far", kind, ""), status("near", kind, ""), status("far", kind, &right), status("near", kind, &right)];
+            assert_eq!(seen, [*stranger, *named, 200, 200], "{kind}, {how}");
+        }
+    }
+    fs::remove_file(users).unwrap();
+}
+
 #[test]
 fn a_page_in_the_cache_is_only_for_those_who_come_in() {
     let house = Origin::new(|head, _, stream| {
@@ -240,4 +297,115 @@ fn the_check_of_a_configuration_names_the_lines_that_let_nobody_in() {
     assert!(is_fine && text.contains(line) && text.contains("\"carol\"") && !text.contains("bob"), "{text}");
     let (is_fine, text) = check("nowhere");
     assert!(is_fine && text.contains("nowhere: nobody gets in with a password of this file") && text.contains("htpasswd -B -c"), "{text}");
+}
+
+/// What a visitor gets who has sent `who`: the status, whether they are asked for a password, and the text.
+fn shown(server: &Server, target: &str, who: &str) -> (u16, bool, String) {
+    let line = if who.is_empty() { String::new() } else { format!("Authorization: {}\r\n", basic(who)) };
+    let answer = ask(server, target, &line);
+    let (status, body) = parts(answer.as_bytes());
+    let text = String::from_utf8(body).unwrap();
+    // The page of the server itself has words of its own.
+    let text = if text.contains("in:") { text } else { String::new() };
+    (status, answer.contains("\r\nwww-authenticate: "), text)
+}
+
+#[test]
+fn the_page_for_an_error_keeps_the_login_of_its_own_block() {
+    let house = Origin::new(|head, _, stream| reply(stream, 200, "", format!("in: {}", target(head)).as_bytes()));
+    let files = [
+        ("users", USERS),
+        ("others", "carol:{PLAIN}carols\n"),
+        ("www/members/lost.html", "in: the members"),
+        ("www/please.html", "in: please"),
+        ("www/lost.html", "in: lost"),
+        ("www/secret/a.html", "in: secret"),
+    ];
+    let site = |lines: &str| {
+        let lines = lines.replace("HOUSE", &house.address.to_string());
+        Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}\n"), &files)
+    };
+    let text = |text: &str| text.to_owned();
+
+    // A page of a block with a login is for those who have one, whatever has led there.
+    for way in ["errors 404 /members/lost.html", "errors 404 /members/{path}", "errors 404 as page /members/lost.html"] {
+        let server = site(&format!("files www\n{way}\n/members/* login ./users"));
+        let path = if way.contains("{path}") { "/lost.html" } else { "/nothing" };
+        let status = if way.contains("as page") { 200 } else { 404 };
+        if way.contains("{path}") {
+            fs::remove_file(server.folder.join("www/lost.html")).unwrap();
+        }
+        assert_eq!(shown(&server, path, ""), (401, true, text("")), "{way}");
+        assert_eq!(shown(&server, path, "bob:wrong"), (401, true, text("")), "{way}");
+        assert_eq!(shown(&server, path, "bob:bobs"), (status, false, text("in: the members")), "{way}");
+    }
+    // The same with an application, and with a block that has only a name.
+    for (page, block) in [("/inner/a", "/inner/*"), ("@inner", "@inner")] {
+        let server = site(&format!("files www\nerrors 404 {page}\n{block} {{\nlogin ./users\napp HOUSE\n}}"));
+        let inner = if page == "@inner" { "in: /nothing" } else { "in: /inner/a" };
+        assert_eq!(shown(&server, "/nothing", ""), (401, true, text("")), "{page}");
+        assert_eq!(shown(&server, "/nothing", "bob:bobs"), (404, false, text(inner)), "{page}");
+    }
+
+    // Whoever is refused by a login gets the page for that, and other errors have their page as well.
+    let server = site("login ./users\nfiles www\nerrors 401 /please.html\nerrors 404 /lost.html");
+    assert_eq!(shown(&server, "/lost.html", ""), (401, true, text("in: please")));
+    assert_eq!(shown(&server, "/nothing", "bob:bobs"), (404, false, text("in: lost")));
+    // Another login on the way to the page asks for itself.
+    let server = site("login ./users\nfiles www\nerrors 401 /secret/a.html\n/secret/* login ./others");
+    assert_eq!(shown(&server, "/lost.html", ""), (401, true, text("")));
+    assert_eq!(shown(&server, "/lost.html", "bob:bobs"), (200, false, text("in: lost")));
+    assert_eq!(shown(&server, "/lost.html", "carol:carols"), (401, true, text("in: secret")));
+
+    // Some errors come before anybody is asked. The file that the line names is for everybody then, and nothing else.
+    let lines = "login ./users\napp HOUSE\n/lost.html files www\n/sub/* files www/{query.folder}\n@app app HOUSE\n/shut/* {\ndeny all\nerrors 403 PAGE\n}";
+    for (page, stranger, bob) in [
+        ("/lost.html", "in: lost", "in: lost"),
+        ("/sub/{query.page}", "", "in: secret"),
+        ("/any", "", "in: /any?folder=secret&page=a.html"),
+        ("@app", "", "in: /shut/a?folder=secret&page=a.html"),
+    ] {
+        let server = site(&lines.replace("PAGE", page));
+        let target = "/shut/a?folder=secret&page=a.html";
+        assert_eq!(shown(&server, target, ""), (403, false, text(stranger)), "{page}");
+        assert_eq!(shown(&server, target, "bob:wrong"), (403, false, text(stranger)), "{page}");
+        assert_eq!(shown(&server, target, "bob:bobs"), (403, false, text(bob)), "{page}");
+    }
+
+    // One of several rules is enough, also for the page.
+    let any = "need any\nallow 192.0.2.0/24\nlogin ./users\nfiles www\nerrors 401 /please.html\nerrors 404 /lost.html";
+    let server = site(any);
+    assert_eq!(shown(&server, "/lost.html", ""), (401, true, text("in: please")));
+    assert_eq!(shown(&server, "/nothing", "bob:bobs"), (404, false, text("in: lost")));
+    assert_eq!(shown(&server, "/nothing", ""), (401, true, text("in: please")));
+}
+
+#[test]
+fn a_path_to_a_login_is_no_way_around_its_limit() {
+    for key in ["client", "{user}"] {
+        let lines = format!("files www\n/door/* try {{path}} /staff/a.txt\n/staff/* {{\nlogin ./users\nlimit 1/h per {key} burst 0\n}}");
+        let config = format!("workers 1\nexample.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}\n");
+        let server = Server::with(&config, &[("users", USERS), ("www/staff/a.txt", "in: staff")]);
+        if key == "client" {
+            // One guess an hour, and the right password helps no more than a wrong one.
+            assert_eq!(shown(&server, "/door/a", "bob:wrong").0, 401);
+        } else {
+            assert_eq!(shown(&server, "/door/a", "bob:wrong").0, 401);
+            assert_eq!(shown(&server, "/door/a", "bob:bobs"), (200, false, "in: staff".to_owned()));
+        }
+        assert_eq!(shown(&server, "/door/a", "bob:bobs"), (429, false, String::new()), "{key}");
+    }
+}
+
+#[test]
+fn the_page_for_an_error_is_no_way_around_the_limit_for_passwords() {
+    let page = "/late/* {\nlogin ./users\nrespond 200 \"in: late\"\n}";
+    let lines = format!("limit 1/h per client burst 0\nlogin ./users\nrespond 200 \"in: all\"\nerrors 429 /late/a\n{page}");
+    let server = Server::with(&format!("workers 1\nexample.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}\n"), &[("users", SLOW)]);
+    assert_eq!(shown(&server, "/", "alice:wrong"), (401, true, String::new()));
+    let start = Instant::now();
+    for password in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "secret", "secret"] {
+        assert_eq!(shown(&server, "/", &format!("alice:{password}")), (429, false, String::new()), "{password}");
+    }
+    assert!(start.elapsed() < Duration::from_secs(1), "the passwords were checked all the same: {:?}", start.elapsed());
 }

@@ -159,6 +159,21 @@ fn a_certificate_stays_and_a_port_of_this_machine_stays_closed_to_others() {
 }
 
 #[test]
+fn a_login_that_is_left_out_is_named_each_time() {
+    let text = "Listen 80\n<VirtualHost *:80>\n    ServerName example.com\n    DocumentRoot /var/www\n    <Location /staff>\n        \
+                # jetgate: skip\n        AuthLDAPURL ldap://a.test/ou=staff\n    </Location>\n    # jetgate: skip\n    LayoutIgnoreURI on\n\
+                </VirtualHost>\n";
+    let (_, checked) = folder("gate", &[("httpd.conf", text)]);
+    assert!(checked.is_fine());
+    let said = checked.notes.iter().find(|note| note.text.contains("is left out")).unwrap();
+    assert_eq!(said.at.line, 7);
+    let text = "\"AuthLDAPURL\" is left out, so it keeps nobody out any more. If this is not for everybody, use AuthType Basic, or Require with \
+                addresses, users or groups";
+    assert_eq!(said.text, text);
+    assert_eq!(checked.notes.iter().filter(|note| note.text.contains("is left out")).count(), 1);
+}
+
+#[test]
 fn what_stays_out_is_said_once_for_each_name() {
     let cases = [
         (

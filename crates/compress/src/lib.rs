@@ -20,7 +20,7 @@ mod zstd;
 pub use choice::{Codings, wanted};
 pub use common::Common;
 pub use learn::learn;
-use std::{mem, sync::Arc};
+use std::sync::Arc;
 pub use unpack::Packing;
 pub use unzip::Unzip;
 
@@ -74,10 +74,14 @@ pub struct Encoder {
     engine: Engine,
     /// So many bytes without a meaning are still to be written.
     padding: usize,
+    /// Nothing of the answer has come out yet, so its head comes first.
+    is_new: bool,
+    /// What has come out ends in the middle of a block.
+    is_open: bool,
 }
 
-/// The shortest padding there is.
-pub const LEAST_PADDING: usize = 8;
+/// The shortest padding there is. In gzip, nothing that says nothing is eight bytes long.
+pub const LEAST_PADDING: usize = 9;
 
 enum Engine {
     Zstd(zstd::Zstd),
@@ -94,7 +98,7 @@ impl Encoder {
             Coding::Brotli => Engine::Brotli(Box::new(brotli::Brotli::new(level))),
             Coding::Gzip => Engine::Gzip(gzip::Gzip::new(level)),
         };
-        Self { coding, level, engine, padding: 0 }
+        Self { coding, level, engine, padding: 0, is_new: true, is_open: false }
     }
 
     pub fn coding(&self) -> Coding {
@@ -108,7 +112,7 @@ impl Encoder {
 
     /// Starts a new answer, whether the last one came to its end or not. With its length it can be made smaller and faster.
     pub fn begin(&mut self, length: Option<u64>) {
-        self.padding = 0;
+        (self.padding, self.is_new, self.is_open) = (0, true, false);
         match &mut self.engine {
             Engine::Zstd(engine) => engine.begin(length),
             Engine::Brotli(engine) => engine.begin(length),
@@ -116,8 +120,8 @@ impl Encoder {
         }
     }
 
-    /// Makes an answer that has just begun so many bytes longer, which every decoder skips. When their number cannot be foreseen,
-    /// nobody learns from the length of an answer what it says.
+    /// Makes the next part that comes out so many bytes longer, which every decoder skips. When their number cannot be foreseen, and each
+    /// part that goes out alone has its own, nobody learns from the lengths what an answer says.
     pub fn pad(&mut self, bytes: usize) {
         self.padding = bytes.max(LEAST_PADDING);
     }
@@ -137,34 +141,56 @@ impl Encoder {
 
     /// Adds the next piece, and writes what comes out of it. After `Then::Nothing` only `begin` may follow.
     pub fn add(&mut self, text: &[u8], then: Then, out: &mut Vec<u8>) {
-        if let (Engine::Brotli(engine), 1..) = (&mut self.engine, self.padding) {
-            // This library does it by itself.
-            engine.pad(mem::take(&mut self.padding), out);
+        if let (Engine::Brotli(engine), 1.., true) = (&mut self.engine, self.padding, self.is_new) {
+            // Its head does not fill a byte, so only the library itself can write behind it.
+            engine.pad(self.padding, out);
+            (self.padding, self.is_new) = (0, false);
+        }
+        // The padding stands between two blocks, so what is left of the last one comes first.
+        let is_due = self.padding > 0 && self.is_open;
+        if is_due {
+            self.write(&[], Then::Pause, out);
         }
         let start = out.len();
         out.resize(start + self.padding, 0);
+        self.write(text, then, out);
+        let first = start + self.padding;
+        if out.len() == first && !is_due {
+            // It waits until something comes.
+            return out.truncate(start);
+        }
+        if self.padding > 0 {
+            self.fill(start, out);
+        }
+        self.is_new = false;
+    }
+
+    fn write(&mut self, text: &[u8], then: Then, out: &mut Vec<u8>) {
+        let start = out.len();
         match &mut self.engine {
             Engine::Zstd(engine) => engine.add(text, then, out),
             Engine::Brotli(engine) => engine.add(text, then, out),
             Engine::Gzip(engine) => engine.add(text, then, out),
         }
-        if self.padding > 0 {
-            self.fill(start, out);
-        }
+        self.is_open = then == Then::More && (self.is_open || out.len() > start);
     }
 
-    /// Writes the padding into the room that was left for it, behind the head, which comes with the first bytes that come at all.
-    fn fill(&mut self, start: usize, out: &mut Vec<u8>) {
+    /// Writes the padding into the room that was left for it, behind the head if that has just come.
+    fn fill(&mut self, start: usize, out: &mut [u8]) {
         let first = start + self.padding;
-        if out.len() == first {
-            return out.truncate(start);
+        let head = match self.coding {
+            _ if !self.is_new => 0,
+            Coding::Zstd => zstd::head(&out[first..]),
+            _ => gzip::HEAD,
+        };
+        out.copy_within(first..first + head, start);
+        let room = &mut out[start + head..first + head];
+        match self.coding {
+            Coding::Zstd => zstd::pad(room),
+            Coding::Brotli => brotli::pad(room),
+            Coding::Gzip => gzip::pad(room),
         }
-        let is_zstd = matches!(self.engine, Engine::Zstd(_));
-        let length = if is_zstd { zstd::head(&out[first..]) } else { gzip::HEAD };
-        out.copy_within(first..first + length, start);
-        let (head, rest) = out[start..].split_at_mut(length);
-        let room = &mut rest[..mem::take(&mut self.padding)];
-        if is_zstd { zstd::pad(room) } else { gzip::pad(head, room) }
+        self.padding = 0;
     }
 }
 

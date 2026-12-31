@@ -11,13 +11,21 @@ pub const LAST_OWN: u8 = 6;
 
 /// The head that is written has no extras.
 pub const HEAD: usize = 10;
-const HAS_NAME: u8 = 8;
 
-/// Fills this much behind the head with the name of a file, which only says something to whoever unpacks one.
-pub fn pad(head: &mut [u8], room: &mut [u8]) {
-    head[3] |= HAS_NAME;
-    room.fill(b'-');
-    room[room.len() - 1] = 0;
+/// Fills this much between two whole bytes with blocks that hold nothing. One that is not compressed takes five bytes. With one, two or
+/// three in front of it that have the codes that everybody knows, it takes six, seven or nine.
+pub fn pad(room: &mut [u8]) {
+    const LONGER: [&[u8]; 5] = [
+        b"",
+        b"\x02\0\0\0\xff\xff",
+        b"\x02\x08\0\0\0\xff\xff",
+        b"\x02\0\0\0\xff\xff\x02\x08\0\0\0\xff\xff",
+        b"\x02\x08\x20\0\0\0\0\xff\xff",
+    ];
+    let longer = LONGER[room.len() % 5];
+    let (first, rest) = room.split_at_mut(longer.len());
+    first.copy_from_slice(longer);
+    rest.chunks_exact_mut(5).for_each(|block| block.copy_from_slice(b"\0\0\0\xff\xff"));
 }
 
 pub enum Gzip {

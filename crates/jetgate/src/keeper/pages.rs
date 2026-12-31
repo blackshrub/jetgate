@@ -61,10 +61,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Whoever changes the records has to ask with another number, because the server before sends them as it knows them.
-pub(super) const FORMAT: &str = "1";
+/// Whoever changes the records has to ask with another number, because the server before sends them as it knows them. So does whoever changes
+/// what a key says: version 1.0.0 could keep a page under the key of others. The files on the disk have such a number too, see `disk`.
+pub(super) const FORMAT: &str = "2";
 /// The file begins with this.
-const START: &[u8] = b"jetgate pages 1\n";
+const START: &[u8] = b"jetgate pages 2\n";
 /// A new server waits no longer than this for the pages, however many there are. The rest comes while it serves.
 pub(super) const PATIENCE: Duration = Duration::from_secs(2);
 /// If the new server takes nothing for so long, it needs no more.

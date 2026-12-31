@@ -190,6 +190,7 @@ pub const NAMED_VALUES: &[(&str, &str)] = &[
     ("answer.content-type", "A header of the answer."),
     ("app.header.content-type", "A header of the application's answer."),
     ("login.email", "What the provider of a login says about the visitor, by the name of the claim."),
+    ("ask.remote-user", "A header from the answer of the service that `ask` names, if the line `pass` has it."),
     ("token.sub", "A claim of the JSON Web Token. A dot leads into an object, as in {token.realm_access.roles}."),
     ("token-header.kid", "A parameter of the header of the JSON Web Token, such as the name of its key."),
     ("defined.mine", "yes if set or a named group has given {mine} a value, even an empty one. Otherwise no."),
@@ -396,7 +397,7 @@ mod tests {
     #[test]
     fn examples_are_values() {
         for (name, _) in NAMED_VALUES {
-            assert!(value(name, &|name| (name == "mine").then_some(Value::Slot(0))).is_some(), "{name}");
+            assert!(value(name, &|name| matches!(name, "mine" | "ask.remote-user").then_some(Value::Slot(0))).is_some(), "{name}");
         }
     }
 

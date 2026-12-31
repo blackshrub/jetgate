@@ -418,7 +418,7 @@ fn options_hold_for_their_own_application_only() {
     let app = format!("\treverse_proxy :3002 {{\n\t\t{options}\n\t\ttransport http {{\n\t\t\tdial_timeout 9s\n\t\t}}\n\t}}\n");
     let site = ["app 127.0.0.1:3002", "trust 10.0.0.0/8", FOR, "app-header X-A b", "header X-B c", "buffer requests 1000000"];
     let health = ["timeout connect 9s", LONG, "/health {", "header none", "respond 200 OK", "}"];
-    let api = ["/api/* {", "header none", "app-header default", "trust", "buffer requests off", "timeout connect 3s"];
+    let api = ["/api/* {", "header none", "app-header default", "trust none", "buffer requests off", "timeout connect 3s"];
     let end = ["app 127.0.0.1:3000", FOR, LONG, "}"];
     let found = inside("own-options", &format!("{app}\treverse_proxy /api/* :3000\n\trespond /health OK\n"));
     assert_eq!(found, [&site[..], &health, &api, &end].concat());

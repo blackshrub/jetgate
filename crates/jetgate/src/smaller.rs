@@ -27,8 +27,8 @@ use std::{
 pub const LONGEST: u64 = 16 << 20;
 /// So much of a text is done before others get their turn.
 const SLICE: u64 = 32 * 1024;
-/// An answer for one visitor gets this much longer at most, on top of the least there is.
-const PADDING: u64 = 100;
+/// What goes to one visitor alone gets up to three times as many bytes longer, on top of the least there is.
+const PADDING: u16 = 33;
 /// So many answers a worker makes smaller at the same time. Each needs memory for as long as it lasts.
 const MANY: usize = 64;
 /// The encoders wait so many seconds for the next answer.
@@ -149,8 +149,11 @@ impl Smaller {
     }
 }
 
-/// How much longer an answer gets that is meant for one visitor. Whoever makes a browser ask again and again, with a part of the
-/// question of their own choice, and sees how long the answers are, could otherwise find out what else they say (BREACH).
+/// How much longer each part of an answer gets that is meant for one visitor. Whoever makes a browser ask again and again, with a part of
+/// the question of their own choice, and sees how long the answers are, could otherwise find out what else they say (BREACH).
+///
+/// It is the sum of three numbers, because a single one has a shortest and a longest length that are as frequent as all others. After some
+/// hundred answers both have been there, and the length without the padding is known.
 #[derive(Default)]
 pub struct Padding {
     keys: RandomState,
@@ -161,7 +164,8 @@ impl Padding {
     /// Nobody can foresee this number.
     fn next(&self) -> usize {
         self.count.set(self.count.get() + 1);
-        LEAST_PADDING + (self.keys.hash_one(self.count.get()) % PADDING) as usize
+        let random = self.keys.hash_one(self.count.get());
+        LEAST_PADDING + [0, 16, 32].map(|place| usize::from((random >> place) as u16 % (PADDING + 1))).iter().sum::<usize>()
     }
 }
 
@@ -259,6 +263,7 @@ pub struct Press {
     encoders: Rc<Encoders>,
     taught: Option<Taught>,
     lesson: Option<Lesson>,
+    is_personal: bool,
 }
 
 impl Press {
@@ -278,11 +283,14 @@ impl Press {
             taught.encoder.pad(encoders.padding.next());
         }
         let lesson = learned.and_then(|learned| encoders.lesson(known, number, learned));
-        Some(Self { coding, encoders: encoders.clone(), taught: Some(taught), lesson })
+        Some(Self { coding, encoders: encoders.clone(), taught: Some(taught), lesson, is_personal })
     }
 
-    /// Adds a part of the body, and returns what comes out of it.
+    /// Adds a part of the body, and returns what comes out of it. It goes out alone, so others can see how long each part is.
     pub fn add(&mut self, text: &[u8], then: Then) -> Text {
+        if let Some(taught) = self.taught.as_mut().filter(|_| self.is_personal) {
+            taught.encoder.pad(self.encoders.padding.next());
+        }
         let mut out = Text::new();
         self.write(text, then, &mut out);
         out
@@ -539,4 +547,22 @@ fn a_page_continues_within_a_piece_and_across_empty_ones() {
     assert_eq!(&*next(), b"b");
     assert_eq!(&*next(), b"cd");
     assert!(next().is_empty());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shortest_and_the_longest_padding_are_rare() {
+        let padding = Padding::default();
+        let (least, most) = (LEAST_PADDING, LEAST_PADDING + 3 * usize::from(PADDING));
+        let all: Vec<_> = (0..20_000).map(|_| padding.next()).collect();
+        assert!(all.iter().all(|length| (least..=most).contains(length)));
+        // Of a single number, one in ten would be there.
+        let near = all.iter().filter(|&&length| length < least + 5 || length > most - 5).count();
+        assert!(near < 200, "{near}");
+        let middle = all.iter().sum::<usize>() / all.len();
+        assert!(middle.abs_diff((least + most) / 2) <= 1, "{middle}");
+    }
 }

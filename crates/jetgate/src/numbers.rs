@@ -97,7 +97,7 @@ fn join<K: PartialEq + Clone>(all: &mut Vec<(K, u64)>, others: &[(K, u64)]) {
 }
 
 /// What the firewall has said about a request.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Verdict {
     Passed,
     /// Some of the rules have found something, and it has passed.
@@ -237,6 +237,11 @@ impl OfStream {
         self.ended.iter_mut().zip(other.ended).for_each(|(own, more)| *own += more);
         self.moved.iter_mut().zip(other.moved).for_each(|(own, more)| *own += more);
     }
+
+    /// Counts bytes there (0) or back (1) as soon as they have moved, because such a connection may stay for days.
+    pub fn moved(&mut self, way: usize, more: u64) {
+        self.moved[way] += more;
+    }
 }
 
 /// A connection that is sent on, for the numbers of its site.
@@ -245,19 +250,13 @@ pub struct Sending<'s>(&'s RefCell<OfStream>);
 impl<'s> Sending<'s> {
     /// Nothing if nobody wants to know the numbers.
     pub fn begin(setup: &'s Setup, stream: &Stream) -> Option<Self> {
-        let own = Self::of(setup, stream)?;
-        own.0.borrow_mut().open += 1;
-        Some(own)
+        let own = setup.stream_numbers(stream)?;
+        own.borrow_mut().open += 1;
+        Some(Self(own))
     }
 
-    /// For what has begun already.
-    pub fn of(setup: &'s Setup, stream: &Stream) -> Option<Self> {
-        setup.stream_numbers(stream).map(Self)
-    }
-
-    /// Counts bytes there (0) or back (1) as soon as they have moved, because such a connection may stay for days.
     pub fn moved(&self, way: usize, more: u64) {
-        self.0.borrow_mut().moved[way] += more;
+        self.0.borrow_mut().moved(way, more);
     }
 
     pub fn end(&self, ended: Ended) {

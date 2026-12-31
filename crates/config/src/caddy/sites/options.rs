@@ -60,7 +60,7 @@ const USUAL: &[(&[&str], &[&str])] = &[
     (&["app-client-certificate"], &["off"]),
     (&["app-from"], &["off"]),
     (&["app-proxy"], &["off"]),
-    (&["trust"], &[]),
+    (&["trust"], &["none"]),
     (&["buffer", "requests"], &["off"]),
     (&["buffer", "answers"], &["off"]),
     (&["timeout", "connect"], &["3s"]),

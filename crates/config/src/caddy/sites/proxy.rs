@@ -108,7 +108,7 @@ impl Sites<'_> {
             first.push(make(&line, "trust", std::mem::take(&mut options.trust)));
         }
         if !options.then.iter().any(is_said) {
-            // jetgate adds the visitor to what the request says already. Caddy does not believe that, and begins anew.
+            // The visitor alone, whatever a server in front has written.
             first.push(make(&line, "app-header", vec![own("X-Forwarded-For"), own("{client}")]));
         }
         Some(App { line, servers: written, first, then: options.then, host })

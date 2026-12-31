@@ -179,7 +179,12 @@ lines! {
     ),
     // Who may do what.
     ("allow", Anywhere, "allow 10.0.0.0/8\nallow private\nallow all", "Lets these addresses in, and nobody else."),
-    ("deny", Anywhere, "deny 203.0.113.7\ndeny all", "Keeps these addresses out."),
+    (
+        "deny",
+        Anywhere,
+        "deny 203.0.113.7\ndeny all\ndeny none",
+        "Keeps these addresses out. none: this list keeps out nobody whom it does not name, not even if \"allow\" lets some in.",
+    ),
     (
         "login",
         Anywhere,
@@ -232,8 +237,9 @@ lines! {
     (
         "trust",
         Anywhere,
-        "trust 10.0.0.0/8 from X-Forwarded-For\ntrust 10.0.0.0/8 from proxy",
-        "Believes these addresses when they say who the visitor is, in a header or with the PROXY protocol.",
+        "trust 10.0.0.0/8 from X-Forwarded-For\ntrust 10.0.0.0/8 from X-Forwarded-For last\ntrust 10.0.0.0/8 from proxy\ntrust none from proxy",
+        "Believes these addresses when they say who the visitor is, in a header or with the PROXY protocol. With last, only the last address \
+         of the header counts. With none, nobody is believed.",
     ),
     // The application.
     (
@@ -509,7 +515,7 @@ pub fn most(name: &str, first: &str) -> usize {
         "charset" => 4,
         "internal" | "break" => 0,
         "header" | "app-header" if first.starts_with('-') => 1,
-        "header" | "app-header" | "set" | "redirect" | "respond" | "hide" | "compress" | "rules" => usize::MAX,
+        "header" | "app-header" | "set" | "redirect" | "respond" | "hide" | "compress" | "rules" | "trust" => usize::MAX,
         "links" => 3,
         "app-redirect" if matches!(first, "~" | "~*") => 3,
         _ if matches!(first, "off" | "none" | "unlimited") => 1,

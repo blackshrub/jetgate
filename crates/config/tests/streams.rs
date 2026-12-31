@@ -81,8 +81,10 @@ fn a_site_says_how_its_connections_go_on() {
         "group db {\n 10.0.0.5:3306 weight 2\n 10.0.0.6:3306\n pick by {client}\n check every 2s\n}
         deny 203.0.113.7
         timeout connect 3s
+        trust 10.0.0.0/8 from proxy
         tcp://:3306 {
             listen 10.0.0.1:3306 proxy
+            trust 10.0.0.2 192.0.2.0/24 from proxy
             app db
             app-proxy v2
             idle 8h
@@ -97,6 +99,8 @@ fn a_site_says_how_its_connections_go_on() {
     assert_eq!((first.idle, second.idle), (Duration::from_secs(8 * 3600), Duration::from_secs(3600)));
     assert_eq!((first.connect, second.connect), (Duration::from_secs(1), Duration::from_secs(3)));
     assert_eq!((first.app, first.logs.len(), second.logs.len()), (second.app, 1, 0));
+    let trusted = [first, second].map(|stream| stream.trust_front.as_ref().map(Vec::len));
+    assert_eq!(trusted, [Some(2), Some(1)]);
     // Whoever is let in keeps all others out, and what stands above the sites holds here too.
     assert!(matches!(first.access[..], [(true, Some(_), _), (false, None, _)]), "{:?}", first.access);
     assert!(matches!(second.access[..], [(false, Some(_), _)]), "{:?}", second.access);

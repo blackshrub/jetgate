@@ -19,10 +19,42 @@ use std::{
 /// Whoever has waited this long for a form that somebody else makes, makes an own one.
 const PATIENCE: Duration = Duration::from_secs(5);
 
-/// What this visitor likes best of all that can be made of an answer. Nothing if there is only one form of it.
-pub fn codings_for(known: &Known, status: u16, own: &(impl Headers + ?Sized)) -> Option<Codings> {
+/// What a browser adds to `Authorization` by itself, whoever makes it ask.
+const BY_ITSELF: [&[u8]; 4] = [b"basic", b"digest", b"negotiate", b"ntlm"];
+
+/// What this visitor likes best of all that can be made of an answer. Nothing if there is only one form of it. An answer that is personal
+/// may say something that is only meant for one visitor.
+pub fn codings_for(known: &Known, status: u16, own: &(impl Headers + ?Sized), is_personal: bool) -> Option<Codings> {
     let smaller = known.setup.ready(known.area).smaller.as_ref()?;
-    smaller.fits(status, own).then(|| smaller.wanted(known))
+    let wanted = || if is_personal && asks_for_a_stranger(known, own) { Codings::NONE } else { smaller.wanted(known) };
+    smaller.fits(status, own).then(wanted)
+}
+
+/// Whether the page of another website makes a browser ask behind the back of its user, who is known here. It may not read the answer. But
+/// if it can choose a part of the question, and see how long the answers are, it could find out what else they say (BREACH).
+fn asks_for_a_stranger(known: &Known, own: &(impl Headers + ?Sized)) -> bool {
+    let is = |name: &[u8], said: &[u8]| known.header(name).next() == Some(said);
+    // A new page would be seen by the user, hundreds of times.
+    if !is(b"sec-fetch-site", b"cross-site") || is(b"sec-fetch-dest", b"document") {
+        return false;
+    }
+    // A script that brings a token of its own has not got it from the browser.
+    let scheme = |said: &[u8]| said.split(|&c| c == b' ').next().map(<[u8]>::to_ascii_lowercase).unwrap_or_default();
+    let is_given = |said: &[u8]| BY_ITSELF.contains(&&scheme(said)[..]);
+    let is_known = known.is_certified() || known.header(b"cookie").next().is_some() || known.header(b"authorization").any(is_given);
+    is_known && !may_be_read(known, own)
+}
+
+/// Whether an answer allows the website that asks to read it, which a line of the configuration can say too.
+fn may_be_read(known: &Known, own: &(impl Headers + ?Sized)) -> bool {
+    let Some(origin) = known.header(b"origin").next() else { return false };
+    let ready = known.setup.ready(known.area);
+    let mut lines = [&ready.every[..], &ready.good].concat();
+    ready.filled.iter().for_each(|(name, value, _)| known.header_line(name, value, &mut lines));
+    let says = |name: &[u8], said: &[u8]| {
+        own.all(name).any(|value| value == said && !ready.dropped.has(name)) || http::values(&lines, name).any(|value| value == said)
+    };
+    says(b"access-control-allow-origin", origin) && says(b"access-control-allow-credentials", b"true")
 }
 
 /// Adds what a head says when there is more than one form of the answer.

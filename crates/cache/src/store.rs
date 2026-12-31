@@ -5,7 +5,7 @@ use crate::room::{Budget, Room};
 use crate::settings::millis;
 use crate::shard::{Changes, Id, Look, Note, Oldest, Shard};
 use crate::stored::Stored;
-use crate::vary::{self, Form};
+use crate::vary::{self, Form, Head};
 use crate::wait::{End, Fetching, Ticket};
 use crate::watch::Watchers;
 use crate::{News, Settings, Stale, rules};
@@ -67,8 +67,7 @@ thread_local! {
 pub struct Ask<'a> {
     pub method: &'a str,
     pub key: &'a [u8],
-    /// Its header lines, `name: value\r\n` each.
-    pub head: &'a [u8],
+    pub head: Head<'a>,
     pub settings: &'a Arc<Settings>,
 }
 
@@ -213,7 +212,7 @@ impl Store {
 
     pub(crate) fn find_numbered(&self, ask: &Ask, number: u64, now: u64) -> Found {
         let mut form = Form::default();
-        let new = ask.settings.obey_visitor && rules::wants_new(ask.head);
+        let new = ask.settings.obey_visitor && rules::wants_new(ask.head.sent);
         if !new && let Some(page) = self.0.fresh(number, ask.key, ask.head, &mut form, now) {
             return Found::Fresh(page);
         }
@@ -232,7 +231,7 @@ impl Store {
     }
 
     fn errand(&self, ask: &Ask, number: u64) -> Errand {
-        Errand { store: self.0.clone(), settings: ask.settings.clone(), key: ask.key.into(), number, head: ask.head.into() }
+        Errand { store: self.0.clone(), settings: ask.settings.clone(), key: ask.key.into(), number, head: ask.head.all().into() }
     }
 
     /// Room for something that is made of a page, such as a smaller form. Old pages go if there is not enough.
@@ -366,13 +365,13 @@ impl Inner {
         form
     }
 
-    fn form(&self, names: Option<Arc<[u8]>>, head: &[u8]) -> Form {
-        let text = names.as_deref().map(|names| vary::text(names, head)).unwrap_or_default();
+    fn form(&self, names: Option<Arc<[u8]>>, head: Head) -> Form {
+        let text = names.as_deref().map(|names| vary::text(names, head.for_names(names))).unwrap_or_default();
         self.numbered(Form { names, text, number: 0 })
     }
 
     /// The usual case. Leaves the form of this request behind for the others.
-    fn fresh(&self, number: u64, key: &[u8], head: &[u8], form: &mut Form, now: u64) -> Option<Arc<Stored>> {
+    fn fresh(&self, number: u64, key: &[u8], head: Head, form: &mut Form, now: u64) -> Option<Arc<Stored>> {
         let part = self.part(number);
         for _ in 0..3 {
             let shard = part.read();
@@ -450,7 +449,7 @@ impl Inner {
 impl Errand {
     pub fn again(self, alone: bool, now: u64) -> Found {
         let mut form = Form::default();
-        match self.store.fresh(self.number, &self.key, &self.head, &mut form, now) {
+        match self.store.fresh(self.number, &self.key, self.head[..].into(), &mut form, now) {
             Some(page) => Found::Fresh(page),
             None => self.decide(form, if alone { How::Alone } else { How::Again }, now),
         }
@@ -462,7 +461,7 @@ impl Errand {
         let part = store.part(self.number);
         let mut shard = part.write();
         if let Look::Varies(names) = shard.look(self.number, &self.key, &form) {
-            form = store.form(names.clone(), &self.head);
+            form = store.form(names.clone(), self.head[..].into());
         }
         let old = match shard.look(self.number, &self.key, &form) {
             Look::Page(page) if !page.is_idle(now, store.idle()) => {
@@ -546,7 +545,7 @@ mod tests {
         // More than one batch. Keep every page except the last one in the eviction order.
         let mut pages = Vec::new();
         for key in 0_u8..40 {
-            let ask = Ask { method: "GET", key: &[key], head: b"", settings: &settings };
+            let ask = Ask { method: "GET", key: &[key], head: b""[..].into(), settings: &settings };
             let mut fill = store.pass(&ask, now);
             assert!(fill.head(200, b"Cache-Control: max-age=60\r\n", now));
             pages.push((store.number(ask.key), fill.commit(now).unwrap()));

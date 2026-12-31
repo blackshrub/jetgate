@@ -6,7 +6,7 @@ use crate::tree::{At, Fix, Line, Problem, Word, nearest};
 /// Lines that are read where they hold: in a server, or around all of them.
 const READ: &str = "
 access_log allow deny listen proxy_bind proxy_connect_timeout proxy_pass proxy_protocol proxy_responses proxy_timeout server_name
-ssl_certificate ssl_certificate_key ssl_client_certificate ssl_crl ssl_ecdh_curve ssl_preread ssl_protocols ssl_reject_handshake
+set_real_ip_from ssl_certificate ssl_certificate_key ssl_client_certificate ssl_crl ssl_ecdh_curve ssl_preread ssl_protocols ssl_reject_handshake
 ssl_trusted_certificate ssl_verify_client
 ";
 
@@ -36,7 +36,6 @@ proxy_download_rate the speed of a connection cannot be limited
 proxy_upload_rate the speed of a connection cannot be limited
 proxy_half_close how a connection ends cannot be chosen
 proxy_session_drop how a connection ends cannot be chosen
-set_real_ip_from nobody can say whom to believe about the visitor
 ssl_alpn the protocols that TLS offers cannot be named
 health_check checks are not read from this block. In jetgate's own language, "check" stands in the group
 match checks are not read from this block. In jetgate's own language, "check" stands in the group
@@ -508,22 +507,17 @@ impl Translator<'_> {
         if let Some((line, time)) = said("proxy_timeout") {
             common.push(make(line, "idle", vec![time.clone()]));
         }
-        let has_front = server.listens.iter().any(|listen| listen.proxy);
+        let mut trusted: Vec<Word> = level.list(&["set_real_ip_from"]).iter().filter_map(|line| line.words.get(1).cloned()).collect();
+        // Whoever comes through a local socket has the address of this machine here.
+        trusted.iter_mut().filter(|word| word.text == "unix:").for_each(|word| word.text = "127.0.0.1".to_owned());
+        // Without this line, the visitor is the server in front, also for "allow".
+        if trusted.is_empty() {
+            trusted.push(word(here, "none"));
+        }
         match level.all().find(|level| !level.here(&["allow", "deny"]).is_empty()) {
-            Some(rules) if has_front => {
-                let text = "with \"proxy_protocol\", jetgate compares this with the visitor that the server in front names, and nginx with that \
-                            server itself";
-                let fix = "Let the firewall of the machine decide who reaches this port, and take the lines \"allow\" and \"deny\" out.";
-                self.wrong(rules.here(&["allow", "deny"])[0].at(), text, Fix::Do(fix.to_owned()));
-            }
             Some(rules) => common.extend(access(rules)),
             None if around.has_rules => common.push(make(line, "allow", vec![word(here, "all")])),
             None => {}
-        }
-        if has_front {
-            let text = "the visitor is the one that the server in front names, for the log and for the application. nginx takes the address of \
-                        that server without \"set_real_ip_from\"";
-            self.note(line.at(), text);
         }
         self.stream_logs(&level, line, around.has_logs, &mut common);
         let written = out.len();
@@ -557,6 +551,9 @@ impl Translator<'_> {
                 words.extend(listen.proxy.then(|| word(here, "proxy")));
                 words.extend((listen.default && !names.is_empty()).then(|| word(here, "default")));
                 lines.push(make(line, "listen", words));
+            }
+            if listens.iter().any(|listen| listen.proxy) {
+                lines.push(make(line, "trust", trusted.iter().cloned().chain([word(here, "from"), word(here, "proxy")]).collect()));
             }
             let before = self.problems.len();
             if tls {
@@ -710,6 +707,14 @@ mod tests {
                     proxy_pass 127.0.0.1:1883;
                 }
                 server { listen 3307 proxy_protocol; proxy_pass 10.0.0.5:3306; }
+                server {
+                    listen 3308 proxy_protocol;
+                    set_real_ip_from 10.0.0.0/8;
+                    set_real_ip_from unix:;
+                    allow 192.0.2.0/24;
+                    deny all;
+                    proxy_pass 10.0.0.5:3306;
+                }
             }",
         );
         assert_eq!(new, include_str!("../../tests/nginx-stream-tls.conf"));

@@ -10,22 +10,13 @@ pub fn read(coding: Coding, bytes: &[u8]) -> Vec<u8> {
         Coding::Brotli => _ = brotli_decompressor::Decompressor::new(bytes, 4096).read_to_end(&mut out).unwrap(),
         Coding::Gzip => {
             let end = bytes.len() - 8;
-            out = miniz_oxide::inflate::decompress_to_vec(&bytes[head(bytes)..end]).unwrap();
+            assert_eq!(bytes[..4], [0x1f, 0x8b, 8, 0]);
+            out = miniz_oxide::inflate::decompress_to_vec(&bytes[10..end]).unwrap();
             assert_eq!(bytes[end + 4..], (out.len() as u32).to_le_bytes());
             assert_eq!(bytes[end..end + 4], sum(&out).to_le_bytes());
         }
     }
     out
-}
-
-/// The length of the head of a gzip file, which may have a name.
-fn head(bytes: &[u8]) -> usize {
-    assert_eq!(bytes[..3], [0x1f, 0x8b, 8]);
-    match bytes[3] {
-        0 => 10,
-        8 => 10 + bytes[10..].iter().position(|&byte| byte == 0).unwrap() + 1,
-        other => panic!("extras {other}"),
-    }
 }
 
 /// CRC-32, as plain as it can be.
@@ -97,7 +88,7 @@ pub fn so_far(coding: Coding, bytes: &[u8]) -> usize {
         }
         Coding::Gzip => {
             let mut state = miniz_oxide::inflate::stream::InflateState::new_boxed(miniz_oxide::DataFormat::Raw);
-            let mut rest = &bytes[head(bytes)..];
+            let mut rest = &bytes[10..];
             loop {
                 let done = miniz_oxide::inflate::stream::inflate(&mut state, rest, &mut out, miniz_oxide::MZFlush::None);
                 rest = &rest[done.bytes_consumed..];

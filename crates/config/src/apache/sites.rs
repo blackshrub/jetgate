@@ -1,10 +1,10 @@
 //! Says in our language what the sites of Apache say.
-use super::{Line, Problem, RULES, Sources, Translated, Word, htaccess};
+use super::{INSTEAD, Line, Problem, RULES, Sources, Translated, Word, htaccess};
 use crate::texts::is_in;
 use crate::{
     load::is_public,
     nginx::{is_fetched, make, word},
-    tree::{At, Fix},
+    tree::{At, Fix, without},
 };
 use std::collections::HashSet;
 
@@ -502,7 +502,10 @@ impl<'a> Sites<'a> {
                 None => self.wrong(
                     line.at(),
                     format!("jetgate does not know \"{}\", so what it does would be missing", shown(&self.spelled(line.at()))),
-                    "Take the line out if it is a slip. If you can do without it, write \"# jetgate: skip\" above it.",
+                    match without(line, INSTEAD) {
+                        Fix::Do(text) => text,
+                        _ => "Take the line out if it is a slip. If you can do without it, write \"# jetgate: skip\" above it.".to_owned(),
+                    },
                 ),
             }
         }

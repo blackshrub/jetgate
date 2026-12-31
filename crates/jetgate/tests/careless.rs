@@ -4,12 +4,77 @@ mod common;
 use common::*;
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
-const LEFT: [&str; 8] =
-    ["dump.sql", "shop.sql.gz", "index.html~", "wp-config.php.bak", "wp-config.txt", "server.key", "id_rsa", "deep/jetgate.conf"];
+const LEFT: [&str; 45] = [
+    "dump.sql",
+    "shop.sql.gz",
+    "index.html~",
+    "wp-config.php.bak",
+    "wp-config.txt",
+    "server.key",
+    "id_rsa",
+    "deep/jetgate.conf",
+    // Whoever packs or counts such files has them in mind still less.
+    "dump.sql.br",
+    "server.key.gz",
+    "server.key.br",
+    "id_rsa.gz",
+    "index.html~.zst",
+    "config.php.bak",
+    "config.php.bak.gz",
+    "config.php.br",
+    "config.php.1",
+    "config.PHP.12",
+    // And so has whoever counts or dates them, in whatever order.
+    "server.key.1",
+    "server.key.gz.1",
+    "server.key.1.gz",
+    "server.p12.2",
+    "id_rsa.1",
+    "id_ed25519.1",
+    "id_ed25519_sk",
+    "site.conf.1",
+    "dump.sql.1",
+    "dump.sql-20261231",
+    "dump.sql.2026-12-31.gz",
+    "dump.sql.Z",
+    "dump.sql.7z",
+    "dump.sql.lz4",
+    "dump.sql.lzma",
+    "dump.sql.tar.gz",
+    "users.sql.rar",
+    "shop.sqlite3",
+    "shop.dump",
+    "shop.backup",
+    "config.php.7z",
+    "config.php_",
+    "config.php_old",
+    "config.php-bak.2",
+    "config.php.copy",
+    "config.php.txt.1",
+    "#config.php#",
+];
+/// These only look a little like the others.
+const MEANT: [&str; 15] = [
+    "release.zip",
+    "app.js.br",
+    "manual.1",
+    "backup.tar.gz",
+    "film.mp4",
+    "song.7z",
+    "old",
+    "public-key",
+    "post-2026-12-31",
+    "library-1.2.3.tgz",
+    "a.old.html",
+    "id_rsa.pub",
+    "index.php.html",
+    "key.svg",
+    "12",
+];
 
 fn site(files: &Path) {
     fs::create_dir_all(files.join("deep")).unwrap();
-    for name in LEFT.iter().chain(&["index.html", "inc.php", "release.zip", "deep/a.html"]) {
+    for name in LEFT.iter().chain(&MEANT).chain(&["index.html", "inc.php", "deep/a.html"]) {
         fs::write(files.join(name), format!("it is {name}")).unwrap();
     }
 }
@@ -29,7 +94,7 @@ fn what_was_left_in_the_folder_of_a_site_stays_there() {
     let asks = Server::answering(&format!("files {files}\n/inner/* {{\nfiles {files}\nallow 127.0.0.1\ndeny all\n}}"), None);
     let of_nginx = Server::with(&nginx, &[]);
     for name in LEFT {
-        let path = format!("/{name}");
+        let path = format!("/{}", name.replace('#', "%23"));
         assert_eq!((status(&own, &path), status(&open, &path)), (404, 200), "{name}");
         assert_eq!(status(&of_nginx, &path), 200, "a file of another server says nothing about it: {name}");
         assert_eq!(status(&asks, &format!("/inner{path}")), 200, "a line says who may come here: {name}");
@@ -37,7 +102,7 @@ fn what_was_left_in_the_folder_of_a_site_stays_there() {
     // Nobody wants to show the source of a program, whatever the file.
     for (server, wanted) in [(&own, 404), (&of_nginx, 404), (&asks, 404), (&open, 200)] {
         assert_eq!(status(server, "/inc.php"), wanted);
-        assert_eq!(status(server, "/release.zip"), 200);
+        MEANT.iter().for_each(|name| assert_eq!(status(server, &format!("/{name}")), 200, "{name}"));
     }
     let list = |server: &Server| String::from_utf8(server.get("/deep/").1).unwrap();
     assert!(list(&own).contains("a.html") && !list(&own).contains("jetgate.conf"), "{}", list(&own));
@@ -84,7 +149,7 @@ fn a_check_tells_about_habits_that_open_a_door() {
     for (lines, texts) in [
         (
             format!("example.com {{\nfiles {www}\n}}"),
-            &["and 5 more. Visitors get 404 for them", "holds PHP scripts, and no line says who runs them"][..],
+            &["and 42 more. Visitors get 404 for them", "holds PHP scripts, and no line says who runs them"][..],
         ),
         ("example.com {\nrules off\napp 127.0.0.1:3000\n}".to_owned(), &["the firewall is off here"]),
         ("example.com {\nrules watch\napp 127.0.0.1:3000\n}".to_owned(), &["the firewall only watches here"]),
@@ -262,6 +327,129 @@ fn a_check_finds_out_whether_the_dns_can_be_changed() {
         assert!(said.contains(wanted), "{said}");
         assert!(wanted.is_empty() || said.contains("dns.conf:1:"), "{said}");
         assert!(!said.contains("ABCDEFG") && !said.contains("top-secret"), "{said}");
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// A site for many names takes its folder from the host. The one around it has the folders of all others in it, whose rules nobody has asked.
+#[test]
+fn no_value_of_a_request_leads_to_the_folder_of_all_sites() {
+    let all = tempfile("all-sites");
+    let secret = ["b.example/secret.txt", "secret.txt", ".git/secret.txt", "drives/bob/secret.txt"];
+    for name in secret.iter().chain(&["a.example/index.html", "a.example/deep/index.html", ".own/index.html", "b.example/index.html"]) {
+        fs::create_dir_all(all.join(name).parent().unwrap()).unwrap();
+        fs::write(all.join(name), name).unwrap();
+    }
+    let top = all.display();
+    let maps = "map {mapped} from {query.m} {\na a.example\nown .own\ntheirs {query.x}\n}";
+    let own = format!(
+        "{maps}\nhttp://b.example {{\nlisten 127.0.0.1:0\nrules off\nfiles {top}/b.example\ndeny all\n}}
+        http:// {{\nlisten 127.0.0.1:0\nrules off\nfiles {top}/{{host}}\n/themes/* files {top}/{{cookie.theme}}
+        /mapped/* files {top}/{{mapped}}\n/whole/* files {{mapped}}\n/set/* {{\nset chosen .own\nfiles {top}/{{chosen}}\n}}
+        /told/* {{\nset chosen {{cookie.theme}}\nfiles {top}/{{chosen}}\n}}\n/part/* files {top}/a{{cookie.theme}}
+        /found/* {{\n~ ^/found/([^/]*) files {top}/{{1}}\n}}\n}}\n"
+    );
+    let nginx = format!(
+        "map $arg_m $mapped {{ a a.example; own .own; theirs $arg_x; }}\nserver {{ listen 127.0.0.1:0; server_name b.example; root {top}/b.example; deny all; }}
+        server {{ listen 127.0.0.1:0 default_server; server_name _; root {top}/$host;
+        location /themes/ {{ alias {top}/$cookie_theme/; }} location /mapped/ {{ alias {top}/$mapped/; }}
+        location /set/ {{ set $chosen .own; alias {top}/$chosen/; }} location /told/ {{ set $chosen $cookie_theme; alias {top}/$chosen/; }} }}"
+    );
+    let servers = [(Server::with(&own, &[]), "own"), (Server::with(&format!("events {{}}\nhttp {{\n{nginx}\n}}\n"), &[]), "nginx")];
+    for (server, name) in &servers {
+        let get = |host: &str, target: &str, more: &str| {
+            let answer = server.send(&format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{more}\r\n"));
+            (parts(&answer).0, String::from_utf8_lossy(&answer).into_owned())
+        };
+        let is_kept = |host: &str, target: &str, more: &str| {
+            let (status, text) = get(host, target, more);
+            assert!(matches!(status, 400 | 403 | 404) && !text.contains("secret.txt\r\n\r\n"), "{name} {host:?} {target} {more}: {text}");
+            for path in secret {
+                assert!(!text.ends_with(&format!("\r\n\r\n{path}")), "{name} {host:?} {target} {more}: {text}");
+            }
+        };
+        assert_eq!(get("a.example", "/", ""), get("a.example.:80", "/", ""));
+        assert!(get("a.example", "/", "").1.ends_with("\r\n\r\na.example/index.html"), "{name}: {}", get("a.example", "/", "").1);
+        for host in ["", ".", "..", "...", ".:80", ".git", "..x", "x..", "b.example.."] {
+            for path in ["/secret.txt", "/b.example/secret.txt", "/.git/secret.txt"] {
+                is_kept(host, path, "");
+            }
+        }
+        let theme = |place: &str, theme: &str, path: &str| (format!("/{place}/{path}"), format!("Cookie: theme={theme}\r\n"));
+        for place in ["themes", "told"] {
+            let (path, line) = theme(place, "a.example", "deep/");
+            assert_eq!(get("a.example", &path, &line).0, 200, "{name} {place}");
+            for value in [".", "..", ".git", "./.git", "b.example/../.git", "b.example/.."] {
+                for path in ["secret.txt", "b.example/secret.txt"] {
+                    let (path, line) = theme(place, value, path);
+                    is_kept("a.example", &path, &line);
+                }
+            }
+            // A file of nginx says itself what holds without a value. There it is the folder of all of them.
+            if *name == "own" {
+                for value in ["", "/", "//"] {
+                    let (path, line) = theme(place, value, "b.example/secret.txt");
+                    is_kept("a.example", &path, &line);
+                }
+                is_kept("a.example", "/mapped/b.example/secret.txt", "");
+                is_kept("a.example", &format!("/whole{top}/secret.txt"), "");
+            }
+        }
+        // What the configuration says itself is meant so, but not what it hands on.
+        for (target, wanted) in [("/mapped/?m=a", 200), ("/mapped/?m=own", 200), ("/set/", 200)] {
+            assert_eq!(get("a.example", target, "").0, wanted, "{name} {target}");
+        }
+        for value in [".git", "."] {
+            is_kept("a.example", &format!("/mapped/secret.txt?m=theirs&x={value}"), "");
+        }
+    }
+    let (server, _) = &servers[0];
+    let get = |target: &str, more: &str| {
+        parts(&server.send(&format!("GET {target} HTTP/1.1\r\nHost: a.example\r\nConnection: close\r\n{more}\r\n"))).0
+    };
+    // Only a part of a name may be empty.
+    assert_eq!([get("/part/", "Cookie: theme=.example\r\n"), get("/part/", "Cookie: theme=/../.git\r\n")], [200, 404]);
+    assert_eq!([get("/found/.git/secret.txt", ""), get("/found/%2e/secret.txt", "")], [404, 404]);
+    fs::remove_dir_all(all).unwrap();
+}
+
+/// Whoever names a file with something from the request does not want to send all that lies there.
+#[test]
+fn a_file_with_a_value_in_its_name_is_held_back_as_any_other() {
+    let folder = tempfile("named");
+    fs::create_dir_all(folder.join("sub")).unwrap();
+    let closed = [".env", "sub/.env", "config.php", "backup.sql", "index.php~", "server.key"];
+    for name in closed.iter().chain(&["a.txt", "sub/b.txt"]) {
+        fs::write(folder.join(name), format!("it is {name}")).unwrap();
+    }
+    let top = folder.display();
+    let lines = format!(
+        "/get file {top}/{{query.f}}\n~ ^/again/(.*)$ {{ file {top}/{{1}} }}\n/fixed file {top}/config.php\n/key file {top}/server.key"
+    );
+    let own = Server::answering(&lines, None);
+    let nginx = format!(
+        "http {{ server {{ listen 127.0.0.1:0; server_name example.org; location ~ ^/again/(.*)$ {{ alias {top}/$1; }}
+        location = /get {{ alias {top}/$arg_f; }} location = /fixed {{ alias {top}/config.php; }} location = /key {{ alias {top}/server.key; }} }} }}"
+    );
+    let nginx = Server::with(&nginx, &[]);
+    for (server, kind) in [(&own, "own"), (&nginx, "nginx")] {
+        for name in ["a.txt", "sub/b.txt"] {
+            let wanted = (200, format!("it is {name}").into_bytes());
+            assert_eq!(
+                [server.get(&format!("/get?f={name}")), server.get(&format!("/again/{name}"))],
+                [wanted.clone(), wanted],
+                "{kind} {name}"
+            );
+        }
+        // With a file of nginx, only the source of a program and names with a dot stay closed, as in every other folder.
+        for name in closed.iter().filter(|name| kind == "own" || name.ends_with(".env") || name.ends_with(".php")) {
+            assert_eq!([server.get(&format!("/get?f={name}")).0, server.get(&format!("/again/{name}")).0], [404, 404], "{kind} {name}");
+        }
+        for path in ["/get?f=", "/get?f=..", "/get?f=../named", "/get?f=sub/../.env", "/get"] {
+            assert!(server.get(path).0 >= 400, "{kind} {path}");
+        }
+        // Here the line itself says which file it is.
+        assert_eq!([server.get("/fixed").0, server.get("/key").0], [200, 200], "{kind}");
     }
     fs::remove_dir_all(folder).unwrap();
 }

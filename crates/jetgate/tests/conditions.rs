@@ -1,7 +1,11 @@
 //! Checks what holds for a request: the lines of conditions, of the blocks inside them, and of what stands around them.
 mod common;
 
-use common::*;
+use common::{
+    logins::{USERS, basic},
+    origin::{Origin, reply, target},
+    *,
+};
 use std::{fmt::Write as _, io::BufReader, io::Write as _};
 
 /// The values of a header, in their order.
@@ -255,6 +259,225 @@ fn a_page_shows_pictures_only_where_it_may() {
     for page in may_not {
         assert!(say("/pic/a.png", &format!("Referer: {page}\r\n")).contains("403"), "{page}");
     }
+}
+
+/// What a stranger gets, and what bob gets with his password.
+fn both(server: &Server, target: &str) -> [(u16, String); 2] {
+    ["Accept: */*\r\n".to_owned(), format!("Authorization: {}\r\n", basic("bob:bobs"))].map(|line| {
+        let (status, body) = parts(ask(server, target, &line).as_bytes());
+        (status, if status == 200 { String::from_utf8(body).unwrap() } else { String::new() })
+    })
+}
+
+/// Checks the status that a stranger gets, and the one of bob, who gets this text with a 200.
+#[track_caller]
+fn gets(server: &Server, target: &str, stranger: u16, bob: u16, text: &str) {
+    let [first, second] = both(server, target);
+    let text = |status: u16| if status == 200 { text.to_owned() } else { String::new() };
+    assert_eq!((first, second), ((stranger, text(stranger)), (bob, text(bob))), "{target}");
+}
+
+const PLACES: [(&str, &str); 9] = [
+    ("users", USERS),
+    ("www/open.txt", "open"),
+    ("www/index.html", "index"),
+    ("www/secret.html", "secret"),
+    ("www/moved.html", "moved"),
+    ("www/a/s.txt", "a"),
+    ("www/shut/s.txt", "shut"),
+    ("www/gone/s.txt", "gone"),
+    ("www/store/s.txt", "store"),
+];
+
+#[test]
+fn no_way_inside_leads_around_a_condition() {
+    let origin = Origin::new(|head, _, stream| match target(head).strip_prefix("/app") {
+        Some(path) => reply(stream, 200, &format!("X-Accel-Redirect: {path}\r\n"), b""),
+        None => reply(stream, 200, "", target(head).as_bytes()),
+    });
+    let lines = format!(
+        "listen 127.0.0.1:0\nrules off\nfiles www
+if {{path}} ~ ^/a/ {{ login ./users }}
+if {{path}} ~ ^/shut/ {{ deny all }}
+if {{path}} ~ ^/gone/ {{ respond 403 }}
+if {{path}} ~ [.]html$ {{ login ./users }}
+if {{path}} ~ ^/private/ {{ login ./users }}
+if {{path}} ~ ^/(few)/ {{
+  limit 1/h per client burst 0
+  header X-Few {{1}}
+}}
+/v1/* rewrite ^/v1/(.*)$ /{{1}}
+/try/* try /none /a/s.txt 404
+/else/* try /none /shut/s.txt
+/last/* try /none /gone/s.txt
+/error/* errors 404 /a/s.txt
+/page/* errors 404 /gone/s.txt
+/any/* errors 404 /{{query.page}}
+/app/* app {to}
+/own/* {{
+  rewrite ^/own/(.*)$ /{{1}} stop
+  app {to}
+}}
+/private/* rewrite ^/private/(.*)$ /store/{{1}}
+/store/* internal
+/set/* {{
+  set {{word}} kept
+  rewrite ^/set/(.*)$ /few/{{1}}
+}}
+/few/* respond 200 \"{{word}} {{1}}\"",
+        to = origin.address
+    );
+    let server = Server::with(&format!("example.org {{\n{lines}\n}}\n"), &PLACES);
+    for (target, stranger, bob, text) in [
+        ("/open.txt", 200, 200, "open"),
+        ("/v1/open.txt", 200, 200, "open"),
+        ("/a/s.txt", 401, 200, "a"),
+        ("/v1/a/s.txt", 401, 200, "a"),
+        ("/v1/v1/a/s.txt", 401, 200, "a"),
+        ("/shut/s.txt", 403, 403, ""),
+        ("/v1/shut/s.txt", 403, 403, ""),
+        ("/gone/s.txt", 403, 403, ""),
+        ("/v1/gone/s.txt", 403, 403, ""),
+        ("/try/x", 401, 200, "a"),
+        ("/else/x", 403, 403, ""),
+        ("/last/x", 403, 403, ""),
+        // The page of a folder is as closed as at its own address.
+        ("/index.html", 401, 200, "index"),
+        ("/", 401, 200, "index"),
+        ("/v1/", 401, 200, "index"),
+        ("/v1/secret.html", 401, 200, "secret"),
+        // What an application names.
+        ("/app/open.txt", 200, 200, "open"),
+        ("/app/a/s.txt", 401, 200, "a"),
+        ("/app/shut/s.txt", 403, 403, ""),
+        ("/app/gone/s.txt", 403, 403, ""),
+        // Whatever the first address asks for counts to the end, also where nobody gets from outside.
+        ("/private/s.txt", 401, 200, "store"),
+        ("/v1/private/s.txt", 401, 200, "store"),
+        ("/store/s.txt", 404, 404, ""),
+        // Such a path is only for the application of this block.
+        ("/own/a/s.txt", 200, 200, "/a/s.txt"),
+    ] {
+        gets(&server, target, stranger, bob, text);
+    }
+    // A page for an error whose name the configuration says is shown, but its password counts. A visitor chooses none.
+    let status = |target: &str, more: &str| {
+        let (status, body) = parts(ask(&server, target, more).as_bytes());
+        (status, String::from_utf8_lossy(&body).into_owned())
+    };
+    assert_eq!(status("/page/x", ""), (404, "gone".to_owned()));
+    assert_eq!(status("/error/x", "").0, 401);
+    assert_eq!(status("/error/x", &format!("Authorization: {}\r\n", basic("bob:bobs"))), (404, "a".to_owned()));
+    assert_eq!(status("/any/x?page=open.txt", ""), (404, "open".to_owned()));
+    let (number, text) = status("/any/x?page=gone/s.txt", "");
+    assert!(number == 404 && text.contains("404"), "{number} {text}");
+    assert_eq!(status("/any/x?page=a/s.txt", "").0, 401);
+    // Values stay as they were, and what else a condition says goes by the address that was asked for. Its limit counts.
+    let answer = ask(&server, "/set/one", "");
+    has(&answer, &["HTTP/1.1 200 ", "\r\n\r\nkept one"]);
+    assert!(all(&answer, "x-few").is_empty(), "{answer}");
+    has(&ask(&server, "/set/two", ""), &["HTTP/1.1 429 "]);
+}
+
+/// The steps of a site are done in the order of the file. What a path asks for counts in any order.
+#[test]
+fn a_site_that_changes_a_path_goes_by_the_new_one_as_well() {
+    let lines = "listen 127.0.0.1:0\nrules off\nfiles www
+if {path} ~ ^/a/ { login ./users }
+if {path} ~ ^/shut/ { deny all }
+if {path} ~ ^/gone/ { respond 403 }
+if {path} ~ ^/old/store/ { login ./users }
+rewrite ^/old/(.*)$ /{1}
+/store/* internal";
+    let server = Server::with(&format!("example.org {{\n{lines}\n}}\n"), &PLACES);
+    let in_order = Server::with(&format!("example.org {{\n{}\n}}\n", lines.replace(" /{1}", " /{1} go-on")), &PLACES);
+    for (target, stranger, bob, text) in [
+        ("/old/open.txt", 200, 200, "open"),
+        ("/old/a/s.txt", 401, 200, "a"),
+        ("/old/shut/s.txt", 403, 403, ""),
+        ("/gone/s.txt", 403, 403, ""),
+        ("/old/gone/s.txt", 200, 200, "gone"),
+        ("/old/store/s.txt", 401, 200, "store"),
+    ] {
+        gets(&server, target, stranger, bob, text);
+    }
+    // Whoever writes this word wants every line to see the path as it is there.
+    gets(&in_order, "/old/a/s.txt", 200, 200, "a");
+    gets(&in_order, "/old/store/s.txt", 401, 200, "store");
+}
+
+/// A file that `try` finds under another path is as closed as at its own address.
+#[test]
+fn a_file_with_another_name_keeps_its_rules() {
+    let lines = "listen 127.0.0.1:0\nrules off\nfiles www\ntry {path} {path}.html {path}.pdf 404
+/secret.html login ./users
+/gone.html respond 403
+/moved.html respond 301 /moved
+/folder/* try /a/s.txt 404
+/a/* deny all
+/in/* try /store/s.txt 404
+/store/* internal
+/b/* {
+  if {path} ~ [.]html$ { login ./users }
+}
+*.pdf limit 1/h per client burst 0";
+    let more = [("www/gone.html", "gone"), ("www/paper.pdf", "paper"), ("www/b/index.html", "b"), ("www/b/x.html", "x")];
+    let server = Server::with(&format!("example.org {{\n{lines}\n}}\n"), &[&PLACES[..], &more].concat());
+    for (target, stranger, bob, text) in [
+        ("/secret.html", 401, 200, "secret"),
+        ("/secret", 401, 200, "secret"),
+        ("/gone", 403, 403, ""),
+        ("/moved.html", 301, 301, ""),
+        ("/moved", 200, 200, "moved"),
+        ("/folder/x", 403, 403, ""),
+        ("/in/x", 200, 200, "store"),
+        ("/b/x", 401, 200, "x"),
+        ("/b/", 401, 200, "b"),
+    ] {
+        gets(&server, target, stranger, bob, text);
+    }
+    assert_eq!([server.get("/paper").0, server.get("/paper").0, server.get("/paper.pdf").0], [200, 429, 429]);
+}
+
+/// nginx goes through the lines of a server again if a request is sent on inside, but not after a "rewrite" in a location.
+#[test]
+fn files_of_nginx_look_at_their_conditions_again() {
+    let origin = Origin::new(|head, _, stream| {
+        reply(stream, 200, &format!("X-Accel-Redirect: {}\r\n", target(head).strip_prefix("/app").unwrap()), b"");
+    });
+    let config = format!(
+        "events {{}}\nhttp {{ server {{ listen 127.0.0.1:0; root www;
+        if ($uri ~ ^/a/) {{ return 403; }}
+        if ($uri ~ [.]html$) {{ return 403; }}
+        error_page 404 /a/s.txt;
+        location /try/ {{ try_files /none /a/s.txt; }}
+        location /here/ {{ try_files /a/s.txt =404; }}
+        location /v1/ {{ rewrite ^/v1/(.*)$ /$1 last; }}
+        location /app/ {{ proxy_pass http://{}; }}
+        location /any/ {{ error_page 404 /$arg_page; }}
+        }} }}",
+        origin.address
+    );
+    let server = Server::with(&config, &PLACES);
+    let get = |target: &str| {
+        let (status, body) = server.get(target);
+        (status, if body.len() < 9 { String::from_utf8(body).unwrap() } else { String::new() })
+    };
+    let refused = (403, String::new());
+    for target in ["/a/s.txt", "/", "/index.html", "/try/x", "/app/a/s.txt"] {
+        assert_eq!(get(target), refused, "{target}");
+    }
+    let found = |status: u16, text: &str| (status, text.to_owned());
+    // The first error stays.
+    assert_eq!(get("/any/x?page=a/s.txt"), found(404, ""));
+    assert_eq!(get("/open.txt"), found(200, "open"));
+    assert_eq!(get("/app/open.txt"), found(200, "open"));
+    // It sends the file by the rules of the location that has found it.
+    assert_eq!(get("/here/x"), found(200, "a"));
+    assert_eq!(get("/v1/a/s.txt"), found(200, "a"));
+    // Nobody but the configuration names this page.
+    assert_eq!(get("/none"), found(404, "a"));
+    assert_eq!(get("/any/x?page=open.txt"), found(404, "open"));
 }
 
 /// What the lines of a site say, of a block, or of a condition.

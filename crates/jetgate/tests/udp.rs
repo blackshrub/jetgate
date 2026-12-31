@@ -4,12 +4,12 @@ mod common;
 use common::*;
 use std::{
     collections::HashSet,
-    fs,
+    env, fs,
     io::{self, Read, Write},
     net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     os::fd::AsRawFd,
     path::PathBuf,
-    process,
+    process::{self, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU16, Ordering::Relaxed},
@@ -194,12 +194,153 @@ fn datagrams_that_the_kernel_puts_together_keep_their_borders() {
 fn whoever_is_denied_gets_no_answer() {
     both(|has_ring| {
         let port = free();
-        let _server = begin(&format!("udp://:{port} {{\n app {}\n deny 127.0.0.3\n}}\n", named("one")), has_ring);
+        let site = format!("udp://:{port} {{\n app {}\n answers 1\n deny 127.0.0.3\n log streams.log\n}}\n", named("one"));
+        let server = begin(&site, has_ring);
         let denied = client("127.0.0.3", "127.0.0.1", port);
         denied.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
-        denied.send(b"question").unwrap();
+        for _ in 0..20 {
+            denied.send(b"question").unwrap();
+        }
         assert!(hear(&denied).is_err());
         assert_eq!(ask(&client("127.0.0.1", "127.0.0.1", port)).0, "one");
+        // Nobody fills the disk with datagrams that are refused. A minute may have begun in the meantime.
+        let log = server.written("streams.log", "end=application");
+        assert!((1..=2).contains(&log.matches("end=denied").count()), "{log}");
+    });
+}
+
+/// Runs a test again in a network of its own, in which the kernel has only so many ports to give. Returns true in there. Nothing happens if
+/// nobody may make such a network here.
+fn has_few_ports(test: &str, count: u16) -> bool {
+    if env::var_os("FEW_PORTS").is_some() {
+        return true;
+    }
+    let works =
+        |flag: &&str| Command::new("unshare").args([flag, "true"]).stderr(Stdio::null()).status().is_ok_and(|status| status.success());
+    if let Some(flag) = ["-n", "-rn"].into_iter().find(works) {
+        let range = format!("{} {}", 50_000, 50_000 + count - 1);
+        let script = format!("ip link set lo up && echo {range} > /proc/sys/net/ipv4/ip_local_port_range && exec \"$0\" --exact {test}");
+        let again =
+            Command::new("unshare").args([flag, "sh", "-c", &script]).arg(env::current_exe().unwrap()).env("FEW_PORTS", "1").output();
+        let again = again.unwrap();
+        assert!(again.status.success(), "{}{}", String::from_utf8_lossy(&again.stdout), String::from_utf8_lossy(&again.stderr));
+    }
+    false
+}
+
+/// Many clients of one address, with ports that the kernel gives to nobody.
+fn crowd(from: IpAddr, port: u16, count: u16) -> impl Iterator<Item = UdpSocket> {
+    (0..count).map(move |number| {
+        let socket = UdpSocket::bind((from, 40_000 + number)).unwrap();
+        socket.connect(("127.0.0.1", port)).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        socket
+    })
+}
+
+#[test]
+fn a_flood_leaves_ports_for_others() {
+    if !has_few_ports("a_flood_leaves_ports_for_others", 100) {
+        return;
+    }
+    both(|has_ring| {
+        let port = free();
+        let _server = begin(&format!("workers 1\nudp://:{port} {{\n app {}\n}}\n", echo()), has_ring);
+        let mut crowd: Vec<_> = crowd([127, 0, 0, 1].into(), port, 150).collect();
+        for client in &mut crowd {
+            client.send(b"question").unwrap();
+            assert_eq!(hear(client).expect("a client of the crowd got no answer"), b"question");
+        }
+        UdpSocket::bind("127.0.0.1:0").expect("another program gets no port");
+    });
+}
+
+#[test]
+fn a_flood_ends_only_its_own_sessions() {
+    if !has_few_ports("a_flood_ends_only_its_own_sessions", 100) {
+        return;
+    }
+    both(|has_ring| {
+        let (port, slow) = (free(), free());
+        let sites = [(port, named("one")), (slow, late(Duration::from_millis(700)))];
+        let sites = sites.map(|(port, app)| format!("udp://:{port} {{\n app {app}\n}}\n")).concat();
+        let _server = begin(&format!("workers 1\n{sites}"), has_ring);
+        let faithful = client("127.0.0.2", "127.0.0.1", port);
+        let first = ask(&faithful);
+        assert_eq!(ask(&faithful), first);
+
+        // One stranger with many ports does not even push out somebody who waits for a first answer.
+        let waiting = client("127.0.0.3", "127.0.0.1", slow);
+        waiting.send(b"question").unwrap();
+        crowd([127, 0, 0, 1].into(), port, 300).for_each(|client| _ = client.send(b"question").unwrap());
+        assert_eq!(hear(&waiting).expect("the flood has ended a session of somebody else"), b"question");
+        assert_eq!(ask(&faithful), first);
+
+        // Whoever invents addresses does not see the answers, and does not push out somebody who does.
+        for number in 0..300u16 {
+            let from = IpAddr::from([127, 1, (number / 250) as u8, (number % 250) as u8 + 1]);
+            crowd(from, port, 1).for_each(|client| _ = client.send(b"question").unwrap());
+        }
+        assert_eq!(ask(&faithful), first);
+    });
+}
+
+#[test]
+fn a_flood_of_long_datagrams_leaves_room_for_a_new_client() {
+    both(|has_ring| {
+        let port = free();
+        // It says nothing to those who send anything else.
+        let app = behind(|socket, bytes, from| {
+            if bytes == b"question" {
+                socket.send_to(bytes, from).unwrap();
+            }
+        });
+        let _server = begin(&format!("workers 1\nudp://:{port} {{\n app {app}\n}}\n"), has_ring);
+        // Ever shorter ones take the room that the long ones leave, down to the last byte.
+        for (length, count) in [(60_000, 300), (6000, 12), (600, 12), (6, 12), (1, 12)] {
+            for _ in 0..count {
+                client("127.0.0.1", "127.0.0.1", port).send(&vec![0; length]).unwrap();
+                thread::sleep(Duration::from_micros(500));
+            }
+        }
+        // A busy kernel drops datagrams as well, so one of ten clients is enough.
+        let new: Vec<_> = (0..10).map(|_| client("127.0.0.2", "127.0.0.1", port)).collect();
+        new.iter().for_each(|client| _ = client.send(b"question").unwrap());
+        let has_answer = new.iter().any(|client| {
+            client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            hear(client).is_ok_and(|answer| answer == b"question")
+        });
+        assert!(has_answer, "no new client got an answer to its first datagram");
+    });
+}
+
+#[test]
+fn an_answer_that_comes_too_late_reaches_nobody() {
+    if !has_few_ports("an_answer_that_comes_too_late_reaches_nobody", 16) {
+        return;
+    }
+    both(|has_ring| {
+        let port = free();
+        let app = behind(|socket, bytes, from| {
+            if bytes == b"mine" {
+                let socket = socket.try_clone().unwrap();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(1700));
+                    socket.send_to(b"an answer for one", from).unwrap();
+                });
+            }
+        });
+        let _server = begin(&format!("workers 1\nudp://:{port} {{\n app {app}\n timeout idle 1s\n}}\n"), has_ring);
+        crowd([127, 0, 0, 2].into(), port, 1).for_each(|client| _ = client.send(b"mine").unwrap());
+        thread::sleep(Duration::from_millis(1300));
+        // The session is over by now. These take most of the ports that are left.
+        let others: Vec<_> = crowd([127, 0, 0, 1].into(), port, 11).collect();
+        others.iter().for_each(|client| _ = client.send(b"yours").unwrap());
+        thread::sleep(Duration::from_millis(600));
+        for client in &others {
+            client.set_nonblocking(true).unwrap();
+            assert!(hear(client).is_err(), "somebody got the answer for another client");
+        }
     });
 }
 
@@ -421,7 +562,8 @@ fn many_clients_do_not_fill_the_memory() {
             }
         }
         let open = open_files();
-        assert!((16_000..17_000).contains(&open), "{open}");
+        // Room is made for a thousand at once.
+        assert!((15_000..17_000).contains(&open), "{open}");
         assert_eq!(ask(&faithful), first);
         assert_eq!(ask(&client("127.0.0.1", "127.0.0.1", port)).0, "one");
     });

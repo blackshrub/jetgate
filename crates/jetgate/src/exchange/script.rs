@@ -91,8 +91,7 @@ pub fn params(fcgi: &Fcgi, replaced: &mut Names) -> Vec<Param> {
 /// The file of a script as the application sees it.
 fn file(known: &Known, fcgi: &Fcgi, script: &[u8], out: &mut Vec<u8>) {
     let Some(root) = &fcgi.root else { return out.extend_from_slice(&known.file(script).unwrap_or_default()) };
-    folder(known, root, out);
-    if out.is_empty() {
+    if folder(known, root, out).is_none() {
         return;
     }
     let skip = known.area.settings.root.as_ref().filter(|_| !fcgi.is_whole).map_or(0, |folder| folder.skip);
@@ -103,15 +102,13 @@ fn file(known: &Known, fcgi: &Fcgi, script: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(rest.strip_prefix(b"/").unwrap_or(rest));
 }
 
-/// Keeps the final slash only for the root itself. Writes nothing if a value leads out of the folder.
-fn folder(known: &Known, root: &Text, out: &mut Vec<u8>) {
-    known.fill(root, out);
-    while out.len() > 1 && out.last() == Some(&b'/') {
-        out.pop();
+/// Writes the folder of the scripts. The root itself keeps its slash. Writes nothing if a value does not lead to a folder.
+fn folder(known: &Known, root: &Text, out: &mut Vec<u8>) -> Option<()> {
+    known.folder(root, out)?;
+    if out.is_empty() {
+        out.push(b'/');
     }
-    if root.as_fixed().is_none() && out.split(|&c| c == b'/').any(|name| name == b"..") {
-        out.clear();
-    }
+    Some(())
 }
 
 /// Writes a request: what the script is told, and the body if all of it is here. Or the status for the visitor, if the protocol has no way
@@ -120,6 +117,7 @@ pub fn request(plan: &Plan<'_>, app: &App, fcgi: &Fcgi, whole: bool) -> Result<B
     let known = &plan.known;
     let ready = known.setup.ready(known.area);
     let replaced = known.replaced(plan.asks_page);
+    super::tell_about_front(known);
     let length = match plan.body {
         _ if known.gets => None,
         http::Body::NONE if known.is_safe() => None,
@@ -152,7 +150,7 @@ pub fn request(plan: &Plan<'_>, app: &App, fcgi: &Fcgi, whole: bool) -> Result<B
             What::File => file(known, fcgi, &script, &mut value),
             What::Rest => value.extend_from_slice(&rest),
             What::Folder => match &fcgi.root {
-                Some(root) => folder(known, root, &mut value),
+                Some(root) => _ = folder(known, root, &mut value),
                 None => known.value(&Value::Root, &mut value),
             },
         }

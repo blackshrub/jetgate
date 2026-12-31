@@ -404,6 +404,7 @@ async fn fetch(
         Either::First(answered) => answered,
         Either::Second(()) => return,
     };
+    plan.conclude();
     let status = plan.known.status;
     let (head, text) = aside.into_parts();
     let packed =

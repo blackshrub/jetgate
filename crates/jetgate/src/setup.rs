@@ -638,9 +638,9 @@ impl Live {
             // The pages of a block are alike in all its cases, and it comes before them.
             let same = if area.block == area.number { same } else { ready[area.block].smaller.as_ref() };
             let smaller = Smaller::new(&area.settings.compress, &learner, same);
-            let Settings { trust, trust_header, trust_front, .. } = &*area.settings;
+            let Settings { trust, trust_header, trust_last, trust_front, .. } = &*area.settings;
             let next = trusted.len();
-            let trust = *trusted.entry((trust, trust_header, trust_front)).or_insert(next);
+            let trust = *trusted.entry((trust, trust_header, trust_last, trust_front)).or_insert(next);
             let of_logins = by_site.entry(site.area.number).or_insert_with(|| of_logins(site, &config));
             let alike = shared.entry((site.area.number, Arc::as_ptr(&area.settings))).or_default();
             let lines = match alike.iter().find(|(fcgi, _)| *fcgi == area.fcgi()) {

@@ -26,7 +26,7 @@ impl Site {
     }
 
     pub fn ask(&self, key: &str, head: &str, now: u64) -> Found {
-        self.store.find(&Ask { method: "GET", key: key.as_bytes(), head: head.as_bytes(), settings: &self.settings }, now)
+        self.store.find(&Ask { method: "GET", key: key.as_bytes(), head: head.as_bytes().into(), settings: &self.settings }, now)
     }
 
     pub fn fetch(&self, key: &str, head: &str, now: u64) -> Fill {

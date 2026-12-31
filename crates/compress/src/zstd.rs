@@ -17,7 +17,7 @@ pub fn head(frame: &[u8]) -> usize {
     5 + usize::from(!is_single) + dictionary + length
 }
 
-/// Fills this much behind the head with blocks that hold nothing: three bytes for one that is not compressed, four for one that repeats
+/// Fills this much in front of a block with others that hold nothing: three bytes for one that is not compressed, four for one that repeats
 /// a byte not once.
 pub fn pad(room: &mut [u8]) {
     let longer = room.len() % 3 * 4;

@@ -137,7 +137,7 @@ fn a_visitor_with_a_password_does_not_take_the_old_page_from_the_others() {
 #[test]
 fn only_get_and_head() {
     let site = Site::new(1 << 20, |_| ());
-    let ask = |method| site.store.find(&Ask { method, key: b"/", head: b"", settings: &site.settings }, NOW);
+    let ask = |method| site.store.find(&Ask { method, key: b"/", head: b""[..].into(), settings: &site.settings }, NOW);
     let Found::Fetch(fill) = ask("POST") else { panic!() };
     assert!(complete(fill, 200, MINUTE, b"body", NOW).is_none());
     let Found::Fetch(fill) = ask("HEAD") else { panic!() };

@@ -216,7 +216,7 @@ fn purges_reach_pages_and_answers_on_their_way() {
 fn a_request_can_pass_the_store_and_still_fill_it() {
     let site = Site::new(1 << 20, |_| ());
     site.put("/", "", MINUTE, b"old", NOW).unwrap();
-    let ask = cache::Ask { method: "GET", key: b"/", head: b"", settings: &site.settings };
+    let ask = cache::Ask { method: "GET", key: b"/", head: b""[..].into(), settings: &site.settings };
     assert!(complete(site.store.pass(&ask, NOW), 200, MINUTE, b"new", NOW).is_some());
     let Found::Fresh(page) = site.ask("/", "", NOW) else { panic!() };
     assert_eq!(page.pieces().concat(), b"new");

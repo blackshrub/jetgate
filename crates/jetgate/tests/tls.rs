@@ -163,6 +163,35 @@ fn each_site_has_its_own_certificate_and_rules() {
 }
 
 #[test]
+fn a_page_for_a_certificate_is_not_for_visitors_without_one() {
+    let house = Origin::new(|head, _, stream| {
+        let is_known = head.contains("X-Client: SUCCESS CN=visitor\r\n");
+        reply(stream, 200, "Cache-Control: public, max-age=600\r\n", if is_known { b"secret" } else { b"public" });
+    });
+    for (key, is_kept) in [("", false), ("cache-key {host}{uri}{tls.client.print}", true)] {
+        let app = format!(
+            "app-header X-Client \"{{tls.client}} {{tls.client.name}}\"\ncache 10m\nheader X-Cache {{cache}}\napp {}",
+            house.address
+        );
+        let server = start("respond 200 a", &format!("client-certificates root.pem optional\n{key}\n{app}"), &[]);
+        let (known, unknown) = (client(false, true), client(false, false));
+        for (who, said, is_hit) in [
+            (&known, "secret", false),
+            (&known, "secret", is_kept),
+            (&unknown, "public", false),
+            (&unknown, "public", true),
+            (&known, "secret", is_kept),
+        ] {
+            let mut stream = visit(&server, "other.test", who);
+            stream.get_mut().write_all(b"GET /me HTTP/1.1\r\nHost: other.test\r\n\r\n").unwrap();
+            let (status, head, body) = answer(&mut stream);
+            assert_eq!((status, &*String::from_utf8(body).unwrap()), (200, said), "{key}");
+            assert_eq!(head.contains("X-Cache: HIT\r\n"), is_hit, "{key} {said}: {head}");
+        }
+    }
+}
+
+#[test]
 fn a_new_list_of_revoked_certificates_needs_no_reload() {
     let list = list_of_revoked(&[]);
     let files = [("middle.pem", &*authority().middle.0), ("revoked.pem", &*list)];

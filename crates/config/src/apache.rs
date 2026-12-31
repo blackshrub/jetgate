@@ -40,6 +40,9 @@ fn split(file: u32, text: &[Letter]) -> Vec<Word> {
     words
 }
 
+/// What can keep others out here, for whoever has a line about that which is not known.
+const INSTEAD: &str = "AuthType Basic, or Require with addresses, users or groups";
+
 /// Splits a file into the lines and sections that Apache sees. Names are written small.
 pub fn parse(sources: &Sources, file: u32) -> Result<Vec<Line>, Problem> {
     let mut open: Vec<(Line, Vec<Line>)> = Vec::new();
@@ -260,6 +263,7 @@ impl Reader<'_> {
     fn take(&mut self, lines: Vec<Line>, depth: usize, out: &mut Vec<Line>) -> Result<(), Problem> {
         for mut line in lines {
             if line.remarks.last().is_some_and(|remark| remark.starts_with(SKIP)) {
+                self.sources.leave_out(&line, INSTEAD);
                 continue;
             }
             line.words[1..].iter_mut().try_for_each(|word| self.fill(word))?;

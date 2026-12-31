@@ -32,6 +32,8 @@ use std::{
 /// A greeting may be so long, and take so long to come.
 const MOST: usize = 16 * 1024;
 const GREETING: Duration = Duration::from_secs(5);
+/// It comes in one piece, or in a few. With each, all of it is read again, so whoever sends more of them is not waited for.
+const PIECES: usize = 64;
 /// The rest of the handshake may take so long, if it is jetgate that answers.
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
@@ -170,10 +172,10 @@ pub async fn sort(socket: Socket, visitor: Visitor, port: Option<Arc<Port>>, way
     let may_wait = listener.streams.other.is_some_and(|number| way.setup.config().streams[number].tls.is_none());
     if listener.streams.has_names() || !may_wait {
         here().limit(GREETING);
-        loop {
+        for piece in 0.. {
             match read(&came) {
                 Greeting::Name(found) => name = Some(found),
-                Greeting::Partial if came.len() < MOST => {
+                Greeting::Partial if came.len() < MOST && piece < PIECES => {
                     match socket.receive().await {
                         // Some look whether there is somebody, and leave again.
                         Ok(part) if part.is_empty() && came.is_empty() => return,
@@ -212,7 +214,7 @@ async fn send_on(
 ) {
     let Way { setup, listener } = way;
     let stream = &setup.config().streams[number];
-    let told = visitor.told.as_deref().copied().unwrap_or(Told { from: visitor.peer, to: visitor.server });
+    let told = visitor.way(stream.trust_front.as_ref());
     let client = told.from.ip().to_canonical();
     let since = here().now();
     // Whoever gives out certificates comes from any address, looks at the one for the proof, and leaves, often within the handshake.

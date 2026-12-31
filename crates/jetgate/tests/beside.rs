@@ -113,6 +113,98 @@ fn nobody_comes_in_without_a_yes() {
     }
 }
 
+/// Whoever decides by the address of the visitor must not hear it from the visitor.
+#[test]
+fn a_service_that_is_asked_learns_the_address_from_nobody_else() {
+    // It lets in people from the own network without a login, as such services do.
+    let gate = Origin::new(|head, _, stream| {
+        let first = value(head, "x-forwarded-for").and_then(|list| list.split(',').next()).unwrap_or_default();
+        reply(stream, if first.starts_with("192.168.") { 200 } else { 401 }, "", b"")
+    });
+    let house = house();
+    let site = |lines: &str| {
+        let lines = format!("listen 127.0.0.1:0\nrules off\nask {}/verify\napp {}\n{lines}", gate.address, house.address);
+        Server::with(&format!("example.org {{\n{lines}\n}}\n"), &[])
+    };
+    let (plain, front) = (site(""), site("trust 127.0.0.0/8 from X-Forwarded-For"));
+    for forged in ["X-Forwarded-For: 192.168.1.2\r\n", "X-Forwarded-For: 192.168.1.2\r\nx-forwarded-for: 192.168.1.3\r\n"] {
+        assert!(ask(&plain, "/a", forged).starts_with("HTTP/1.1 401 "), "{forged}");
+    }
+    let heads = [gate.asked("/verify"), house.asked("/a")].concat();
+    assert!(!heads.is_empty() && heads.iter().all(|head| value(head, "x-forwarded-for") == Some("127.0.0.1")), "{heads:?}");
+    assert!(plain.logged("write into the site: trust 127.0.0.1 from X-Forwarded-For"));
+    // A server in front that is trusted says who it is.
+    for (said, status) in [("192.168.1.2", "200"), ("203.0.113.9", "401"), ("192.168.1.2, 203.0.113.9", "401")] {
+        assert!(ask(&front, "/b", &format!("X-Forwarded-For: {said}\r\n")).starts_with(&format!("HTTP/1.1 {status} ")), "{said}");
+    }
+    assert!(!front.log.lock().unwrap().contains("write into the site"));
+}
+
+/// The same path can be written in many ways. The service judges the one that the file is found by.
+#[test]
+fn a_service_that_is_asked_learns_the_path_that_counts() {
+    let judge = |is_open: fn(&str) -> bool| {
+        Origin::new(move |head, _, stream| {
+            let (url, uri) = (value(head, "x-original-url").unwrap(), value(head, "x-forwarded-uri").unwrap());
+            assert_eq!(url, format!("http://example.org{uri}"));
+            reply(stream, if is_open(uri) { 204 } else { 403 }, "", b"");
+        })
+    };
+    let judges = [judge(|uri| !uri.starts_with("/ask/")), judge(|uri| uri.starts_with("/public/"))];
+    for (number, judge) in judges.iter().enumerate() {
+        let site = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles www\nask {}/verify\n}}\n", judge.address);
+        let server =
+            Server::with(&site, &[("www/ask/secret.txt", "secret"), ("www/public/a b.txt", "open"), ("www/public/\u{e9}.txt", "open")]);
+        for path in [
+            "/ask/secret.txt",
+            "//ask/secret.txt",
+            "/./ask/secret.txt",
+            "/%61sk/secret.txt",
+            "/ask%2fsecret.txt",
+            "/x/../ask/secret.txt",
+            "/public/../ask/secret.txt",
+            "/public/..%2fask/secret.txt",
+            "/public/%2e%2e/ask/secret.txt",
+            "/public/%2e%2e%2fask//secret.txt",
+        ] {
+            assert_eq!(server.get(path).0, 403, "{number} {path}");
+        }
+        for (path, told) in [
+            ("/public/a%20b.txt?q=%2e%2e/x&b=//", "/public/a%20b.txt?q=%2e%2e/x&b=//"),
+            ("/public//a%20b.txt?q=1", "/public/a%20b.txt?q=1"),
+            ("/public/%c3%a9.txt", "/public/%C3%A9.txt"),
+        ] {
+            assert_eq!(server.get(path), (200, b"open".to_vec()), "{number} {path}");
+            let last = judge.asked("/verify").pop().unwrap();
+            assert_eq!(value(&last, "x-forwarded-uri"), Some(told), "{number} {path}");
+        }
+    }
+}
+
+/// A page for an error is a page like any other: whoever may not see it does not get it in place of the error.
+#[test]
+fn a_page_for_an_error_is_asked_about_as_well() {
+    let (gate, house) = (gate(), house());
+    let (app, word) = (house.address, format!("ask {}/verify", gate.address));
+    let site = |name: &str, lines: &str| format!("http://{name}.test {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}\n");
+    let all = [
+        site("page", &format!("files www\nerrors 404 /lost/page\n/lost/* {{\n{word}\napp {app}\n}}")),
+        site("whole", &format!("{word}\ndeny all\nerrors 403 /any\napp {app}\n/any allow all")),
+        site("both", &format!("{word}\nerrors 401 /any\napp {app}")),
+    ];
+    let server = Server::with(&all.concat(), &[("www/a.txt", "a")]);
+    let get = |site: &str, target: &str, key: &str| {
+        let answer = server.send(&format!("GET {target} HTTP/1.1\r\nHost: {site}.test\r\nConnection: close\r\n{key}\r\n"));
+        let (status, text) = parts(&answer);
+        (status, String::from_utf8_lossy(&text).contains("house"))
+    };
+    let key = "X-Key: yes\r\n";
+    assert_eq!([get("page", "/nothing", ""), get("page", "/nothing", key)], [(401, false), (404, true)]);
+    assert_eq!([get("whole", "/x", ""), get("whole", "/x", key)], [(403, false), (403, true)]);
+    // The page that tells a stranger to log in stands behind the same question, which has been answered already.
+    assert_eq!([get("both", "/x", ""), get("both", "/x", key)], [(401, true), (200, true)]);
+}
+
 #[test]
 fn files_of_nginx_ask_their_way() {
     let (gate, house) = (gate(), house());
@@ -342,4 +434,128 @@ fn a_second_application_that_hangs_takes_no_memory() {
     has(&ask(&server, "/small", ""), &["HTTP/1.1 200 "]);
     came(&second, "/small", 1);
     assert_eq!((second.count("/2"), second.count("/larger")), (0, 0));
+}
+
+/// Answers with the name of whoever asks, and says that everybody may have the page.
+fn personal() -> Origin {
+    Origin::new(|head, _, stream| {
+        let who = ["remote-user", "x-role"].map(|name| value(head, name).unwrap_or("nobody"));
+        reply(stream, 200, "Cache-Control: public, max-age=600\r\n", format!("for {} {}", who[0], who[1]).as_bytes());
+    })
+}
+
+/// It knows everybody by the key.
+fn names() -> Origin {
+    Origin::new(|head, _, stream| match value(head, "x-key") {
+        Some("nameless") => reply(stream, 200, "", b""),
+        Some(name) => reply(stream, 200, &format!("Remote-User: {name}\r\nX-Role: cook\r\n"), b""),
+        None => reply(stream, 401, "", b""),
+    })
+}
+
+#[test]
+fn a_page_for_somebody_with_a_name_is_not_for_the_next_one() {
+    // The lines of the site, and whether alice, bob and a visitor without a name get the page of the one before with the same name.
+    let cases = [
+        ("ask GATE { pass Remote-User }", false),
+        ("ask GATE { set {who} {app.header.remote-user} }\napp-header Remote-User {who}", false),
+        ("ask GATE { pass Remote-User }\ncache-key {host}{uri}", false),
+        ("ask GATE { pass Remote-User }\ncache-key {host}{uri}{ask.remote-user}", true),
+        ("cache-key {host}{uri}{ask.remote-user}\nask GATE { pass Remote-User X-Role }", true),
+        ("login ./users\napp-header Remote-User {user}", false),
+        ("login ./users\napp-header Remote-User {user}\ncache-key {host}{uri}{user}", true),
+    ];
+    for (lines, is_kept) in cases {
+        let (gate, house) = (names(), personal());
+        let lines = lines.replace("GATE", &format!("{}/verify", gate.address));
+        let site = format!(
+            "example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\ncache 10m\nheader X-Cache {{cache}}\napp {}\n}}\n",
+            house.address
+        );
+        let server = Server::with(&site, &[("users", "alice:{PLAIN}a\nbob:{PLAIN}b\n")]);
+        let get = |name: &str, password: &str| ask(&server, "/me", &format!("X-Key: {name}\r\nAuthorization: Basic {password}\r\n"));
+        for (name, password) in [("alice", "YWxpY2U6YQ=="), ("bob", "Ym9iOmI=")] {
+            for is_second in [false, true] {
+                let answer = get(name, password);
+                has(&answer, &["HTTP/1.1 200 ", &format!("for {name} ")]);
+                assert_eq!(answer.contains("X-Cache: HIT\r\n"), is_kept && is_second, "{lines}: {answer}");
+            }
+        }
+        if lines.starts_with("ask") {
+            // Where the service names nobody, the application answers to all of them in the same way.
+            has(&ask(&server, "/me", "X-Key: nameless\r\n"), &["for nobody "]);
+            has(&ask(&server, "/me", "X-Key: nameless\r\n"), &["X-Cache: HIT\r\n", "for nobody "]);
+            has(&get("alice", "YWxpY2U6YQ=="), &["for alice "]);
+        }
+    }
+}
+
+/// Version 1.0.0 kept the pages of everybody, and an update takes the cache over.
+#[test]
+fn a_page_kept_by_an_older_version_goes_to_nobody() {
+    let (gate, house) = (names(), personal());
+    for key in ["", "cache-key {host}{uri}"] {
+        let site = |lines: &str| {
+            format!(
+                "example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n{key}\ncache 10m\ncache-purge\nheader X-Cache {{cache}}\napp {}\n}}\n",
+                house.address
+            )
+        };
+        let server = Server::with(&site("app-header Remote-User alice"), &[]);
+        let get = || ask(&server, "/me", "X-Key: nameless\r\n");
+        has(&get(), &["for alice "]);
+        has(&get(), &["X-Cache: HIT\r\n", "for alice "]);
+        let after = site(&format!("ask {}/verify {{ pass Remote-User }}", gate.address));
+        assert!(server.change(&after).0);
+        for _ in 0..2 {
+            has(&get(), &["X-Cache: MISS\r\n", "for nobody "]);
+            has(&get(), &["X-Cache: HIT\r\n", "for nobody "]);
+            // Both pages are under the same address, so both go.
+            assert!(server.say("purge http://example.org/me").1.contains("taken out") || !key.is_empty());
+            if !key.is_empty() {
+                assert!(server.say("purge example.org/me").1.contains("taken out"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_site_like_nginx_keeps_no_page_of_somebody_for_others() {
+    let (gate, house) = (names(), personal());
+    let place = |path: &str, lines: &str| {
+        format!(
+            "location {path} {{ auth_request /verify; auth_request_set $who $upstream_http_remote_user; {lines} \
+             proxy_cache pages; proxy_cache_valid 200 10m; add_header X-Cache $upstream_cache_status; proxy_pass http://{}; }}\n",
+            house.address
+        )
+    };
+    let places = [
+        place("/told/", "proxy_set_header Remote-User $who;"),
+        place("/kept/", "proxy_set_header Remote-User $who; proxy_cache_key $host$uri$who;"),
+        place("/same/", "add_header X-Who $who;"),
+    ];
+    let config = format!(
+        "events {{}}\nhttp {{\nproxy_cache_path ./pages keys_zone=pages:1m;\nserver {{\nlisten 127.0.0.1:0;\nserver_name example.org; modsecurity off;\n{}\
+         location = /verify {{ internal; proxy_pass http://{}; }}\n}}\n}}\n",
+        places.concat(),
+        gate.address
+    );
+    let server = Server::with(&config, &[]);
+    for (path, name, is_hit) in [
+        ("/told/", "alice", false),
+        ("/told/", "alice", false),
+        ("/told/", "bob", false),
+        ("/kept/", "alice", false),
+        ("/kept/", "alice", true),
+        ("/kept/", "bob", false),
+        ("/kept/", "bob", true),
+        // The application does not learn who it is, so its page is for all of them.
+        ("/same/", "alice", false),
+        ("/same/", "bob", true),
+    ] {
+        let answer = ask(&server, path, &format!("X-Key: {name}\r\n"));
+        let named = if path == "/same/" { "nobody" } else { name };
+        has(&answer, &["HTTP/1.1 200 ", &format!("for {named} ")]);
+        assert_eq!(answer.contains("X-Cache: HIT\r\n"), is_hit, "{path} {name}: {answer}");
+    }
 }

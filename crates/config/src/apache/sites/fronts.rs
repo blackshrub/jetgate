@@ -96,7 +96,8 @@ impl<'a> Sites<'a> {
         let (text, fix) = match line.name() {
             "remoteipproxiesheader" => (
                 "tells the application in a header of its own which servers the request came through",
-                "Take the line out. The application finds all addresses in X-Forwarded-For",
+                "Take the line out. With this line in the site, the application finds all addresses in X-Forwarded-For: \
+                 app-header X-Forwarded-For {forwarded-for}",
             ),
             "remoteipproxyprotocolexceptions" => (
                 "lets some servers in without the PROXY protocol, and a port of jetgate asks for it from all or from nobody",

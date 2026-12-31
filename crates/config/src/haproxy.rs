@@ -132,6 +132,8 @@ pub fn parse(sources: &Sources, file: u32) -> Result<Vec<Line>, Problem> {
             skips_part = is_skipped;
         }
         if is_skipped || skips_part {
+            let words = text.split_whitespace().map(|word| Word { text: word.to_owned(), at, ..Word::default() }).collect();
+            sources.leave_out(&Line { words, ..Line::default() }, "http-request deny or http-request auth");
             continue;
         }
         if matches!(first, ".if" | ".elif" | ".else" | ".endif") {

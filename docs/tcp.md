@@ -100,11 +100,13 @@ responds again. A path behind `check` would send an HTTP request, so it is a mis
 | `app-proxy v2` | Transmits the address of the client to the application. | the application sees jetgate |
 | `app-from 10.0.0.9` | Connections to the application use this address of the machine. | chosen by the system |
 | `listen 10.0.0.1:3306` | Accepts only connections to this address of the machine. | all addresses |
+| `listen 10.0.0.1:3306 proxy` | A server in front names the client with the [PROXY protocol](behind.md#proxy-protocol). | the client connects directly |
+| `trust 10.0.0.0/8 from proxy` | Names the servers in front whose information is accepted. | everyone who reaches the port |
 | `timeout connect 5s` | Time for a server to accept a connection before the next one receives it. | 5 seconds |
 | `idle 1h` | Closes a connection without traffic after this time. | 1 hour |
 | `log /var/log/jetgate/db.log` | Writes one line for each connection. | no log |
 
-`allow`, `deny` and `timeout connect` above the sites also apply here. A `log` above the sites applies to websites only, so these sites need
+`allow`, `deny`, `trust ... from proxy` and `timeout connect` above the sites also apply here. A `log` above the sites applies to websites only, so these sites need
 a `log` line of their own.
 
 ## Client address for the application
@@ -215,5 +217,3 @@ reach the websites. The websites need no other port behind `stream`.
 - A pattern (`~^mail`) or a star at the end (`mail.*`) as a name. Write every name, or `*.example.com`.
 - A `map` that depends on another value than the name, such as `$remote_addr`.
 - A second server on the port of one that uses a `map`. Add its names to the map.
-- `allow` and `deny` in a server with `listen ... proxy_protocol`. nginx compares them with the server in front, and jetgate with the
-  client.

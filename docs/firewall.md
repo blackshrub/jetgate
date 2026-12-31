@@ -19,6 +19,12 @@ rules off
 If you use a rules file on its own, as in the third line, start the file with `SecRuleEngine On`. Without that setting, none of the
 rules in the file run. `jetgate check` reports the missing setting.
 
+If a request continues in another block, the rules of that block check it as well before an application receives it. This applies to `try`,
+to pages for errors, to the header `X-Accel-Redirect` of an application, to [copies](copy.md) and to parts of a page, and it applies after
+an [authentication service](access.md#external-authentication). A block with `rules off` therefore opens no way around the rules of
+another block. What the firewall has refused is passed to no application, also not for
+[the page about the error](errors.md#error-pages-from-an-application).
+
 ## What is checked
 
 The address, the header fields and the body of every request. In a body, the rules look into the values of a form, the fields of an upload,

@@ -626,7 +626,10 @@ fn is_host(host: &[u8]) -> bool {
         (end > 0 && inside[..end].iter().all(is_of_address), inside.get(end + 1..).unwrap_or_default())
     } else {
         let (name, rest) = host.split_at(host.iter().position(|&c| c == b':').unwrap_or(host.len()));
-        (name.iter().all(is_of_name), rest)
+        // No part of a name is empty. As a folder, "." and ".." would be the one around those of all sites, and ".git" a hidden one.
+        let mut before = b'.';
+        let is_fine = name.iter().all(|c| is_of_name(c) && !(std::mem::replace(&mut before, *c) == b'.' && *c == b'.'));
+        (is_fine, rest)
     };
     let is_port = |digits: &[u8]| digits.is_empty() || number(digits).is_some_and(|port| port <= 65_535);
     is_fine && (rest.is_empty() || rest.strip_prefix(b":").is_some_and(is_port))
@@ -844,7 +847,9 @@ pub fn response<'a>(b: &'a [u8], to_head: bool, fields: &'a mut Fields<'a>) -> H
         Some(n) => Body::Length(n),
         None => Body::UntilClose,
     };
-    let reusable = !lines.close && *minor == b'1' && body != Body::UntilClose;
+    // Nothing may follow here. An application that sends the promised body all the same would answer the next request with it.
+    let is_promised = body == Body::NONE && (lines.chunked || lines.length.is_some_and(|length| length > 0));
+    let reusable = !lines.close && *minor == b'1' && body != Body::UntilClose && !is_promised;
     let upgrade = lines.upgrade.filter(|_| status == 101);
     Head::Ok(Response { status: status as u16, headers: fields.all(), head_len: lines.used, body, reusable, upgrade, lines })
 }
@@ -1069,8 +1074,11 @@ mod tests {
 
     #[test]
     fn a_host_is_a_name_and_a_port() {
-        for host in ["", "a.example", "a_b.example.", "a.example:80", "a.example:", "192.0.2.1:65535", "[2001:db8::1]", "[::1]:8080"] {
+        for host in ["", ":80", "a", "a.example", "a_b.example.", "a.example:80", "192.0.2.1:65535", "[2001:db8::1]", "[::1]:8080"] {
             assert!(is_host(host.as_bytes()), "{host}");
+        }
+        for host in [".", "..", "...", ".:80", ".git", "..x", "x..", "a..example", ".a.example", "a.example..:80"] {
+            assert!(!is_host(host.as_bytes()), "{host}: a part of this name is empty");
         }
         let wrong =
             ["a:80@evil.com", "a:80/evil", "a:80 evil.com", "a:80, evil.com", "a:99999", "a:+80", "evil.com@a", "a/b", "a\\b", "a,b"];

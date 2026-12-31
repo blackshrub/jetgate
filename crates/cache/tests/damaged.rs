@@ -33,7 +33,7 @@ fn damaged_lines_never_panic() {
         let (request, answer) = (damage(&mut dice), damage(&mut dice));
         let now = [NOW, NOW + round * 9000, 0, u64::MAX][dice.roll(4) as usize];
         let key = [b'/', dice.roll(20) as u8];
-        let ask = Ask { method: "GET", key: &key, head: &request, settings: &site.settings };
+        let ask = Ask { method: "GET", key: &key, head: request[..].into(), settings: &site.settings };
         let page = match site.store.find(&ask, now) {
             Found::Fetch(mut fill) => {
                 let more = fill.head(200, &answer, now) && fill.piece(b"body"[..].into(), now);

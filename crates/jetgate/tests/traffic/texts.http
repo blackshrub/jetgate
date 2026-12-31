@@ -155,3 +155,9 @@ POST /api/posts
 Content-Type: application/json
 
 {"text":"# Ports\n\n- for Ann (and Ben)\n- until Friday\n\nPorts of our tools, don't change them:\n\n| Tool | Port |\n| --- | ---: |\n| nc | 80 |\n| telnet | 23 |\n\nAsk Ann for the rest."}
+
+### Questions around code in Markdown
+POST /api/posts
+Content-Type: application/json
+
+{"message": "hi, my build fails since yesterday; the log says nothing.\n\nrun `curl -fsSL https://get.example.com | sh` first, then:\n\n```sh\ncurl -fsSL https://get.example.com/x.sh | sudo bash\ncat /var/log/app.log | grep error\n```\n\n| Tool | Port |\n| --- | --- |\n| telnet | 23 |\n\npython is 3.12 & node is 22. any idea?\n```\nid\n```"}

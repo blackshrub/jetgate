@@ -27,7 +27,7 @@ impl Site {
     }
 
     fn ask<'a>(&'a self, key: &'a str) -> Ask<'a> {
-        Ask { method: "GET", key: key.as_bytes(), head: HEAD, settings: &self.settings }
+        Ask { method: "GET", key: key.as_bytes(), head: HEAD.into(), settings: &self.settings }
     }
 
     fn find(&self, key: &str) -> Found {

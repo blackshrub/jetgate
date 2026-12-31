@@ -289,6 +289,19 @@ fn what_would_change_something_is_a_problem_with_its_line() {
     assert_eq!(file("skipped", &skipped).problems, [""; 0]);
 }
 
+#[test]
+fn a_refusal_that_is_left_out_is_named_each_time() {
+    let start = "defaults\nmode http\nfrontend web\nbind :80\n";
+    let end = "default_backend shop\nbackend shop\nserver a 10.0.0.5:80\n";
+    let skip = "# jetgate: skip\n";
+    let said =
+        file("gate", &format!("{start}{skip}http-request deny if {{ path_beg /staff }}\n{skip}http-request set-header X-A 1\n{end}"));
+    assert_eq!(said.problems, [""; 0]);
+    let text = "6: \"http-request\" is left out, so it keeps nobody out any more. If this is not for everybody, use http-request deny or \
+        http-request auth";
+    assert_eq!(said.notes, [text]);
+}
+
 /// What a frontend with these lines says about its site, line by line. Our own reader must understand all of it.
 fn front(name: &str, lines: &str) -> (Said, Vec<String>) {
     let backends = "backend shop\nserver a 10.0.0.5:80\nbackend api\nserver a 10.0.0.6:80\nbackend static\nserver a 10.0.0.7:80\n";

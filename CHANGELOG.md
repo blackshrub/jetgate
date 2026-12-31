@@ -5,6 +5,116 @@ within version 1.
 
 ## Changes since 1.0.0
 
+### Security
+
+These corrections are in the source code now and in the packages from version 1.1 on. Version 1.0.0 does not contain them. If you use one of
+the features named here, [build jetgate from source](docs/install.md#build-from-source) or apply what the
+[advisory](https://github.com/blackshrub/jetgate/security/advisories) for it recommends for version 1.0.0.
+
+- **Firewall and pages for errors:** if the firewall refused a form because of its body, and an application provided the page for the status,
+  as in `errors 403 /denied`, the request for this page announced a body that never followed. The application then took the start of the
+  next request for this body. Other visitors could receive wrong responses, and a stranger could hide a request from the firewall, from
+  `deny` and from a login. The same applied to bodies that arrived too slowly or were too large. A request for such a page now has no body.
+- **Firewall and internal redirects:** if a request came from a block with `rules off`, `rules watch` or other rules, through `try`, `errors`,
+  an authentication service or `X-Accel-Redirect`, the rules of the block that it reached did not check it. They did not check a request
+  that `deny`, a login or a limit had refused either, if an application provided the page for this status. An attack that the firewall had
+  refused could reach the application of `errors 403 @page`. The rules of every block now [check the request](docs/firewall.md#configuration)
+  before an application receives it, and no application receives what the firewall has refused. The page for such a refusal can be a file,
+  a text or a redirect. If [an application provides it](docs/errors.md#error-pages-from-an-application), visitors receive the default page.
+  A request whose body never ended or was too large is checked as well before an application provides the page for 408 or 413.
+- **Firewall and copies:** with [`copy`](docs/copy.md), the second application received a form that the firewall had refused because of its
+  body. Requests that the firewall has refused are not copied.
+- **Responses without a body:** some applications send a body after the response to a `HEAD` request, although none may follow. If it arrived
+  late, the next visitor received it as the response to another request. A connection on which such a body can still arrive is not used again.
+- **Files of nginx with `satisfy any`:** a list without `deny all`, such as `allow 10.0.0.0/8;`, admitted every address, so the password or the
+  authentication service next to it was not asked for. One of the conditions now has to be met, as in nginx. This also applies to files that
+  version 1.0.0 converted. They contain `allow all` in this place, and `jetgate check` names the line.
+- **Folders from a value of the request:** with `files /var/www/sites/{host}`, a request with the host name `.` reached the folder that
+  contains all sites, where the access rules of the sites did not apply. Values from cookies, the query and patterns had the same gap, and so
+  had `root` in the block of `php`. A value that is empty, that is `.` or `..`, or that begins with a dot now leads to no folder.
+- **`X-Forwarded-For`:** applications and authentication services received what a client had written into this header, followed by its real
+  address. Many of them take the first address, so a client could pretend to be in the own network. They now receive the address of the client
+  alone. If another server stands in front of jetgate, [name it with `trust`](docs/behind.md#what-the-application-learns). The log names the
+  line if it is missing.
+- **Internal redirects:** a condition such as `if {path} ~ ^/staff/ { login … }` applied only to the address that the client requested. With
+  `/v1/* rewrite ^/v1/(.*)$ /{1}`, `/v1/staff/a` was delivered without the login, and `/` showed an index page that a condition closed. The
+  access rules and limits of conditions now apply to every path that a request continues with, through `rewrite`, `try`, `errors`, an index
+  page or `X-Accel-Redirect`, and to scripts such as `/admin.php/x`. For a path that only the server itself may use, write
+  [`internal`](docs/configuration.md#named-blocks-and-internal-paths) in place of `deny all`. In files of nginx, `if (…) { return 403; }` of
+  a server now also applies to internal redirects, as in nginx.
+- **`try` with another name:** with `try {path} {path}.html`, `/secret` delivered the file `/secret.html` without the login, the refusal or
+  the limit that the block for `/secret.html` contains. These rules now apply. Files of Caddy with `try_files` had the same gap.
+- **External authentication:** the service received the path as the client had written it, while jetgate selects the file by the resolved
+  path. A service that closes `/files/` as text admitted `//files/a.pdf` and `/public/../files/a.pdf`. It now receives the resolved path.
+- **PHP:** an access rule or a limit of a path did not apply to its scripts in three cases: if something followed the name of the script, as
+  in `/xmlrpc.php/x`; if a path had `internal` and a `php` line; and if a request reached the path through `try`, `errors` or an index page.
+- **PHP:** a script in a path with a login of its own, such as `/admin/* login ./users`, responded with 404 and now runs. The same applies to
+  other paths that only hold settings, such as `/media/* expires 1h`. [One line](docs/php.md#handled-without-configuration) keeps scripts off.
+- **Error pages:** a page for an error did not ask for the login, the token or the authentication service of its own path. With
+  `errors 404 /staff/lost`, everybody could see the response of the application behind `/staff/*`. The rules of the path now apply.
+- **Limits:** the limits of a path did not count requests that reached it through `try`, `errors`, an index page or `X-Accel-Redirect`.
+- **`file` with a value of the request:** `file /var/www/{query.name}` sent hidden files, backups and the source of PHP scripts. They now stay
+  closed, as in every other folder.
+- **Files that stay closed:** copies of keys, configurations, databases and scripts are no longer sent if they are compressed, such as
+  `server.key.gz` and `dump.sql.7z`, or if they have a number or a date, such as `server.key.1`, `config.php.1` and `dump.sql-20261231`.
+  [The complete list](docs/access.md#files-that-stay-closed) also contains `.dump`, `.backup` and copies such as `config.php_old`.
+- **HTTP/3:** a request whose body was shorter than its `content-length`, followed by trailers, was passed on as if it were complete. An
+  application that answers before it has read the body then took the start of the next request for the missing bytes. A stranger could hide
+  a request from the firewall this way, and other visitors could receive responses that were not meant for them. jetgate now refuses such a
+  request, and a connection to an application is not used again after it. HTTP/1.1 and HTTP/2 were not affected.
+- **Cache:** a page that the application made for one user could be delivered to another user of the same site. This was possible if jetgate
+  told the application who the user is, for example with `ask … { pass Remote-User }`, with `app-header X-User {user}` or with the name in a
+  client certificate, and if the application did not mark the page as `private`. jetgate now stores such a page only if the key of the cache
+  contains the name, and `jetgate check` names each block to which this applies. Pages that an earlier version has stored there are no longer
+  used. Visitors without access were never admitted. Reported by [Arrizki Sydiq](https://github.com/arizkis).
+- **Cache and conditions:** with `if {cookie.role} is admin { app-header X-Role admin }` and `cache 10m`, everybody could receive the page that
+  the application had made for an administrator. The same applied to values from `map` and `set`, and to `Vary` with the name of a header that
+  jetgate sets. What the configuration itself decides is now a part of every key, so these visitors receive
+  [separate responses](docs/cache.md#which-requests-share-a-response).
+- **Cache and error pages:** with a `cache-key` of its own, or with a named block for the same application, a page behind a login could be
+  delivered as the page for status 401, and so could a page that an application had released with `X-Accel-Redirect`. A purge with `PURGE`
+  removes all responses of an address.
+- **Cache and upgrade:** the cache begins empty once after the upgrade, so that no page remains that version 1.0.0 has stored for others.
+- **Cache and logins that jetgate sends:** with `app-header Authorization "Bearer {cookie.token}"`, the page of one user was stored for
+  everybody. It is now only stored if the application marks it as `public`, as if the user had sent the login.
+- **Cache and ports:** sites with the same name on different ports shared their pages if they used the same application. A visitor of one site
+  could receive the page of the other by adding its port to the host name.
+- **External authentication:** `{ask.remote-user}` contains what `pass Remote-User` forwards, so each user can have stored pages of their own:
+  `cache-key {host}{uri}{ask.remote-user}`.
+- **PROXY protocol:** `trust ... from proxy` now also applies to sites with `tcp://` and `tls://`. Before, such a site with
+  `listen ... proxy` believed every client that could reach the port. A stranger could therefore pass `allow` and `deny` with an invented
+  address, which was also in the log and in what the application received. The address that a client claims to have reached
+  (`{front.address}`, `{front.port}` and `app-proxy`) is only believed from these servers as well.
+- **PROXY protocol without a `trust` line:** `jetgate check` names each port with `proxy` where everybody may say who the client is.
+  `trust none from proxy` believes nobody. A line such as `trust from proxy`, without addresses, believed everybody and is now a mistake.
+- **Files of nginx with `proxy_protocol`:** without `set_real_ip_from` and `real_ip_header proxy_protocol`, `allow`, `deny` and the limits
+  use the address of the server in front, exactly as in nginx. Before, jetgate used the address that this server named, and a client that
+  reached the port directly could invent one. `set_real_ip_from`, `allow` and `deny` are also read in `stream`.
+- **Files of nginx with `set_real_ip_from`:** without `real_ip_recursive on`, only the last address in the header counts, as in nginx. Before,
+  jetgate also accepted the address before it if the last one was in a trusted network. A client in such a network could therefore choose its
+  own address and pass `allow`, `deny` and limits. If you have several servers in front, write `real_ip_recursive on;`. A line `trust` accepts
+  only the last address if it [ends with `last`](docs/behind.md#header-in-each-request).
+- **Lines that are left out with `# jetgate: skip`:** if such a line decides who gets in, for example `auth_pam`, `AuthLDAPURL` or
+  `http-request deny`, `jetgate check` now names it each time and says what can take its place. Before, the path was open without a word.
+  `jetgate check` also names an `alias` without a slash at its end, where nginx finds no files and jetgate delivers them.
+- **UDP services:** a client with many ports, or datagrams with a forged sender, could use up all UDP ports of the machine. New clients and
+  the DNS lookups of other programs then failed. jetgate now uses at most three quarters of the ports, and a flood ends its own sessions
+  first. [Many clients](docs/udp.md#many-clients) describes the order.
+- **UDP services:** an answer that came too late could reach another client that had received the port in the meantime. A port now remains
+  reserved for 30 seconds after a session.
+- **UDP services:** a client that `deny` excludes no longer creates a session. The log contains one line a minute for each of them, so
+  nobody can fill a disk with refused datagrams. The metrics show the correct number of open sessions.
+- **UDP services:** what clients had sent was kept without a common limit until the application answered. 6,000 long datagrams within a second
+  took 340 MB of memory. jetgate now keeps at most 16 MB for each worker, and the first datagram of a new client still finds room.
+- **TCP services with names:** a TLS greeting in thousands of tiny pieces cost far more processor time than it cost the sender. jetgate now
+  reads 64 pieces at most.
+- **Compression:** if another website makes a browser request something in the background, and the browser sends the cookies or the password of
+  its user with the request, the response is no longer compressed. This stops the usual form of the
+  [BREACH attack](https://en.wikipedia.org/wiki/BREACH), which guesses a secret in a page by the length of the responses. Links from other
+  websites, and websites that may read the response, still receive it compressed.
+- **Compression:** each part of a streamed response now has a random length of its own. Before, only the first part had one, and its shortest
+  and longest lengths were as frequent as all others, which made averages easier.
+
 ### Building from source
 
 - The [source archive](docs/install.md#build-from-source) now includes the exact dependencies of the client used to train the release build.
@@ -41,7 +151,7 @@ within version 1.
   so other clients can continue to make requests.
 - People can now mention system files in prose, paste HTML from editors and email, and include code blocks and tables in Markdown.
   The firewall continues to reject scripts and commands.
-- The [test suite](crates/jetgate/tests/traffic) now includes 265 requests from browsers, applications and devices, along with 95 attack cases.
+- The [test suite](crates/jetgate/tests/traffic) now includes 266 requests from browsers, applications and devices, along with 98 attack cases.
 - Application profiles such as [`profile immich`](docs/firewall.md#application-profiles) let users submit code, queries and templates
   that might otherwise trigger the firewall. We tested each of the 35 profiles with its application, including n8n, Grafana, Gitea,
   Forgejo, Vaultwarden, Jellyfin, Home Assistant and Ghost. The firewall still checks login requests.

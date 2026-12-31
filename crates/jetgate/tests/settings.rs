@@ -385,6 +385,62 @@ fn only_bad_ends_count() {
 }
 
 #[test]
+fn a_limit_holds_whatever_way_leads_to_its_block() {
+    let house = Origin::new(|_, _, stream| reply(stream, 200, "X-Accel-Redirect: /few-d/a.txt\r\n", b""));
+    let few = |name: &str| format!("/few-{name}/* limit 1/h per client burst 1\n");
+    let lines = format!(
+        "files www\nlimit 1/h per {{header.x-key}} burst 3\n{}
+        /a/* try {{path}} /few-a/a.txt
+        /b/* try {{path}} @few
+        @few {{ limit 1/h per client burst 1; respond 200 ours }}
+        /c/index.html limit 1/h per client burst 1
+        /d/* app {}
+        /e/* errors 404 /few-e/a.txt
+        /f/* try {{path}} @bad
+        @bad {{ limit 2/m per client for 404; respond 404 }}
+        /g {{ limit 2/m per client for 401; errors 401 /few-g/a.txt; respond 401 }}
+        /once/* try {{path}} /plain.txt
+        /free/* {{ limit none; try {{path}} /plain.txt }}",
+        ["a", "d", "e", "g"].map(few).concat(),
+        house.address
+    );
+    let names = ["few-a/a.txt", "few-d/a.txt", "few-e/a.txt", "few-g/a.txt", "c/index.html", "plain.txt"].map(|name| format!("www/{name}"));
+    let files: Vec<_> = names.iter().map(|name| (&**name, "ours")).collect();
+    let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}\n"), &files);
+    let ask_often = |server: &Server, target: &str, more: &str, count: usize| -> Vec<(u16, bool)> {
+        let one = |_| parts(ask(server, target, more).as_bytes());
+        (0..count).map(one).map(|(status, body)| (status, body == b"ours")).collect()
+    };
+    let (good, over) = ((200, true), (429, false));
+    for target in ["/a/x", "/b/x", "/c/", "/d/x"] {
+        assert_eq!(ask_often(&server, target, "", 4), [good, good, over, over], "{target}");
+    }
+    // The page for an error stays away, and the error is still the same.
+    assert_eq!(ask_often(&server, "/e/x", "", 4), [(404, true), (404, true), (404, false), (404, false)]);
+    // What ends badly counts where it does, and also if nobody gets to see the page for it any more.
+    assert_eq!(ask_often(&server, "/f/x", "", 4), [(404, false), (404, false), over, over]);
+    assert_eq!(ask_often(&server, "/g", "", 4), [(401, true), (401, true), over, over]);
+    // The limit of the site counts a request once, and not at all where the first block does without it.
+    assert_eq!(ask_often(&server, "/once/x", "X-Key: a\r\n", 6), [good, good, good, good, over, over]);
+    assert_eq!(ask_often(&server, "/free/x", "X-Key: a\r\n", 6), [good; 6]);
+
+    // With nginx, only the first location with a limit counts.
+    let zone = |name: &str| format!("limit_req_zone $binary_remote_addr zone={name}:1m rate=1r/m;\n");
+    let nginx = format!(
+        "http {{\n{}{}server {{\nlisten 127.0.0.1:0;\nserver_name example.org;\nroot www;
+        location /none/ {{ try_files $uri /few/a.txt; }}
+        location /own/ {{ limit_req zone=two burst=2 nodelay; try_files $uri /few/a.txt; }}
+        location /few/ {{ limit_req zone=one burst=1 nodelay; }}\n}}\n}}\n",
+        zone("one"),
+        zone("two")
+    );
+    let server = Server::with(&nginx, &[("www/few/a.txt", "ours")]);
+    let over = (503, false);
+    assert_eq!(ask_often(&server, "/none/x", "", 4), [good, good, over, over]);
+    assert_eq!(ask_often(&server, "/own/x", "", 4), [good, good, good, over]);
+}
+
+#[test]
 fn applications_share_the_work() {
     let [one, two, spare] = [0; 3].map(|_| Application::start());
     let port = |application: &Application| application.address.port().to_string();
@@ -510,14 +566,10 @@ fn headers_and_paths_are_translated() {
     let answer = ask(&server, "/v1/x%20y?z=1", "Accept: a/b\r\nX-Real-IP: 6.6.6.6\r\nX-Forwarded-For: 6.6.6.6\r\n");
     has(
         &answer,
-        &[
-            "GET /head/x%20y?z=1 HTTP/1.1\r\n",
-            "Host: inner.example\r\n",
-            "X-Real-IP: 127.0.0.1\r\n",
-            "X-Forwarded-For: 6.6.6.6, 127.0.0.1\r\n",
-        ],
+        &["GET /head/x%20y?z=1 HTTP/1.1\r\n", "Host: inner.example\r\n", "X-Real-IP: 127.0.0.1\r\n", "X-Forwarded-For: 127.0.0.1\r\n"],
     );
-    assert!(!answer.contains("a/b") && !answer.contains("X-Real-IP: 6"), "{answer}");
+    // Many applications take the first address of the list, which would be the one that a visitor has written.
+    assert!(!answer.contains("a/b") && !answer.contains("6.6.6.6"), "{answer}");
     let (head, _) = answer.split_once("\r\n\r\n").unwrap();
     has(head, &["X-Frame-Options: DENY", "X-Seen: 127.0.0.1 200"]);
     assert!(!head.contains("X-Application"), "{head}");

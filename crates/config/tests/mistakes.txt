@@ -812,6 +812,85 @@ Notes:
 
 Start it with: jetgate nginx.conf
 
+=== nginx with a login that is not known
+server {
+    listen 80;
+    server_name example.com;
+    root /var/www;
+    location /staff/ {
+        auth_pam "staff";
+    }
+    location /drop/ {
+        limit_except GET {
+            auth_basic "drop";
+        }
+    }
+}
+---
+nginx.conf:6:9: jetgate does not know the line "auth_pam"
+  6 |         auth_pam "staff";
+    |         ^^^^^^^^
+  Without this line everybody gets in. Use auth_basic, auth_request, or allow and deny. If everybody may come here, write "# jetgate: skip" above it.
+
+nginx.conf:10:13: jetgate cannot do "auth_basic" in "limit_except" yet
+  10 |             auth_basic "drop";
+     |             ^^^^^^^^^^
+  Without this line everybody gets in. Use allow and deny in this block. If everybody may come here, write "# jetgate: skip" above it.
+
+2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check nginx.conf
+
+=== nginx where somebody does without the login
+server {
+    listen 80;
+    server_name example.com;
+    root /var/www;
+    location /staff/ {
+        auth_pam "staff"; # jetgate: skip
+        auth_delay 5s; # jetgate: skip
+    }
+    # jetgate: skip
+    location /old/ {
+        deny all;
+    }
+    location /drop/ {
+        limit_except GET {
+            # jetgate: skip
+            auth_basic "drop";
+        }
+    }
+}
+---
+nginx.conf is valid: 1 site in 1 file.
+
+  example.com, *  http  files /var/www
+
+Notes:
+  nginx.conf:6: "auth_pam" is left out, so it keeps nobody out any more. If this is not for everybody, use auth_basic, auth_request, or allow and deny
+  nginx.conf:10: "location" is left out, so it keeps nobody out any more. If this is not for everybody, use auth_basic, auth_request, or allow and deny
+  nginx.conf:16: "auth_basic" is left out, so it keeps nobody out any more. If this is not for everybody, use auth_basic, auth_request, or allow and deny
+
+Start it with: jetgate nginx.conf
+
+=== nginx with an alias that finds nothing there
+server {
+    listen 80;
+    server_name example.com;
+    root /var/www;
+    location /old/ { alias /data/old; }
+    location /new/ { alias /data/new/; }
+    location /both { alias /data/both; }
+}
+---
+nginx.conf is valid: 1 site in 1 file.
+
+  example.com, *  http  files /var/www
+
+Notes:
+  nginx.conf:5: the files in /data/old are delivered here. nginx finds none of them, because this path has no slash at its end
+
+Start it with: jetgate nginx.conf
+
 === nginx where somebody can do without it
 server {
     listen 80;
@@ -1828,6 +1907,8 @@ tcp://turn.example.com:443 {
     files /var/www
     timeout idle 10m
     app-header X-Real-IP {client}
+    trust 10.0.0.0/8 from X-Forwarded-For
+    trust from proxy
     limit 10 connections per client
 }
 ---
@@ -1853,12 +1934,24 @@ jetgate.conf:6:5: "app-header" needs HTTP, and with tcp:// nobody looks into the
   Write this instead:
     |     app-proxy v2
 
-jetgate.conf:7:5: "limit" does not work with tcp:// yet
-  7 |     limit 10 connections per client
+jetgate.conf:7:5: a connection has no headers, so only the PROXY protocol can say who the visitor is
+  7 |     trust 10.0.0.0/8 from X-Forwarded-For
+    |     ^^^^^
+  Write this instead:
+    |     trust 10.0.0.0/8 from proxy
+
+jetgate.conf:8:11: "trust" needs addresses like 10.0.0.0/8, or all, or private, or none
+  8 |     trust from proxy
+    |           ^^^^
+  Write this instead:
+    |     trust 10.0.0.0/8 from proxy
+
+jetgate.conf:9:5: "limit" does not work with tcp:// yet
+  9 |     limit 10 connections per client
     |     ^^^^^
   Take this line out. Who may come at all is said with "allow" and "deny".
 
-5 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+7 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
 === a line about datagrams above the sites
@@ -3633,6 +3726,21 @@ jetgate.conf:2:3: everybody could say here that they are somebody else, because 
     |   ^^^^^
   Write this instead:
     |   trust 10.0.0.0/8 from x-forwarded-for
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== the PROXY protocol has no last address
+example.com {
+  trust 10.0.0.0/8 from proxy last
+  app 127.0.0.1:3000
+}
+---
+jetgate.conf:2:31: the PROXY protocol names one address, so there is no last one
+  2 |   trust 10.0.0.0/8 from proxy last
+    |                               ^^^^
+  Write this instead:
+    |   trust 10.0.0.0/8 from proxy
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf

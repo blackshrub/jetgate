@@ -1,7 +1,7 @@
 //! Checks the way to PHP and to other applications that speak FastCGI.
 mod common;
 
-use common::{origin::*, *};
+use common::{logins::*, origin::*, *};
 use std::{
     fs,
     io::{BufReader, Read, Write},
@@ -184,6 +184,32 @@ fn a_large_file_of_a_script_is_kept_in_parts() {
 }
 
 #[test]
+fn a_script_learns_the_visitor_only_from_a_trusted_server_in_front() {
+    let scripts = Scripts::start(|_| page("hello"));
+    let (trusted, other) = (site(&scripts, "", "trust 127.0.0.0/8 from X-Forwarded-For"), site(&scripts, "", ""));
+    for (server, address) in [(&trusted, "203.0.113.9"), (&other, "127.0.0.1")] {
+        has(&ask(server, "/app.php", "X-Forwarded-For: 6.6.6.6, 203.0.113.9\r\nX_Forwarded_For: 6.6.6.6\r\n"), &["HTTP/1.1 200 "]);
+        let told = scripts.last();
+        assert_eq!((told.get("REMOTE_ADDR"), told.get("HTTP_X_FORWARDED_FOR")), (address, address));
+    }
+    assert!(other.logged("write into the site: trust 127.0.0.1 from X-Forwarded-For"));
+    assert!(!trusted.log.lock().unwrap().contains("write into the site"));
+}
+
+/// The folder that a script is told about has the same rules as that of a site.
+#[test]
+fn a_script_gets_no_folder_that_a_visitor_has_chosen_outside_of_its_own() {
+    let scripts = Scripts::start(|_| page("hello"));
+    let server = site(&scripts, " {\nroot /var/themes/{cookie.theme}\n}", "");
+    for (theme, folder) in [("a", "/var/themes/a"), ("", "-"), (".", "-"), ("..", "-"), (".git", "-"), ("a/../../b", "-"), ("/", "-")] {
+        has(&ask(&server, "/app.php", &format!("Cookie: theme={theme}\r\n")), &["HTTP/1.1 200 "]);
+        let told = scripts.last();
+        let script = if folder == "-" { "-".to_owned() } else { format!("{folder}/app.php") };
+        assert_eq!((told.get("DOCUMENT_ROOT"), told.get("SCRIPT_FILENAME")), (folder, &*script), "{theme:?}");
+    }
+}
+
+#[test]
 fn a_script_learns_the_protocol_from_a_trusted_server_in_front() {
     let scripts = Scripts::start(|_| page("hello"));
     let (trusted, other) = (site(&scripts, "", "trust 127.0.0.0/8 from X-Forwarded-For"), site(&scripts, "", ""));
@@ -266,6 +292,121 @@ fn a_script_is_told_what_it_needs() {
     assert_eq!(server.get("/none.php").0, 404);
     assert_eq!(server.get("/a.txt/none.php").0, 404);
     assert_eq!(scripts.count(), count);
+}
+
+#[test]
+fn the_rules_of_a_block_hold_for_its_scripts() {
+    let scripts = Scripts::start(|told| page(&["SCRIPT_NAME", "PATH_INFO", "REMOTE_USER"].map(|name| told.get(name)).join(" ")));
+    let blocks = "/wp-login.php login ./users
+/xmlrpc.php deny all
+/admin/* login ./users
+*.css expires 1h
+~ ^/index\\.php/staff login ./users
+/app.php login ./users
+/app.php/open/* login off
+/int/* {
+  internal
+  php SCRIPTS
+}
+/shut/* internal
+/door/* try {path} /int/a.php
+/other/* files www/plain
+/media/* {
+  expires 1h
+  *.php deny all
+}
+/drive/* {
+  webdav on
+  login ./users
+}";
+    let lines = format!("listen 127.0.0.1:0\nrules off\nfiles www\nphp SCRIPTS\n{blocks}").replace("SCRIPTS", &scripts.address.to_string());
+    let names = ["index", "app", "wp-login", "xmlrpc", "admin/index", "admin/a", "int/a", "shut/a", "plain/a", "media/a", "drive/a"];
+    let names = names.map(|name| format!("www/{name}.php"));
+    let mut files: Vec<_> = names.iter().map(|name| (&**name, "the source")).collect();
+    files.push(("users", USERS));
+    let server = Server::with(&format!("example.org {{\n{lines}\n}}\n"), &files);
+    let closed = ["401", "403", "404"];
+    for (target, stranger, bob) in [
+        ("/index.php", "/index.php - -", "/index.php - -"),
+        ("/index.php/more", "/index.php /more -", "/index.php /more -"),
+        // The script of a block, however it is called.
+        ("/wp-login.php", "401", "/wp-login.php - bob"),
+        ("/wp-login.php/", "401", "/wp-login.php / bob"),
+        ("/wp-login.php/x.css", "401", "/wp-login.php /x.css bob"),
+        ("/wp-login.php/%2e%2e/wp-login.php/a.php", "401", "/wp-login.php /a.php bob"),
+        ("/xmlrpc.php", "403", "403"),
+        ("/xmlrpc.php/", "403", "403"),
+        ("/xmlrpc.php/x.css", "403", "403"),
+        // Everything in a folder, and what goes to the first script from there.
+        ("/admin/", "401", "/admin/index.php - bob"),
+        ("/admin/a.php", "401", "/admin/a.php - bob"),
+        ("/admin/a.php/x.css", "401", "/admin/a.php /x.css bob"),
+        ("/admin/nothing", "401", "/index.php - bob"),
+        // A block may name what follows the script. Its rules come on top, unless it names more of the path itself.
+        ("/index.php/staff", "401", "/index.php /staff bob"),
+        ("/app.php/more", "401", "/app.php /more bob"),
+        ("/app.php/open/a", "/app.php /open/a -", "/app.php /open/a -"),
+        // Nobody comes in from outside where only others inside may ask.
+        ("/int/a.php", "404", "404"),
+        ("/int/a.php/x.css", "404", "404"),
+        ("/shut/a.php", "404", "404"),
+        ("/door/b", "/int/a.php - -", "/int/a.php - -"),
+        // Another folder, scripts that are refused, and files that visitors may change.
+        ("/other/a.php", "404", "404"),
+        ("/media/a.php", "403", "403"),
+        ("/media/a.php/x.css", "403", "403"),
+        ("/drive/a.php", "401", "the source"),
+    ] {
+        for (who, wanted) in [("", stranger), ("bob:bobs", bob)] {
+            let line = if who.is_empty() { String::new() } else { format!("Authorization: {}\r\n", basic(who)) };
+            let (status, text) = parts(ask(&server, target, &line).as_bytes());
+            let got = if status == 200 { String::from_utf8(text).unwrap() } else { status.to_string() };
+            assert_eq!(got, wanted, "{target} for {who:?}");
+            assert!(status == 200 || closed.contains(&&*got));
+        }
+    }
+}
+
+/// The same for conditions: what follows the name of a script does not make another script of it.
+#[test]
+fn a_condition_about_a_script_holds_whatever_follows_its_name() {
+    let scripts = Scripts::start(|told| page(&["SCRIPT_NAME", "PATH_INFO", "REMOTE_USER"].map(|name| told.get(name)).join(" ")));
+    let lines = format!(
+        "listen 127.0.0.1:0\nrules off\nfiles www\nphp {}
+if {{path}} is /admin.php {{ login ./users }}
+if {{path}} ~ [.]php/open$ {{ login off }}
+if {{path}} is /shut.php {{ respond 403 }}
+if {{path}} is /few.php {{ limit 1/h per client burst 0 }}
+/in/* {{
+  if {{path}} is /in/a.php {{ deny all }}
+}}",
+        scripts.address
+    );
+    let names = ["index", "admin", "shut", "few", "in/a", "in/b"].map(|name| format!("www/{name}.php"));
+    let mut files: Vec<_> = names.iter().map(|name| (&**name, "the source")).collect();
+    files.push(("users", USERS));
+    let server = Server::with(&format!("example.org {{\n{lines}\n}}\n"), &files);
+    for (target, stranger, bob) in [
+        ("/index.php/more", "/index.php /more -", "/index.php /more -"),
+        ("/admin.php", "401", "/admin.php - bob"),
+        ("/admin.php/", "401", "/admin.php / bob"),
+        ("/admin.php/x.css", "401", "/admin.php /x.css bob"),
+        ("/admin.php/open", "401", "/admin.php /open bob"),
+        ("/shut.php", "403", "403"),
+        ("/shut.php/x", "403", "403"),
+        ("/in/a.php", "403", "403"),
+        ("/in/a.php/x", "403", "403"),
+        ("/in/b.php/x", "/in/b.php /x -", "/in/b.php /x -"),
+        ("/few.php/x", "/few.php /x -", "429"),
+        ("/few.php/y", "429", "429"),
+    ] {
+        for (who, wanted) in [("", stranger), ("bob:bobs", bob)] {
+            let line = if who.is_empty() { String::new() } else { format!("Authorization: {}\r\n", basic(who)) };
+            let (status, text) = parts(ask(&server, target, &line).as_bytes());
+            let got = if status == 200 { String::from_utf8(text).unwrap() } else { status.to_string() };
+            assert_eq!(got, wanted, "{target} for {who:?}");
+        }
+    }
 }
 
 #[test]

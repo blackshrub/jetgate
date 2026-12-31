@@ -382,6 +382,24 @@ fn small_bodies() {
     assert_eq!((end, pair.server.body(stream)), (false, Body::Reset));
     pair.run();
     assert_eq!((pair.resets.get(&id), pair.code()), (Some(&0x10e), None));
+    // The same if fields come after what there is of the body, at once or later, with or without the end of the stream.
+    for (says, ends, comes_later) in [(true, true, false), (true, false, false), (true, true, true), (false, true, false)] {
+        let mut pair = Pair::new(Limits::default(), 0);
+        let head = if says { POST.to_vec() } else { [&POST[..POST.len() - 1], b"3"].concat() };
+        let (body, trailers) = (&b"\0\x03abc"[..], &b"\x01\x07\0\0\x23abc\0"[..]);
+        let id = pair.ask(&if comes_later { [&head, body].concat() } else { [&head, body, trailers].concat() }, ends && !comes_later);
+        let stream = pair.request().0;
+        assert_eq!(pair.server.body(stream), Body::Data(Bytes::from_static(b"abc")));
+        if comes_later {
+            assert_eq!(pair.server.body(stream), Body::Nothing);
+            pair.say(id, trailers, ends);
+            pair.run();
+        }
+        // Whoever has said how much comes, and has sent all of it, may send fields too.
+        let is_whole = matches!(pair.server.body(stream), Body::Trailers(_));
+        pair.run();
+        assert_eq!((is_whole, pair.resets.get(&id), pair.code()), (!says, says.then_some(&0x10e), None), "{ends} {comes_later}");
+    }
 }
 
 /// The server reads the body as soon as it is told, also while pieces are missing. The client has to wait for room, because

@@ -298,6 +298,15 @@ pub fn link(address: &Address, from: Option<IpAddr>) -> io::Result<OwnedFd> {
     Ok(socket)
 }
 
+/// Keeps the port of such a socket, so that nobody else gets it, and has the kernel refuse what still comes there.
+pub fn rest(socket: &OwnedFd) -> io::Result<()> {
+    // From now on, only what it sends to itself could reach it.
+    let address = Address::from(own(socket.as_raw_fd())?);
+    let (address, length) = address.raw();
+    // SAFETY: the address is as long as it is said to be.
+    checked(unsafe { libc::connect(socket.as_raw_fd(), address, length) }).map(|_| ())
+}
+
 /// Opens more of them at an address that has some, so that there are this many. Each connection stays where it is: the places of those
 /// from before do not change, and the kernel finds them by the same numbers.
 pub fn more_datagrams(address: SocketAddr, before: usize, count: usize) -> io::Result<Vec<OwnedFd>> {

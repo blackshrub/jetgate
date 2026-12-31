@@ -18,7 +18,8 @@ example.com {
 ```
 
 `allow` admits the listed addresses and refuses all others. `deny` refuses the listed addresses and admits all others, for example
-`deny 203.0.113.7`. The word `private` stands for private networks. Refused clients receive status 403.
+`deny 203.0.113.7`. The word `private` stands for private networks. Refused clients receive status 403. Next to `allow`, `deny none` also
+admits the addresses that no line names.
 
 Run `jetgate why` with the [reference number](help.md#a-visitor-is-refused) on the client's error page to find the rule that denied
 access. To grant an exception, add an `allow` line above that rule in the same block. If the rule is on a single line, such as
@@ -88,8 +89,12 @@ to 299 grants access and jetgate forwards the request to the application server.
 response unchanged. The client might receive a redirect to the login page or a page with status 401.
 
 Use `pass` to select the headers that identify the user in a successful authentication response. jetgate forwards these headers to the
-application server. Use `set` to save a response value under a name of your choice. For example, `set {who} {app.header.remote-user}`
-saves the username for the [access log](running.md#access-log).
+application server, and `{ask.remote-user}` contains the value of `Remote-User`. Use `set` to save a response value under a name of your
+choice. For example, `set {who} {app.header.remote-user}` saves the username for the [access log](running.md#access-log).
+
+With [`cache`](cache.md), jetgate stores no page for users that the application is told about, because it could be a page for this user
+alone. With `cache-key {host}{uri}{ask.remote-user}`, each user has stored pages of their own. With a role in the key instead, all users
+with this role share the pages, even if the application knows their names. Without `pass`, all admitted clients share the stored pages.
 
 For a service on another machine, prefix its address with `https://` so jetgate verifies its certificate. For a service on two
 servers, use the name of a [server group](applications.md#server-groups) in place of the address. If one server fails, jetgate
@@ -170,11 +175,21 @@ The authentication request is a `GET` request without a body, with the headers a
 are in `X-Original-Method` and `X-Original-URL`, and also in `X-Forwarded-Method` and `X-Forwarded-Uri` for programs that expect these
 names. Respond with 204 to grant access and with 401 or 403 to refuse it.
 
-To show a page of the site instead of the response of the authentication service, use `errors 401 /login`.
+The service receives the path in resolved form. A request for `/public/../files/a.pdf`, `//files/a.pdf` or `/%66iles/a.pdf` arrives as
+`/files/a.pdf`, so rules for paths can compare it as text. The query arrives as the client has sent it.
+
+It is always the address that the client has requested, because the service sends the client back to it after the login. If a `rewrite`,
+`try` or `errors` line leads from `/v1/files/a.pdf` to `/files/a.pdf`, the service receives `/v1/files/a.pdf`. A service with rules for
+paths therefore needs rules for both addresses, or an `ask` line with an address of its own in the block of `/files/*`.
+
+To show a page of the site instead of the response of the authentication service, use `errors 401 /login`. The service is not asked again
+for this page, unless its path has an `ask` line of its own.
 
 ### Security properties
 
 - **Forged headers:** headers that are listed after `pass` are removed from client requests. This also applies to paths with `ask off`.
+- **Address of the client:** the service receives it in `X-Forwarded-For`, and never what the client has sent in this header. A client
+  therefore cannot pretend to be in your own network. If a server stands in front of jetgate, [name it with `trust`](behind.md).
 - **Unavailable service:** if the authentication service cannot be reached, access is refused, and the log states the reason:
 
   ```text
@@ -239,7 +254,8 @@ htpasswd -B /etc/jetgate/users bob
   further ones are answered with status 503.
 - **Application:** the application receives the header `Authorization` as the client has sent it.
 - **Cache:** a stored page is delivered only to clients that are admitted. The response to a request with a password is stored only if the
-  application permits it with `Cache-Control: public` or `s-maxage`.
+  application permits it with `Cache-Control: public` or `s-maxage`. If a line such as `app-header X-User {user}` tells the application who
+  the client is, or if the application is PHP, the key of the cache has to contain the name as well: `cache-key {host}{uri}{user}`.
 - **Encryption:** the browser sends the password with every request. Use `login` only on sites with a certificate.
 
 ## JSON Web Tokens
@@ -472,6 +488,8 @@ example.com {
 - **Connections:** `limit 10 connections per client` restricts how many requests of a client are processed at the same time. Use it for
   downloads and for pages that take long to create.
 - **Several limits:** the limits of a path apply in addition to those of the site. `limit none` removes all limits that were set before it.
+- **Internal redirects:** the limits of a path also apply if a request reaches it through `try`, `errors`, an index page or
+  `X-Accel-Redirect`. No limit counts the same request twice.
 - **Status code:** `limit-status 503` replaces the status 429.
 - **Passwords:** next to `login`, a limit is applied before the password is checked, so a client over the limit cannot test any further
   passwords. A limit with `per {user}` is applied after the check, because the name is certain only then.
@@ -585,6 +603,28 @@ block. You cannot put a path block inside a condition.
 - One block can have up to 256 combinations of conditions, which is enough for eight independent ones. The parts of an `else if` chain
   exclude each other and need fewer.
 
+### Conditions and internal redirects
+
+A request can continue under another path of the site: through `rewrite`, `try`, `errors`, an index page or the header
+`X-Accel-Redirect` of an application. The access rules and limits in conditions then apply for the first path and for every path after it:
+
+```jetgate
+example.com {
+  files /var/www
+
+  if {path} ~ ^/staff/ { login /etc/jetgate/staff }
+  /v1/* rewrite ^/v1/(.*)$ /{1}
+}
+```
+
+- `/v1/staff/plan.html` requires the same login as `/staff/plan.html`. The same applies to `respond 403` in a condition.
+- An index page requires what its own address requires: with a condition for `/index.html`, `/` asks for the login as well. The same
+  applies to a file that `try {path} {path}.html` finds, also if a path block closes it.
+- Everything else in a condition, such as `header` or `cache`, applies for the address that the client has requested.
+- Close a path that only the server itself may use with [`internal`](configuration.md#named-blocks-and-internal-paths) in its block. A
+  `deny all` or `respond 403` would also refuse internal redirects.
+- `respond` lines of the site itself keep the file order. One that stands before a `rewrite` of the site sees only the path before it.
+
 `jetgate explain https://shop.example.com/` names every condition that can change the response to an address. With `--from 203.0.113.7` it
 says whether this visitor gets in, and which line decides ([Try it as this visitor](help.md#try-it-as-this-visitor)).
 
@@ -639,13 +679,34 @@ example.com {
 Backups, keys and copies of a database are often left in the folder of a site. jetgate does not send them, even with the firewall off:
 
 - **Names that begin with a dot**, such as `.git` and `.env`, except `/.well-known/`.
-- **Backups:** `.bak`, `.old`, `.orig`, `.save`, `.swp`, names that end with `~`, and every copy of `wp-config.php`.
-- **Databases:** `.sql` and `.sqlite`, also compressed.
+- **Backups:** `.bak`, `.backup`, `.bkp`, `.old`, `.orig`, `.save`, `.swp`, names that end with `~`, and every copy of `wp-config.php`.
+- **Databases:** `.sql`, `.sqlite` and `.dump`.
 - **Keys and configurations:** `.key`, `.pem`, `.p12`, `.pfx`, `.ppk`, `.jks`, `.kdbx`, `.conf`, and private keys of SSH such as `id_rsa`.
-- **The source of PHP scripts**, if no `php` line runs them.
+- **The source of PHP scripts**, if no `php` line runs them, and copies such as `config.php.txt` and `config.php_old`.
+- **Copies of all of them** that are compressed, have a number or have a date, such as `server.key.gz`, `config.php.1`, `dump.sql.7z` and
+  `dump.sql-20261231.gz`.
+
+An archive with another name, such as `backup.tar.gz`, is sent, because its name does not say what it contains. Keep backups in a folder that
+no website uses.
 
 jetgate returns 404 for these files and omits them from [folder listings](#folder-listings). PHP also refuses to run scripts in
-folders named `uploads` or `upload`, where many attacks on WordPress leave scripts.
+folders named `uploads` or `upload`, and in the folder for files of a Drupal site, where many attacks leave scripts.
+
+`file` with a complete name, such as `file /etc/ssl/own-ca.pem`, always sends this file. If the name contains a value from the request,
+as in `file /var/www/{query.name}`, the list applies.
+
+### Folders from a value of the request
+
+One block can serve many sites, each from a folder of its own.
+
+```jetgate
+shop.example.com, blog.example.com {
+  files /var/www/sites/{host}
+}
+```
+
+A value that is empty, that is `.` or `..`, or that begins with a dot leads to no folder. jetgate returns 404, so no request reaches the
+folder that contains all sites. A host name with an empty part, such as `a..example.com`, receives status 400.
 
 Blocks that restrict access with directives such as `login`, `allow` or `signed` can serve backups and keys. So can
 [drives](drive.md). In other blocks, the following setting allows everything in this list except names that begin with a dot.
@@ -722,6 +783,10 @@ A listing has at most 10,000 entries. If the folder contains more, the page says
 jetgate reads `auth_request`, `auth_request_set`, `satisfy`, `allow`, `deny`, `limit_except`, `limit_req`, `limit_conn`, `secure_link` and
 `disable_symlinks` unchanged and responds with the same status codes as nginx. Links that were signed for nginx remain valid. One difference
 applies: a request that passes from one `location` to another is sent to the authentication service only once.
+
+In nginx, a list without `deny all` admits every address that it does not name. `jetgate convert` writes `deny none` for this. With
+`satisfy any`, a client that no line names still has to log in, as in nginx. Files that version 1.0.0 converted contain `allow all` instead,
+which admits everybody without a login. jetgate reads this line as `deny none` in such a file, and `jetgate check` names it.
 
 jetgate does not translate `geoip2`. Name its file with [`countries`](#countries), and write the values listed there in place of its
 variables. Files in the older format `.dat`, which `geoip_country` reads, are no longer published.

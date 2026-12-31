@@ -2,6 +2,41 @@
 use crate::{Settings, heads};
 use std::sync::Arc;
 
+/// The header lines of a request, `name: value\r\n` each. `Vary` means them as the application gets them, and some may be other lines than the
+/// visitor has sent.
+#[derive(Clone, Copy)]
+pub struct Head<'a> {
+    pub sent: &'a [u8],
+    pub told: Option<&'a dyn Told>,
+}
+
+/// Knows what an application gets in place of the lines of a visitor.
+pub trait Told {
+    /// Whether lines with this name are not passed on as they came.
+    fn has(&self, name: &[u8]) -> bool;
+    /// All lines as the application gets them.
+    fn lines(&self) -> &[u8];
+}
+
+impl<'a> From<&'a [u8]> for Head<'a> {
+    fn from(sent: &'a [u8]) -> Self {
+        Self { sent, told: None }
+    }
+}
+
+impl<'a> Head<'a> {
+    /// The lines that say what this request says to these names. Hardly ever are they others than those of the visitor, so only then is
+    /// anything written.
+    pub fn for_names(&self, names: &[u8]) -> &'a [u8] {
+        let told = self.told.filter(|told| names.split(|byte| *byte == b',').any(|name| told.has(name)));
+        told.map_or(self.sent, Told::lines)
+    }
+
+    pub fn all(&self) -> &'a [u8] {
+        self.told.map_or(self.sent, Told::lines)
+    }
+}
+
 /// What tells the forms of one page apart: the names from `Vary`, and what this request says to them.
 #[derive(Debug, Default, Clone)]
 pub struct Form {

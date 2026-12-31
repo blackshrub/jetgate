@@ -1,5 +1,5 @@
 //! Takes pages out of the caches: for a request that names one, and for `jetgate purge`. The other servers of a cluster do the same.
-use super::cached::{address, key};
+use super::cached::{NAMELESS, address, key, own_key};
 use crate::{depot, known::Known, mates, reuse::Reused, route::Next, setup::Live};
 use cache::Store;
 use config::model::{Purge, TakeOut};
@@ -17,15 +17,17 @@ pub fn purge<'s>(known: &mut Known<'s>, purge: &'s Purge, next: Next<'s>) -> Nex
         _ => return next,
     };
     let is_many = known.target().ends_with(b"*");
+    let has_forms = known.area.settings.cache.has_forms;
     let mut keys: Vec<Vec<u8>> = Vec::new();
     for visitor in VISITORS {
         known.stands_for = Some(visitor);
         let key = match (&known.area.settings.cache.key, app) {
-            (Some(text), _) => known.filled(text),
-            (None, _) if is_many => address(known).to_vec(),
-            (None, Some(app)) => key(known, app).to_vec(),
-            (None, None) => continue,
+            (_, Some(app)) if !is_many && !has_forms => key(known, app),
+            (Some(text), _) => own_key(known, text),
+            (None, _) if is_many || has_forms => address(known),
+            (None, _) => continue,
         };
+        let key = key.to_vec();
         if !keys.contains(&key) {
             keys.push(key);
         }
@@ -35,7 +37,11 @@ pub fn purge<'s>(known: &mut Known<'s>, purge: &'s Purge, next: Next<'s>) -> Nex
     let own = known.setup.ready(known.area).cache.as_ref().map(|(number, _)| *number);
     let from_own = |key: &[u8], is_beginning| own.map_or(0, |store| everywhere(live, Some(store), key, is_beginning));
     let count = |key: &Vec<u8>| {
-        let Some(end) = key.iter().rposition(|&c| c == b'*').filter(|_| is_many) else { return from_own(key, false) };
+        let Some(end) = key.iter().rposition(|&c| c == b'*').filter(|_| is_many) else {
+            // Where there are more, the page may have been made for somebody who is not like the one who wants it gone.
+            let others = if has_forms { from_own(&[key, &b"\n"[..]].concat(), true) } else { 0 };
+            return from_own(key, false) + others;
+        };
         if known.area.settings.cache.key.is_some() {
             return from_own(&key[..end], true);
         }
@@ -49,7 +55,8 @@ pub fn purge<'s>(known: &mut Known<'s>, purge: &'s Purge, next: Next<'s>) -> Nex
 
 /// Answers a request to a block that takes pages out.
 pub fn take_out<'s>(known: &Known<'s>, what: &TakeOut) -> Next<'s> {
-    told(out_of(&known.setup.live, Some(what.store), &known.filled(&what.key)), what.missing)
+    let has_forms = known.setup.config().caches[what.store].has_forms;
+    told(out_of(&known.setup.live, Some(what.store), &known.filled(&what.key), has_forms), what.missing)
 }
 
 /// Waits until the disk knows what was taken out, so that nobody hears of it and gets the old page after a crash.
@@ -70,13 +77,14 @@ fn said(count: usize) -> String {
     }
 }
 
-/// Takes the page with this key out, or with a star at its end all whose keys begin so.
-fn out_of(live: &Live, store: Option<usize>, key: &[u8]) -> usize {
+/// Takes the page with this key out, or with a star at its end all whose keys begin so. `has_forms`: it may be there more than once, with
+/// other lines behind its key.
+fn out_of(live: &Live, store: Option<usize>, key: &[u8], has_forms: bool) -> usize {
     if let Some(beginning) = key.strip_suffix(b"*") {
         return everywhere(live, store, beginning, true);
     }
-    let count = everywhere(live, store, key, false);
-    if count > 0 && store.is_some() {
+    let count = everywhere(live, store, key, false) + everywhere(live, store, &[key, NAMELESS].concat(), false);
+    if count > 0 && !has_forms {
         return count;
     }
     // The keys that this server makes have more lines, which say who has made the page.
@@ -101,7 +109,7 @@ pub fn by_name(live: &Live, name: &str) -> String {
         Some((scheme @ ("http" | "https"), rest)) => vec![written(scheme, rest)],
         _ => vec![name.to_owned(), written("https", name), written("http", name)],
     };
-    let count = names.iter().map(|name| out_of(live, None, name.as_bytes())).sum();
+    let count = names.iter().map(|name| out_of(live, None, name.as_bytes(), true)).sum();
     let mut answer = if name == "*" && count == 0 {
         "The cache is empty already.\n".to_owned()
     } else if count > 0 || name.ends_with('*') {

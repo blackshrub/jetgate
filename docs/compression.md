@@ -34,9 +34,15 @@ example.com {
   receives "412 Precondition Failed". jetgate returns the original value to the application, so saving works.
 - **Protection against BREACH:** the length of an encrypted response can reveal a secret in it if the response is compressed. The first
   recommendation against this attack was [to disable compression](https://www.djangoproject.com/weblog/2013/aug/06/breach-and-django/).
-  jetgate extends every compressed response for a single client by a random number of bytes, up to 107. An attack then requires [thousands
-  of times as many requests](https://en.wikipedia.org/wiki/BREACH). The attack is still possible. The best protection is for the
-  application to represent secrets differently in each response.
+  jetgate keeps it, with two protections that are always active:
+  - If another website makes a browser request something in the background, for example as an image or in a frame, and the browser sends the
+    cookies or the password of its user with the request, the response is not compressed. There is one exception: the response allows this
+    website to read it (`Access-Control-Allow-Origin` and `Access-Control-Allow-Credentials`). All current browsers say where a request comes
+    from ([`Sec-Fetch-Site`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Sec-Fetch-Site)).
+  - jetgate extends every compressed response for a single client by 9 to 108 random bytes, and in a stream it does so for each part. To
+    detect a difference of one byte, an attacker needs several thousand responses for each guess instead of one.
+
+  An application that writes its secrets differently in each response remains the best protection.
 
 ## Personalized pages
 

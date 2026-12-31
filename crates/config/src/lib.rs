@@ -22,4 +22,5 @@ mod texts;
 pub mod tree;
 pub mod types;
 pub mod value;
+mod visitor;
 pub mod words;

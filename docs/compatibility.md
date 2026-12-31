@@ -20,7 +20,8 @@ version corrects the discrepancy. The [list of changes](../CHANGELOG.md) records
 
 If your configuration uses a directive, parameter or value that another server added after your version of jetgate came out, jetgate
 reports the line as an error. Weekly checks compare jetgate with the source code of those servers. A later release adds support for
-the new syntax. Until then, use `# jetgate: skip` to leave the line to the other server.
+the new syntax. Until then, use `# jetgate: skip` to leave the line to the other server. If the line decides who gets in, such as
+`auth_pam`, everybody gets in without it, and `jetgate check` names it each time.
 
 When a new directive replaces an older one, the older directive remains valid throughout version 1. `jetgate check` suggests the
 replacement.

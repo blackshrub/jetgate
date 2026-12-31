@@ -143,6 +143,16 @@ fn the_cache_stays_through_a_restart() {
         assert_eq!(seen(&server, &format!("/{number}")), wanted, "{number}");
     }
 
+    // An older version may have kept a page for others than this one would.
+    assert!(server.say("stop").0);
+    server.ended();
+    let own = fs::read(&file).unwrap();
+    assert!(own.starts_with(b"jetgate pages 2\n"));
+    fs::write(&file, [b"jetgate pages 1\n", &own[16..]].concat()).unwrap();
+    server.again();
+    assert_eq!(seen(&server, "/3").0, "MISS");
+    fs::write(&file, b"").unwrap();
+
     // What was damaged is fetched again. The rest is as it was.
     let mut random = Random(0x5eed);
     for round in 0..6 {

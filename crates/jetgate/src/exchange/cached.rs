@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     http::{self, Body, Head, write_field},
-    known::{CONDITIONS, Known, bare},
+    known::{CONDITIONS, Known, bare, encode},
     own::Own,
     part::{Part, Shared, Text},
     records,
@@ -15,7 +15,8 @@ use crate::{
     runtime::{self, here},
     smaller::{LONGEST, Smaller, Whole, form_of_page, smallest},
 };
-use cache::{Ask, Coming, Fill, Found, KINDS, Look, More, Settings, Stale, Store, Stored, Which};
+use aws_lc_rs::digest::{SHA256, digest};
+use cache::{Ask, Coming, Fill, Found, Head as Lead, KINDS, Look, More, Settings, Stale, Store, Stored, Told, Which};
 use compress::{Coding, Codings, Then};
 use config::{
     model::{App, To},
@@ -94,7 +95,25 @@ pub enum Way {
 pub fn store_for<'s>(plan: &Plan<'s>) -> Option<&'s (usize, Arc<Settings>)> {
     let known = &plan.known;
     let is_meant = (known.gets || plan.body == Body::NONE) && plan.upgrade.is_none() && matches!(known.method(), b"GET" | b"HEAD");
-    known.setup.ready(known.area).cache.as_ref().filter(|_| is_meant && !lacks_claim(known) && !bound::is_personal(known))
+    known
+        .setup
+        .ready(known.area)
+        .cache
+        .as_ref()
+        .filter(|_| is_meant && !lacks_claim(known) && !is_named(known) && !bound::is_personal(known))
+}
+
+/// Whether the application learns who this visitor is, and the key does not say it. Others would get a page that was made for this one.
+fn is_named(known: &Known) -> bool {
+    let says = |value: &Value| match value {
+        Value::TlsClient => known.is_certified(),
+        value => {
+            let mut text = Vec::new();
+            known.value(value, &mut text);
+            !text.is_empty()
+        }
+    };
+    known.area.settings.cache.named.iter().any(|(value, same)| says(value) && !same.iter().any(says))
 }
 
 /// Whether the key names a claim that this visitor does not have. Everybody without it would get the page of the first of them.
@@ -127,25 +146,104 @@ pub fn address(known: &Known) -> Text {
     key
 }
 
-/// What tells a page from all others.
-pub fn key(known: &Known, app: &App) -> Text {
-    if let Some(text) = &known.area.settings.cache.key {
-        let mut key = Text::new();
-        known.fill(text, &mut key);
-        return key;
+/// This line in a key says that the page was made for a visitor without a name. Version 1.0.0 kept the pages of all visitors without it, so
+/// nobody finds them any more.
+pub const NAMELESS: &[u8] = b"\nnobody";
+
+/// The key that the configuration gives to a page, up to the first of the lines that say for whom it was made.
+pub fn own_key(known: &Known, text: &Words) -> Text {
+    let mut key = Text::new();
+    known.fill(text, &mut key);
+    key
+}
+
+/// Writes what tells apart the pages of one address: they were made for others, or the application was told something else.
+fn finish_key(known: &Known, mut key: Text) -> Text {
+    let cache = &known.area.settings.cache;
+    if cache.named.iter().any(|(_, same)| same.is_empty()) {
+        key.extend_from_slice(NAMELESS);
     }
-    let mut key = address(known);
-    key.push(b'\n');
-    // Another application has another answer, and so has the same one for another path.
-    match &app.to {
-        To::Group(number) => key.extend_from_slice(known.setup.config().groups[*number].name.as_bytes()),
-        To::Text(text) => known.fill(text, &mut key),
-    }
-    if app.path.is_some() || known.is_rewritten {
+    for (name, text) in &cache.apart {
         key.push(b'\n');
-        write_path(known, app, &mut key);
+        key.extend_from_slice(name.as_bytes());
+        key.extend_from_slice(b": ");
+        let from = key.len();
+        known.fill(text, &mut key);
+        // A key may lie on the disk with its page, and a secret does not belong there. Nor does any value look like the next line.
+        if key.len() > from && (is_secret(name) || key[from..].contains(&b'\n')) {
+            let sum = digest(&SHA256, &key[from..]);
+            key.truncate(from);
+            sum.as_ref().iter().take(16).for_each(|byte| key.extend_from_slice(format!("{byte:02x}").as_bytes()));
+        }
     }
     key
+}
+
+/// Whether a line with this name may tell an application something that is not for everybody's eyes.
+fn is_secret(name: &str) -> bool {
+    let has = |word: &str| name.as_bytes().windows(word.len()).any(|part| part.eq_ignore_ascii_case(word.as_bytes()));
+    ["auth", "cookie", "token", "key", "secret", "pass"].into_iter().any(has)
+}
+
+/// What the key of a page begins with: its address, and who answers there.
+fn start_of_key(known: &Known, app: &App) -> Text {
+    let own = known.area.settings.cache.key.as_ref();
+    let mut key = own.map_or_else(|| address(known), |text| own_key(known, text));
+    if own.is_none() {
+        key.push(b'\n');
+        // Another application has another answer, and so has the same one for another path.
+        match &app.to {
+            To::Group(number) => key.extend_from_slice(known.setup.config().groups[*number].name.as_bytes()),
+            To::Text(text) => known.fill(text, &mut key),
+        }
+        if app.path.is_some() || known.is_rewritten {
+            key.push(b'\n');
+            write_path(known, app, &mut key);
+        }
+    }
+    // Others who ask for the same address do not come here: they may open it, and this is the page for those who may not.
+    if known.is_led {
+        key.push(b'\n');
+        key.extend_from_slice(known.block.as_bytes());
+        encode(known.path(), &mut key);
+        if let Some(query) = known.query() {
+            key.push(b'?');
+            key.extend_from_slice(query);
+        }
+    }
+    key
+}
+
+/// What tells a page from all others.
+pub fn key(known: &Known, app: &App) -> Text {
+    finish_key(known, start_of_key(known, app))
+}
+
+/// The header lines that the application gets from a visitor, for pages that differ by one of them.
+struct Lines<'k, 's>(&'k Known<'s>, OnceCell<Vec<u8>>);
+
+impl Told for Lines<'_, '_> {
+    fn has(&self, name: &[u8]) -> bool {
+        self.0.replaced(false).has(name)
+    }
+
+    fn lines(&self) -> &[u8] {
+        self.1.get_or_init(|| {
+            let (known, mut all) = (self.0, Vec::new());
+            let ready = known.setup.ready(known.area);
+            let replaced = known.replaced(false);
+            // Whoever has shown a password gets a page of their own, whatever the application is told about it. One that is the same for
+            // everybody belongs to this server, and says nothing about the visitor.
+            let is_login = |name: &[u8]| name.eq_ignore_ascii_case(b"authorization");
+            let is_ours = |name: &[u8]| known.area.settings.cache.has_own_login && is_login(name);
+            let sent = http::lines(known.lines()).filter(|(name, _)| is_login(name) || !replaced.has(name));
+            let added = http::lines(&ready.added).filter(|(name, _)| !is_ours(name));
+            sent.chain(added).for_each(|(name, value)| write_field(name, value, &mut all));
+            let filled = ready.added_filled.iter().filter(|(name, _)| !is_ours(name.as_bytes()));
+            filled.for_each(|(name, text)| known.header_line(name, text, &mut all));
+            all
+        })
+    }
 }
 
 /// Looks for the answer in the store.
@@ -163,7 +261,9 @@ pub fn look<'s>(plan: &mut Plan<'s>, app: &'s App) -> Way {
     }
     setup.tidy();
     let ((store, near), key, now) = (setup.store(*number), key(known, app), here().time());
-    let ask = Ask { method: if known.is_head() { "HEAD" } else { "GET" }, key: &key, head: known.lines(), settings };
+    let lines = Lines(known, OnceCell::new());
+    let head = Lead { sent: known.lines(), told: Some(&lines) };
+    let ask = Ask { method: if known.is_head() { "HEAD" } else { "GET" }, key: &key, head, settings };
     if is_skipped {
         let fill = store.pass(&ask, now);
         plan.known.cache = "BYPASS";
@@ -417,7 +517,8 @@ async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, mut
 
 /// Whether a visitor wants a smaller form of a page that is still coming.
 fn gets_smaller(known: &Known, page: &Coming) -> bool {
-    let is_wanted = || codings_for(known, page.status(), page.head()).is_some_and(|codings| !codings.is_empty());
+    let is_personal = known.setup.ready(known.area).keeps_personal;
+    let is_wanted = || codings_for(known, page.status(), page.head(), is_personal).is_some_and(|codings| !codings.is_empty());
     page.length() <= LONGEST && known.is_plain() && !known.is_head() && is_wanted()
 }
 

@@ -2,6 +2,7 @@
 //! turned into the same form, so there is one place where a line gets its meaning.
 use crate::secret;
 use std::{
+    cell::RefCell,
     collections::HashMap,
     fmt::{self, Write},
     fs,
@@ -61,7 +62,11 @@ impl Line {
 
 /// The files that were read, to show where a problem lies.
 #[derive(Clone, Default)]
-pub struct Sources(Vec<(PathBuf, String)>);
+pub struct Sources {
+    files: Vec<(PathBuf, String)>,
+    /// What somebody does without, although it decided who gets in.
+    left_out: RefCell<Vec<Problem>>,
+}
 
 /// Something that is wrong, or only worth knowing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,20 +120,37 @@ impl Sources {
     }
 
     pub fn add(&mut self, path: &Path, text: String) -> u32 {
-        self.0.push((path.to_owned(), text));
-        self.0.len() as u32 - 1
+        self.files.push((path.to_owned(), text));
+        self.files.len() as u32 - 1
     }
 
     pub fn text(&self, file: u32) -> &str {
-        self.0.get(file as usize).map_or("", |(_, text)| text)
+        self.files.get(file as usize).map_or("", |(_, text)| text)
     }
 
     pub fn path(&self, file: u32) -> &Path {
-        self.0.get(file as usize).map_or(Path::new(""), |(path, _)| path)
+        self.files.get(file as usize).map_or(Path::new(""), |(path, _)| path)
     }
 
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
-        self.0.iter().map(|(path, _)| &**path)
+        self.files.iter().map(|(path, _)| &**path)
+    }
+
+    /// Somebody does without this line of another server.
+    pub fn leave_out(&self, line: &Line, instead: &str) {
+        if is_gate(line) {
+            let (at, start) = (line.at(), line.at().column as usize);
+            // As it was written, because readers change the case.
+            let written = self.line(at).get(start..start + at.length as usize).and_then(|text| text.split_whitespace().next());
+            let name = written.unwrap_or(line.name()).trim_matches(['<', '>']);
+            let text = format!("\"{name}\" is left out, so it keeps nobody out any more. If this is not for everybody, use {instead}");
+            self.left_out.borrow_mut().push(Problem::note(line.at(), text));
+        }
+    }
+
+    /// What there is to say about the lines that were left out, once.
+    pub fn left_out(&self) -> Vec<Problem> {
+        self.left_out.take()
     }
 
     /// `file:line`
@@ -183,7 +205,7 @@ impl Sources {
         let (todo, right) = self.advice(problem);
         let empty = " ".repeat(at.line.to_string().len());
         let mut left = String::new();
-        if self.0.is_empty() || at.line == 0 {
+        if self.files.is_empty() || at.line == 0 {
             out.push_str(&problem.text);
         } else {
             let _ = write!(out, "{}:{}: {}", self.place(at), at.column + 1, self.hide(at, &problem.text));
@@ -217,6 +239,31 @@ impl Sources {
 
 /// Written as a remark in a file of nginx, it leaves out the next line, or the one it stands behind.
 pub const SKIP: &str = "jetgate: skip";
+
+/// Whether a line of another server decides who gets in. Without it a path is open, so nobody leaves it out unnoticed.
+pub fn is_gate(line: &Line) -> bool {
+    const NAMES: &str = " allow deny satisfy internal limit_except valid_referers ssl_verify_client js_access require requireall requireany \
+         requirenone order limitexcept sslverifyclient sslrequire block ";
+    // These only say more about others.
+    const HARMLESS: &str = " auth_delay auth_request_set authname ";
+    let name = line.name().to_ascii_lowercase();
+    let is_in = |list: &str| list.contains(&format!(" {name} "));
+    let refuses = |word: &Word| matches!(&*word.text, "deny" | "auth" | "reject" | "tarpit" | "silent-drop" | "401" | "403" | "444");
+    is_in(NAMES)
+        || (name.starts_with("auth") || name.starts_with("secure_link") || name.contains("access_by_lua")) && !is_in(HARMLESS)
+        || matches!(&*name, "return" | "http-request" | "tcp-request") && line.words.iter().skip(1).take(2).any(refuses)
+        || line.block.iter().flatten().any(is_gate)
+}
+
+/// What to do about such a line that cannot be read here. The other text names lines of the same server that can.
+pub fn without(line: &Line, instead: &str) -> Fix {
+    match is_gate(line) {
+        true => {
+            Fix::Do(format!("Without this line everybody gets in. Use {instead}. If everybody may come here, write \"# {SKIP}\" above it."))
+        }
+        false => Fix::Skip,
+    }
+}
 
 fn floor(line: &str, mut at: usize) -> usize {
     while !line.is_char_boundary(at) {
@@ -625,6 +672,36 @@ mod tests {
             words.join("|") + &block
         };
         lines.iter().map(one).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn lines_that_keep_others_out_are_known() {
+        let is_one = |text: &str| is_gate(&read(text).unwrap()[0]);
+        for text in [
+            "auth_pam staff",
+            "auth_basic staff",
+            "deny all",
+            "AuthLDAPURL ldap://a.test",
+            "Require group staff",
+            "access_by_lua_file a.lua",
+            "return 403",
+            "http-request deny if bad",
+            "tcp-request connection reject",
+            "if ($a) { return 403 }",
+            "location /a { proxy_pass http://a.test\nlocation /b { deny all } }",
+        ] {
+            assert!(is_one(text), "{text}");
+        }
+        for text in [
+            "auth_delay 5s",
+            "random_index on",
+            "return 200 ok",
+            "http-request set-header X 1",
+            "location /a { root /b }",
+            "server_name auth.test",
+        ] {
+            assert!(!is_one(text), "{text}");
+        }
     }
 
     #[test]

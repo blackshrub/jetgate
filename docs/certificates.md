@@ -180,6 +180,9 @@ the previous list stays in use and the log states the reason.
 After a list expires, jetgate rejects all certificates from that authority until a new list arrives because it cannot check for later
 revocations. The log warns you up to seven days before expiration, or during the last tenth of the validity period for a shorter list.
 
+With [`cache`](cache.md), a page for a client that the application is told about is stored only if the key contains the certificate as well:
+`cache-key {host}{uri}{tls.client.print}`.
+
 These values describe the certificate of the client, for example for the [access log](running.md#access-log) or for the application, with
 `app-header X-Client {tls.client.name}`:
 

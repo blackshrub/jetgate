@@ -189,6 +189,8 @@ struct Base {
     ask: Option<(Second, Vec<(usize, Text)>)>,
     /// Who gets a copy, and whether the body goes along.
     copies: Vec<(Second, bool)>,
+    /// The line `php`, as long as nothing else answers. Its scripts run in the blocks inside as well.
+    php: Option<Arc<Line>>,
     /// What the settings of the block around have become. Most blocks only say who answers, so theirs are the same.
     made: Option<Arc<Settings>>,
 }
@@ -406,7 +408,7 @@ impl Loader {
         for line in &others {
             loader.top(line, lines, &mut base);
         }
-        close(&mut base.settings.access);
+        close(&mut base.settings.access, others.iter().copied());
         let around = Around { cases: vec![base], steps: Vec::new(), keeps_parts: loader.parts > 0 };
         if loader.config.issuers.is_empty() {
             let url = "https://acme-v02.api.letsencrypt.org/directory".to_owned();
@@ -436,7 +438,11 @@ impl Loader {
             loader.notes.push(Problem::note(at, text));
         }
         loader.config.listeners.sort_by_key(|listener| format!("{:?}", listener.address));
-        if self.problems.is_empty() { Ok((self.config, self.notes)) } else { Err(self.problems) }
+        if !self.problems.is_empty() {
+            return Err(self.problems);
+        }
+        self.notes.extend(crate::visitor::mark(&mut self.config));
+        Ok((self.config, self.notes))
     }
 }
 
@@ -447,8 +453,8 @@ fn sends_on(name: &str) -> Option<&'static str> {
 }
 
 /// The lines that hold in a site with `tcp://`, `tls://` or `udp://`.
-const STREAM: [&str; 12] =
-    ["listen", "app", "app-from", "app-proxy", "answers", "allow", "deny", "timeout", "idle", "log", "tls", "certificate"];
+const STREAM: [&str; 13] =
+    ["listen", "trust", "app", "app-from", "app-proxy", "answers", "allow", "deny", "timeout", "idle", "log", "tls", "certificate"];
 
 /// The words of a line between its commas.
 fn items(words: &[Word]) -> impl Iterator<Item = &[Word]> {
@@ -677,6 +683,14 @@ impl Loader {
                     if !matches!(self.known.get(&name), Some(Value::Slot(_))) {
                         let slot = self.slot(&name);
                         self.know(word.at, name, Value::Slot(slot));
+                    }
+                }
+                ("ask", Some(_)) => {
+                    let passes = line.block.iter().flatten().filter(|line| line.name() == "pass");
+                    for word in passes.flat_map(|line| &line.words[1..]).filter(|word| is_token(&word.text)) {
+                        let name = format!("ask.{}", word.text.to_ascii_lowercase());
+                        let slot = self.slot(&name);
+                        self.known.entry(name).or_insert(Value::Slot(slot));
                     }
                 }
                 _ => {}
@@ -1438,6 +1452,14 @@ struct Draft {
 }
 
 /// One name before the block of a site.
+/// What a line `trust` says.
+struct Trusted {
+    nets: Vec<Net>,
+    header: Option<String>,
+    /// Only the last address of the header counts.
+    only_last: bool,
+}
+
 struct Host {
     at: At,
     /// Empty for every name.
@@ -1573,6 +1595,7 @@ impl Loader {
         let site = Site { at: line.at(), names, tls: draft.tls, steps, area: Arc::new(area), named: draft.named, patterns };
         self.look_at_drives(&site);
         self.look_at_logins(&site);
+        self.look_at_front(line.at(), &draft.listens, site.area.settings.trust_front.as_ref());
         self.config.sites.push(site);
     }
 
@@ -1906,6 +1929,51 @@ impl Loader {
         None
     }
 
+    /// Reads who is believed about the visitor, and what they say it with: the name of a header, or `proxy`. With `none` it is nobody. A line
+    /// that names nobody by chance is a mistake: for the PROXY protocol it would mean the opposite.
+    fn trusted(&mut self, line: &Line) -> Option<Trusted> {
+        let before = self.problems.len();
+        let is_nobody = matches!(&line.words[1..], [none, rest @ ..] if matches!(&*none.text, "none" | "off") && rest.first().is_none_or(|word| word.text == "from"));
+        let (mut rest, mut nets, mut header) = (line.words.iter().skip(1 + usize::from(is_nobody)), Vec::new(), None);
+        let mut only_last = false;
+        while let Some(word) = rest.next() {
+            if word.text == "from" {
+                let Some(name) = rest.next() else { return self.needs(line, Some(word), "the name of a header") };
+                header = Some(name.text.to_lowercase());
+            } else if word.text == "last" && header.is_some() {
+                if header.as_deref() == Some("proxy") {
+                    let words = line.words.iter().filter(|other| other.at != word.at).map(|word| &*word.text).collect::<Vec<_>>();
+                    self.wrong(word.at, "the PROXY protocol names one address, so there is no last one", Fix::Line(words.join(" ")));
+                    return None;
+                }
+                only_last = true;
+            } else {
+                self.nets(line, word, &mut |net| nets.push(net));
+            }
+        }
+        if nets.is_empty() && !is_nobody && self.problems.len() == before {
+            return self.needs(line, line.words.get(1), "addresses like 10.0.0.0/8, or all, or private, or none");
+        }
+        if nets.iter().any(|net| net.is_none_or(|net| net.bits == 0)) {
+            let text = "everybody could say here that they are somebody else, because this line believes every address";
+            let from = header.as_ref().map_or_else(String::new, |name| format!(" from {name}"));
+            let last = if only_last { " last" } else { "" };
+            let fix = Fix::Line(format!("trust 10.0.0.0/8{from}{last}"));
+            self.careless(line.at(), text, fix);
+        }
+        Some(Trusted { nets: nets.into_iter().flatten().collect(), header, only_last })
+    }
+
+    /// Whoever reaches a port for the PROXY protocol can say to be anybody, unless a line names the servers in front.
+    fn look_at_front(&mut self, at: At, listens: &[(Address, bool, bool, bool)], trusted: Option<&Vec<Net>>) {
+        let is_far = |address: &Address| matches!(address, Address::Ip(ip, _) if !ip.is_loopback());
+        if trusted.is_none() && !self.is_translated && listens.iter().any(|(address, _, is_told, _)| *is_told && is_far(address)) {
+            let text = "everybody who reaches a port with \"proxy\" can say to be any visitor, also for \"allow\", for limits and in the log. Name \
+                        the servers in front, such as: trust 10.0.0.2 from proxy";
+            self.notes.push(Problem::note(at, text));
+        }
+    }
+
     /// Reads a site with `tcp://`, `tls://` or `udp://`. Nobody looks into what it sends on, so only a few lines hold there.
     fn stream(&mut self, line: &Line, base: &Base) {
         let before = self.problems.len();
@@ -1927,6 +1995,7 @@ impl Loader {
             app: 0,
             app_from: None,
             app_proxy: None,
+            trust_front: base.settings.trust_front.clone(),
             connect: base.settings.times.connect,
             idle: Duration::from_secs(3600),
             access: Access::new(),
@@ -1975,6 +2044,17 @@ impl Loader {
                     }
                 }
                 "allow" | "deny" => self.access(own, own.name() == "allow", &mut stream.access),
+                "trust" if !only_udp => match self.trusted(own) {
+                    Some(Trusted { nets, header: Some(header), .. }) if header == "proxy" => stream.trust_front = Some(nets),
+                    Some(Trusted { nets, header: None, .. }) if nets.is_empty() => stream.trust_front = Some(nets),
+                    None => {}
+                    _ => {
+                        let nets: Vec<_> = words.iter().map_while(|word| (word.text != "from").then_some(&*word.text)).collect();
+                        let nets = nets.join(" ");
+                        let text = "a connection has no headers, so only the PROXY protocol can say who the visitor is";
+                        self.wrong(own.at(), text, Fix::Line(format!("trust {nets} from proxy")));
+                    }
+                },
                 "app-from" => stream.app_from = self.own_address(own).and_then(|text| text.as_fixed()?.parse().ok()),
                 "app-proxy" if has_udp => {
                     let fix = match only_udp {
@@ -2028,11 +2108,13 @@ impl Loader {
             );
             self.notes.push(Problem::note(line.at(), text));
         }
-        match stream.access.is_empty() {
-            true => stream.access = base.settings.access.clone(),
-            false => close(&mut stream.access),
+        let rules = || line.block.iter().flatten().filter(|own| matches!(own.name(), "allow" | "deny"));
+        match rules().next() {
+            None => stream.access = base.settings.access.clone(),
+            Some(_) => close(&mut stream.access, rules()),
         }
         stream.idle = idle.unwrap_or(stream.idle);
+        self.look_at_front(line.at(), &draft.listens, stream.trust_front.as_ref());
         // A block may have both kinds of names, such as the port of an application with TLS and the one without.
         for tls in [false, true] {
             let own: Vec<&Host> = hosts.iter().filter(|host| host.tls == Some(tls)).collect();
@@ -2389,12 +2471,11 @@ impl Loader {
         if self.alone && head.is_some() {
             own.steps.clear();
         }
-        let Level { rest, moves, mut blocks } = self.level(lines, title, false);
-        let mut php = None;
+        let Level { rest, moves, blocks } = self.level(lines, title, false);
         for (number, base) in own.cases.iter_mut().enumerate() {
-            php = self.once(number, |loader| loader.settle(&rest, base, head, false));
+            self.once(number, |loader| loader.settle(&rest, base, head, false));
         }
-        blocks.extend(php);
+        let php = own.cases.iter().find_map(|base| base.php.clone());
         let steps = self.steps(moves, &mut own.cases, 0, head);
         own.steps.extend(steps);
         let at = title.at();
@@ -2417,6 +2498,11 @@ impl Loader {
         let internal: Vec<bool> = own.cases.iter_mut().map(|base| std::mem::take(&mut base.settings.internal)).collect();
         self.blocks(blocks, &own, head, &mut area, draft);
         own.cases.iter_mut().zip(internal).for_each(|(base, internal)| base.settings.internal = internal);
+        // The scripts belong to the block itself, so they are as closed as it is.
+        if let Some(scripts) = php.and_then(|line| scripts_of(&line, head)) {
+            // The line may have been read for the block around it, with all that is wrong there.
+            self.once(1, |loader| loader.blocks(vec![scripts], &own, head, &mut area, draft));
+        }
         area.keeps_parts = own.keeps_parts || self.parts > parts;
         (area, own)
     }
@@ -2489,8 +2575,8 @@ impl Loader {
         level
     }
 
-    /// Reads what holds in a block or in a condition, and who answers, for one case. PHP also gets a block for its scripts.
-    fn settle(&mut self, lines: &[&Line], own: &mut Base, head: Option<&Head>, is_condition: bool) -> Option<(Head, Line, Vec<Line>)> {
+    /// Reads what holds in a block or in a condition, and who answers, for one case.
+    fn settle(&mut self, lines: &[&Line], own: &mut Base, head: Option<&Head>, is_condition: bool) {
         let (mut answer, mut php) = (None, None);
         let (mut access, mut said_try, mut has_files, mut asked) = (None, false, false, None);
         let (mut said_cookie, mut said_profile) = (false, false);
@@ -2508,6 +2594,10 @@ impl Loader {
             if line.name() == "php" && !self.alone && !matches!(head, Some(Head::Pattern(_))) {
                 php = Some(line);
                 continue;
+            }
+            if line.name() == "php" {
+                // This is the block for the scripts, also if something is wrong with the line.
+                own.php = None;
             }
             if self.second(line, own, head) || self.setting(line, &mut own.settings) || self.problems.len() > problems {
                 continue;
@@ -2537,17 +2627,23 @@ impl Loader {
             }
         }
         if let Some(around) = access {
+            // A block has rules of its own instead of those around it. A condition only comes before those of its block.
+            let is_open = is_condition && is_left_open(&around);
             if is_condition {
-                // A block has rules of its own instead of those around it. A condition only comes before those of its block.
                 own.settings.access.extend(around);
             }
-            close(&mut own.settings.access);
+            if !is_open {
+                close(&mut own.settings.access, lines.iter().copied());
+            }
         }
         self.beside_app(lines);
         if has_files && answer.is_none() {
             answer = Some(Answer::Files);
         }
-        let mut scripts = None;
+        if answer.is_some() || own.settings.drive.is_some() {
+            // Another folder, another application, or files that visitors may change.
+            own.php = None;
+        }
         if let Some(line) = php {
             if is_condition {
                 let own = as_written(&line.words, false);
@@ -2557,7 +2653,7 @@ impl Loader {
                 self.wrong(line.at(), "\"php\" needs a block for its scripts, and a condition cannot hold one", Fix::Do(fix));
             } else {
                 let has_index = lines.iter().any(|line| line.name() == "index");
-                scripts = self.php(line, has_index, &mut own.settings);
+                own.php = self.php(line, has_index, &mut own.settings).then(|| Arc::new(line.clone()));
             }
             answer = Some(Answer::Files);
         }
@@ -2568,7 +2664,6 @@ impl Loader {
             }
             own.answer = answer;
         }
-        scripts
     }
 
     /// Reads the steps of a block. `cases` holds what is said around them, and gets a case more for every one that a condition brings.
@@ -2652,6 +2747,7 @@ impl Loader {
             }
         }
         settings.like_nginx = self.alone;
+        self.look_at_everybody(&mut settings, own.ask.is_some());
         if self.is_translated {
             settings.guard = Guard::Scripts;
         }
@@ -2694,8 +2790,31 @@ impl Loader {
         }
         self.config.areas += 1;
         let number = self.config.areas - 1;
-        let settings = own.made.as_ref().filter(|made| ***made == settings).cloned().unwrap_or_else(|| Arc::new(settings));
+        let is_the_same = |made: &&Arc<Settings>| ***made == settings && made.lines.are(&settings.lines);
+        let settings = own.made.as_ref().filter(is_the_same).cloned().unwrap_or_else(|| Arc::new(settings));
         Area { at, number, block: number, title: title.to_owned(), settings, answer: own.answer.clone(), ..Area::default() }
+    }
+
+    /// With `need any` one condition is enough, so a line that lets in everybody makes every question for a password useless.
+    fn look_at_everybody(&mut self, settings: &mut Settings, asks: bool) {
+        let has_door = asks || settings.login.is_some() || settings.token.is_some() || settings.sign_in.is_some();
+        let last = settings.access.iter().position(|(_, net, _)| net.is_none());
+        let Some(last) = last.filter(|&last| settings.any && has_door && settings.access[last].0) else { return };
+        let at = settings.access[last].2.0;
+        let lets_in = settings.access[..last].iter().any(|(allow, ..)| *allow);
+        // Version 1.0.0 has ended lists of nginx this way that say nothing about others. nginx asks these for the password.
+        let is_added = settings.like_nginx && !self.is_translated && lets_in;
+        let text = if is_added {
+            settings.access.truncate(last);
+            "this line is left out, because with \"need any\" it would let in everybody without a password. Write \"deny none\" here: then \
+             whoever is not named above has to meet one of the other conditions"
+        } else {
+            "with \"need any\" this line lets in everybody, and nobody is asked for a password here. If that is not what you want, write \
+             \"deny none\" instead: then whoever is not named has to meet one of the other conditions"
+        };
+        if self.notes.iter().all(|note| note.at != at) {
+            self.notes.push(Problem::note(at, text));
+        }
     }
 
     /// Reads the blocks of a level. A block has what those around it have, and that of shorter paths.
@@ -2767,12 +2886,12 @@ impl Loader {
         area.starts.sort_by_key(|(start, ..)| std::cmp::Reverse(start.len()));
     }
 
-    /// What people expect of a PHP application: its files, its scripts, and `index.php` for everything else.
-    fn php(&mut self, line: &Line, has_index: bool, settings: &mut Settings) -> Option<(Head, Line, Vec<Line>)> {
+    /// What people expect of a PHP application: its files, its scripts, and `index.php` for everything else. Says whether it can run.
+    fn php(&mut self, line: &Line, has_index: bool, settings: &mut Settings) -> bool {
         if settings.root.is_none() {
             let fix = Fix::Add("to the site".to_owned(), "files /var/www".to_owned());
             self.wrong(line.at(), "nothing says in which folder the scripts are", fix);
-            return None;
+            return false;
         }
         // Whoever writes a line "index" beside it wants other files.
         if !has_index {
@@ -2782,9 +2901,20 @@ impl Loader {
             let to = Text(vec![fixed("/index.php"), piece(Value::MarkedQuery)]);
             settings.tries = Some((vec![Text::from(Value::Path), Text(vec![piece(Value::Path), fixed("/")])], Otherwise::Path(to)));
         }
-        // The line itself says what is done there.
-        Pattern::new("\\.php(?:/|$)", false).ok().map(|scripts| (Head::Pattern(scripts), line.clone(), vec![line.clone()]))
+        true
     }
+}
+
+/// The block for the scripts of a block. The line `php` itself says what is done there.
+fn scripts_of(line: &Line, head: Option<&Head>) -> Option<(Head, Line, Vec<Line>)> {
+    let scripts = Pattern::new("\\.php(?:/|$)", false).ok()?;
+    let can_have_some = match head {
+        Some(Head::Exact(path)) => scripts.is_match(path.as_bytes()),
+        // Nobody looks for a path in it.
+        Some(Head::Named(_)) => false,
+        _ => true,
+    };
+    can_have_some.then(|| (Head::Pattern(scripts), line.clone(), vec![line.clone()]))
 }
 
 /// All blocks that open as a drive, each with a path that leads there, and whether the line stands in this very block. Those that are
@@ -2825,12 +2955,22 @@ fn judged_path(area: &Area, steps: &[Step], start: &[u8]) -> Option<At> {
     branches.flatten().filter(judged).find(decides).map(|branch| branch.at)
 }
 
-/// Nobody else gets in where some are let in.
-fn close(rules: &mut Access) {
+/// Nobody else gets in where some are let in, unless one of the lines leaves the list open.
+fn close<'a>(rules: &mut Access, mut lines: impl Iterator<Item = &'a Line>) {
     let Some(&(_, Some(_), at)) = rules.last() else { return };
-    if rules.iter().any(|(allow, ..)| *allow) {
+    if rules.iter().any(|(allow, ..)| *allow) && !lines.any(leaves_open) {
         rules.push((false, None, at));
     }
+}
+
+/// `deny none`: a list says nothing about an address that it does not name, neither yes nor no.
+fn leaves_open(line: &Line) -> bool {
+    line.name() == "deny" && line.words.len() == 2 && line.words[1].text == "none"
+}
+
+/// Whether a finished list lets somebody in and has nothing to say about the others.
+fn is_left_open(rules: &Access) -> bool {
+    rules.iter().any(|(allow, ..)| *allow) && rules.iter().all(|(_, net, _)| net.is_some())
 }
 
 fn piece(value: Value) -> crate::value::Piece {
@@ -3177,7 +3317,7 @@ impl Loader {
                         }
                     }
                 }
-                close(&mut rules);
+                close(&mut rules, line.block.iter().flatten());
                 let methods = words.iter().map(|word| word.text.to_uppercase()).collect();
                 settings.other_methods = Some((methods, rules));
             }
@@ -3245,33 +3385,18 @@ impl Loader {
                     settings.profiles.push(profile);
                 }
             }
-            "trust" => {
-                // One line for a header and one for the PROXY protocol hold beside each other: two servers may stand in front.
-                let (mut rest, mut nets, mut header) = (words.iter(), Vec::new(), None);
-                while let Some(word) = rest.next() {
-                    if word.text == "from" {
-                        let Some(name) = rest.next() else {
-                            self.needs::<()>(line, Some(word), "the name of a header");
-                            break;
-                        };
-                        header = Some(name.text.to_lowercase());
-                    } else {
-                        self.nets(line, word, &mut |net| nets.push(net));
+            // One line for a header and one for the PROXY protocol hold beside each other: two servers may stand in front.
+            "trust" => match self.trusted(line) {
+                Some(Trusted { nets, header: Some(header), .. }) if header == "proxy" => settings.trust_front = Some(nets),
+                Some(Trusted { nets, header, only_last }) => {
+                    // Without a header, "none" is about both.
+                    if nets.is_empty() && header.is_none() {
+                        settings.trust_front = Some(Vec::new());
                     }
+                    (settings.trust, settings.trust_header, settings.trust_last) = (nets, header, only_last);
                 }
-                if nets.iter().any(|net| net.is_none_or(|net| net.bits == 0)) {
-                    let text = "everybody could say here that they are somebody else, because this line believes every address";
-                    let from = header.as_ref().map_or_else(String::new, |name| format!(" from {name}"));
-                    let fix = Fix::Line(format!("trust 10.0.0.0/8{from}"));
-                    self.careless(line.at(), text, fix);
-                }
-                let nets: Vec<_> = nets.into_iter().flatten().collect();
-                if header.as_deref() == Some("proxy") {
-                    settings.trust_front = nets;
-                } else {
-                    (settings.trust, settings.trust_header) = (nets, header);
-                }
-            }
+                None => {}
+            },
             // The application.
             "app-header" if is_none => settings.app_headers.clear(),
             "app-header" if words.len() == 1 && words[0].text == "default" => settings.app_headers = usual_app_headers(),
@@ -3771,6 +3896,9 @@ impl Loader {
         if line.words.len() < 2 {
             return self.needs(line, None, "addresses like 10.0.0.0/8, or all, or private").unwrap_or_default();
         }
+        if leaves_open(line) {
+            return;
+        }
         for word in &line.words[1..] {
             self.nets(line, word, &mut |net| rules.push((allow, net, Written(line.at()))));
         }
@@ -4002,7 +4130,7 @@ impl Loader {
 
     /// `cache-store NAME SIZE disk FOLDER SIZE idle TIME`
     fn cache_store(&mut self, line: &Line, name: &Word) {
-        let mut store = CacheStore { name: name.text.clone(), size: 0, idle: USUAL_IDLE, disk: None };
+        let mut store = CacheStore { name: name.text.clone(), size: 0, idle: USUAL_IDLE, disk: None, has_forms: false };
         let mut rest = line.words.get(3..).unwrap_or_default();
         while !rest.is_empty() {
             rest = match rest {
@@ -4039,7 +4167,7 @@ impl Loader {
     fn usual_store(&mut self) -> usize {
         let caches = &mut self.config.caches;
         caches.iter().position(|known| known.name == USUAL_STORE).unwrap_or_else(|| {
-            caches.push(CacheStore { name: USUAL_STORE.to_owned(), size: 256 << 20, idle: USUAL_IDLE, disk: None });
+            caches.push(CacheStore { name: USUAL_STORE.to_owned(), size: 256 << 20, idle: USUAL_IDLE, disk: None, has_forms: false });
             caches.len() - 1
         })
     }
@@ -5443,6 +5571,70 @@ mod tests {
         assert_eq!(find("/a/b.JPG").settings.expires, Some(Expires::In(30 * 86400)));
         // The longest beginning is taken before a pattern.
         assert_eq!(find("/api/a.png").settings.expires, None);
+    }
+
+    #[test]
+    fn a_list_says_nothing_about_the_others_if_a_line_says_so() {
+        let short = |list: &Access| list.iter().map(|(allow, net, _)| (*allow, net.is_some())).collect::<Vec<_>>();
+        let (some, others, one) = ((true, true), (false, false), (false, true));
+        for (lines, wanted) in [
+            ("allow 10.0.0.0/8", vec![some, others]),
+            ("allow 10.0.0.0/8\ndeny none", vec![some]),
+            ("deny none\nallow 10.0.0.0/8", vec![some]),
+            // A block has a list of its own, and it may be empty.
+            ("allow 10.0.0.0/8\n/a/* deny none", vec![]),
+            ("deny 192.0.2.1\n/a/* { allow 10.0.0.0/8; deny none }", vec![some]),
+            ("allow 10.0.0.0/8\ndeny none\n/a/* { timeout answer 1m }", vec![some]),
+        ] {
+            let config = good(&format!("example.com {{\nrespond 200\n{lines}\n}}"));
+            assert_eq!(short(&config.sites[0].find(b"/a/").settings.access), wanted, "{lines}");
+            // What stands above the sites holds for all of them.
+            let above = good(
+                &format!("{lines}\nexample.com {{ respond 200 }}").replace("\n/a/* {", "\nb.test {").replace("/a/*", "deny 192.0.2.1\n"),
+            );
+            assert_eq!(short(&above.sites[0].area.settings.access).contains(&others), lines == "allow 10.0.0.0/8", "{lines}");
+        }
+        // A condition comes before the list of its block, and changes nothing for those whom neither names.
+        for (block, wanted) in [("deny none", vec![one, some]), ("", vec![one, some, others])] {
+            let config =
+                good(&format!("example.com {{\nrespond 200\nallow 10.0.0.0/8\n{block}\nif {{method}} is POST {{ deny 192.0.2.1 }}\n}}"));
+            assert_eq!(short(&config.sites[0].area.cases[0].settings.access), wanted);
+        }
+        for (lines, wanted) in
+            [("allow 10.0.0.0/8", vec![some, others]), ("allow 10.0.0.0/8; deny none", vec![some]), ("deny none", vec![])]
+        {
+            let config = good(&format!("deny 192.0.2.1\ntcp://:3306 {{ app 10.0.0.5:3306; {lines} }}"));
+            assert_eq!(short(&config.streams[0].access), wanted, "{lines}");
+        }
+        for (wrong, why) in [("deny none 10.0.0.0/8", "nothing may follow \"none\""), ("allow none", "addresses like 10.0.0.0/8")] {
+            let problems = read(&format!("example.com {{\nrespond 200\n{wrong}\n}}")).err().unwrap();
+            assert!(problems.contains(why), "{problems}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_lets_in_everybody_is_named_where_one_condition_is_enough() {
+        let notes = |lines: &str| {
+            let (config, notes) = read(&format!("example.com {{\nrespond 200\n{lines}\n/a/* {{ timeout answer 1m }}\n}}")).unwrap();
+            let list = config.sites[0].area.settings.access.len();
+            (list, notes.into_iter().map(|note| note.text).collect::<Vec<_>>())
+        };
+        let (count, said) = notes("need any\nallow 10.0.0.0/8\nallow all\nask 127.0.0.1:1");
+        assert_eq!((count, said.len()), (2, 1), "{said:?}");
+        assert!(said[0].starts_with("with \"need any\" this line lets in everybody, and nobody is asked for a password here."), "{said:?}");
+        // This is what version 1.0.0 has made of a file of nginx.
+        let (count, said) = notes("match like nginx\nneed any\nallow 10.0.0.0/8\nallow all\nask 127.0.0.1:1");
+        assert_eq!((count, said.len()), (1, 1), "{said:?}");
+        assert!(said[0].starts_with("this line is left out, because") && said[0].contains("Write \"deny none\" here"), "{said:?}");
+        for fine in [
+            "need any\nallow 10.0.0.0/8\nask 127.0.0.1:1",
+            "need any\nallow 10.0.0.0/8\ndeny none\nask 127.0.0.1:1",
+            "need any\ndeny all\nask 127.0.0.1:1",
+            "need any\nallow all",
+            "need all\nallow all\nask 127.0.0.1:1",
+        ] {
+            assert_eq!(notes(fine).1, [""; 0], "{fine}");
+        }
     }
 
     #[test]

@@ -160,7 +160,7 @@ fn a_thread_keeps_what_it_is_asked_for_again() {
     let site = Site::new(1 << 20, |_| ());
     let near = Near::<u8>::default();
     let find = |key: &str, head: &str, now: u64| {
-        let ask = Ask { method: "GET", key: key.as_bytes(), head: head.as_bytes(), settings: &site.settings };
+        let ask = Ask { method: "GET", key: key.as_bytes(), head: head.as_bytes().into(), settings: &site.settings };
         match near.find(&site.store, &ask, now) {
             Look::Near(held) => ("near", Some(held.page.clone())),
             Look::Far(Found::Fresh(page)) => ("far", Some(page)),
@@ -171,7 +171,7 @@ fn a_thread_keeps_what_it_is_asked_for_again() {
     assert_eq!([find("/", "", NOW).0, find("/", "", NOW).0, find("/", "", NOW).0], ["far", "near", "near"]);
     assert_eq!(site.store.numbers().hits, 3);
     // A new page, a purge and the end of its time are seen at once.
-    let pass = site.store.pass(&Ask { method: "GET", key: b"/", head: b"", settings: &site.settings }, NOW);
+    let pass = site.store.pass(&Ask { method: "GET", key: b"/", head: b""[..].into(), settings: &site.settings }, NOW);
     let new = complete(pass, 200, MINUTE, b"two", NOW).unwrap();
     let (how, found) = find("/", "", NOW);
     assert!(how == "near" && Arc::ptr_eq(&found.unwrap(), &new) && !Arc::ptr_eq(&page, &new));
@@ -200,7 +200,7 @@ fn the_page_that_all_want_does_not_wait_for_room() {
     let site = Site::new(16 << 20, |_| ());
     let near = Near::<u8>::default();
     let is_near = |key: &str, now: u64| {
-        let ask = Ask { method: "GET", key: key.as_bytes(), head: b"", settings: &site.settings };
+        let ask = Ask { method: "GET", key: key.as_bytes(), head: b""[..].into(), settings: &site.settings };
         matches!(near.find(&site.store, &ask, now), Look::Near(_))
     };
     let pages: Vec<_> = (0..2000).map(|number| format!("/{number}")).collect();
@@ -223,7 +223,7 @@ fn the_page_that_all_want_does_not_wait_for_room() {
 fn a_thread_keeps_values_with_their_own_vary_field() {
     let site = Site::new(1 << 20, |_| ());
     let near = Near::<()>::default();
-    let find = |head: &[u8]| near.find(&site.store, &Ask { method: "GET", key: b"/", head, settings: &site.settings }, NOW);
+    let find = |head: &[u8]| near.find(&site.store, &Ask { method: "GET", key: b"/", head: head.into(), settings: &site.settings }, NOW);
     let first = "Color: size\r\n";
     site.put("/", first, &format!("Vary: Color, Size\r\n{MINUTE}"), b"one", NOW).unwrap();
     assert!(matches!(find(first.as_bytes()), Look::Far(Found::Fresh(_))));

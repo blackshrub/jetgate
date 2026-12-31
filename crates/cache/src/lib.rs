@@ -32,4 +32,5 @@ pub use room::{Budget, Room};
 pub use settings::{Settings, Stale};
 pub use store::{Ask, Found, Numbers, Store};
 pub use stored::Stored;
+pub use vary::{Head, Told};
 pub use wait::Ticket;

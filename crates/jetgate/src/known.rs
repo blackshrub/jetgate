@@ -16,11 +16,12 @@ use crate::{
     why::Why,
 };
 use config::{
-    model::{Answer, Area, Ask, CopyTo, Folder, Links, Purge, Settings, Signed, Site, To, Token},
+    model::{Answer, Area, Ask, CopyTo, Links, Net, Purge, Settings, Signed, Site, To, Token},
     pattern::Pattern,
+    tree::At,
     value::{Piece, Text, Value},
 };
-use firewall::memory::network;
+use firewall::{engine::Purpose, memory::network};
 use std::{
     cell::{Cell, RefCell},
     hash::{BuildHasher, Hasher, RandomState},
@@ -73,19 +74,22 @@ impl Reserved {
 }
 
 impl Visitor {
+    /// Between whom the connection is: what the server in front has said with the PROXY protocol, if it is one of the `trusted`. Whoever
+    /// reaches such a door is believed if no line is about that.
+    pub fn way(&self, trusted: Option<&Vec<Net>>) -> Told {
+        let is_believed = || trusted.is_none_or(|trusted| trusted.iter().any(|net| net.holds(self.peer.ip())));
+        let said = self.told.as_deref().filter(|_| is_believed());
+        said.copied().unwrap_or(Told { from: self.peer, to: self.server })
+    }
+
     /// Where it comes from, as far as the connection itself says so.
-    pub fn origin(&self, settings: &Settings) -> SocketAddr {
-        let is_named = || settings.trust_front.iter().any(|net| net.holds(self.peer.ip()));
-        match &self.told {
-            // Whoever reaches such a door is believed, unless the configuration names those who are.
-            Some(told) if settings.trust_front.is_empty() || is_named() => told.from,
-            _ => self.peer,
-        }
+    pub fn origin(&self, trusted: Option<&Vec<Net>>) -> SocketAddr {
+        self.way(trusted).from
     }
 
     /// The address that it has asked for, which may be that of the server in front.
-    pub fn reached(&self) -> SocketAddr {
-        self.told.as_ref().map_or(self.server, |told| told.to)
+    pub fn reached(&self, trusted: Option<&Vec<Net>>) -> SocketAddr {
+        self.way(trusted).to
     }
 }
 
@@ -104,6 +108,8 @@ struct Slot {
     text: Vec<u8>,
     /// It is the path of the visitor or a part of it, so it is decoded.
     is_of_path: bool,
+    /// All of it stands in the configuration.
+    is_ours: bool,
 }
 
 /// How an application has answered.
@@ -122,6 +128,39 @@ pub struct Reply {
     pub since: Option<Instant>,
     /// When it was done, if that was before the visitor had all of it.
     pub ended: Option<u64>,
+}
+
+/// What a rule asks a visitor for.
+#[derive(Debug, Clone, Copy)]
+pub enum Door {
+    Signature,
+    Password,
+    Token,
+    SignIn,
+    /// The word of somebody else.
+    Word,
+}
+
+/// Where the rules stand that ask a visitor for something, each if there is one.
+pub type Doors = [Option<At>; 5];
+
+pub fn doors(settings: &Settings) -> Doors {
+    let lines = &settings.lines;
+    [
+        settings.signed.as_ref().and(lines.signed),
+        settings.login.as_ref().and(lines.login),
+        settings.token.as_ref().map(|token| token.at),
+        settings.sign_in.as_ref().map(|rule| rule.at),
+        settings.ask.as_ref().and(lines.ask),
+    ]
+}
+
+/// What a block does once other rules have let a request pass.
+pub enum AtHand {
+    /// It sends this file.
+    File(Rc<Entry>),
+    /// It answers, for the path that it has found.
+    Answer,
 }
 
 pub struct Known<'s> {
@@ -148,7 +187,7 @@ pub struct Known<'s> {
     path_length: usize,
     /// The path if it is not simply that of the target, and the query if a step has changed it.
     path: Option<Vec<u8>>,
-    query: Option<Vec<u8>>,
+    pub query: Option<Vec<u8>>,
     /// A step has changed the path, so the application gets the new one.
     pub is_rewritten: bool,
     /// The same, and nothing else may change it any more.
@@ -157,11 +196,41 @@ pub struct Known<'s> {
     pub gets: bool,
     /// How often it was sent to another path.
     pub turns: u8,
+    /// How often its path has changed.
+    pub moves: u32,
+    /// An error, an application or a condition has led it here, so its address alone does not say what the answer is.
+    pub is_led: bool,
+    /// The name of the block, if it is one that others call by its name.
+    pub block: &'s str,
     /// The path was not chosen by the visitor.
     pub is_inside: bool,
+    /// The path has changed since the conditions of the site were looked at.
+    pub is_elsewhere: bool,
+    /// The cases of the site at the paths that it has got to since, if they differ from the first one.
+    pub site_cases: Vec<usize>,
+    /// Blocks whose rules are asked as well before there is an answer, and the block that answers then.
+    pub rules: Vec<&'s Area>,
+    pub behind: Option<&'s Area>,
+    /// What that one has found.
+    pub at_hand: Option<AtHand>,
+    /// The settings of those that had nothing against it. Their limits count as well.
+    pub passed: Vec<&'s Settings>,
+    /// The rules for the script have been looked for, although something follows its name in the path.
+    pub is_known_script: bool,
     /// The answer is the page for an error, and this is its status.
     pub is_page: bool,
+    /// The configuration names this page, so nothing in its path comes from the visitor.
+    pub is_fixed_page: bool,
     pub page_status: Option<u16>,
+    /// The rules that have judged this visitor already.
+    pub judged: Doors,
+    /// Those of the block that has failed, once the request gets the page for the error.
+    pub failed: Doors,
+    /// Whether the page does without those, and whether it does without one that has judged nobody yet.
+    pub is_lenient: bool,
+    pub is_let_in: bool,
+    /// They are over a limit, so no password is checked any more.
+    pub is_over: bool,
     pub client: SocketAddr,
     /// Whether they have TLS up to the server in front, if that one is trusted and says it.
     pub front_tls: Option<bool>,
@@ -192,6 +261,10 @@ pub struct Known<'s> {
     pub is_beside: bool,
     /// It is a copy of a request, for a second application. No visitor waits for its answer.
     pub is_copy: bool,
+    /// The rules of the firewall that have read it, what they took it for, and whether they only watch.
+    pub read_by: Option<(usize, Purpose, bool)>,
+    /// They have refused it. No application gets it any more, not even for the page about that.
+    pub is_refused: bool,
     /// It asks for a part of a page.
     pub within: Option<Within>,
     /// Who has to say first whether it may pass, and who has said so already.
@@ -383,6 +456,8 @@ pub struct Carried {
     query: Option<Vec<u8>>,
     is_rewritten: bool,
     is_final: bool,
+    read_by: Option<(usize, Purpose, bool)>,
+    is_refused: bool,
 }
 
 impl<'s> Known<'s> {
@@ -400,7 +475,7 @@ impl<'s> Known<'s> {
     pub fn is_from_front(&self) -> bool {
         let settings = &self.area.settings;
         let holds = |address| settings.trust.iter().any(|net| net.holds(address));
-        settings.trust_header.is_some() && holds(self.visitor.origin(settings).ip())
+        settings.trust_header.is_some() && holds(self.visitor.origin(settings.trust_front.as_ref()).ip())
     }
 
     /// What a request beside this one has to know.
@@ -419,6 +494,8 @@ impl<'s> Known<'s> {
             query: self.query.clone(),
             is_rewritten: self.is_rewritten,
             is_final: self.is_final,
+            read_by: self.read_by,
+            is_refused: self.is_refused,
         }
     }
 
@@ -428,6 +505,7 @@ impl<'s> Known<'s> {
         (self.trust, self.site_case, self.front_tls) = (from.trust, from.site_case, from.front_tls);
         (self.client, self.began, self.slots, self.user) = (from.client, from.began, from.slots, from.user);
         (self.path, self.query, self.is_rewritten, self.is_final) = (from.path, from.query, from.is_rewritten, from.is_final);
+        (self.read_by, self.is_refused) = (from.read_by, from.is_refused);
         self.signed_in = from.signed_in;
         self.id.set(from.id);
     }
@@ -462,10 +540,26 @@ impl<'s> Known<'s> {
             is_final: false,
             gets: false,
             turns: 0,
+            moves: 0,
+            is_led: false,
+            block: "",
             is_inside: false,
+            is_elsewhere: false,
+            site_cases: Vec::new(),
+            rules: Vec::new(),
+            behind: None,
+            at_hand: None,
+            passed: Vec::new(),
+            is_known_script: false,
             is_page: false,
+            is_fixed_page: false,
             page_status: None,
-            client: visitor.origin(&site.area.settings),
+            judged: Doors::default(),
+            failed: Doors::default(),
+            is_lenient: false,
+            is_let_in: false,
+            is_over: false,
+            client: visitor.origin(site.area.settings.trust_front.as_ref()),
             front_tls: None,
             is_own: false,
             groups: RefCell::default(),
@@ -484,6 +578,8 @@ impl<'s> Known<'s> {
             reply: Reply::default(),
             is_beside: false,
             is_copy: false,
+            read_by: None,
+            is_refused: false,
             within: None,
             question: None,
             agreed: None,
@@ -538,9 +634,14 @@ impl<'s> Known<'s> {
         if self.gets && !self.is_head() { b"GET" } else { &self.head[..self.method] }
     }
 
+    /// The method that the visitor has sent, whatever has become of it.
+    pub fn sent(&self) -> &[u8] {
+        &self.head[..self.method]
+    }
+
     /// The visitor has asked for something that may change what is there.
     pub fn sends(&self) -> bool {
-        !matches!(&self.head[..self.method], b"" | b"GET" | b"HEAD")
+        !matches!(self.sent(), b"" | b"GET" | b"HEAD")
     }
 
     /// The visitor wants the whole, whatever has become of it.
@@ -606,10 +707,21 @@ impl<'s> Known<'s> {
     /// Goes on with another path. Without a query of its own, the old one stays.
     pub fn go_to(&mut self, path: Vec<u8>, query: Option<Vec<u8>>) {
         self.path = Some(path);
+        self.moves += 1;
         if query.is_some() {
             self.query = query;
         }
-        (self.is_rewritten, self.is_inside) = (true, true);
+        (self.is_rewritten, self.is_inside, self.is_known_script) = (true, true, false);
+        // nginx looks at the lines of a server again only if a request is sent on inside, see `route::go`.
+        self.is_elsewhere = !self.site.area.settings.like_nginx;
+    }
+
+    /// Does something as if the request were for another path.
+    pub fn with_path<T>(&mut self, path: Vec<u8>, work: impl FnOnce(&mut Self) -> T) -> T {
+        let own = self.path.replace(path);
+        let result = work(self);
+        self.path = own;
+        result
     }
 
     /// Fills in where a request goes on: its path, and its query if it has one. What comes out of the path of the visitor is decoded, so
@@ -660,14 +772,24 @@ impl<'s> Known<'s> {
         values.next().is_none().then_some(value)
     }
 
+    /// Does something as if no line and no pattern had given a value to a name yet. What they have given counts again afterwards.
+    pub fn afresh<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        let nothing = vec![None; self.slots.len()];
+        let before = (mem::replace(&mut self.slots, nothing), self.groups.take(), self.by_maps.take());
+        let result = work(self);
+        self.slots = before.0;
+        (self.groups, self.by_maps) = (before.1.into(), before.2.into());
+        result
+    }
+
     pub fn set(&mut self, slot: usize, text: Vec<u8>) {
-        self.put(slot, Slot { text, is_of_path: false });
+        self.put(slot, Slot { text, is_of_path: false, is_ours: false });
     }
 
     /// The same with a text of the configuration.
     pub fn set_to(&mut self, slot: usize, text: &Text) {
-        let is_of_path = self.is_path(text);
-        self.put(slot, Slot { text: self.filled(text), is_of_path });
+        let (is_of_path, is_ours) = (self.is_path(text), self.is_ours(text));
+        self.put(slot, Slot { text: self.filled(text), is_of_path, is_ours });
     }
 
     fn put(&mut self, slot: usize, new: Slot) {
@@ -691,6 +813,21 @@ impl<'s> Known<'s> {
             },
             _ => false,
         }
+    }
+
+    /// Whether the configuration says all of a text, and nothing in it comes with a request.
+    fn is_ours(&self, text: &Text) -> bool {
+        text.values().all(|value| match value {
+            // These have been looked at where they belong.
+            Value::Root | Value::RealRoot => true,
+            Value::Slot(number) => self.slots.get(*number).and_then(Option::as_ref).is_some_and(|slot| slot.is_ours),
+            Value::Map(number) => {
+                let is_ours = Cell::new(false);
+                self.map(*number, &mut Vec::new(), |known, text, _| is_ours.set(known.is_ours(text)));
+                is_ours.get()
+            }
+            _ => false,
+        })
     }
 
     /// Whether a pattern fits. If it does, what it has found can be filled in from now on. `is_path`: the value is that of the path.
@@ -727,7 +864,7 @@ impl<'s> Known<'s> {
             .names()
             .iter()
             .filter_map(|(number, name)| Some((slots.iter().position(|slot| slot == name)?, groups.get(*number)?.to_vec())));
-        found.map(|(slot, text)| (slot, Slot { text, is_of_path: groups.is_of_path })).collect()
+        found.map(|(slot, text)| (slot, Slot { text, is_of_path: groups.is_of_path, is_ours: false })).collect()
     }
 
     pub fn fill(&self, text: &Text, out: &mut Vec<u8>) {
@@ -758,7 +895,13 @@ impl<'s> Known<'s> {
 
     /// Between whom the connection of the visitor is, for an application that learns it with the PROXY protocol.
     pub fn told(&self) -> Told {
-        Told { from: self.client, to: self.visitor.reached() }
+        Told { from: self.client, to: self.reached() }
+    }
+
+    /// The address that the visitor has asked for, by whom this block believes. nginx has a variable for what was said, whoever it was.
+    fn reached(&self) -> SocketAddr {
+        let settings = &self.area.settings;
+        self.visitor.reached(settings.trust_front.as_ref().filter(|_| !settings.like_nginx))
     }
 
     /// Fills in an address for a visitor or for an application. What comes out of the path is decoded, so its signs are escaped again:
@@ -809,23 +952,56 @@ impl<'s> Known<'s> {
         !value.is_empty() && value != b"0"
     }
 
-    /// Writes the folder that files are looked for in, without a slash at its end. Whoever has a value in it must not get out of it.
-    fn root(&self, folder: &Folder, out: &mut Vec<u8>) -> Option<()> {
-        self.fill(&folder.root, out);
-        if out.last() == Some(&b'/') {
+    /// Writes the folder that files are looked for in, without a slash at its end. Writes nothing if its values do not lead to one.
+    pub fn folder(&self, folder: &Text, out: &mut Vec<u8>) -> Option<()> {
+        let start = out.len();
+        let is_fixed = folder.as_fixed().is_some();
+        if is_fixed {
+            self.fill(folder, out);
+        }
+        let is_fine = is_fixed || self.write_names(folder, out);
+        while out.len() > start && out.last() == Some(&b'/') {
             out.pop();
         }
-        if folder.root.as_fixed().is_some() {
-            return Some(());
+        // Without any name, it would be everything on this machine.
+        if !is_fine || !is_fixed && out.len() == start {
+            out.truncate(start);
+            return None;
         }
-        // Without a name, the folder would be the one that those of all people lie in. "anna/private" would be a part of Anna's.
-        let mut names = folder.root.values().filter(|value| matches!(value, Value::User | Value::Login(_) | Value::Token(_)));
-        let is_one_name = names.all(|value| {
-            let mut name = Vec::new();
-            self.value(value, &mut name);
-            !name.is_empty() && !name.contains(&b'/')
-        });
-        (is_one_name && !out.split(|&c| c == b'/').any(|name| name == b"..")).then_some(())
+        Some(())
+    }
+
+    /// Writes a folder with values in it, most of which visitors choose. Returns whether each of them has named something in there: not the
+    /// folder that those of all others lie in, nothing outside of it, and nothing that visitors do not get to see.
+    fn write_names(&self, folder: &Text, out: &mut Vec<u8>) -> bool {
+        let mut values = Vec::new();
+        for piece in &folder.0 {
+            let from = out.len();
+            match piece {
+                Piece::Fixed(text) => out.extend_from_slice(text.as_bytes()),
+                Piece::Value(value) => {
+                    self.value(value, out);
+                    values.push((value, from, out.len()));
+                }
+            }
+        }
+        values.into_iter().all(|(value, from, to)| {
+            // It may be a part of a name only, and then it may be empty: "/var/www{variant}".
+            let begin = out[..from].iter().rposition(|&c| c == b'/').map_or(0, |at| at + 1);
+            let end = out[to..].iter().position(|&c| c == b'/').map_or(out.len(), |at| to + at);
+            let mut names = out[begin..end].split(|&c| c == b'/');
+            // A file of nginx may count on it that nothing is there, as for a site without a subdomain.
+            let is_named = self.area.settings.like_nginx || names.clone().any(|name| !name.is_empty());
+            let leads_away = names.any(|name| matches!(name, b"." | b".."));
+            let written = &out[from..to];
+            let mut whole = written.split(|&c| c == b'/').skip(usize::from(begin < from));
+            let is_hidden = whole.any(|name| name.first() == Some(&b'.') && name != b".well-known");
+            let may_show = |value: &Value| self.setup.ready(self.area).shows_hidden || self.is_ours(&value.clone().into());
+            // "anna/private" would be a part of Anna's.
+            let is_person = matches!(value, Value::User | Value::Login(_) | Value::Token(_));
+            let is_one_name = !written.is_empty() && !written.contains(&b'/');
+            is_named && !leads_away && (!is_hidden || may_show(value)) && (is_one_name || !is_person)
+        })
     }
 
     /// Writes the first name of the site as a host: without "https://" and a port. A pattern stays as it is.
@@ -867,7 +1043,7 @@ impl<'s> Known<'s> {
         let mut from = Vec::new();
         match (links_from, root) {
             (Some(text), _) => self.fill(text, &mut from),
-            (None, Some(folder)) => _ = self.root(folder, &mut from),
+            (None, Some(folder)) => _ = self.folder(&folder.root, &mut from),
             (None, None) => {}
         }
         from
@@ -882,7 +1058,7 @@ impl<'s> Known<'s> {
     pub fn file(&self, path: &[u8]) -> Option<Vec<u8>> {
         let folder = self.area.settings.root.as_ref()?;
         let mut out = Vec::with_capacity(64 + path.len());
-        self.root(folder, &mut out)?;
+        self.folder(&folder.root, &mut out)?;
         if folder.is_file {
             return Some(out);
         }
@@ -923,7 +1099,7 @@ impl<'s> Known<'s> {
     pub fn inside(&self, area: &Area, path: &[u8]) -> Option<Vec<u8>> {
         let folder = area.settings.root.as_ref().filter(|folder| !folder.is_file)?;
         let mut out = Vec::with_capacity(64 + path.len());
-        self.root(folder, &mut out)?;
+        self.folder(&folder.root, &mut out)?;
         out.extend_from_slice(path);
         Some(out)
     }
@@ -1056,6 +1232,11 @@ impl<'s> Known<'s> {
         self.visitor.secure.as_deref().map_or(b"", |secure| what(secure).as_bytes())
     }
 
+    /// Whether the visitor has shown a certificate that is good.
+    pub fn is_certified(&self) -> bool {
+        self.visitor.secure.as_ref().is_some_and(|secure| secure.identity.is_some())
+    }
+
     /// Something about the certificate of the visitor.
     fn identity(&self, what: impl FnOnce(&Identity) -> &String) -> &[u8] {
         self.secure(|secure| secure.identity.as_deref().map_or("", |identity| what(identity)))
@@ -1149,8 +1330,8 @@ impl<'s> Known<'s> {
             }
             Value::ServerAddress => return write_ip(self.visitor.server.ip(), out),
             Value::ServerPort => return write(out, self.visitor.server.port()),
-            Value::FrontAddress => return write_ip(self.visitor.reached().ip(), out),
-            Value::FrontPort => return write(out, self.visitor.reached().port()),
+            Value::FrontAddress => return write_ip(self.reached().ip(), out),
+            Value::FrontPort => return write(out, self.reached().port()),
             Value::FrontClient => return self.visitor.told.iter().for_each(|told| write_ip(told.from.ip(), out)),
             Value::FrontClientPort => return self.visitor.told.iter().for_each(|told| write(out, told.from.port())),
             Value::ServerName => self.setup.live.machine.as_bytes(),
@@ -1159,7 +1340,7 @@ impl<'s> Known<'s> {
             Value::Root | Value::RealRoot => {
                 let mut root = Vec::new();
                 if let Some(folder) = &self.area.settings.root {
-                    let _ = self.root(folder, &mut root);
+                    let _ = self.folder(&folder.root, &mut root);
                 }
                 let entry = (*value == Value::RealRoot).then(|| self.setup.look(&root, None, false));
                 return out.extend_from_slice(entry.as_ref().map_or(&root, |entry| entry.real(&root)));

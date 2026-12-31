@@ -688,6 +688,10 @@ impl Request {
             return Ok(Item::Head(fields, self.length));
         }
         self.phase = Phase::Trailers;
+        // Nothing of the body can follow. An application would take the next request for the rest of a body that is too short.
+        if self.length.is_some_and(|missing| missing > 0) {
+            return Err(Fault::Stream(Code::Message));
+        }
         check_trailers(&fields).map_err(|_| Fault::Stream(Code::Message))?;
         Ok(Item::Body(Body::Trailers(fields)))
     }

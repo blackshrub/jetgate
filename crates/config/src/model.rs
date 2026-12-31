@@ -271,6 +271,8 @@ pub struct Stream {
     pub app_from: Option<IpAddr>,
     /// Tells the application who the visitor is.
     pub app_proxy: Option<ProxyProtocol>,
+    /// See `Settings::trust_front`.
+    pub trust_front: Option<Vec<Net>>,
     /// How long the application may take to accept a connection.
     pub connect: Duration,
     /// A connection on which nothing has moved for so long is ended, and so is the way back of a visitor's datagrams.
@@ -953,6 +955,8 @@ pub struct CacheStore {
     /// Forgotten if nobody has asked for it this long.
     pub idle: Duration,
     pub disk: Option<CacheDisk>,
+    /// One address may have several pages here, whose keys end with different lines.
+    pub has_forms: bool,
 }
 
 /// Where the pages of a store stay that have no room in memory, and all of them while no server runs.
@@ -1005,6 +1009,8 @@ pub struct Settings {
     pub tries: Option<(Vec<Text>, Otherwise)>,
     /// A path that is looked for is a folder if a slash ends it, and only a file without one.
     pub exact_tries: bool,
+    /// Without the condition of this case, the block tries something else.
+    pub tries_by_case: bool,
     /// What is looked for is a folder only if it ends with a slash, and nobody may see a folder without an index.
     pub like_nginx: bool,
     pub list: List,
@@ -1049,8 +1055,10 @@ pub struct Settings {
     /// Who is believed about the address of a visitor when a header says it, and that header.
     pub trust: Vec<Net>,
     pub trust_header: Option<String>,
-    /// Who is believed when the PROXY protocol says it. Nobody named: everybody who reaches such a port.
-    pub trust_front: Vec<Net>,
+    /// Only the last address of this header counts, even if it is that of somebody who is believed too.
+    pub trust_last: bool,
+    /// Who is believed when the PROXY protocol says it. Without a line about that, it is everybody who reaches such a port.
+    pub trust_front: Option<Vec<Net>>,
 
     // The application.
     pub app_headers: Vec<(String, Option<Text>)>,
@@ -1279,6 +1287,14 @@ impl PartialEq for Lines {
     }
 }
 
+impl Lines {
+    /// Whether they are the very same lines. A block that repeats a rule has one of its own.
+    pub fn are(&self, others: &Self) -> bool {
+        let all = |lines: &Self| [lines.login, lines.ask, lines.signed, lines.internal, lines.upload, lines.rules];
+        all(self) == all(others)
+    }
+}
+
 /// Rules that a request has to pass.
 #[derive(Debug, Clone, Eq)]
 pub struct RuleSet {
@@ -1426,11 +1442,11 @@ pub fn usually_hidden() -> Vec<String> {
     USUALLY_HIDDEN.map(str::to_owned).to_vec()
 }
 
-/// What an application is told about a visitor. The connection comes from this server, so it could not know otherwise.
+/// What an application is told about a visitor. The connection comes from this server, so it could not know otherwise. Many applications believe
+/// the first address, so the one of the visitor stands alone, without what the visitor has sent.
 pub fn usual_app_headers() -> Vec<(String, Option<Text>)> {
     let host = || Value::Header("host".to_owned());
-    let usual =
-        [("Host", host()), ("X-Forwarded-For", Value::ForwardedFor), ("X-Forwarded-Proto", Value::Scheme), ("X-Forwarded-Host", host())];
+    let usual = [("Host", host()), ("X-Forwarded-For", Value::Client), ("X-Forwarded-Proto", Value::Scheme), ("X-Forwarded-Host", host())];
     usual.map(|(name, value)| (name.to_owned(), Some(Text(vec![Piece::Value(value)])))).to_vec()
 }
 
@@ -1526,6 +1542,16 @@ pub struct Cache {
     /// Larger files are kept in parts of so many bytes, or of less in a small store.
     pub parts: Option<u64>,
     pub purge: Option<Purge>,
+    /// What tells the application who the visitor is and is not in the key, each with what stands in the key for the same. Nothing is
+    /// kept for a visitor who has one of these and none of those.
+    pub named: Vec<(Value, Vec<Value>)>,
+    /// What the configuration chooses to tell the application here, by the name of the line: it belongs to every key, so that nobody gets a
+    /// page that was made for others.
+    pub apart: Vec<(String, Text)>,
+    /// The same address may have pages with other such lines.
+    pub has_forms: bool,
+    /// The login that the application gets does not come from the visitor.
+    pub has_own_login: bool,
 }
 
 /// Who may take a page out by asking for it.
@@ -1616,6 +1642,10 @@ impl Default for Cache {
             uses: 1,
             parts: None,
             purge: None,
+            named: Vec::new(),
+            apart: Vec::new(),
+            has_forms: false,
+            has_own_login: false,
         }
     }
 }
@@ -1675,6 +1705,7 @@ impl Default for Settings {
             tries: None,
             like_nginx: false,
             exact_tries: false,
+            tries_by_case: false,
             list: List::No,
             guard: Guard::On,
             links: Links::Followed,
@@ -1706,7 +1737,8 @@ impl Default for Settings {
             rule_messages: Messages::Unread,
             trust: Vec::new(),
             trust_header: None,
-            trust_front: Vec::new(),
+            trust_last: false,
+            trust_front: None,
             app_headers: usual_app_headers(),
             app_certificate: None,
             app_name: None,
@@ -1769,6 +1801,22 @@ impl Site {
             pattern.filter(|pattern| below.keeps_parts || !pattern.names().is_empty()).into_iter().for_each(&mut each);
         }
         area
+    }
+
+    /// The block for a script, when something follows its name in the path. Nothing if a block names more of the path than the script itself.
+    pub fn find_script<'a>(&'a self, path: &[u8], script: &[u8], each: impl FnMut(&'a Pattern)) -> Option<&'a Arc<Area>> {
+        let mut area = &self.area;
+        loop {
+            let is_longer = |start: &[u8]| start.len() > script.len() && path.starts_with(start);
+            if area.exact.contains_key(path) || area.starts.iter().any(|(start, ..)| is_longer(start)) {
+                return None;
+            }
+            let Some((below, pattern, _)) = area.find(path) else { return Some(self.find_by(script, each)) };
+            if pattern.is_some_and(|pattern| beginning(pattern.text()).len() > script.len()) {
+                return None;
+            }
+            area = below;
+        }
     }
 
     /// All its blocks, the site itself first.

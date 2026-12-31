@@ -8,6 +8,7 @@ use crate::{
     http1,
     known::{Known, Reply, Visitor, bare, encode, is_condition, keep_in_line, port},
     later::Later,
+    learned,
     limits::{self, Counter},
     list, login, net,
     numbers::{self, Counting, Reason},
@@ -44,6 +45,7 @@ use std::{
     ops::Range,
     os::fd::AsRawFd,
     pin::pin,
+    ptr,
     rc::Rc,
     sync::{
         Arc,
@@ -140,6 +142,8 @@ pub struct Plan<'s> {
     records: records::Target,
     /// What memcached was asked for.
     key: Vec<u8>,
+    /// What they have read of the body, if it was here in pieces already.
+    read_back: Option<Vec<u8>>,
     /// The rules have refused it, so nobody asks them again.
     is_judged: bool,
     /// What has come of it, once they are done.
@@ -154,10 +158,35 @@ pub struct Plan<'s> {
     section: Option<Box<parts::Section>>,
     /// It waits so long until it is its turn.
     wait: Duration,
+    judges: Judges<'s>,
     places: Vec<Place<'s>>,
     attempts: Vec<Attempt<'s>>,
     /// It is a request of a visitor, and somebody wants to know how many there are.
     counting: Option<Counting<'s>>,
+}
+
+/// The blocks whose limits judge a request. Most requests only get to one.
+struct Judges<'s> {
+    first: &'s Settings,
+    /// Those that it has got to by `try`, an index page, the page for an error or the word of an application.
+    later: Vec<&'s Settings>,
+    /// Some limits of the last one may need to know who logs in, and nobody knows that yet.
+    is_open: bool,
+}
+
+impl Judges<'_> {
+    /// Whether a limit of the last block has had nothing to say so far. The limits of a path come on top of those of the site, so the first block
+    /// has these too, or does without them. nginx goes by the first block with a limit of that kind.
+    fn leave(&self, known: &Known, limit: &Limit) -> bool {
+        let Some((_, before)) = self.later.split_last() else { return true };
+        let before = std::iter::once(self.first).chain(before.iter().copied());
+        if known.area.settings.like_nginx {
+            let is_about = |limit: &Limit| known.setup.live.counters[limit.counter].counts_connections();
+            return !before.flat_map(|block| &block.limits).any(|other| is_about(other) == is_about(limit));
+        }
+        let site = &*known.site.area.in_case(known.site_case).settings;
+        !before.chain([site]).flat_map(|block| &block.limits).any(|other| other.counter == limit.counter)
+    }
 }
 
 /// Counts a connection for as long as its request is answered.
@@ -214,6 +243,7 @@ impl<'s> Plan<'s> {
             packings: Vec::new(),
             records: records::Target::default(),
             key: Vec::new(),
+            read_back: None,
             is_judged: false,
             verdict: None,
             fill: None,
@@ -221,6 +251,7 @@ impl<'s> Plan<'s> {
             asks_page: false,
             section: None,
             wait: Duration::ZERO,
+            judges: Judges { first: &site.area.settings, later: Vec::new(), is_open: false },
             places: Vec::new(),
             attempts: Vec::new(),
             counting: None,
@@ -309,7 +340,8 @@ fn prepare_as<'s>(setup: &'s Rc<Setup>, visitor: &'s Visitor, r: &http::Request,
         !ports.fits(secure, target.site) || r.version == b"HTTP/3.0" && !is_reachable()
     };
     let https = |target: Target| match port {
-        Some(_) if visitor.secure.is_none() => Some(visitor.reached().port()),
+        // Whoever invents a port is sent there alone.
+        Some(_) if visitor.secure.is_none() => Some(visitor.reached(None).port()),
         // Until the certificate is there, the site itself answers.
         _ => (target.to_https && ports.covers(target.site, bare(r.host()))).then_some(443),
     };
@@ -321,10 +353,13 @@ fn prepare_as<'s>(setup: &'s Rc<Setup>, visitor: &'s Visitor, r: &http::Request,
         None => Next::Refuse(421),
         Some(_) if !is_path => Next::Refuse(400),
         Some(target) if is_misplaced(target) => Next::Refuse(421),
-        Some(target) => route::begin(&mut plan.known, https(target))
-            .map(|next| before_login(&mut plan, r, next))
-            .or_else(|| hold_back(&mut plan, r, if is_renewal { Limits::None } else { Limits::All }))
-            .unwrap_or_else(|| choose(&mut plan, r)),
+        Some(target) => {
+            let next = route::begin(&mut plan.known, https(target));
+            plan.judges.first = plan.settings();
+            next.map(|next| before_login(&mut plan, next))
+                .or_else(|| hold_back(&mut plan, r, if is_renewal { Limits::None } else { Limits::All }))
+                .unwrap_or_else(|| choose(&mut plan, r))
+        }
     };
     // If there is a store, it has the answer already or says what to ask for.
     if let Next::Forward(app) = plan.next
@@ -342,9 +377,13 @@ fn challenge(setup: &Setup, visitor: &Visitor, r: &http::Request) -> Option<Vec<
     setup.live.ports.answers.token(std::str::from_utf8(token).ok()?).map(String::into_bytes)
 }
 
-/// Refuses somebody who is over a limit. Nothing has been tried then, so it counts nowhere.
+/// Refuses somebody who is over a limit.
 fn turn_away<'s>(plan: &mut Plan<'s>, limit: &Limit) -> Next<'s> {
-    plan.attempts.drain(..).for_each(|mut attempt| attempt.is_bad = false);
+    plan.known.is_over = true;
+    if plan.judges.later.is_empty() {
+        // Nothing has been tried yet, so it counts nowhere. Later, the answer says whether it has.
+        plan.attempts.drain(..).for_each(|mut attempt| attempt.is_bad = false);
+    }
     let counter = &plan.known.setup.config().counters[limit.counter];
     let burst = limit.burst;
     let what = match counter.rate {
@@ -372,7 +411,7 @@ fn too_large<'s>(plan: &mut Plan<'s>, length: Option<u64>) -> Next<'s> {
 }
 
 /// Waits while others hold all places of a limit that counts only bad ends, until it is known how those have ended.
-async fn queue(gone: impl Future<Output = ()>, plan: &mut Plan<'_>) -> io::Result<()> {
+async fn queue<'s>(gone: impl Future<Output = ()>, plan: &mut Plan<'s>) -> io::Result<Option<Next<'s>>> {
     let (settings, attempts) = (plan.settings(), &mut plan.attempts);
     let wait = async {
         let (mut left, mut pause) = (settings.times.answer, Duration::from_millis(5));
@@ -391,11 +430,10 @@ async fn queue(gone: impl Future<Output = ()>, plan: &mut Plan<'_>) -> io::Resul
     };
     let end = first_of(pin!(wait), pin!(gone)).await;
     match end {
-        Either::First(Ok(())) => {}
-        Either::First(Err(limit)) => plan.next = turn_away(plan, limit),
-        Either::Second(()) => return Err(ErrorKind::ConnectionAborted.into()),
+        Either::First(Ok(())) => Ok(None),
+        Either::First(Err(limit)) => Ok(Some(turn_away(plan, limit))),
+        Either::Second(()) => Err(ErrorKind::ConnectionAborted.into()),
     }
-    Ok(())
 }
 
 /// Which limits judge a request now.
@@ -410,8 +448,8 @@ enum Limits {
 }
 
 /// Whoever is over a limit has no password checked, so that nobody can guess faster than it allows.
-fn before_login<'s>(plan: &mut Plan<'s>, r: &http::Request, next: Next<'s>) -> Next<'s> {
-    if matches!(next, Next::Check(_)) { limit(plan, r, Limits::BeforeLogin).unwrap_or(next) } else { next }
+fn before_login<'s>(plan: &mut Plan<'s>, next: Next<'s>) -> Next<'s> {
+    if matches!(next, Next::Check(_)) { limit(plan, plan.settings(), Limits::BeforeLogin).unwrap_or(next) } else { next }
 }
 
 /// Says what stands against a request before its body is here.
@@ -427,12 +465,44 @@ fn hold_back<'s>(plan: &mut Plan<'s>, r: &http::Request, limits: Limits) -> Opti
     {
         return Some(too_large(plan, Some(length)));
     }
-    limit(plan, r, limits).or_else(|| inspect_head(plan, r))
+    limit(plan, settings, limits).or_else(|| inspect_head(plan, r))
+}
+
+/// Has the limits of another block judge a request that has got there since. The size of its body is left to the first one: a path may allow
+/// more than the script that answers for it.
+fn limit_later<'s>(plan: &mut Plan<'s>, next: &Next) -> Option<Next<'s>> {
+    let passed = mem::take(&mut plan.known.passed).into_iter().map(|settings| (settings, false));
+    let now = (plan.settings(), matches!(next, Next::Check(_)));
+    passed.chain([now]).find_map(|(settings, is_open)| limit_in(plan, settings, is_open))
+}
+
+/// Has the limits of one of these blocks judge a request. `is_open`: nobody knows yet who logs in there.
+fn limit_in<'s>(plan: &mut Plan<'s>, settings: &'s Settings, is_open: bool) -> Option<Next<'s>> {
+    let judges = &mut plan.judges;
+    let is_new = !ptr::eq(settings, *judges.later.last().unwrap_or(&judges.first));
+    if settings.limits.is_empty() || !is_new && (is_open || !judges.is_open) || plan.known.is_beside || plan.known.is_purge() {
+        return None;
+    }
+    if is_new {
+        judges.later.push(settings);
+    }
+    judges.is_open = is_open;
+    limit(
+        plan,
+        settings,
+        if !is_new {
+            Limits::OfLogin
+        } else if is_open {
+            Limits::BeforeLogin
+        } else {
+            Limits::All
+        },
+    )
 }
 
 /// Refuses a request that is over a limit, or notes how long it has to wait.
-fn limit<'s>(plan: &mut Plan<'s>, r: &http::Request, limits: Limits) -> Option<Next<'s>> {
-    let (known, settings) = (&plan.known, plan.settings());
+fn limit<'s>(plan: &mut Plan<'s>, settings: &'s Settings, limits: Limits) -> Option<Next<'s>> {
+    let known = &plan.known;
     let setup = known.setup;
     let is_meant = |text| match limits {
         Limits::All => true,
@@ -442,7 +512,7 @@ fn limit<'s>(plan: &mut Plan<'s>, r: &http::Request, limits: Limits) -> Option<N
     };
     for limit in &settings.limits {
         let (counter, text) = (&setup.live.counters[limit.counter], &setup.config().counters[limit.counter].key);
-        if !is_meant(text) {
+        if !is_meant(text) || !plan.judges.leave(known, limit) {
             continue;
         }
         let key = known.filled(text);
@@ -458,7 +528,7 @@ fn limit<'s>(plan: &mut Plan<'s>, r: &http::Request, limits: Limits) -> Option<N
             continue;
         }
         if !limit.statuses.is_empty() {
-            let (key, came, is_deed) = (counter.number(&key), here().now(), !matches!(r.method, b"GET" | b"HEAD" | b"OPTIONS"));
+            let (key, came, is_deed) = (counter.number(&key), here().now(), !matches!(known.sent(), b"GET" | b"HEAD" | b"OPTIONS"));
             let has_place = match counter.attempt(key, limit.burst, is_deed, came) {
                 limits::Verdict::Pass => is_deed,
                 limits::Verdict::Wait(_) => false,
@@ -498,7 +568,7 @@ fn inspect_head<'s>(plan: &mut Plan<'s>, r: &http::Request) -> Option<Next<'s>> 
     let setup = known.setup;
     let number = settings.rules?;
     let (firewall, watch) = setup.firewall(number);
-    let purpose = purpose(known, r);
+    let purpose = purpose(known, || grpc::is_call(r));
     let mut t = setup.inspections.borrow_mut().pop().unwrap_or_default();
     let both = with_both_names(known, r.headers);
     let headers: Vec<_> = both.iter().map(|(name, value)| (&**name, *value)).collect();
@@ -520,6 +590,7 @@ fn inspect_head<'s>(plan: &mut Plan<'s>, r: &http::Request) -> Option<Next<'s>> 
     }
     (plan.inspection, plan.records) = (Some((number, t)), setup.records(number, settings));
     plan.is_call = purpose == Purpose::Call;
+    plan.known.read_by = Some((number, purpose, settings.watch));
     let verdict = plan.second_opinion(verdict, is_whole, |_, _, _, _| Verdict::Pass);
     plan.follow(&verdict)
 }
@@ -535,17 +606,13 @@ fn with_both_names<'a>(known: &Known, headers: &'a [(&'a [u8], &'a [u8])]) -> Ve
     headers.iter().map(|&(name, value)| (Cow::Borrowed(name), value)).chain(others).collect()
 }
 
-fn purpose(known: &Known, r: &http::Request) -> Purpose {
-    match () {
-        () if drive::is_here(known) => Purpose::Files,
-        () if is_known_call(known, r) => Purpose::Call,
-        () => Purpose::Page,
+/// What the rules of this block take a request for. They know the kind of the messages of gRPC if an application speaks it.
+fn purpose(known: &Known, is_call: impl FnOnce() -> bool) -> Purpose {
+    match &known.area.answer {
+        _ if drive::is_here(known) => Purpose::Files,
+        config::model::Answer::App(app) if app.is_grpc() && is_call() => Purpose::Call,
+        _ => Purpose::Page,
     }
-}
-
-/// Whether this is a call of gRPC for an application that speaks it. The rules know the kind of its messages then.
-fn is_known_call(known: &Known, r: &http::Request) -> bool {
-    matches!(&known.area.answer, config::model::Answer::App(app) if app.is_grpc()) && grpc::is_call(r)
 }
 
 impl<'s> Plan<'s> {
@@ -561,13 +628,18 @@ impl<'s> Plan<'s> {
         let (firewall, watch) = self.known.setup.firewall(before);
         let mut watch = watch.borrow_mut();
         if second == Verdict::Pass && is_whole {
-            second = judge_body(firewall, &mut watch, &mut t, &self.held, &self.packings);
+            second = judge_body(firewall, &mut watch, &mut t, self.seen(), &self.packings);
         }
         if second == Verdict::Pass {
             second = answer(&self.known, firewall, &mut watch, &mut t);
         }
         drop(watch);
         self.end_second(verdict, before, second, t)
+    }
+
+    /// What the rules read of the body.
+    fn seen(&self) -> &[u8] {
+        self.read_back.as_deref().unwrap_or(&self.held)
     }
 
     /// Shows the head of the request to the rules before, if there are some and the new ones refuse it.
@@ -587,7 +659,7 @@ impl<'s> Plan<'s> {
             client: known.client,
             server: known.visitor.server,
             watch: false,
-            purpose: purpose(known, &r),
+            purpose: purpose(known, || grpc::is_call(&r)),
             is_counted: true,
         };
         let (firewall, watch) = setup.firewall(before);
@@ -612,11 +684,40 @@ impl<'s> Plan<'s> {
         if passes { second } else { verdict }
     }
 
+    /// Whether the rules of the block that it has got to still have to judge it. A block with others may have led it there, or one with none.
+    fn is_unread(&self, next: &Next) -> bool {
+        let (known, settings) = (&self.known, self.settings());
+        let Some(rules) = settings.rules else { return false };
+        // What passes as a page passes as anything else. Those that only watch have let everything pass.
+        let is_read = known.read_by.is_some_and(|(number, purpose, watch)| {
+            let is_alike = || purpose == Purpose::Page || purpose == self::purpose(known, || purpose == Purpose::Call);
+            number == rules && is_alike() && (!watch || settings.watch)
+        });
+        // Whoever is refused by a limit gets a text or a file for it without costing any more.
+        let is_for_them = match next {
+            Next::Forward(_) | Next::Drive(..) | Next::Ask(_) => true,
+            Next::File(_) | Next::List(..) => !known.is_page,
+            _ => false,
+        };
+        !is_read && is_for_them && !known.is_purge()
+    }
+
+    /// Whether nobody else may have it any more: the rules have refused it, or some of its body is gone.
+    fn is_withheld(&self, next: &Next) -> bool {
+        match next {
+            Next::Forward(_) | Next::Drive(..) => self.known.is_refused || self.is_spent && !self.known.gets,
+            Next::Ask(_) => self.known.is_refused,
+            _ => false,
+        }
+    }
+
     /// Has the rules end their work, and writes down what they have found.
     fn conclude(&mut self) -> Option<numbers::Verdict> {
         if let Some((number, mut t)) = self.inspection.take() {
             let setup = self.known.setup;
-            self.verdict = Some(conclude(setup, number, &mut t, &self.known, self.is_judged, ""));
+            let verdict = conclude(setup, number, &mut t, &self.known, self.is_judged, "");
+            // Those of another block may have found something before.
+            self.verdict = self.verdict.max(Some(verdict));
             records::write(setup, &setup.firewall(number).0.program, &t, &self.known, self.records);
             setup.inspections.borrow_mut().push(t);
         }
@@ -631,6 +732,7 @@ impl<'s> Plan<'s> {
     fn follow(&mut self, verdict: &Verdict) -> Option<Next<'s>> {
         self.is_judged = *verdict != Verdict::Pass;
         if self.is_judged {
+            self.known.is_refused = true;
             let why = self.inspection.as_ref().map(|(number, t)| found(&self.known.setup.firewall(*number).0.program, t));
             if let Some(mut why) = why {
                 why.line = self.settings().lines.rules.and_then(|at| self.known.setup.live.quotes.of(at));
@@ -689,10 +791,32 @@ fn say_found(known: &Known, is_refused: bool, what: &[u8]) {
     say::write(Level::Warning, &String::from_utf8_lossy(&line), &about);
 }
 
+/// Says that a server in front has named a visitor and is not believed, because no line names this server. Applications then learn its
+/// address in place of the visitor's. Once an hour is enough. Strangers can send this header too, so it is only about private networks.
+fn tell_about_front(known: &Known) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let settings = &known.area.settings;
+    if known.header(b"x-forwarded-for").next().is_none() || known.is_own || settings.trust_header.is_some() || settings.like_nginx {
+        return;
+    }
+    let front = known.client.ip().to_canonical();
+    if learned::network(front) != front {
+        return;
+    }
+    let (now, last) = (clock::now() / 3_600_000 + 1, LAST.load(Ordering::Relaxed));
+    if now != last && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        say::warning!(
+            "{front} has sent X-Forwarded-For, as a server in front of this one does. Applications get {front} as the address of the \
+             visitor. If it is your own server, write into the site: trust {front} from X-Forwarded-For"
+        );
+    }
+}
+
 /// Writes a request as the application gets it, up to the lines about its body.
 fn request_for(known: &Known, r: &http::Request, app: &App, asks_page: bool) -> Text {
     let ready = known.setup.ready(known.area);
     let replaced = known.replaced(asks_page);
+    tell_about_front(known);
     let mut out = Text::new();
     out.extend_from_slice(if asks_page { b"GET" } else { known.method() });
     out.push(b' ');
@@ -914,8 +1038,10 @@ async fn first_words(client: &mut Client<'_>, link: &Socket, time: Duration) -> 
 /// Has the password checked, once the limits allow another try.
 async fn log_in(client: &Client<'_>, plan: &mut Plan<'_>) -> io::Result<()> {
     sleep(mem::take(&mut plan.wait)).await;
-    if plan.waits_for_others() {
-        queue(client.gone(), plan).await?;
+    if plan.waits_for_others()
+        && let Some(refusal) = queue(client.gone(), plan).await?
+    {
+        plan.next = refusal;
     }
     if let Next::Check(login) = plan.next {
         login::check(&mut plan.known, login).await;
@@ -932,13 +1058,51 @@ fn after_login<'s>(plan: &mut Plan<'s>) -> Next<'s> {
     let Some(mut r) = http::request_again(&head, &mut fields) else { return Next::Refuse(400) };
     // A stream can have a body without a Content-Length header.
     r.body = plan.body;
+    plan.judges.is_open = false;
     hold_back(plan, &r, Limits::OfLogin).or(denied).unwrap_or_else(|| choose(plan, &r))
 }
 
-/// Finds the answer. If the way there leads from a block without rules to one that has some, they judge the request now.
+/// Goes by the limits of the block that a request has got to on its way to an answer.
+async fn wait_in_line<'s>(client: &Client<'_>, plan: &mut Plan<'s>, next: Next<'s>) -> io::Result<Next<'s>> {
+    let Some(refusal) = limit_later(plan, &next) else {
+        sleep(mem::take(&mut plan.wait)).await;
+        // One that is refused already guesses nothing.
+        let has_to_wait = !plan.is_judged && plan.waits_for_others();
+        let refusal = if has_to_wait { queue(client.gone(), plan).await? } else { None };
+        return Ok(refusal.unwrap_or(next));
+    };
+    plan.wait = Duration::ZERO;
+    Ok(refusal)
+}
+
+/// Finds the answer. If the way there leads from a block without rules to one that has some, they judge the request now. For all that comes
+/// later there is `judge_here`.
 fn choose<'s>(plan: &mut Plan<'s>, r: &http::Request) -> Next<'s> {
     let next = route::answer(&mut plan.known);
+    if let Some(refusal) = limit_later(plan, &next) {
+        return refusal;
+    }
     if plan.inspection.is_some() || plan.known.is_purge() { next } else { inspect_head(plan, r).unwrap_or(next) }
+}
+
+/// Has the rules of the block that a request has got to judge it. It came there from a block with others or with none: by `try`, after a
+/// question, by the word of an application, or as the page for an error.
+async fn judge_here<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, next: Next<'s>) -> io::Result<Next<'s>> {
+    // Those that have read it before are done.
+    plan.conclude();
+    let head = plan.known.head.clone();
+    let mut fields = http::Fields::new();
+    let Some(mut r) = http::request_again(&head, &mut fields) else { return Ok(Next::Refuse(400)) };
+    r.body = if plan.known.gets { Body::NONE } else { plan.body };
+    plan.read_back = None;
+    if let Some(refusal) = inspect_head(plan, &r) {
+        return Ok(refusal);
+    }
+    plan.next = next;
+    if r.body != Body::NONE {
+        inspect_body(client, plan).await?;
+    }
+    Ok(mem::replace(&mut plan.next, Next::Drop))
 }
 
 /// What a request would come to that is only tried. Nothing is answered, and nobody else is asked.
@@ -967,9 +1131,12 @@ impl<'s> Plan<'s> {
 
     /// The limits that have counted a request that is only tried, or will do so if it ends badly. Nobody else is in their counters.
     pub fn counted_by(&self) -> impl Iterator<Item = &'s Limit> {
-        self.settings().limits.iter().filter(|limit| {
-            let is_waiting = self.attempts.iter().any(|attempt| std::ptr::eq(attempt.limit, *limit));
-            is_waiting || self.known.setup.live.counters[limit.counter].has_counted()
+        let (judges, mut seen) = (std::iter::once(self.judges.first).chain(self.judges.later.iter().copied()), Vec::new());
+        judges.flat_map(|block| &block.limits).filter(move |limit| {
+            let is_new = !seen.contains(&limit.counter);
+            seen.push(limit.counter);
+            let is_waiting = || self.attempts.iter().any(|attempt| attempt.limit.counter == limit.counter);
+            is_new && (is_waiting() || self.known.setup.live.counters[limit.counter].has_counted())
         })
     }
 }
@@ -981,10 +1148,14 @@ pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Re
         result = Reused::beside(|| log_in(client, &mut plan)).await;
     }
     if !plan.wait.is_zero() {
-        sleep(plan.wait).await;
+        sleep(mem::take(&mut plan.wait)).await;
     }
     if result.is_ok() && !plan.is_judged && plan.waits_for_others() {
-        result = Reused::beside(|| queue(client.gone(), &mut plan)).await;
+        match Reused::beside(|| queue(client.gone(), &mut plan)).await {
+            Ok(Some(refusal)) => plan.next = refusal,
+            Ok(None) => {}
+            Err(e) => result = Err(e),
+        }
     }
     if result.is_ok() && plan.body != Body::NONE && !plan.is_judged && plan.inspection.is_some() {
         // Few requests have a body, and the others should not carry the memory for it.
@@ -1030,10 +1201,20 @@ pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Re
 async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<()> {
     let mut next = mem::replace(&mut plan.next, Next::Drop);
     loop {
+        if !ptr::eq(plan.settings(), plan.judges.first) || plan.judges.is_open || !plan.known.passed.is_empty() {
+            next = Reused::beside(|| wait_in_line(client, plan, next)).await?;
+        }
         let is_open = matches!(next, Next::Ask(_) | Next::Check(_) | Next::Wait(_));
         if let Some(wish) = plan.known.purge.take_if(|_| !is_open) {
             next = purge::purge(&mut plan.known, wish, next);
             next = purge::once_noted(&plan.known, next).await;
+        }
+        if !plan.is_withheld(&next) && plan.is_unread(&next) {
+            next = Reused::beside(|| judge_here(client, plan, next)).await?;
+        }
+        if plan.is_withheld(&next) {
+            // This is the way to the page for an error, and the visitor reads about that error without it.
+            next = Next::Refuse(if plan.known.is_refused { 403 } else { 502 });
         }
         client.pace(plan.settings().speed, plan.settings().speed_after);
         let is_grpc = matches!(next, Next::Forward(app) if app.is_grpc());
@@ -1125,8 +1306,9 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
             Next::Refuse(status) => {
                 // A page of the site shows no number, but the people who run it can still look for the reason.
                 why::note(&mut plan.known, status);
+                // What was written for an application is not meant for the one that has the page.
+                plan.text = None;
                 match route::page(&mut plan.known, status) {
-                    Some(Next::Forward(_)) if plan.is_spent && !plan.known.gets => return refuse(client, plan).await,
                     Some(next) => next,
                     // The page for an error has failed too, or there is none.
                     None => return refuse(client, plan).await,
@@ -1401,9 +1583,9 @@ thread_local! {
 /// What the rules with this number say about the body that is held, or nothing if there is no time for it.
 async fn judge(plan: &mut Plan<'_>, number: usize, mut t: Box<Inspection>) -> Option<(Verdict, Box<Inspection>)> {
     let setup = plan.known.setup;
-    if plan.held.len() <= AT_ONCE && plan.packings.is_empty() || !t.wants_request_body() {
+    if plan.seen().len() <= AT_ONCE && plan.packings.is_empty() || !t.wants_request_body() {
         let (firewall, watch) = setup.firewall(number);
-        let verdict = judge_body(firewall, &mut watch.borrow_mut(), &mut t, &plan.held, &plan.packings);
+        let verdict = judge_body(firewall, &mut watch.borrow_mut(), &mut t, plan.seen(), &plan.packings);
         return Some((verdict, t));
     }
     let (mut left, mut pause) = (PATIENCE, Duration::from_millis(1));
@@ -1418,14 +1600,20 @@ async fn judge(plan: &mut Plan<'_>, number: usize, mut t: Box<Inspection>) -> Op
         (left, pause) = (left.saturating_sub(pause), (pause * 2).min(Duration::from_millis(50)));
     };
     let (judge, packings) = (setup.live.judge(number), plan.packings.clone());
-    let body = mem::replace(&mut plan.held, Part::EMPTY).into_bytes();
+    let read_back = plan.read_back.take();
+    let is_read_back = read_back.is_some();
+    let body = read_back.unwrap_or_else(|| mem::replace(&mut plan.held, Part::EMPTY).into_bytes());
     let work = move || {
         let verdict = REMEMBERED.with_borrow_mut(|watch| judge_body(judge.firewall(), watch, &mut t, &body, &packings));
         drop(place);
         (verdict, t, body)
     };
     let (verdict, t, body) = LONG.run(Some(PATIENCE), work).await.ok()?;
-    plan.held = Text::from(body).into();
+    if is_read_back {
+        plan.read_back = Some(body);
+    } else {
+        plan.held = Text::from(body).into();
+    }
     Some((verdict, t))
 }
 
@@ -1466,44 +1654,22 @@ fn unpacked(packings: &[Packing], body: &[u8], most: usize) -> Option<Vec<u8>> {
 /// Holds a request until its body is here and judged, as far as the rules want to see it.
 async fn inspect_body(client: &mut Client<'_>, plan: &mut Plan<'_>) -> io::Result<()> {
     let setup = plan.known.setup;
-    let settings = plan.settings();
-    let Some((number, t)) = &mut plan.inspection else { return Ok(()) };
-    let (firewall, _) = setup.firewall(*number);
+    let Some((number, t)) = &plan.inspection else { return Ok(()) };
+    let (number, wants_body) = (*number, t.wants_request_body());
+    let (firewall, _) = setup.firewall(number);
     // The messages of gRPC are binary and may never end. And the files that somebody puts on a drive are their own affair.
     let is_file = plan.known.method() == b"PUT" && drive::is_here(&plan.known);
-    if t.wants_request_body() && !plan.is_call && !is_file {
-        let limit = firewall.program.settings.request_limit;
-        let mut whole = Vec::new();
-        while limit == 0 || whole.len() <= limit {
-            let part = match plan.crawl.next(client, settings.times.body).await {
-                Ok(part) if part.is_empty() => {
-                    plan.body = Body::Length(whole.len() as u64);
-                    break;
-                }
-                Ok(part) => part,
-                Err(e) => {
-                    plan.next = Next::Refuse(fault_of_client(e)?);
-                    return Ok(());
-                }
-            };
-            whole.extend_from_slice(&part);
-            plan.known.body = whole.len() as u64;
-            if settings.upload > 0 && plan.known.body > settings.upload {
-                plan.next = too_large(plan, None);
-                return Ok(());
-            }
-            // Small ones always have a place, so nobody can take it away from them.
-            if whole.len() > SMALL && !plan.share.grows(part.len()) {
-                plan.next = Next::Refuse(503);
-                return Ok(());
-            }
+    if wants_body && !plan.is_call && !is_file {
+        if let Err(refusal) = take_body(client, plan, firewall.program.settings.request_limit).await? {
+            // Some of it is gone, so nobody else can have it. The rules are not done with the head either, which leads on to the page for it.
+            (plan.is_spent, plan.known.read_by, plan.next) = (true, None, refusal);
+            return Ok(());
         }
-        plan.held = Text::from(whole).into();
         plan.packings = packings(&plan.known);
     }
     let Some((number, t)) = plan.inspection.take() else { return Ok(()) };
     let Some((verdict, t)) = judge(plan, number, t).await else {
-        plan.next = Next::Refuse(503);
+        (plan.is_spent, plan.known.read_by, plan.next) = (true, None, Next::Refuse(503));
         return Ok(());
     };
     plan.inspection = Some((number, t));
@@ -1519,6 +1685,47 @@ async fn inspect_body(client: &mut Client<'_>, plan: &mut Plan<'_>) -> io::Resul
         plan.next = next;
     }
     Ok(())
+}
+
+/// Takes in as much of a body as the rules want to read. Zero: all of it. Or says what stands against it.
+async fn take_body<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, limit: usize) -> io::Result<Result<(), Next<'s>>> {
+    let settings = plan.settings();
+    let most = if limit == 0 { usize::MAX } else { limit + 1 };
+    // Some of it, or all, may have been taken in for others before.
+    let has_begun = plan.has_come() > 0;
+    let mut whole = if has_begun { plan.start_of_body(most).await? } else { Vec::new() };
+    if whole.len() > SMALL && !plan.share.grows(whole.len()) {
+        return Ok(Err(Next::Refuse(503)));
+    }
+    let is_over = has_begun && plan.body == Body::Length(plan.has_come());
+    while !is_over && whole.len() < most {
+        let part = match plan.crawl.next(client, settings.times.body).await {
+            Ok(part) => part,
+            Err(e) => return fault_of_client(e).map(|status| Err(Next::Refuse(status))),
+        };
+        whole.extend_from_slice(&part);
+        plan.known.body = whole.len() as u64;
+        if part.is_empty() {
+            plan.body = Body::Length(whole.len() as u64);
+            break;
+        }
+        if settings.upload > 0 && plan.known.body > settings.upload {
+            return Ok(Err(too_large(plan, None)));
+        }
+        // Small ones always have a place, so nobody can take it away from them.
+        if whole.len() > SMALL && !plan.share.grows(part.len()) {
+            return Ok(Err(Next::Refuse(503)));
+        }
+        if has_begun {
+            plan.keep(part, None);
+        }
+    }
+    if has_begun {
+        plan.read_back = Some(whole);
+    } else {
+        plan.held = Text::from(whole).into();
+    }
+    Ok(Ok(()))
 }
 
 /// So many bytes of a body have to come in each second, on average.
@@ -1873,7 +2080,7 @@ impl Shape {
         }
         let (is_known, mut head) = (status == 304 && r.status == 200, Text::new());
         // A part can only be one of the text as it is.
-        let forms = codings_for(known, r.status, r);
+        let forms = codings_for(known, r.status, r, !self.is_kept || ready.keeps_personal);
         let codings = forms.filter(|_| status != 206 && !is_known).unwrap_or(Codings::NONE);
         let is_smaller = !codings.is_empty();
         let dropped = match is_known {

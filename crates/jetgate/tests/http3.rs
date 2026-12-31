@@ -17,10 +17,10 @@ use rustls::{
 };
 use std::{
     collections::HashMap,
-    io::{BufReader, ErrorKind, Write},
-    net::{SocketAddr, TcpStream, UdpSocket},
+    io::{BufRead, BufReader, ErrorKind, Write},
+    net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
     os::fd::FromRawFd,
-    sync::Arc,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -488,6 +488,80 @@ fn rules_and_limits_hold() {
             has(&server.written("access.log", path), &[&format!("\"GET {path} HTTP/3.0\" 499 ")]);
         }
         application.seen.lock().unwrap().clear();
+    }
+}
+
+/// An application that answers before it reads the body, as many do, and keeps the connection. Returns the first line of whatever it takes for a
+/// request.
+fn hasty() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (address, all) = (listener.local_addr().unwrap(), Arc::<Mutex<Vec<String>>>::default());
+    let lines = all.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (mut stream, lines) = (stream.unwrap(), lines.clone());
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut head = String::new();
+                    while !head.ends_with("\r\n\r\n") {
+                        if !matches!(reader.read_line(&mut head), Ok(1..)) {
+                            return;
+                        }
+                    }
+                    lines.lock().unwrap().push(head.lines().next().unwrap().to_owned());
+                    reply(&mut stream, 200, "", b"in time");
+                    if content(&head, &mut reader).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (address, all)
+}
+
+/// The application would take the start of the next request for the rest of a body, and the rest of that request for one that nobody has checked.
+#[test]
+fn a_body_that_is_too_short_puts_no_request_out_of_step() {
+    let mut trailers = Vec::new();
+    qpack::encode(None, [(&b"x-end"[..], &b"1"[..])].into_iter(), &mut trailers);
+    let trailers = frame(HEADERS as u8, &trailers);
+    let form = ("content-type", "application/x-www-form-urlencoded");
+    for (rules, kind, has_ring) in
+        [("rules off", ("x-kind", "none"), true), ("rules off", form, false), ("", form, true), ("", form, false)]
+    {
+        for size in [7, 400_000] {
+            let (address, seen) = hasty();
+            let site = format!("listen 127.0.0.1:0 tls\ncertificate a.pem a.key\n{rules}\napp http://{address}");
+            let server = Server::begin(&format!("workers 1\nsite.test {{\n{site}\n}}\n"), &certificates(), has_ring);
+            let sent = [&b"a="[..], &vec![b'b'; size - 2]].concat();
+            let length = (size + 4).to_string();
+            let mut client = Client::new(&server);
+            let stream = client.ask("POST", "/first", &[("content-length", &length), kind], false);
+            client.data(stream, &sent, false);
+            client.write(stream, &trailers, true);
+            // H3_MESSAGE_ERROR
+            assert_eq!(client.answer(stream).reset, Some(0x10e), "{size}");
+            // Whoever comes next has a connection to the application that is in order.
+            for path in ["/second", "/third"] {
+                assert_eq!(Client::new(&server).text(path), "in time");
+            }
+            let mut seen = seen.lock().unwrap().clone();
+            if size > 7 {
+                // It may have heard of a large one before the end was known.
+                seen.retain(|line| line != "POST /first HTTP/1.1");
+            }
+            assert_eq!(seen, ["GET /second HTTP/1.1", "GET /third HTTP/1.1"], "{size}");
+            // With as many bytes as it says, or without a word about them, the same request is fine.
+            let length = size.to_string();
+            for more in [&[("content-length", &*length), kind][..], &[kind]] {
+                let stream = client.ask("POST", "/fine", more, false);
+                client.data(stream, &sent, false);
+                client.write(stream, &trailers, true);
+                assert_eq!(client.answer(stream).body, b"in time");
+            }
+        }
     }
 }
 

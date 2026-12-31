@@ -202,7 +202,7 @@ fn a_page_that_has_left_frees_its_memory_here() {
     assert!(page.bytes() > 5000);
     // It was fetched anew in the meantime, and this one has not left.
     let newer = Arc::new(site.put("b", "", MINUTE, b"b", NOW).unwrap());
-    let fill = site.store.pass(&cache::Ask { method: "GET", key: b"a", head: b"", settings: &site.settings }, NOW + 1);
+    let fill = site.store.pass(&cache::Ask { method: "GET", key: b"a", head: b""[..].into(), settings: &site.settings }, NOW + 1);
     complete(fill, 200, MINUTE, b"newer", NOW + 1).unwrap();
     site.store.let_go(&page);
     assert_eq!(site.store.numbers().pages, 2);
