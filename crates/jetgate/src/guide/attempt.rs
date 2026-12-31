@@ -70,6 +70,11 @@ impl Outcome<'_> {
     }
 }
 
+/// A file can fail before it yields a single site to compare.
+fn unavailable(source: &Source) -> Option<&str> {
+    source.trouble.as_deref().or_else(|| source.sites.is_empty().then_some("No site in this file. Give the file that lists the sites."))
+}
+
 pub fn run(words: &[String], is_json: bool) -> bool {
     // SAFETY: this call only reads.
     if unsafe { libc::geteuid() } != 0 {
@@ -89,17 +94,20 @@ pub fn run(words: &[String], is_json: bool) -> bool {
         }
     }
     let open = around::listeners();
+    let names_only = !wanted.is_empty() && wanted.len() == words.len();
     let is_wanted = |site: &&One| wanted.is_empty() || wanted.iter().any(|name| is_called(site, name));
     let width = sources.iter().flat_map(|source| &source.sites).filter(is_wanted).map(|site| shown(site).chars().count()).max();
     let mut all = Vec::new();
     for source in &sources {
         let sites: Vec<&One> = source.sites.iter().filter(is_wanted).collect();
-        if sites.is_empty() && (is_json || source.trouble.is_none()) {
+        if sites.is_empty() && (names_only || unavailable(source).is_none()) {
             continue;
         }
         if !is_json {
             println!("  {}  {}", screen.bold(&source.name), screen.quiet(source.path.display()));
-            source.trouble.iter().for_each(|why| screen.warn(format_args!("cannot move: {why}")));
+            if let Some(why) = unavailable(source) {
+                screen.warn(format_args!("cannot compare: {why}"));
+            }
         }
         let beside = if sites.iter().any(|site| has_pages(site)) {
             let begin = || Beside::start(&text(source, &sites));
@@ -126,12 +134,15 @@ pub fn run(words: &[String], is_json: bool) -> bool {
             println!();
         }
     }
+    let same = !all.is_empty()
+        && all.iter().all(|(source, _)| unavailable(source).is_none())
+        && all_of(&all).all(|outcome| outcome.result() == "same");
     if is_json {
         println!("{}", json(&all));
     } else {
-        end(&screen, &all);
+        end(&screen, &all, same);
     }
-    all_of(&all).all(|outcome| outcome.result() == "same")
+    same
 }
 
 fn is_called(site: &One, name: &str) -> bool {
@@ -171,7 +182,7 @@ fn all_of<'a, 's>(all: &'a [(&Source, Vec<Outcome<'s>>)]) -> impl Iterator<Item 
 }
 
 /// How it went, and the one thing to do next.
-fn end(screen: &Screen, all: &[(&Source, Vec<Outcome>)]) {
+fn end(screen: &Screen, all: &[(&Source, Vec<Outcome>)], whole_server: bool) {
     let of = |result: &str| all_of(all).filter(|outcome| outcome.result() == result).collect::<Vec<_>>();
     let (same, different, others) = (of("same"), of("different"), of("not compared").len() + of("cannot move").len());
     let parts = [(same.len(), "the same"), (different.len(), "different"), (others, "not compared")];
@@ -185,7 +196,6 @@ fn end(screen: &Screen, all: &[(&Source, Vec<Outcome>)]) {
     // A name can stand at several sites, one for each port. It moves with all of them.
     let whole = |outcome: &&Outcome| !all_of(all).any(|other| other.result() != "same" && is_called(other.site, &first(outcome)));
     let same: Vec<_> = same.into_iter().filter(whole).collect();
-    let whole_server = different.is_empty() && others == 0;
     let mut next = Vec::new();
     if !same.is_empty() {
         next.push(match &*same {
@@ -218,7 +228,8 @@ fn json(all: &[(&Source, Vec<Outcome>)]) -> String {
     };
     let server = |(source, outcomes): &(&Source, Vec<Outcome>)| {
         let file = quote(&source.path.display().to_string());
-        format!("{{\"server\":{},\"file\":{file},\"sites\":[{}]}}", quote(&source.name), list(&mut outcomes.iter().map(site)))
+        let why = unavailable(source).map_or_else(String::new, |why| format!(",\"why\":{}", quote(why)));
+        format!("{{\"server\":{},\"file\":{file}{why},\"sites\":[{}]}}", quote(&source.name), list(&mut outcomes.iter().map(site)))
     };
     format!("[{}]", list(&mut all.iter().map(server)))
 }

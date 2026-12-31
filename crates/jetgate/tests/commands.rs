@@ -133,9 +133,34 @@ fn a_site_is_tried_beside_its_server() {
     let (code, out, _) = folder.run(&["try", "./other.conf"]);
     assert_eq!(code, 1, "{out}");
     has(&out, &["different at 3 of 3 addresses", "the header x-new is new: 1", "Nothing was changed, all sites stay with "]);
+    let (code, out, _) = folder.run(&["try", "--json", "./missing.conf", "./same.conf"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(json(&out).trim().is_empty(), "{out}");
+    has(&out, &["missing.conf", "\"why\":\"", "\"sites\":[]", "\"result\":\"same\""]);
+    let (code, out, _) = folder.run(&["try", "./same.conf", "./missing.conf"]);
+    assert_eq!(code, 1, "{out}");
+    has(&out, &["missing.conf", "cannot compare", "Move what is the same: jetgate switch example.org"]);
+    assert!(!out.contains("Move them:"), "{out}");
     let (code, out, errors) = folder.run(&["try", "./same.conf", "nobody.test"]);
     assert_ne!(code, 0, "{out}");
     has(&errors, &["No server here has a site with the name nobody.test"]);
+}
+
+#[test]
+fn a_comparison_needs_at_least_one_site() {
+    let folder = Folder::with(&[("empty.conf", "# No sites here.\n")]);
+    for file in ["./missing.conf", "./empty.conf"] {
+        let (code, out, errors) = folder.run(&["try", "--json", file]);
+        // SAFETY: this call only reads the effective user ID.
+        if unsafe { libc::geteuid() } != 0 {
+            assert_ne!(code, 0);
+            has(&errors, &["needs root"]);
+            continue;
+        }
+        assert_eq!((code, &*errors), (1, ""), "{out}");
+        assert!(json(&out).trim().is_empty(), "{out}");
+        has(&out, &[&file[2..], "\"why\":\"", "\"sites\":[]"]);
+    }
 }
 
 #[test]

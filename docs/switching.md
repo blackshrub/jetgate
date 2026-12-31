@@ -79,7 +79,9 @@ left out, except for files such as images and scripts. The requests appear in th
 | does not answer here | The current server is stopped, or it does not serve this site on this machine. There is nothing to compare with. |
 
 To compare single sites, name them: `jetgate try shop.example.com`. A file works as well, for example `jetgate try /etc/caddy/Caddyfile`.
-For scripts, `--json` lists every address, and the exit status is 0 if everything is the same and 1 if not.
+For scripts, `--json` lists every address. If a configuration file cannot be read or lists no sites, its entry includes the reason in
+`why`. Both forms of the command return 0 only when at least one site was compared and all comparisons matched. A missing file, an
+empty configuration or a difference returns 1, even if another file matched.
 
 ## Change over
 
