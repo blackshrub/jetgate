@@ -1,0 +1,60 @@
+"""Offline checks for profile training. Run with python3 bench/test_learn.py."""
+
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import gather
+import learn
+
+
+class Training(unittest.TestCase):
+    def test_one_wrong_answer_stops_the_build(self):
+        with patch.object(learn.http.client, "HTTPConnection") as connect:
+            connect.return_value.getresponse.return_value.read.return_value = b"short"
+            with self.assertRaisesRegex(SystemExit, "forwarded"):
+                gather.visit_all(learn.forward, [(0,), (float("inf"),), (0,)])
+
+    def test_waits_for_the_other_visitors_after_a_failure(self):
+        finished = []
+
+        def visit(number):
+            if number == 1:
+                raise ConnectionResetError
+            finished.append(number)
+
+        with self.assertRaises(ConnectionResetError):
+            gather.visit_all(visit, [(1,), (2,), (3,)])
+        self.assertCountEqual(finished, [2, 3])
+
+    def compare(self, visits, differences="", status=0, protocols="123"):
+        def client(command, **kwargs):
+            folder = Path(command[command.index("--raw") + 1])
+            (folder / "times.tsv").write_text("visit\n" * visits)
+            (folder / "differences.tsv").write_text(differences)
+            return subprocess.CompletedProcess(command, status, stdout="", stderr="diagnostic")
+
+        with tempfile.TemporaryDirectory() as name, patch.object(gather.subprocess, "run", client):
+            pages = Path(name) / "pages.txt"
+            pages.write_text("https://one.test/\nhttps://one.test/next\nhttps://two.test/\n")
+            return gather.checked_visit(["compare", "here", "here", pages], 2, protocols)
+
+    def test_each_host_has_a_first_visit_in_every_round_and_protocol(self):
+        self.assertEqual(self.compare(30).returncode, 0)
+        self.assertEqual(self.compare(10, protocols="3").returncode, 0)
+        with self.assertRaisesRegex(RuntimeError, "29 of 30"):
+            self.compare(29)
+
+    def test_a_successful_exit_can_still_report_a_fault(self):
+        with self.assertRaisesRegex(RuntimeError, "FAULT"):
+            self.compare(30, "one.test\t2\t-\tFAULT timeout\n")
+
+    def test_a_client_failure_reports_its_output(self):
+        with self.assertRaisesRegex(RuntimeError, "diagnostic"):
+            self.compare(0, status=2)
+
+
+if __name__ == "__main__":
+    unittest.main()

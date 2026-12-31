@@ -22,9 +22,10 @@ import ssl
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
 PAGE = 4096
@@ -238,6 +239,34 @@ class Returning(http.client.HTTPSConnection):
         super().close()
 
 
+def visit_all(visit, calls):
+    """Wait for all the visitors and pass a failure in any one of them to the build."""
+    with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+        visitors = [pool.submit(visit, *args) for args in calls]
+        for visitor in visitors:
+            visitor.result()
+
+
+def checked_visit(command, rounds, protocols="123"):
+    """The comparison can finish successfully and still report missing or different answers."""
+    pages = Path(command[3]).read_text().splitlines()
+    hosts = {page.split("/")[2] for page in pages}
+    # One first visit per host, then each page on a connection that stays open.
+    expected = rounds * len(protocols) * (len(hosts) + len(pages))
+    with tempfile.TemporaryDirectory(prefix="visits-") as folder:
+        args = [*command, "--rounds", str(rounds), "--protocols", protocols, "--raw", folder]
+        done = subprocess.run(args, capture_output=True, text=True)
+        if done.returncode:
+            raise RuntimeError(f"The training client exited with status {done.returncode}. Check its output and run the build again.\n"
+                               f"{done.stdout}{done.stderr}")
+        differences = (Path(folder) / "differences.tsv").read_text()
+        visits = len((Path(folder) / "times.tsv").read_text().splitlines())
+        if differences or not expected or visits != expected:
+            raise RuntimeError(f"The training client recorded {visits} of {expected} visits. Check its answers and run the build again.\n"
+                               f"{done.stdout}{differences[:2000]}")
+        return done
+
+
 def ask(line, pages, fields, until, answers):
     """Asks for these pages, one after the other."""
     line.connect()
@@ -334,9 +363,8 @@ def look(job):
                 pages = [f"{front}/small", f"{front}/large"][: 1 + (number % 8 == 0)]
                 # Some of them come with a new connection each time.
                 fields = {"Connection": "close"} if kind == "secure" and number % 4 == 1 else {}
-                visitors.append(threading.Thread(target=ask, args=(line, pages, fields, until, answers)))
-            [one.start() for one in visitors]
-            [one.join() for one in visitors]
+                visitors.append((line, pages, fields, until, answers))
+            visit_all(ask, visitors)
             if set(answers) != {1024, 65536}:
                 raise RuntimeError("The server has not answered as it should.")
         elif kind == "rest":
@@ -348,8 +376,8 @@ def look(job):
         else:
             here, protocol = f"127.0.0.1:{secure}", {"browser": "1", "http2": "2", "http3": "3"}[kind]
             for exchange in ("new", "usual"):
-                command = [compare, here, here, folder / "gather.txt", "--roots", folder / "own.pem", "--protocols", protocol]
-                subprocess.run([*command, "--at-once", "16", "--rounds", "20", "--exchange", exchange], check=True, capture_output=True)
+                command = [compare, here, here, folder / "gather.txt", "--roots", folder / "own.pem", "--at-once", "16"]
+                checked_visit([*command, "--exchange", exchange], 20, protocol)
         done.set()
         if kind != "rest":
             crowd.join()

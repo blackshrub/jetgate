@@ -79,6 +79,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "cache"
+version = "1.0.0"
+
+[[package]]
 name = "cc"
 version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -121,6 +125,7 @@ name = "compare"
 version = "0.0.1"
 dependencies = [
  "brotli-decompressor",
+ "cache",
  "http",
  "libc",
  "miniz_oxide",

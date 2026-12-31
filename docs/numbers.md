@@ -284,6 +284,11 @@ To repeat the tests, use a machine with no other workloads.
   [`bench/learn.py`](../bench/learn.py), which builds it twice and lets the compiler learn from a run of the server in between
   (profile-guided optimization). A plain `cargo build --release` gives a slower program. The other servers are the official images, or were
   built by `bench/sources.sh` and `bench/firewalls.sh`, where the options of each build can be read.
+  When you build from current source, training stops if a visitor fails, the comparison client reports a difference or a fault, or a
+  scheduled visit is missing. Check the reported error and rerun `bench/learn.py` in a fresh output directory before measuring.
+  [The comparison client](../bench/compare) checks how long a response remains fresh. When both reference responses give the
+  same interval from `Date` to `Expires`, a response sent one second later can expire one second later. A change to the
+  interval still counts as a difference.
 - **Kernel interface.** jetgate ran over epoll in all tests (`JETGATE_WITHOUT_IO_URING=1`), as it does in containers, where io_uring is
   usually blocked. Without this setting it uses io_uring wherever the system permits it.
 - **Servers that wait.** Three servers leave much of their processor time unused in some tests, because their requests wait for something else.

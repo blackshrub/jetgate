@@ -34,6 +34,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -258,31 +259,32 @@ def visit(server, visitor, counts):
             (alone / "jetgate.conf").write_text(FORWARDS.format(rules=rules, forward=FORWARD, application=APPLICATION))
             apart = {"LLVM_PROFILE_FILE": f"{counts}/{name}-%m-%p.profraw", "JETGATE_STATE": str(alone / "state")}
             running = subprocess.Popen([server, alone], stdout=said, stderr=said, env={**os.environ, **apart, **more})
-            wait(running, FORWARD, folder)
             try:
+                wait(running, FORWARD, folder)
                 # The first one asks here, so that a mistake ends everything.
                 forward(time.monotonic() + 0.1)
-                visitors = [threading.Thread(target=forward, args=(time.monotonic() + FORWARDING,)) for _ in range(CONNECTIONS)]
-                [one.start() for one in visitors]
-                [one.join() for one in visitors]
+                gather.visit_all(forward, [(time.monotonic() + FORWARDING,) for _ in range(CONNECTIONS)])
             finally:
                 running.send_signal(signal.SIGTERM)
                 running.wait(60)
         running = subprocess.Popen([server, folder / "site.conf"], stdout=said, stderr=said)
         here = f"127.0.0.1:{SECURE}"
-        compare = [visitor, here, here, folder / "pages.txt", "--roots", folder / "own.pem", "--at-once", "2", "--rounds"]
-        wait(running, SECURE, folder)
-        until = time.monotonic() + SECONDS
-        for _ in range(2):
-            threading.Thread(target=ask, args=(until,)).start()
-        first = subprocess.run([*compare, "2"], capture_output=True, text=True)
-        print(first.stdout, first.stderr, sep="")
-        while time.monotonic() < until:
-            both = [subprocess.Popen([*compare, "20", "--exchange", kind], stdout=subprocess.DEVNULL) for kind in ("new", "usual")]
-            [one.wait() for one in both]
-        time.sleep(1)
-        running.send_signal(signal.SIGTERM)
-        running.wait(60)
+        compare = [visitor, here, here, folder / "pages.txt", "--roots", folder / "own.pem", "--at-once", "2"]
+        try:
+            wait(running, SECURE, folder)
+            until = time.monotonic() + SECONDS
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                visitors = [pool.submit(ask, until) for _ in range(2)]
+                first = gather.checked_visit(compare, 2)
+                print(first.stdout, first.stderr, sep="")
+                while time.monotonic() < until:
+                    gather.visit_all(gather.checked_visit, [([*compare, "--exchange", kind], 20) for kind in ("new", "usual")])
+                for visitor in visitors:
+                    visitor.result()
+            time.sleep(1)
+        finally:
+            running.send_signal(signal.SIGTERM)
+            running.wait(60)
 
 
 def side_by_side(folder, alone, visitor, tool, names):
@@ -367,4 +369,5 @@ def main():
     print(f"Ready: {folder / 'jetgate'}")
 
 
-main()
+if __name__ == "__main__":
+    main()

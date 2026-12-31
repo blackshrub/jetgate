@@ -126,6 +126,17 @@ fn apart(one: &[u8], other: &[u8]) -> usize {
     count.values().map(|n| n.unsigned_abs() as usize).sum()
 }
 
+/// A relative lifetime advances with Date. A missing, repeated or invalid field still needs a literal comparison.
+fn lifetime(answer: &Answer) -> Option<u64> {
+    let now = std::time::UNIX_EPOCH.elapsed().ok()?.as_secs();
+    let time = |name: &str| {
+        let mut values = answer.fields.iter().filter(|(key, _)| key == name);
+        let (_, value) = values.next()?;
+        if values.next().is_some() { None } else { cache::read_date(value.as_bytes(), now) }
+    };
+    time("expires")?.checked_sub(time("date")?)
+}
+
 /// What is not the same in these answers. `again` is a second one of the old server: what changes there by itself may change here too.
 fn differences(old: &Answer, again: &Answer, new: &Answer) -> Vec<String> {
     let mut found = Vec::new();
@@ -153,7 +164,23 @@ fn differences(old: &Answer, again: &Answer, new: &Answer) -> Vec<String> {
     };
     let (before, twice, now) = (lines(old), lines(again), lines(new));
     for name in before.keys().chain(now.keys().filter(|name| !before.contains_key(*name))) {
-        if !NOT_COMPARED.contains(&&**name) && before.get(name) != now.get(name) && before.get(name) == twice.get(name) {
+        if NOT_COMPARED.contains(&&**name) {
+            continue;
+        }
+        let fixed = before.get(name) == twice.get(name);
+        if fixed && before.get(name) == now.get(name) {
+            continue;
+        }
+        if name == "expires"
+            && let Some(age) = lifetime(old)
+            && lifetime(again) == Some(age)
+        {
+            let current = lifetime(new);
+            if current != Some(age) {
+                let current = current.map_or_else(|| "no valid lifetime".to_owned(), |seconds| format!("{seconds} s"));
+                found.push(format!("expires: {age} s after Date and now {current}"));
+            }
+        } else if fixed {
             let show = |lines: Option<&Vec<String>>| lines.map_or("nothing".to_owned(), |values| values.join(" | "));
             found.push(format!("{name}: {} and now {}", show(before.get(name)), show(now.get(name))));
         }
@@ -408,5 +435,44 @@ fn main() {
         let [times, differences] = tables.into_inner().unwrap();
         fs::write(folder.join("times.tsv"), times).unwrap();
         fs::write(folder.join("differences.tsv"), differences).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn timed_response(sent: u8, expires: u8) -> Answer {
+        let fields = vec![
+            ("date".into(), format!("Thu, 31 Dec 2026 09:55:{sent:02} GMT")),
+            ("expires".into(), format!("Sat, 30 Jan 2027 09:55:{expires:02} GMT")),
+        ];
+        Answer { fields, ..Answer::default() }
+    }
+
+    #[test]
+    fn the_same_lifetime_can_end_one_second_later() {
+        let old = timed_response(14, 14);
+        let next = timed_response(15, 15);
+        assert!(differences(&old, &old, &next).is_empty());
+        assert!(differences(&old, &next, &timed_response(16, 16)).is_empty());
+        assert!(!differences(&old, &old, &timed_response(15, 16)).is_empty());
+        assert!(!differences(&old, &next, &timed_response(16, 17)).is_empty());
+        // The two references show a relative lifetime. Keeping the first timestamp would shorten it.
+        let changed = differences(&old, &next, &timed_response(16, 14));
+        assert_eq!(changed, ["expires: 2592000 s after Date and now 2591998 s"]);
+    }
+
+    #[test]
+    fn a_fixed_expiry_or_an_unusable_clock_still_counts() {
+        let old = timed_response(14, 14);
+        let fixed = timed_response(15, 14);
+        assert!(differences(&old, &fixed, &fixed).is_empty());
+        assert!(!differences(&old, &fixed, &timed_response(16, 16)).is_empty());
+        let mut next = timed_response(15, 15);
+        next.fields.push(next.fields[0].clone());
+        assert!(!differences(&old, &old, &next).is_empty());
+        next.fields.retain(|(key, _)| key != "date");
+        assert!(!differences(&old, &old, &next).is_empty());
     }
 }

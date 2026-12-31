@@ -151,10 +151,15 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Building from source
 
+- [Profile training](docs/numbers.md#test-method) now stops if a visitor fails or a comparison reports different answers, errors or
+  missing visits. A failure in one worker could previously leave the build running with incomplete counts.
 - The [source archive](docs/install.md#build-from-source) now includes the exact dependencies of the client used to train the release build.
   Packaging from the extracted archive preserves the commit time without Git.
 
 ### Measurements
+
+- [Response comparisons](docs/numbers.md#test-method) now recognise the same cache lifetime across a change of the second.
+  Previously, two identical responses a second apart could appear to disagree about `Expires`.
 
 - [Field runs](docs/numbers.md#test-method) now record a competitor with five disturbed attempts as having no result at that load.
   An incomplete run, a failed job or a missing clean result for jetgate still stops publication.
