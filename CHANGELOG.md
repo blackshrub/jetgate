@@ -7,6 +7,8 @@ within version 1.
 
 ### Measurements
 
+- [Rebuilding the tables and charts](docs/numbers.md#rebuild-the-tables-and-charts) from `bench/results/field` now preserves the
+  original samples. Previously, the command deleted its input and stopped.
 - All [benchmark results](docs/numbers.md) now come from the released version 1.0.0. They include the reverse proxy with 1 to 10,240 connections
   and the firewall off, and the page lists the four comparisons in which another server leads.
 - [`bench/against.py`](bench/against.py) compares two versions of jetgate in every test of the benchmark.

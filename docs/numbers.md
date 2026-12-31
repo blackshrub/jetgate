@@ -254,6 +254,12 @@ lost when its connection is refused or closed early, or when the response is not
 of requests is no measure of speed. A first run of the same length answered 2,100,503 requests with 57 changes and 18 takeovers, and lost
 none either. The result of the second run is in [`bench/results/changes.json`](../bench/results/changes.json).
 
+## Rebuild the tables and charts
+
+From the repository root, run `python3 bench/report.py --check` to compare the published results with the recorded samples.
+If a table or chart differs, run `python3 bench/publish.py bench/results/field` to rebuild it. This keeps the original samples
+and measurement date. Run the check again to confirm the result.
+
 ## Test method
 
 [`bench/field.sh`](../bench/field.sh) runs the tests. [`bench/publish.py`](../bench/publish.py) turns the output into the tables and charts on this page.

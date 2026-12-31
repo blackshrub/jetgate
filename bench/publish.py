@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Puts the results of field.sh into docs/numbers.md, README.md, its pictures and the website.
 
-usage: bench/publish.py RESULTS
+usage: python3 bench/publish.py RESULTS
 RESULTS is the folder that field.sh has filled. Everything in docs/numbers.md and README.md that stands between two marks is written anew. All
 tables, one file for each number of cores, and the raw samples go to bench/results/field.
 """
@@ -273,20 +273,30 @@ def check():
         for name in ("README.md", "docs", "bench", "site/src/numbers.json"):
             (copy / name).parent.mkdir(parents=True, exist_ok=True)
             (shutil.copytree if (tree / name).is_dir() else shutil.copy2)(tree / name, copy / name)
-        run = subprocess.run([sys.executable, "-B", copy / "bench/publish.py", KEPT], capture_output=True, text=True)
-        if run.returncode:
-            sys.exit(run.stdout + run.stderr)
-        for path in (one for name in written for one in ([copy / name] if (copy / name).is_file() else sorted((copy / name).rglob("*")))):
-            own = tree / path.relative_to(copy)
-            if path.is_file() and (not own.is_file() or own.read_bytes() != path.read_bytes()):
-                sys.exit(f"{own} differs from the raw results. Run bench/publish.py bench/results/field.")
+        # Publish new results, then repeat the repair command with the copy's own samples.
+        for source in (KEPT, copy / "bench/results/field"):
+            run = subprocess.run([sys.executable, "-B", copy / "bench/publish.py", source], capture_output=True, text=True)
+            if run.returncode:
+                sys.exit(run.stdout + run.stderr)
+            for name in written:
+                item = copy / name
+                for path in sorted(item.rglob("*")) if item.is_dir() else [item]:
+                    own = tree / path.relative_to(copy)
+                    if path.is_file() and (not own.is_file() or own.read_bytes() != path.read_bytes()):
+                        sys.exit(f"{own} differs from the raw results. Run python3 bench/publish.py bench/results/field.")
     print(f"README.md, docs and the pictures agree with the samples in {KEPT.relative_to(tree)}.")
 
 
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
-    root = Path(sys.argv[1])
+    root = Path(sys.argv[1]).resolve()
+    site = HERE.parent / "site"
+    raw = site / "public/results"
+    for target in (KEPT, raw):
+        output = target.resolve()
+        if root in output.parents or output in root.parents or (target == raw and root == output):
+            sys.exit(f"Publishing would overwrite the input in {root}. Copy the samples to a separate folder and use that folder instead.")
     passes, clock, measured = field_samples(root)
     running = still_running(FIELDS.keys() - {field for _, field in measured})
     repeated = more_passes(measured, passes)
@@ -313,18 +323,18 @@ def main():
     missing = SERVERS.keys() - without[DIFFERENT].keys()
     if missing:
         print(f"without a result on {large} cores:", ", ".join(sorted(missing)))
-    if KEPT.exists():
-        shutil.rmtree(KEPT)
-    shutil.copytree(root, KEPT, ignore=shutil.ignore_patterns("*.err", "not-the-limit.txt"))
-    (KEPT / "day.txt").write_text(f"{day_of(root):%Y-%m-%d}\n")
+    if not KEPT.exists() or not root.samefile(KEPT):
+        if KEPT.exists():
+            shutil.rmtree(KEPT)
+        shutil.copytree(root, KEPT, ignore=shutil.ignore_patterns("*.err", "not-the-limit.txt"))
+    if not (KEPT / "day.txt").exists():
+        (KEPT / "day.txt").write_text(f"{day_of(root):%Y-%m-%d}\n")
     # The runs before the field had two workloads on two cores, in files of their own.
     for old in (HERE / "results").glob("with*-*.txt"):
         old.unlink()
     for w, end in ((pictures.WIDE, ""), (pictures.PHONE, "-phone")):
         for measure, *_ in MEASURES:
             (HERE.parent / f"docs/pictures/every-{measure}{end}.svg").write_text(pictures.every(w, everything, measure))
-    site = HERE.parent / "site"
-    raw = site / "public/results"
     if raw.exists():
         shutil.rmtree(raw)
     raw.mkdir(parents=True)
