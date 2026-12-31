@@ -319,23 +319,36 @@ fn move_them(screen: &Screen, sources: &[Source], chosen: &[(usize, usize)], is_
     // How each site answers until now.
     let staying = fates.iter().filter_map(Fate::rest).flat_map(|(source, _, rest)| rest.iter().map(move |site| (source, *site)));
     let asked: Vec<Asked> = sites.iter().copied().chain(staying).flat_map(|(source, site)| Asked::all(source, site)).collect();
+    let mut record = Record::read();
     let mut changes = Changes::default();
     let written = write(&sites, &mut changes);
     let mut made: Vec<Beside> = Vec::new();
     let ready = written.and_then(|files| {
-        let mut taken = Record::read().names();
+        let mut taken = record.names();
         taken.extend(sites.iter().flat_map(|(_, site)| names(&site.names)).map(str::to_owned));
         for (source, service, rest) in fates.iter().filter_map(Fate::rest) {
             made.extend(beside::prepare(source, service, rest, &mut taken, &mut changes)?);
         }
         for fate in &fates {
-            if let Fate::Stops(source, service) = fate
-                && source.is_beside
-            {
-                changes.write(&beside::hands_on(service), "")?;
+            if let Fate::Stops(source, service) = fate {
+                if source.is_beside {
+                    changes.write(&beside::hands_on(service), "")?;
+                    record.beside.retain(|one| one != service);
+                }
+                record.stopped.push(service.clone());
             }
         }
-        check(screen, &files).map(|()| files)
+        check(screen, &files)?;
+        // The way back must be on disk before any service stops. Undo it with the files if the move fails.
+        let folder = Path::new(USUAL).join("sites");
+        record.made.extend(changes.made.iter().filter(|path| path.is_file() && path.starts_with(&folder)).cloned());
+        for (source, site) in &sites {
+            let service = source.holder.as_ref().and_then(|holder| holder.service.clone()).unwrap_or_default();
+            record.moved.push((service, site.names.clone()));
+        }
+        record.beside.extend(made.iter().map(Beside::service));
+        record.write(&Record::path(), &mut changes)?;
+        Ok(files)
     });
     let files = match ready {
         Ok(files) => files,
@@ -380,29 +393,16 @@ fn move_them(screen: &Screen, sources: &[Source], chosen: &[(usize, usize)], is_
         1 => screen.done("Compared", "1 site answers as before"),
         number => screen.done("Compared", format_args!("{number} sites answer as before")),
     }
-    let mut record = Record::read();
     for fate in &fates {
         if let Fate::Stops(source, service) = fate {
             if source.is_beside {
                 beside::forget(service);
                 let _ = fs::remove_file(beside::hands_on(service));
-                record.beside.retain(|one| one != service);
             }
             if let Err(why) = care.forget(service) {
                 screen.warn(format_args!("{service} would come back with the next start of this machine: {why}"));
             }
-            record.stopped.push(service.clone());
         }
-    }
-    let folder = Path::new(USUAL).join("sites");
-    record.made.extend(changes.made.iter().filter(|path| path.is_file() && path.starts_with(&folder)).cloned());
-    for (source, site) in &sites {
-        let service = source.holder.as_ref().and_then(|holder| holder.service.clone()).unwrap_or_default();
-        record.moved.push((service, site.names.clone()));
-    }
-    record.beside.extend(made.iter().map(Beside::service));
-    if let Err(why) = record.write() {
-        screen.warn(format_args!("\"jetgate switch back\" will not know what to do: {why}"));
     }
     println!("\n  {} jetgate now.\n", screen.strong(format_args!("{} on", count(sites.len(), "site"))));
     for (what, how) in [
@@ -617,8 +617,19 @@ impl Record {
     }
 
     pub fn read() -> Self {
+        Self::load(&Self::path()).unwrap_or_else(|why| fail(why))
+    }
+
+    fn load(path: &Path) -> Result<Self, String> {
         let mut record = Self::default();
-        for line in fs::read_to_string(Self::path()).unwrap_or_default().lines() {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => return Ok(record),
+            Err(why) => {
+                return Err(format!("Cannot read {}: {why}. Check the saved file and its permissions before continuing.", path.display()));
+            }
+        };
+        for line in text.lines() {
             match line.split_once(' ') {
                 Some(("made", path)) => record.made.push(path.into()),
                 Some(("stopped", service)) => record.stopped.push(service.to_owned()),
@@ -630,17 +641,19 @@ impl Record {
                 _ => {}
             }
         }
-        record
+        Ok(record)
     }
 
-    fn write(&self) -> Result<(), String> {
+    fn write(&self, path: &Path, changes: &mut Changes) -> Result<(), String> {
         let made = self.made.iter().map(|path| format!("made {}\n", path.display()));
         let stopped = self.stopped.iter().map(|service| format!("stopped {service}\n"));
         let beside = self.beside.iter().map(|service| format!("beside {service}\n"));
         let moved = self.moved.iter().map(|(service, site)| format!("moved {service} {site}\n"));
         let text: String = made.chain(stopped).chain(beside).chain(moved).collect();
-        let _ = fs::create_dir_all(certificates::state());
-        fs::write(Self::path(), text).map_err(|e| format!("{} cannot be written: {e}", Self::path().display()))
+        if let Some(folder) = path.parent() {
+            changes.folder(folder, 0o700)?;
+        }
+        changes.write(path, &text).map_err(|why| format!("{why}\nCheck the state folder and free space before moving sites."))
     }
 }
 
@@ -805,6 +818,37 @@ mod tests {
     fn a_move_sees_the_final_status_over_tls() {
         let response = b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n";
         assert_eq!(asked(true, response), Some(503));
+    }
+
+    #[test]
+    fn reversing_a_move_also_restores_its_record() {
+        let folder = std::env::temp_dir().join(format!("jetgate-switch-undo-{}", std::process::id()));
+        let file = folder.join("switched");
+        let mut record = Record::default();
+        record.moved.push(("old".to_owned(), "one.test".to_owned()));
+        let mut first = Changes::default();
+        record.write(&file, &mut first).unwrap();
+        record.moved.push(("old".to_owned(), "two.test".to_owned()));
+        let mut next = Changes::default();
+        record.write(&file, &mut next).unwrap();
+        assert!(Record::load(&file).unwrap().has("old", "two.test"));
+        next.undo();
+        let previous = Record::load(&file).unwrap();
+        first.undo();
+        assert!(previous.has("old", "one.test"));
+        assert!(!previous.has("old", "two.test"));
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn an_unreadable_move_record_is_different_from_a_first_move() {
+        let folder = std::env::temp_dir().join(format!("jetgate-switch-state-{}", std::process::id()));
+        let record = folder.join("switched");
+        assert!(Record::load(&record).unwrap().made.is_empty());
+        fs::create_dir_all(&record).unwrap();
+        let result = Record::load(&record);
+        fs::remove_dir_all(folder).unwrap();
+        assert!(result.is_err_and(|why| why.contains("switched")));
     }
 
     #[test]

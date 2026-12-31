@@ -63,9 +63,12 @@ HTTP and HTTPS where configured. It skips interim responses such as 103 Early Hi
 jetgate retries for a few seconds and then reverses the move if the difference persists.
 
 - **The files of the other servers stay as they are.** jetgate writes a file for each site to `/etc/jetgate/sites`.
+  It saves the list needed by `jetgate switch back` before it stops any service. A failed move restores the previous list.
 - **Sites that you do not tick go on.** With nginx, Angie and Caddy 2.7 or newer, jetgate takes ports 80 and 443 and hands these sites on by
   their names, still encrypted. The other server keeps their certificates and sees the address of the visitor. A change in its files is
-  live as soon as you save it, if that server finds no mistake in it. With Apache, HAProxy and OpenResty, all sites move or none.
+  live as soon as you save it, if that server finds no mistake in it. If jetgate refuses to reload the new site list, the previous
+  list is restored. Correct the reported error and repeat the `jetgate switch follow` command in the message.
+  With Apache, HAProxy and OpenResty, all sites move or none.
 - **A site that cannot move is in the list with the reason**, and with the line in its file.
 - **Certificates move along.** jetgate renews those of Let's Encrypt from then on.
 

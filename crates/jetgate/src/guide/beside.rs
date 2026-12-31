@@ -201,41 +201,49 @@ pub fn copy(service: &str) -> bool {
 /// `jetgate switch follow NAME`, when somebody has changed its files.
 pub fn follow(service: &str) -> bool {
     let known = Known::of(service);
+    let record = Record::read();
     let text = known.copy().unwrap_or_else(|why| fail(why));
     let copy = with_ending(&known.file);
     // The copy of Caddy's file still reads the others that belong to it.
-    if known.name != "Caddy" && is_same(&copy, &text) {
-        return true;
+    if known.name == "Caddy" || !is_same(&copy, &text) {
+        let new = PathBuf::from(format!("{}-new", copy.display()));
+        let tried = fs::write(&new, &text).map_err(|e| e.to_string()).and_then(|()| try_it(&known.name, &new));
+        let _ = fs::remove_file(&new);
+        if let Err(why) = tried {
+            fail(format_args!("{} goes on as before, because its files have a mistake.\n{why}", known.name));
+        }
+        // It makes the copy itself.
+        if let Err(why) = systemctl(&["reload", service]) {
+            fail(why);
+        }
     }
-    let new = PathBuf::from(format!("{}-new", copy.display()));
-    let tried = fs::write(&new, &text).map_err(|e| e.to_string()).and_then(|()| try_it(&known.name, &new));
-    let _ = fs::remove_file(&new);
-    if let Err(why) = tried {
-        fail(format_args!("{} goes on as before, because its files have a mistake.\n{why}", known.name));
-    }
-    // It makes the copy itself.
-    if let Err(why) = systemctl(&["reload", service]) {
-        fail(why);
-    }
-    // A new site gets its visitors too.
-    let (source, record) = (found::of_file(&known.file), Record::read());
+    // The other server may already have the change while jetgate still has its previous list.
+    let source = found::of_file(&known.file);
     if source.trouble.is_none() {
         let rest: Vec<&One> = source.sites.iter().filter(|site| !record.has(service, &site.names)).collect();
         let mut taken = record.names();
         let text = hand_on(&known, &rest, &mut taken);
         let file = hands_on(service);
         if !is_same(&file, &text) {
-            let old = fs::read_to_string(&file).unwrap_or_default();
-            let done = replace(&file, &text)
-                .and_then(|()| running().map_or(Ok(()), |server| server.ask("reload").map(|_| ()).map_err(|e| e.to_string())));
-            if let Err(why) = done {
-                let _ = replace(&file, &old);
-                fail(why);
-            }
+            let reload = || running().map_or_else(|| Ok(Ok(String::new())), |server| server.ask("reload"));
+            update_sites(&file, &text, reload)
+                .unwrap_or_else(|why| fail(format_args!("{why}\nCheck the configuration and run jetgate switch follow {service} again.")));
         }
     }
     println!("{} has taken over the change in its files.", known.name);
     true
+}
+
+fn update_sites(file: &Path, text: &str, reload: impl FnOnce() -> std::io::Result<Result<String, String>>) -> Result<(), String> {
+    let old = fs::read_to_string(file).map_err(|e| format!("{} cannot be read: {e}", file.display()))?;
+    replace(file, text)?;
+    let why = match reload() {
+        Ok(Ok(_)) => return Ok(()),
+        Ok(Err(why)) => why,
+        Err(error) => format!("jetgate did not answer: {error}"),
+    };
+    replace(file, &old).map_err(|trouble| format!("{why}\nThe previous site list could not be restored: {trouble}"))?;
+    Err(why)
 }
 
 fn is_same(path: &Path, text: &str) -> bool {
@@ -639,6 +647,24 @@ fn end_of_lua(text: &[u8], mut at: usize) -> usize {
 mod tests {
     use super::*;
     use config::apart::Piece;
+
+    #[test]
+    fn a_refused_reload_restores_the_previous_site_list() {
+        let file = std::env::temp_dir().join(format!("jetgate-beside-sites-{}.conf", std::process::id()));
+        fs::write(&file, "one").unwrap();
+        let result = update_sites(&file, "two", || Ok(Err("reload refused".to_owned())));
+        let kept = fs::read_to_string(&file).unwrap();
+        let lost = update_sites(&file, "two", || Err(std::io::ErrorKind::BrokenPipe.into()));
+        let after = fs::read_to_string(&file).unwrap();
+        update_sites(&file, "two", || Ok(Ok(String::new()))).unwrap();
+        let retried = fs::read_to_string(&file).unwrap();
+        fs::remove_file(file).unwrap();
+        assert_eq!(result, Err("reload refused".to_owned()));
+        assert_eq!(kept, "one");
+        assert!(lost.is_err());
+        assert_eq!(after, "one");
+        assert_eq!(retried, "two");
+    }
 
     #[test]
     fn nginx_gets_other_ports_and_nothing_else_changes() {

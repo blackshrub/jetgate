@@ -288,13 +288,30 @@ impl Played {
         self.socket.send_to(&datagrams[0], ("127.0.0.1", self.port)).unwrap();
     }
 
+    fn receive(&mut self) -> Option<Message> {
+        let mut datagram = [0; 1500];
+        let length = self.socket.recv(&mut datagram).ok()?;
+        self.cluster.open(&datagram[..length], since_1970()).map(|(_, message)| message)
+    }
+
+    #[track_caller]
+    fn expect(&mut self, wanted: impl Fn(&Message) -> bool) {
+        let begin = Instant::now();
+        while begin.elapsed() < TOLD * 5 {
+            let Some(message) = self.receive() else { continue };
+            if wanted(&message) {
+                return;
+            }
+            assert!(matches!(message, Message::Alive { .. } | Message::Ask), "unexpected message: {message:?}");
+        }
+        panic!("no reply from the other server");
+    }
+
     /// What the first server says within this time, except that it is there and that it asks what it has missed.
     fn hear(&mut self, time: Duration) -> Vec<Message> {
-        let (begin, mut said, mut datagram) = (Instant::now(), Vec::new(), [0; 1500]);
+        let (begin, mut said) = (Instant::now(), Vec::new());
         while begin.elapsed() < time {
-            let Ok(length) = self.socket.recv(&mut datagram) else { continue };
-            let message = self.cluster.open(&datagram[..length], since_1970()).map(|(_, message)| message);
-            said.extend(message.filter(|message| !matches!(message, Message::Alive { .. } | Message::Ask)));
+            said.extend(self.receive().filter(|message| !matches!(message, Message::Alive { .. } | Message::Ask)));
         }
         said
     }
@@ -335,8 +352,10 @@ fn an_issuer_may_ask_another_server_than_the_one_that_has_ordered() {
     let mut one = Server::with(&meeting.lines(1, "127.0.0.1 127.0.0.3", "key"), &[]);
     let request = "GET /.well-known/acme-challenge/token HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n";
     assert_eq!(common::parts(&one.send(request)).0, 404);
+    // The HTTP worker can answer before the cluster thread has opened its socket.
+    played.expect(|message| matches!(message, Message::Alive { .. }));
     played.say(&Message::Proof { number: 7, answer: "token.thumb".to_owned() });
-    assert_eq!(played.hear(TOLD / 4), [Message::Heard { number: 7 }]);
+    played.expect(|message| matches!(message, Message::Heard { number: 7 }));
     assert_eq!(common::parts(&one.send(request)), (200, b"token.thumb".to_vec()));
 
     // Whoever has heard everything hears that it ends, and keeps its cache however long it is away.
