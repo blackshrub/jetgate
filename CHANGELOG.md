@@ -93,6 +93,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **HTTP/3:** somebody who could read the packets of a visitor was able to end the connection of this visitor. The value for it was in the
   response to a packet that arrived at another address of the same server. IPv4 and IPv6 count as two addresses, so most servers are
   affected. Each address now has a key of its own.
+- **HTTP/3 and forged addresses:** somebody who sends packets in the name of another address could have jetgate send up to 70 times as many
+  bytes to it. An address that has not answered now receives at most three times what came from it, whatever the reason. A whole connection
+  can send 6 KB beyond this, so that a phone that changes its network goes on without a pause.
 - **Cache:** a page that the application made for one user could be delivered to another user of the same site. This was possible if jetgate
   told the application who the user is, for example with `ask … { pass Remote-User }`, with `app-header X-User {user}` or with the name in a
   client certificate, and if the application did not mark the page as `private`. jetgate now stores such a page only if the key of the cache
@@ -297,6 +300,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 - [A manual page, and commands and options with the Tab key](docs/running.md#manual-page-and-shell-completion) in bash, zsh and fish.
 - [Colors for the configuration](editors/README.md) in VS Code, Vim and Neovim.
+- `jetgate status` no longer reports 0 visitors for the previous process in the first moment after a restart.
 
 ## 1.0.0
 

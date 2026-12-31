@@ -234,15 +234,15 @@ pub struct Older {
     pub number: u32,
     pub generation: u8,
     pub line: Line,
-    /// How many visitors it has said to have.
-    pub left: usize,
+    /// How many visitors it has said to have. Nothing until it has said so.
+    pub left: Option<usize>,
     /// How many requests are still under way there: for each address that is paused, and for each address in a group.
     pub busy: BTreeMap<String, u32>,
 }
 
 impl Older {
     pub fn new(number: u32, generation: u8, line: Line) -> Self {
-        Self { number, generation, line, left: 0, busy: BTreeMap::new() }
+        Self { number, generation, line, left: None, busy: BTreeMap::new() }
     }
 }
 

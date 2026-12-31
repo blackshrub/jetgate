@@ -86,6 +86,9 @@ struct Pair {
     now: Instant,
     /// State of the random numbers, 0 for a network without faults.
     faults: u64,
+    /// Where the client is, and how many bytes went to other addresses.
+    from: SocketAddr,
+    elsewhere: usize,
 }
 
 impl Pair {
@@ -108,7 +111,8 @@ impl Pair {
         let now = Instant::now();
         let (handle, quic) = client.connect(now, trust.clone(), server_address(), "localhost").unwrap();
         let server = Endpoint::new(tls.clone(), limits, HOME, [1; 32]).unwrap();
-        Self { server, app: App::default(), client, handle, quic, lost: None, got: HashMap::new(), resets: HashMap::new(), now, faults }
+        let (app, got, resets, from) = (App::default(), HashMap::new(), HashMap::new(), client_address());
+        Self { server, app, client, handle, quic, lost: None, got, resets, now, faults, from, elsewhere: 0 }
     }
 
     /// Talks to the server of another client. What the server hears meanwhile is in `self`.
@@ -172,11 +176,15 @@ impl Pair {
         }
         let mut answers = Vec::new();
         for datagram in self.network(sent) {
-            self.server.receive(self.now, client_address(), None, None, datagram, &mut self.app);
+            self.server.receive(self.now, self.from, None, None, datagram, &mut self.app);
         }
         while let Some(transmit) = self.server.transmit(self.now, 10, &mut buffer) {
-            assert_eq!(transmit.to, client_address());
-            answers.extend(buffer.chunks(transmit.segment.unwrap_or(buffer.len())).map(BytesMut::from));
+            if transmit.to == self.from {
+                answers.extend(buffer.chunks(transmit.segment.unwrap_or(buffer.len())).map(BytesMut::from));
+            } else {
+                assert_ne!(self.from, client_address());
+                self.elsewhere += buffer.len();
+            }
         }
         let answered = !answers.is_empty();
         for datagram in self.network(answers) {
@@ -193,7 +201,7 @@ impl Pair {
             Some(DatagramEvent::ConnectionEvent(_, event)) => self.quic.handle_event(event),
             // The client has ended its connection, and the network lost what says so. This tells the server (RFC 9000, section 10.3).
             Some(DatagramEvent::Response(_)) if self.quic.is_drained() => {
-                self.server.receive(self.now, client_address(), None, None, BytesMut::from(&reset[..]), &mut self.app);
+                self.server.receive(self.now, self.from, None, None, BytesMut::from(&reset[..]), &mut self.app);
             }
             other => assert!(other.is_none()),
         }
@@ -627,6 +635,88 @@ fn bad_network() {
         large_answer(Limits::default(), seed * 0x9e37_79b9);
         large_body(seed * 0x9e37_79b9);
     }
+}
+
+/// Sends a small datagram of the client from this address, which may not be its own. Returns its length, and what the server sends where.
+fn ping_from(pair: &mut Pair, from: SocketAddr) -> (usize, Vec<(SocketAddr, usize)>) {
+    let (mut buffer, mut answers) = (Vec::new(), Vec::new());
+    pair.now += Duration::from_millis(10);
+    pair.quic.ping();
+    assert!(pair.quic.poll_transmit(pair.now, 1, &mut buffer).is_some());
+    pair.server.receive(pair.now, from, None, None, BytesMut::from(&buffer[..]), &mut pair.app);
+    let sent = buffer.len();
+    while let Some(transmit) = pair.server.transmit(pair.now, 10, &mut buffer) {
+        answers.push((transmit.to, buffer.len()));
+    }
+    (sent, answers)
+}
+
+/// Whoever sends may name any address as its own. Little goes there until it has answered.
+#[test]
+fn an_address_of_somebody_else_gets_little() {
+    for addresses in [1, 2, 200] {
+        let mut pair = Pair::new(Limits::default(), 0);
+        let (mut sent, mut got) = (0, 0);
+        for number in 0..200 {
+            let victim = SocketAddr::from(([10, 1, 0, (number % addresses) as u8], 53));
+            let (size, answers) = ping_from(&mut pair, victim);
+            sent += size;
+            got += answers.iter().filter(|(to, _)| *to != client_address()).map(|(_, size)| size).sum::<usize>();
+        }
+        assert!(got <= 3 * sent + 6000, "{addresses} addresses: {sent} bytes brought them {got}");
+    }
+}
+
+/// The address of a client can change without its knowledge, such as behind a router. A small request may be all that comes from there.
+#[test]
+fn a_client_may_move() {
+    let mut pair = Pair::new(Limits::default(), 0);
+    let mut longest = 0;
+    for number in 0..100 {
+        pair.now += Duration::from_secs(20);
+        pair.from = ([10, 2, 0, number], 5000).into();
+        let start = pair.now;
+        let id = pair.ask(GET, true);
+        let stream = loop {
+            pair.round(1);
+            if let Some(Heard::Request(stream, ..)) = pair.heard().pop() {
+                break stream;
+            }
+        };
+        pair.server.respond(stream, 200, NONE, false);
+        pair.server.send(stream, &[b'x'; 5000], true);
+        while !pair.got[&id].1 {
+            pair.round(1);
+        }
+        longest = longest.max((pair.now - start).as_millis());
+        assert_eq!(pair.frames(id)[1].1.len(), 5000);
+        pair.run();
+    }
+    assert!(longest < 10, "{longest} ms");
+}
+
+#[test]
+fn a_client_may_move_during_a_large_answer() {
+    let mut pair = Pair::new(Limits::default(), 0);
+    let whole = vec![b'x'; 3_000_000];
+    let id = pair.ask(GET, true);
+    let stream = pair.request().0;
+    pair.server.respond(stream, 200, NONE, false);
+    let (start, mut sent, mut rounds) = (pair.now, pair.server.send(stream, &whole, true), 0);
+    while !pair.got[&id].1 {
+        rounds += 1;
+        assert!(rounds < 10_000, "{sent} bytes");
+        if rounds % 4 == 0 {
+            pair.from = ([10, 2, 0, 1], 5000 + rounds).into();
+        }
+        pair.round(5);
+        if !pair.heard().is_empty() {
+            sent += pair.server.send(stream, &whole[sent..], true);
+        }
+    }
+    assert!((pair.now - start).as_millis() < 200, "{rounds} rounds");
+    assert!(pair.from != client_address());
+    assert_eq!(pair.frames(id)[1].1.len(), whole.len());
 }
 
 #[test]

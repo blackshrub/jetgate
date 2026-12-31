@@ -1,4 +1,5 @@
 //! HTTP/3 for one worker, RFC 9114 and RFC 9204 on quinn-proto.
+mod addresses;
 mod connection;
 mod endpoint;
 mod frame;

@@ -925,7 +925,8 @@ impl Keeper {
             let _ = writeln!(out, "\nThe configuration was changed since then, but not taken over. See why with: jetgate check {path}");
         }
         for older in &self.older {
-            let _ = writeln!(out, "\nProcess {}, the server before this one, still has {}.", older.number, count(older.left, "visitor"));
+            let visitors = older.left.map_or_else(|| "visitors".to_owned(), |left| count(left, "visitor"));
+            let _ = writeln!(out, "\nProcess {}, the server before this one, still has {visitors}.", older.number);
         }
         for address in health::paused().into_keys() {
             let _ = writeln!(out, "\n{address} is paused. Send requests there again with: jetgate resume {address}");

@@ -405,7 +405,7 @@ fn note(older: &mut Older, text: &str) {
     }
     let (word, rest) = text.split_once(' ').unwrap_or((text, ""));
     match (word, rest.rsplit_once(' ')) {
-        ("left", _) => older.left = rest.parse().unwrap_or(older.left),
+        ("left", _) => older.left = rest.parse().ok().or(older.left),
         ("busy", Some((address, busy))) => _ = busy.parse().map(|busy| older.busy.insert(address.to_owned(), busy)),
         _ => {}
     }

@@ -1,13 +1,14 @@
 //! One client: its requests, and the frames of their streams.
 use super::{
     Code, Fault, Limits,
+    addresses::Addresses,
     frame::{self, DATA, HEADERS, Incoming, Reader},
     qpack,
     session::Handshake,
 };
 use crate::{Fields, Priority, Row, check_request, check_trailers};
 use bytes::{Buf, Bytes};
-use quinn_proto::{Dir, Event, ReadError, StreamEvent, StreamId, VarInt};
+use quinn_proto::{ConnectionEvent, Dir, Event, ReadError, StreamEvent, StreamId, Transmit, VarInt};
 use std::{
     cmp::Reverse,
     collections::HashMap,
@@ -184,6 +185,8 @@ pub struct Connection<V> {
     cancelled: u32,
     /// Whose it was when it began.
     pub block: IpAddr,
+    /// From the first datagram on that comes from another address.
+    addresses: Option<Box<Addresses>>,
     /// The one after the last request that came.
     next: u64,
     leaving: Leaving,
@@ -215,6 +218,7 @@ impl<V> Connection<V> {
             unsent: Vec::new(),
             cancelled: 0,
             block,
+            addresses: None,
             next: 0,
             leaving: Leaving::No,
             heads: None,
@@ -222,6 +226,25 @@ impl<V> Connection<V> {
             due: None,
             queued: false,
         }
+    }
+
+    /// Takes a datagram of so many bytes from there.
+    pub fn take(&mut self, now: Instant, from: SocketAddr, size: usize, event: ConnectionEvent) {
+        let before = self.quic.remote_address();
+        self.quic.handle_event(event);
+        if from != before && self.addresses.is_none() {
+            self.addresses = Some(Box::new(Addresses::new(before, now, self.quic.stats().path.sent_plpmtud_probes)));
+        }
+        if let Some(addresses) = &mut self.addresses {
+            addresses.note(from, size, self.quic.remote_address());
+        }
+    }
+
+    /// Whether this may go to its address. The client may never have been there.
+    pub fn may_send(&mut self, now: Instant, transmit: &Transmit) -> bool {
+        let Some(addresses) = &mut self.addresses else { return true };
+        let (at, probes) = (self.quic.remote_address(), self.quic.stats().path.sent_plpmtud_probes);
+        addresses.allow(now, at, transmit.destination, transmit.size, transmit.segment_size, probes)
     }
 
     /// Opens our control stream.

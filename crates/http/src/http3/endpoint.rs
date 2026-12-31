@@ -185,12 +185,12 @@ impl<V> Endpoint<V> {
         handler: &mut impl Handler<Visitor = V>,
     ) {
         self.now = now;
-        let mut reply = Vec::new();
+        let (mut reply, size) = (Vec::new(), datagram.len());
         match self.quic.handle(now, from, to, ecn.and_then(EcnCodepoint::from_bits), datagram, &mut reply) {
             Some(DatagramEvent::ConnectionEvent(handle, event)) => {
                 self.guard(handle.0, |endpoint| {
                     if let Some(Some(connection)) = endpoint.connections.get_mut(handle.0) {
-                        connection.quic.handle_event(event);
+                        connection.take(now, from, size, event);
                         endpoint.settle(handle.0, handler);
                     }
                 });
@@ -395,10 +395,13 @@ impl<V> Endpoint<V> {
     fn transmit_for(&mut self, number: usize, most: usize, buffer: &mut Vec<u8>) -> Option<Transmit> {
         let Some(Some(connection)) = self.connections.get_mut(number) else { return None };
         connection.flush();
-        if let Some(transmit) = connection.quic.poll_transmit(self.now, datagrams(&connection.quic, most), buffer) {
-            // The others come first now, so that a large answer does not hold them up.
-            self.queued.push_back(number);
-            return Some(transmit.into());
+        while let Some(transmit) = connection.quic.poll_transmit(self.now, datagrams(&connection.quic, most), buffer) {
+            if connection.may_send(self.now, &transmit) {
+                // The others come first now, so that a large answer does not hold them up.
+                self.queued.push_back(number);
+                return Some(transmit.into());
+            }
+            buffer.clear();
         }
         connection.queued = false;
         connection.spare = Vec::new();

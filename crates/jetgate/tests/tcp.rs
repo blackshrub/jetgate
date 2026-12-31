@@ -847,7 +847,13 @@ fn open_connections_outlive_a_reload_and_a_restart() {
         [(&mut old, "one "), (&mut new, "two ")].into_iter().for_each(|(visitors, app)| talk(visitors, app));
         let mut later = all("two ");
         assert!(server.say("reload").0);
-        has(&server.say("status").1, &[&format!("Process {first}, the server before this one, still has 6 visitors.")]);
+        let line = format!("Process {first}, the server before this one, still has ");
+        // It says how many they are a moment after the next one has begun.
+        wait_until("the first server has said how many visitors it has", || {
+            let status = server.say("status").1;
+            assert!(status.contains(&line) && !status.contains(&format!("{line}0 ")), "{status}");
+            status.contains(&format!("{line}6 visitors."))
+        });
         let (is_done, said) = server.restart();
         assert!(is_done, "{said}");
         [(&mut old, "one "), (&mut new, "two "), (&mut later, "two ")].into_iter().for_each(|(visitors, app)| talk(visitors, app));
