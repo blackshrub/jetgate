@@ -3,27 +3,26 @@ use crate::Error;
 
 /// The most content that fits into one record.
 pub const MAX_RECORD: usize = 65_535;
-/// A connection carries one request at a time, so all have the same number.
-pub(crate) const ID: u8 = 1;
-
 const BEGIN: u8 = 1;
 const PARAMS: u8 = 4;
 const STDIN: u8 = 5;
 const RESPONDER: u8 = 1;
 
-/// The empty record behind the body. A request without a body has only this one.
-pub const BODY_END: [u8; 8] = [1, STDIN, 0, ID, 0, 0, 0, 0];
-
-fn record(kind: u8, length: usize, padding: u8) -> [u8; 8] {
-    let [.., high, low] = length.to_be_bytes();
-    [1, kind, 0, ID, high, low, padding, 0]
+/// The empty record behind the body of the request with this number. A request without a body has only this one.
+pub const fn body_end(number: u16) -> [u8; 8] {
+    record(STDIN, number, 0, 0)
 }
 
-/// The head of the record with the next piece of the body, and the bytes that follow the piece. There are none if
+const fn record(kind: u8, number: u16, length: usize, padding: u8) -> [u8; 8] {
+    let ([first, second], [.., high, low]) = (number.to_be_bytes(), length.to_be_bytes());
+    [1, kind, first, second, high, low, padding, 0]
+}
+
+/// The head of the record with the next piece of the body of the request with this number, and the bytes that follow the piece. There are none if
 /// its length is a multiple of eight. `None`: the piece is longer than [`MAX_RECORD`], or empty and would end the body.
-pub fn stdin(length: usize) -> Option<([u8; 8], &'static [u8])> {
+pub fn stdin(number: u16, length: usize) -> Option<([u8; 8], &'static [u8])> {
     let padding = length.wrapping_neg() % 8;
-    (1..=MAX_RECORD).contains(&length).then(|| (record(STDIN, length, padding as u8), &[0; 7][..padding]))
+    (1..=MAX_RECORD).contains(&length).then(|| (record(STDIN, number, length, padding as u8), &[0; 7][..padding]))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -40,6 +39,8 @@ pub struct Params<'a> {
     out: &'a mut Vec<u8>,
     at: usize,
     protocol: Protocol,
+    /// The number of the request, which only FastCGI has.
+    number: u16,
     /// Where the request begins.
     begin: usize,
     /// Where the record at hand begins, or the block of all params.
@@ -48,30 +49,32 @@ pub struct Params<'a> {
 }
 
 impl<'a> Params<'a> {
-    /// With `keep` the application leaves the connection open for the next request. Without the length of the body
-    /// PHP-FPM sees none.
-    pub fn fastcgi(body: Option<u64>, keep: bool, out: &'a mut Vec<u8>) -> Self {
+    /// With `keep` the application leaves the connection open for the next request. That needs another number than this
+    /// one, or the two answers cannot be told apart. 0 is no number of a request. Without the length of the body PHP-FPM
+    /// sees none.
+    pub fn fastcgi(number: u16, body: Option<u64>, keep: bool, out: &'a mut Vec<u8>) -> Self {
         let begin = out.len();
-        out.extend_from_slice(&[1, BEGIN, 0, ID, 0, 8, 0, 0, 0, RESPONDER, keep.into(), 0, 0, 0, 0, 0]);
-        Self::new(Protocol::FastCgi, begin, 8, body, out)
+        out.extend_from_slice(&record(BEGIN, number, 8, 0));
+        out.extend_from_slice(&[0, RESPONDER, keep.into(), 0, 0, 0, 0, 0]);
+        Self::new(Protocol::FastCgi, number, begin, 8, body, out)
     }
 
     pub fn scgi(body: u64, out: &'a mut Vec<u8>) -> Self {
-        let mut params = Self::new(Protocol::Scgi, out.len(), 0, Some(body), out);
+        let mut params = Self::new(Protocol::Scgi, 0, out.len(), 0, Some(body), out);
         params.put(b"SCGI\x001\0");
         params
     }
 
     /// The two modifiers tell uWSGI which of its plugins runs the program. Both are 0 for Python, and usually for others too.
     pub fn uwsgi(modifiers: [u8; 2], body: u64, out: &'a mut Vec<u8>) -> Self {
-        let params = Self::new(Protocol::Uwsgi, out.len(), 4, Some(body), out);
+        let params = Self::new(Protocol::Uwsgi, 0, out.len(), 4, Some(body), out);
         (params.out[params.start], params.out[params.start + 3]) = (modifiers[0], modifiers[1]);
         params
     }
 
-    fn new(protocol: Protocol, begin: usize, head: usize, body: Option<u64>, out: &'a mut Vec<u8>) -> Self {
+    fn new(protocol: Protocol, number: u16, begin: usize, head: usize, body: Option<u64>, out: &'a mut Vec<u8>) -> Self {
         let start = out.len();
-        let mut params = Self { out, at: start, protocol, begin, start, error: None };
+        let mut params = Self { out, at: start, protocol, number, begin, start, error: None };
         params.room(head);
         if let Some(body) = body {
             params.pair(b"CONTENT_LENGTH", digits(body, &mut [0; 20]));
@@ -188,13 +191,13 @@ impl<'a> Params<'a> {
     /// the protocol allows, but PHP-FPM ends the connection.
     fn close(&mut self) {
         while self.at - self.start - 8 > MAX_RECORD {
-            self.out[self.start..][..8].copy_from_slice(&record(PARAMS, MAX_RECORD, 0));
+            self.out[self.start..][..8].copy_from_slice(&record(PARAMS, self.number, MAX_RECORD, 0));
             self.start += 8 + MAX_RECORD;
             self.out.splice(self.start..self.start, [0; 8]);
             self.at += 8;
         }
         let length = self.at - self.start - 8;
-        self.out[self.start..][..8].copy_from_slice(&record(PARAMS, length, 0));
+        self.out[self.start..][..8].copy_from_slice(&record(PARAMS, self.number, length, 0));
     }
 
     /// Ends the params. The body comes next. After an error the buffer is as it was before the request.
@@ -208,7 +211,7 @@ impl<'a> Params<'a> {
                 } else {
                     self.at = self.start;
                 }
-                self.put(&record(PARAMS, 0, 0));
+                self.put(&record(PARAMS, self.number, 0, 0));
             }
             Protocol::Scgi => {
                 let mut room = [0; 20];
@@ -307,7 +310,7 @@ mod tests {
         let (mut records, mut all) = (vec![], vec![]);
         loop {
             let length = usize::from(u16::from_be_bytes([b[4], b[5]]));
-            assert_eq!((b[0], b[1], b[2], b[3], b[6]), (1, PARAMS, 0, ID, 0));
+            assert_eq!((b[0], b[1], b[2], b[3], b[6]), (1, PARAMS, 0, 1, 0));
             all.extend_from_slice(&b[8..8 + length]);
             b = &b[8 + length..];
             if length == 0 {
@@ -333,7 +336,7 @@ mod tests {
     #[test]
     fn writes_a_request_byte_by_byte() {
         let mut out = b"before".to_vec();
-        let mut params = Params::fastcgi(None, true, &mut out);
+        let mut params = Params::fastcgi(1, None, true, &mut out);
         params.add(b"A", b"bc");
         params.add(b"", b"no name");
         params.end().unwrap();
@@ -341,8 +344,17 @@ mod tests {
         assert_eq!(out, [&b"before"[..], &begin, &[1, 4, 0, 1, 0, 5, 0, 0, 1, 2], b"Abc", &[1, 4, 0, 1, 0, 0, 0, 0]].concat());
 
         out.clear();
-        Params::fastcgi(None, false, &mut out).end().unwrap();
+        Params::fastcgi(1, None, false, &mut out).end().unwrap();
         assert_eq!(out, [&begin[..10], &[0; 6], &[1, 4, 0, 1, 0, 0, 0, 0]].concat());
+
+        // The next request on the same connection. All of its records have its own number.
+        out.clear();
+        let mut params = Params::fastcgi(0x1234, None, true, &mut out);
+        params.add(b"A", b"b");
+        params.end().unwrap();
+        let begin = [1, 1, 0x12, 0x34, 0, 8, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0];
+        assert_eq!(out, [&begin[..], &[1, 4, 0x12, 0x34, 0, 4, 0, 0, 1, 1], b"Ab", &[1, 4, 0x12, 0x34, 0, 0, 0, 0]].concat());
+        assert_eq!(body_end(0x1234), [1, 5, 0x12, 0x34, 0, 0, 0, 0]);
     }
 
     #[test]
@@ -350,7 +362,7 @@ mod tests {
         for length in [0, 1, 127, 128, 129, 65_535 - 14, 65_535, 65_536, 200_000] {
             let (name, value) = (vec![b'n'; length.max(1)], vec![b'v'; length]);
             let mut out = vec![];
-            let mut params = Params::fastcgi(Some(7), false, &mut out);
+            let mut params = Params::fastcgi(1, Some(7), false, &mut out);
             params.add(&name, b"");
             params.add(b"X", &value);
             params.add(b"CONTENT_LENGTH", b"8");
@@ -363,7 +375,7 @@ mod tests {
     #[test]
     fn cuts_a_long_list_between_two_pairs() {
         let mut out = vec![];
-        let mut params = Params::fastcgi(None, false, &mut out);
+        let mut params = Params::fastcgi(1, None, false, &mut out);
         (0..3000).for_each(|n| params.add(format!("P{n:04}").as_bytes(), &[b'v'; 93]));
         params.end().unwrap();
         let (records, pairs) = read(&out[16..]);
@@ -372,7 +384,7 @@ mod tests {
 
         // The longest pair that has a record for itself.
         out.clear();
-        let mut params = Params::fastcgi(Some(1), false, &mut out);
+        let mut params = Params::fastcgi(1, Some(1), false, &mut out);
         params.add(b"X", &vec![b'v'; MAX_RECORD - 6]);
         params.end().unwrap();
         assert_eq!(read(&out[16..]).0, [17, MAX_RECORD]);
@@ -380,10 +392,10 @@ mod tests {
 
     #[test]
     fn gives_the_head_and_the_padding_of_a_piece() {
-        assert_eq!(stdin(1), Some(([1, 5, 0, 1, 0, 1, 7, 0], &[0; 7][..])));
-        assert_eq!(stdin(65_528), Some(([1, 5, 0, 1, 255, 248, 0, 0], &[][..])));
-        assert_eq!(stdin(65_535), Some(([1, 5, 0, 1, 255, 255, 1, 0], &[0][..])));
-        assert_eq!((stdin(0), stdin(65_536)), (None, None));
+        assert_eq!(stdin(1, 1), Some(([1, 5, 0, 1, 0, 1, 7, 0], &[0; 7][..])));
+        assert_eq!(stdin(0x1234, 65_528), Some(([1, 5, 0x12, 0x34, 255, 248, 0, 0], &[][..])));
+        assert_eq!(stdin(1, 65_535), Some(([1, 5, 0, 1, 255, 255, 1, 0], &[0][..])));
+        assert_eq!((stdin(1, 0), stdin(1, 65_536)), (None, None));
     }
 
     #[test]
@@ -441,7 +453,7 @@ mod tests {
         }
 
         let mut out = vec![];
-        let mut params = Params::fastcgi(None, false, &mut out);
+        let mut params = Params::fastcgi(1, None, false, &mut out);
         assert!(params.header(b"Host", b"example.com"));
         assert!(!params.header(b"Proxy", b"http://evil"));
         params.end().unwrap();

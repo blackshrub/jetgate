@@ -117,6 +117,8 @@ rules websocket on
   with the text `message refused`. The log names the rule, and its line ends with `(WebSocket message)`.
 - **Binary messages:** they end the connection with the code 1003, because the rules read only texts. If the application needs them, write
   `rules websocket on binary`. The rules then check every binary message that is a text, and all others pass without a check.
+- **Opening a connection:** the request has to be `GET` without a body, as the standard demands. Any other one receives 400, because an
+  application could read messages in its body that the rules have not checked as such.
 - **Size:** a message may have 1 MB. A longer one ends the connection with the code 1009. `SecRequestBodyNoFilesLimit` in a rule file changes
   this limit together with the one for bodies.
 - **Custom rules:** a message is the body of the request that opened the connection. The values of a JSON document are in `ARGS` under their

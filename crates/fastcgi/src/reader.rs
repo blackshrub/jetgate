@@ -1,5 +1,5 @@
 //! What a FastCGI application answers.
-use crate::{Error, request::ID};
+use crate::Error;
 use std::ops::Range;
 
 const END: u8 = 3;
@@ -38,8 +38,10 @@ pub enum Refused {
 }
 
 /// Reads the records of an answer, in whatever pieces they come. It looks at nothing but their heads.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Reader {
+    /// The number of the request that they answer.
+    number: u16,
     /// The start of a head, or of the content of the last record, whose rest has not come yet.
     held: [u8; 8],
     count: usize,
@@ -51,6 +53,10 @@ pub struct Reader {
 }
 
 impl Reader {
+    pub fn new(number: u16) -> Self {
+        Self { number, held: [0; 8], count: 0, kind: 0, content: 0, padding: 0, end: None }
+    }
+
     /// The next part of what is in the buffer from `at` on, which moves behind it. After [`Part::End`] nothing should
     /// be left: the connection must not be used again if there is.
     #[inline]
@@ -95,16 +101,17 @@ impl Reader {
             if let Some(end) = self.end.take() {
                 return Ok(Part::End(end));
             }
-            let Some([version, kind, id @ .., high, low, padding, _]) = self.eight(b, at) else { return Ok(Part::More) };
+            let Some([version, kind, first, second, high, low, padding, _]) = self.eight(b, at) else { return Ok(Part::More) };
             if version != 1 {
                 return Err(Error::Version(version));
             }
             self.content = u16::from_be_bytes([high, low]).into();
             self.padding = padding.into();
-            // No other request runs here. A record that belongs to none, or to one that is unknown, is skipped.
-            self.kind = if id == [0, ID] { kind } else { 0 };
+            // No other request runs here. A record that belongs to none, to one before this, or to one that is unknown, is skipped.
+            let is_ours = u16::from_be_bytes([first, second]) == self.number;
+            self.kind = if is_ours { kind } else { 0 };
             match self.kind {
-                0 if id != [0, ID] => {}
+                0 if !is_ours => {}
                 STDOUT | STDERR => {}
                 END if self.content == 8 => {}
                 END => return Err(Error::End),
@@ -150,7 +157,7 @@ mod tests {
 
     /// Reads an answer in pieces of this size, each in a buffer of its own.
     fn read(b: &[u8], size: usize) -> Result<Answer, Error> {
-        let (mut reader, mut content, mut log, mut end) = (Reader::default(), vec![], vec![], None);
+        let (mut reader, mut content, mut log, mut end) = (Reader::new(1), vec![], vec![], None);
         for piece in b.chunks(size) {
             let mut at = 0;
             loop {
@@ -186,7 +193,7 @@ mod tests {
             assert_eq!(read(&answer, size), Ok((content.clone(), b"PHP Warning".to_vec(), end)), "{size}");
         }
         // Whole records are handed out whole.
-        let (mut reader, mut at) = (Reader::default(), 0);
+        let (mut reader, mut at) = (Reader::new(1), 0);
         assert_eq!(reader.next(&answer, &mut at), Ok(Part::Content(8..21)));
         assert_eq!(at, 21);
         // However early the connection ends, it is no end of the answer.
@@ -199,13 +206,24 @@ mod tests {
     fn reads_one_answer_after_another() {
         let answer = [record(STDOUT, 1, b"one", 5), record(END, 1, &[0; 8], 0)].concat();
         let both = answer.repeat(2);
-        let (mut reader, mut at, mut ends) = (Reader::default(), 0, vec![]);
+        let (mut reader, mut at, mut ends) = (Reader::new(1), 0, vec![]);
         while ends.len() < 2 {
             if let Part::End(_) = reader.next(&both, &mut at).unwrap() {
                 ends.push(at);
             }
         }
         assert_eq!(ends, [answer.len(), both.len()]);
+    }
+
+    #[test]
+    fn skips_what_belongs_to_the_request_before() {
+        let late = [record(STDOUT, 0x1201, b"late", 0), record(END, 0x1201, &[0; 8], 0)].concat();
+        let answer = [late, record(STDOUT, 0x1202, b"ours", 4), record(END, 0x1202, &[0; 8], 0)].concat();
+        let (mut reader, mut at) = (Reader::new(0x1202), 0);
+        let Ok(Part::Content(part)) = reader.next(&answer, &mut at) else { panic!("no content") };
+        assert_eq!(&answer[part], b"ours");
+        assert_eq!(reader.next(&answer, &mut at), Ok(Part::End(End { status: 0, refused: None })));
+        assert_eq!(at, answer.len());
     }
 
     #[test]
@@ -228,7 +246,7 @@ mod tests {
             }
         }
         // Whatever comes, and whoever goes on after a mistake: it never panics.
-        let (mut n, mut reader) = (1u32, Reader::default());
+        let (mut n, mut reader) = (1u32, Reader::new(1));
         for _ in 0..200_000 {
             let b: Vec<u8> = (0..n % 23)
                 .map(|_| {

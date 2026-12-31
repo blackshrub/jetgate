@@ -29,6 +29,11 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Idle connections to applications:** if an application sent a second response, or closed the connection, while a worker was busy, the worker
   used this connection for the next request before it noticed. The next visitor could receive the second response, and a `POST` could fail
   with status 502. jetgate now asks the system before it uses a connection again.
+- **Firewall and WebSocket:** with [`rules websocket on`](docs/firewall.md#websocket-messages), a stranger could put a message into the body of
+  the request that opens the connection, for example with `POST`. The rules checked it as an ordinary body, in which the masking of WebSocket
+  hides the text. An application that accepts such a request received the message without a check. These requests now receive 400.
+- **FastCGI with `keep`:** all requests on a connection had the same number, so what an application sent late for one request could reach the
+  next visitor as the response. Each request now [has a number of its own](docs/php.md#processes-timeouts-and-uploads).
 - **Files of nginx with `satisfy any`:** a list without `deny all`, such as `allow 10.0.0.0/8;`, admitted every address, so the password or the
   authentication service next to it was not asked for. One of the conditions now has to be met, as in nginx. This also applies to files that
   version 1.0.0 converted. They contain `allow all` in this place, and `jetgate check` names the line.
@@ -309,6 +314,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 - A client that connects to an HTTPS port and sends something other than TLS is refused at once, even if its bytes arrive in pieces. Before,
   jetgate could wait for more until the time for the handshake was over.
+- A request in chunks whose last lines contain one without a name and a colon now receives 400. Before, jetgate ignored such a line. If an
+  application sends one, the response counts as broken.
 - **UDP services:** a [server](docs/udp.md) that does not answer in time now stops receiving questions at once. Before, some could still go
   there after the log had reported it.
 - Each worker now allocates space for the headers and references to [compressed versions of a cached page](docs/cache.md#default-functions)

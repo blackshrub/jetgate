@@ -49,7 +49,8 @@ pub enum Framing {
     /// It knows the length.
     Plain,
     Chunks,
-    Records,
+    /// Those of the request with this number.
+    Records(u16),
 }
 
 impl Framing {
@@ -66,7 +67,7 @@ impl Framing {
                 let _ = write!(text, "{:x}\r\n", part.len());
                 [&part[..], b"\r\n"].iter().for_each(|part| text.extend_from_slice(part));
             }
-            Self::Records => script::write_body(&part, &mut text),
+            Self::Records(number) => script::write_body(number, &part, &mut text),
         }
         text.into()
     }
@@ -76,7 +77,11 @@ impl Framing {
         match self {
             Self::Plain => Part::EMPTY,
             Self::Chunks => Part::fixed(b"0\r\n\r\n"),
-            Self::Records => Part::fixed(&fastcgi::BODY_END),
+            Self::Records(number) => {
+                let mut text = Text::new();
+                text.extend_from_slice(&fastcgi::body_end(number));
+                text.into()
+            }
         }
     }
 }

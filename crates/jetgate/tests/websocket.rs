@@ -278,6 +278,39 @@ fn packed_messages_are_read_too() {
 }
 
 #[test]
+fn a_message_cannot_come_before_the_connection_is_open() {
+    let hidden = frame(TEXT, b"an attack");
+    let chunked = [format!("{:x}\r\n", hidden.len()).as_bytes(), &hidden, b"\r\n0\r\n\r\n"].concat();
+    let length = format!("Content-Length: {}\r\n", hidden.len());
+    let ask = |server: &Server, method: &str, more: &str, body: &[u8]| {
+        let head = request("/early", &format!("{SOCKET}{more}")).replacen("GET", method, 1);
+        let mut stream = BufReader::new(server.connect());
+        stream.get_mut().write_all(&[head.as_bytes(), body].concat()).unwrap();
+        let mut head = String::new();
+        common::read_line(&mut stream, &mut head);
+        head
+    };
+    let (_origin, notes, server) = start("rules own.conf\nrules websocket on", true);
+    for method in ["POST", "PUT", "GET"] {
+        for (more, body) in [(&*length, &hidden), ("Transfer-Encoding: chunked\r\n", &chunked)] {
+            assert_eq!(ask(&server, method, more, body), "HTTP/1.1 400 Bad Request\r\n", "{method} {more}");
+        }
+    }
+    assert_eq!(ask(&server, "POST", "", b""), "HTTP/1.1 400 Bad Request\r\n");
+    assert!(server.logged("refused at example.org POST /early: the request opens a WebSocket connection, but it is not GET or has a body"));
+    // A length of 0 is no body.
+    assert_eq!(ask(&server, "GET", "Content-Length: 0\r\n", b""), "HTTP/1.1 101 Switching Protocols\r\n");
+    notes.wait("/early is over");
+    assert!(!notes.has("/early 81 an attack"));
+    // A request that asks for no WebSocket has a body as before, and so has every request whose messages nobody reads.
+    let (_origin, _notes, server) = start("rules own.conf", true);
+    assert_eq!(ask(&server, "POST", &length, &hidden), "HTTP/1.1 101 Switching Protocols\r\n");
+    let (_origin, _notes, server) = start("rules watch own.conf\nrules websocket on", true);
+    assert_eq!(ask(&server, "POST", &length, &hidden), "HTTP/1.1 101 Switching Protocols\r\n");
+    assert!(server.logged("noticed at example.org POST /early: the request opens a WebSocket connection"));
+}
+
+#[test]
 fn whoever_only_watches_holds_nothing_back() {
     let (_origin, notes, server) = start("rules watch own.conf\nrules websocket on", true);
     let mut visitor = Visitor::new(&server, "/chat");

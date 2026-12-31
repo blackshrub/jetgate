@@ -1,7 +1,8 @@
 //! The messages that a visitor sends over WebSocket. The rules read each of them before the application gets it.
 use super::{DISAGREED, Known, conclude, say_found};
 use crate::{
-    http, numbers,
+    http::{self, Body},
+    numbers,
     part::{Part, Text},
     records,
     runtime::here,
@@ -39,9 +40,32 @@ const LONGER: &str = ". SecRequestBodyNoFilesLimit in a rule file permits longer
 pub const STRANGE: &str =
     "the application has agreed on an extension of WebSocket that the rules cannot read. They know permessage-deflate";
 
+const WITH_BODY: &str = "the request opens a WebSocket connection, but it is not GET or has a body. Messages in there would reach the \
+                         application without a check";
+
 /// Whether a field `Upgrade` names WebSocket. Applications differ in how closely they look at it.
 fn is_websocket(names: Option<&[u8]>) -> bool {
     names.is_some_and(|names| names.windows(9).any(|name| name.eq_ignore_ascii_case(b"websocket")))
+}
+
+/// How the rules treat the messages of a connection: whether they hold back what they would refuse. Nothing if they read none.
+fn reads(known: &Known, number: usize) -> Option<bool> {
+    let settings = &known.area.settings;
+    let mode = known.setup.firewall(number).0.program.settings.mode;
+    (settings.rule_messages != Wanted::Unread && mode != Mode::Off).then_some(mode == Mode::On && !settings.watch)
+}
+
+/// Whether a request that opens a connection has to be refused, because an application may find messages in its body. The rules read that as a
+/// body, in which the mask of a message hides everything. The standard permits only GET, and nothing but the head (RFC 6455, section 4.1).
+pub fn hides_messages(known: &Known, rules: Option<usize>, asked: Option<&[u8]>, body: Body) -> bool {
+    if !is_websocket(asked) || known.gets || known.method() == b"GET" && body == Body::NONE {
+        return false;
+    }
+    let is_refused = rules.and_then(|number| reads(known, number));
+    if let Some(is_refused) = is_refused {
+        say_found(known, is_refused, format!(" {WITH_BODY}").as_bytes());
+    }
+    is_refused == Some(true)
 }
 
 /// What the rules have to know about a connection before they read its messages.
@@ -55,16 +79,14 @@ impl Reading {
     /// Nothing if nobody wants the rules to read what comes over this connection. Err: the application has agreed on something that they
     /// cannot read.
     pub fn of(known: &Known, rules: Option<usize>, asked: Option<&[u8]>, r: &http::Response) -> Result<Option<Self>, ()> {
-        let settings = &known.area.settings;
-        let Some(number) = rules.filter(|_| settings.rule_messages != Wanted::Unread) else { return Ok(None) };
-        let mode = known.setup.firewall(number).0.program.settings.mode;
-        if mode == Mode::Off || !is_websocket(asked) && !is_websocket(r.upgrade) {
+        let Some((number, holds)) = rules.and_then(|number| Some((number, reads(known, number)?))) else { return Ok(None) };
+        if !is_websocket(asked) && !is_websocket(r.upgrade) {
             return Ok(None);
         }
         let extensions = r.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"sec-websocket-extensions"));
         match messages::agreed(extensions.map(|(_, value)| *value)) {
             Ok(packed) => Ok(Some(Self { number, packed })),
-            Err(()) if settings.watch || mode != Mode::On => {
+            Err(()) if !holds => {
                 say_found(known, false, format!(" {STRANGE}").as_bytes());
                 Ok(None)
             }

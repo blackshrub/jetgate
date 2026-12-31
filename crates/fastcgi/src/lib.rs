@@ -1,6 +1,6 @@
 //! Speaks with application servers: FastCGI (PHP-FPM), SCGI and uwsgi. Only the bytes: the server moves them.
 //!
-//! [`Params`] writes a request. The body follows it: in records with FastCGI ([`stdin`], then [`BODY_END`]), as it is
+//! [`Params`] writes a request. The body follows it: in records with FastCGI ([`stdin`], then [`body_end`]), as it is
 //! with the others. An answer from FastCGI goes through a [`Reader`]. The others send it plainly until the connection
 //! ends. All three answer like a CGI program, with a [`head`] in front of the content.
 #![forbid(unsafe_code)]
@@ -11,7 +11,7 @@ mod request;
 
 pub use head::{Field, Head, head};
 pub use reader::{End, Part, Reader, Refused, log_line};
-pub use request::{BODY_END, MAX_RECORD, Params, stdin, variable};
+pub use request::{MAX_RECORD, Params, body_end, stdin, variable};
 
 use std::fmt;
 

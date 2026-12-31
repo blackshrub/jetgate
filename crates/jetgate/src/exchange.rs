@@ -136,6 +136,8 @@ pub struct Plan<'s> {
     hint: Option<Vec<u8>>,
     /// What the client wants to speak instead of HTTP.
     upgrade: Option<Vec<u8>>,
+    /// The number that the request has at a FastCGI application.
+    number: u16,
     /// The number of the rules that watch it, and what they have seen.
     inspection: Option<(usize, Box<Inspection>)>,
     /// How the body that is held is packed.
@@ -248,6 +250,7 @@ impl<'s> Plan<'s> {
             is_told: false,
             hint: None,
             upgrade: None,
+            number: 1,
             inspection: None,
             packed: Packed::default(),
             records: records::Target::default(),
@@ -2466,6 +2469,10 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
     // Whoever changed to HTTP/2 there would talk to the application past all that is looked at here.
     let is_h2c = |name: &[u8]| name.trim_ascii().eq_ignore_ascii_case(b"h2c");
     plan.upgrade = plan.upgrade.take().filter(|names| !names.split(|&c| c == b',').any(is_h2c));
+    let rules = plan.inspection.as_ref().map(|(number, _)| *number);
+    if websocket::hides_messages(&plan.known, rules, plan.upgrade.as_deref(), plan.body) {
+        return Ok(Some(Next::Refuse(400)));
+    }
     let Some((group, contact)) = group_for(&plan.known, app, plan.upgrade.is_some()) else { return Ok(Some(plan.failed(app, 502))) };
     hints::tell(client, plan);
     // Others get what goes into the store.
@@ -2661,6 +2668,7 @@ fn outgoing(plan: &mut Plan<'_>, app: &App, whole: bool) -> Result<Part, u16> {
                 plan.known.fill(key, &mut text);
                 plan.key = memcached::key(&text).ok_or(404u16)?;
             }
+            plan.number = script::number(fcgi.keeps);
             script::request(plan, app, fcgi, whole).map(Part::from)
         }
         None => Ok(complete(plan, app, whole).into()),
@@ -2715,7 +2723,7 @@ async fn ask<'s>(
         first_words(client, link, time).await?
     } else {
         let framing = match app.fcgi().map(|fcgi| fcgi.dialect) {
-            Some(Dialect::FastCgi) => Framing::Records,
+            Some(Dialect::FastCgi) => Framing::Records(plan.number),
             // The length is known, because a body in chunks was taken in as a whole before.
             Some(_) => Framing::Plain,
             None => Framing::of(plan.body),

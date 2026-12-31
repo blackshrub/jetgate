@@ -986,6 +986,7 @@ enum At {
     ContentEnd,
     /// The start of a line after the last chunk.
     Line,
+    TrailerName,
     Trailer,
     TrailerEnd,
     LastEnd,
@@ -1032,7 +1033,9 @@ impl Chunks {
                 (At::ContentEnd, b'\n') => At::Size,
                 (At::Line, b'\r') => At::LastEnd,
                 (At::Trailer, b'\r') => At::TrailerEnd,
-                (At::Line | At::Trailer, c) if !is_control(c) => self.waste(At::Trailer)?,
+                (At::Line | At::TrailerName, c) if TOKEN[usize::from(c)] => self.waste(At::TrailerName)?,
+                (At::TrailerName, b':') => At::Trailer,
+                (At::Trailer, c) if !is_control(c) => self.waste(At::Trailer)?,
                 (At::TrailerEnd, b'\n') => At::Line,
                 (At::LastEnd, b'\n') => At::Done,
                 _ => return None,
@@ -1296,7 +1299,7 @@ mod tests {
 
     #[test]
     fn reads_chunks_cut_anywhere() {
-        let whole = b"5\r\nhello\r\n1;name=\"value\"\r\n \r\n00a\r\n0123456789\r\n000\r\nX-Sum: 1\r\n\r\nNEXT";
+        let whole = b"5\r\nhello\r\n1;name=\"value\"\r\n \r\n00a\r\n0123456789\r\n000\r\nX-Sum: 1\r\nEmpty:\r\n\r\nNEXT";
         for first in 0..whole.len() {
             for second in first..whole.len() {
                 let (mut chunks, mut content, mut used) = (Chunks::default(), Vec::new(), 0);
@@ -1322,6 +1325,13 @@ mod tests {
             b"5;a\x00\r\n",
             b"0\r\n\n",
             b"0\r\na\n",
+            b"0\r\na: 1\n",
+            // The start of a request, or of an answer, is no field.
+            b"0\r\nGET / HTTP/1.1\r\n",
+            b"0\r\nHTTP/1.1 200 OK\r\n",
+            b"0\r\na\r\n",
+            b"0\r\n: 1\r\n",
+            b"0\r\na : 1\r\n",
             b";a\r\n",
         ] {
             assert!(Chunks::default().read(&mut bad.to_vec()).is_none(), "{:?}", String::from_utf8_lossy(bad));

@@ -130,7 +130,8 @@ see [Response cache](cache.md).
   client](applications.md#slow-clients) does not occupy the process afterwards. For downloads of more than 1 MB, set how much data may be
   buffered: `buffer answers 1GB`.
 - **Persistent connections:** with `keep`, a PHP-FPM process remains assigned to its connection even when there are no requests. jetgate
-  gives up such a connection as soon as another request is waiting, so that no client waits for an idle process.
+  gives up such a connection as soon as another request is waiting, so that no client waits for an idle process. Each request on the
+  connection has a number of its own, and jetgate ignores what a script sends late for an earlier one.
 - **Slow scripts:** set `timeout answer 5m`, and raise `max_execution_time` in PHP as well.
 - **Large uploads:** set `upload 100MB`, and raise `post_max_size` and `upload_max_filesize` in PHP as well.
 

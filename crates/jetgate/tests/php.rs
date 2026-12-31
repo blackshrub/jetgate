@@ -3,12 +3,13 @@ mod common;
 
 use common::{logins::*, origin::*, *};
 use std::{
+    cell::Cell,
     fs,
     io::{BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU16, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -22,6 +23,13 @@ struct Told {
     /// The number of its connection.
     link: usize,
     keeps: bool,
+    /// The number of the request.
+    number: u16,
+}
+
+thread_local! {
+    /// The number of the request that this thread answers.
+    static NUMBER: Cell<u16> = const { Cell::new(1) };
 }
 
 impl Told {
@@ -77,9 +85,14 @@ fn serve(mut stream: TcpStream, link: usize, all: &Mutex<Vec<Told>>, answer: &dy
         let mut content = vec![0; usize::from(u16::from_be_bytes([head[4], head[5]]))];
         stream.read_exact(&mut content).unwrap();
         stream.read_exact(&mut vec![0; usize::from(head[6])]).unwrap();
-        assert_eq!(head[3], 1, "the number of the request");
+        let number = u16::from_be_bytes([head[2], head[3]]);
+        if head[1] == 1 {
+            (told.keeps, told.number) = (content[2] & 1 == 1, number);
+            NUMBER.set(number);
+        }
+        assert!(number > 0 && number == told.number, "a record of the request {number} in the request {}", told.number);
         match head[1] {
-            1 => told.keeps = content[2] & 1 == 1,
+            1 => {}
             4 if !content.is_empty() => params.extend_from_slice(&content),
             4 => told.params = read_params(&params),
             5 if !content.is_empty() => told.body.extend_from_slice(&content),
@@ -123,8 +136,8 @@ fn read_params(mut rest: &[u8]) -> Vec<(String, String)> {
 fn record(kind: u8, content: &[u8]) -> Vec<u8> {
     // Every other length has padding, as PHP does it.
     let padding = content.len().wrapping_neg() % 8;
-    let length = (content.len() as u16).to_be_bytes();
-    [&[1, kind, 0, 1, length[0], length[1], padding as u8, 0], content, &vec![b'!'; padding]].concat()
+    let (length, number) = ((content.len() as u16).to_be_bytes(), NUMBER.get().to_be_bytes());
+    [&[1, kind, number[0], number[1], length[0], length[1], padding as u8, 0], content, &vec![b'!'; padding]].concat()
 }
 
 fn out(content: impl AsRef<[u8]>) -> Vec<u8> {
@@ -594,6 +607,35 @@ fn connections_are_kept_only_if_wanted() {
         if is_kept {
             assert_eq!(scripts.last().link, first, "it was free again");
         }
+    }
+}
+
+#[test]
+fn a_late_answer_is_not_for_the_next_visitor() {
+    let before = AtomicU16::new(0);
+    let scripts = Scripts::start(move |told| {
+        let last = before.swap(told.number, Ordering::Relaxed);
+        if told.get("REQUEST_URI") != "/second" {
+            return page("hello");
+        }
+        // The script before says something more when the next request is there already.
+        NUMBER.set(last);
+        let late = [page("not for you"), vec![vec![]]].concat();
+        NUMBER.set(told.number);
+        [late, page("the right one")].concat()
+    });
+    let server = site(&scripts, " { keep }", "");
+    let mut stream = BufReader::new(server.connect());
+    for (path, wanted) in [("/", "hello"), ("/second", "the right one"), ("/", "hello")] {
+        stream.get_mut().write_all(request(path, "").as_bytes()).unwrap();
+        assert_eq!(next_answer(&mut stream), (200, wanted.as_bytes().to_vec()));
+        assert_eq!(scripts.last().link, 0);
+    }
+    // Who gets a connection of their own each time has always the same number.
+    let server = site(&scripts, "", "");
+    for _ in 0..2 {
+        has(&ask(&server, "/", ""), &["hello"]);
+        assert_eq!(scripts.last().number, 1);
     }
 }
 

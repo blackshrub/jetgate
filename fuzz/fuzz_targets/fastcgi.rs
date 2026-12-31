@@ -23,7 +23,7 @@ fuzz_target!(|input: &[u8]| {
 type Answer = (Vec<u8>, Vec<u8>, Result<Option<End>, Error>);
 
 fn read(pieces: &[&[u8]]) -> Answer {
-    let (mut reader, mut content, mut log) = (Reader::default(), Vec::new(), Vec::new());
+    let (mut reader, mut content, mut log) = (Reader::new(1), Vec::new(), Vec::new());
     for piece in pieces {
         let mut at = 0;
         loop {

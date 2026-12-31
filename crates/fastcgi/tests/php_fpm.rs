@@ -1,6 +1,6 @@
 //! Talks to a real PHP-FPM: `PHP_FPM=/path/of/socket cargo test -p fastcgi`. It has to see the folder of the socket
 //! under the same path, where the test puts its script. Without `PHP_FPM` nothing is tested here.
-use fastcgi::{BODY_END, Error, Params, Part, Reader, head, log_line, stdin};
+use fastcgi::{Error, Params, Part, Reader, body_end, head, log_line, stdin};
 use std::{
     env, fs,
     io::{Read, Write},
@@ -28,9 +28,9 @@ struct Answer {
     content: Vec<u8>,
 }
 
-fn ask(connection: &mut UnixStream, script: &str, body: &[u8], fill: impl Fn(&mut Params)) -> Result<Answer, String> {
+fn ask(connection: &mut UnixStream, number: u16, script: &str, body: &[u8], fill: impl Fn(&mut Params)) -> Result<Answer, String> {
     let mut out = vec![];
-    let mut params = Params::fastcgi(Some(body.len() as u64), true, &mut out);
+    let mut params = Params::fastcgi(number, Some(body.len() as u64), true, &mut out);
     for (name, value) in [("REQUEST_METHOD", "POST"), ("SCRIPT_FILENAME", script), ("SCRIPT_NAME", "/a.php"), ("REQUEST_URI", "/a")] {
         params.add(name.as_bytes(), value.as_bytes());
     }
@@ -38,13 +38,13 @@ fn ask(connection: &mut UnixStream, script: &str, body: &[u8], fill: impl Fn(&mu
     fill(&mut params);
     params.end().unwrap();
     for piece in body.chunks(65_535) {
-        let (head, padding) = stdin(piece.len()).unwrap();
+        let (head, padding) = stdin(number, piece.len()).unwrap();
         [&head, piece, padding].iter().for_each(|part| out.extend_from_slice(part));
     }
-    out.extend_from_slice(&BODY_END);
+    out.extend_from_slice(&body_end(number));
     connection.write_all(&out).map_err(|e| e.to_string())?;
 
-    let (mut reader, mut buffer, mut content, mut log) = (Reader::default(), vec![0; 10_000], vec![], vec![]);
+    let (mut reader, mut buffer, mut content, mut log) = (Reader::new(number), vec![0; 10_000], vec![], vec![]);
     'read: loop {
         let n = connection.read(&mut buffer).map_err(|e| e.to_string())?;
         if n == 0 {
@@ -85,7 +85,7 @@ fn talks_to_php() {
     let mut connection = connect();
     let body: Vec<u8> = (0..200_000u32).map(|n| (n % 251) as u8).collect();
     // Two on the same connection. The second has no body, and params for one record.
-    let first = ask(&mut connection, path, &body, |params| {
+    let first = ask(&mut connection, 1, path, &body, |params| {
         (0..3000).for_each(|n| params.add(format!("MANY_{n}").as_bytes(), &[b'v'; 90]));
         params.add(b"LONG", &[b'v'; 60_000]);
         params.add(b"HTTP_X.DOT", b"a dot becomes an underscore");
@@ -101,11 +101,11 @@ fn talks_to_php() {
     let here = first.lines.contains(&"X-Log: here".into());
     assert_eq!(first.log.contains("first") && first.log.contains("second"), here, "{:?}", first.log);
 
-    let second = ask(&mut connection, path, b"", |_| {}).unwrap();
+    let second = ask(&mut connection, 40_000, path, b"", |_| {}).unwrap();
     assert_eq!(second.content, b"0 0 0\n");
     assert!(second.lines.contains(&"X-Test: 192.0.2.1 no dot".into()));
 
     // A pair that is longer than a record cannot be sent to PHP.
-    assert!(ask(&mut connect(), path, b"", |params| params.add(b"LONG", &[b'v'; 70_000])).is_err());
+    assert!(ask(&mut connect(), 1, path, b"", |params| params.add(b"LONG", &[b'v'; 70_000])).is_err());
     fs::remove_file(script).unwrap();
 }

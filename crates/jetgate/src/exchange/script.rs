@@ -13,8 +13,11 @@ use config::{
     model::{App, Dialect, Fcgi},
     value::{Text, Value},
 };
-use fastcgi::{BODY_END, MAX_RECORD, Params, Reader, stdin};
-use std::io::{self, ErrorKind, Write};
+use fastcgi::{MAX_RECORD, Params, Reader, body_end, stdin};
+use std::{
+    cell::Cell,
+    io::{self, ErrorKind, Write},
+};
 
 /// The most that is kept of what a script writes for the log.
 const LOG: usize = 64 * 1024;
@@ -127,7 +130,7 @@ pub fn request(plan: &Plan<'_>, app: &App, fcgi: &Fcgi, whole: bool) -> Result<B
     };
     let mut out = Bytes::new();
     let mut params = match fcgi.dialect {
-        Dialect::FastCgi => Params::fastcgi(length, fcgi.keeps, &mut out),
+        Dialect::FastCgi => Params::fastcgi(plan.number, length, fcgi.keeps, &mut out),
         // These are told a length in any case.
         Dialect::Uwsgi => Params::uwsgi(fcgi.modifiers, length.unwrap_or_default(), &mut out),
         Dialect::Scgi => Params::scgi(length.unwrap_or_default(), &mut out),
@@ -217,9 +220,9 @@ pub fn request(plan: &Plan<'_>, app: &App, fcgi: &Fcgi, whole: bool) -> Result<B
         _ if !whole => {}
         Dialect::FastCgi => {
             if length.is_some() {
-                write_body(&plan.held, &mut out);
+                write_body(plan.number, &plan.held, &mut out);
             }
-            out.extend_from_slice(&BODY_END);
+            out.extend_from_slice(&body_end(plan.number));
         }
         _ => {
             if length.is_some() {
@@ -230,10 +233,22 @@ pub fn request(plan: &Plan<'_>, app: &App, fcgi: &Fcgi, whole: bool) -> Result<B
     Ok(out)
 }
 
-/// Writes a piece of the body in records.
-pub fn write_body(piece: &[u8], out: &mut Vec<u8>) {
+/// A number for the next request, which differs from those before it. An answer to one of them that comes late on the same connection is
+/// then no answer to this one. An application that closes the connection each time always gets the same number.
+pub fn number(keeps: bool) -> u16 {
+    thread_local!(static LAST: Cell<u16> = const { Cell::new(0) });
+    if !keeps {
+        return 1;
+    }
+    let next = LAST.get().checked_add(1).unwrap_or(1);
+    LAST.set(next);
+    next
+}
+
+/// Writes a piece of the body in records of the request with this number.
+pub fn write_body(number: u16, piece: &[u8], out: &mut Vec<u8>) {
     for piece in piece.chunks(MAX_RECORD) {
-        let Some((head, padding)) = stdin(piece.len()) else { continue };
+        let Some((head, padding)) = stdin(number, piece.len()) else { continue };
         [&head, piece, padding].iter().for_each(|part| out.extend_from_slice(part));
     }
 }
@@ -266,7 +281,7 @@ impl Records {
         });
         Self {
             page,
-            reader: Reader::default(),
+            reader: Reader::new(plan.number),
             is_plain: fcgi.dialect != Dialect::FastCgi,
             is_done: false,
             is_refused: false,
