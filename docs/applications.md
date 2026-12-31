@@ -86,7 +86,8 @@ two consecutive successes it returns to service. If a client request is the firs
 immediately and for all workers.
 
 - A check succeeds with a status from 200 to 399. `check /health status 200 204` names the accepted codes.
-- `within 1s` sets the maximum response time, `fails 3 passes 1` the number of consecutive results that change the state, and
+- `within 1s` allows one second for a response. Without `within`, the time limit equals the interval set by `every`.
+- `fails 3 passes 1` sets the number of consecutive results that change the state, and
   `host shop.example.com` the host name in the request.
 - `check every 5s` without a path only opens a connection. Use it for PHP-FPM, which does not speak HTTP, and for groups that are used only
   by sites with `tcp://` and `tls://`.

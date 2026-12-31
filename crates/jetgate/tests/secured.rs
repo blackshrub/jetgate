@@ -331,7 +331,7 @@ fn the_next_one_is_asked_if_the_encryption_fails() {
 fn a_group_that_only_gets_https_is_checked_with_it() {
     let address = application(Some(&authority().signed[0]));
     let lines = format!("app https://pair\napp-certificate {} as site.test", root());
-    let server = with_group(&lines, &format!("{address}\n{}\ncheck /health every 1s", no_tls()));
+    let server = with_group(&lines, &format!("{address}\n{}\ncheck /health every 1s within 5s", no_tls()));
     assert!(server.logged("gets no requests until its checks pass: it does not speak TLS there"));
     assert!(!server.log.lock().unwrap().contains(&format!("{address} in the group pair gets no requests")));
     let mut visitor = visitor(&server);

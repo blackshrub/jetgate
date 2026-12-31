@@ -428,7 +428,7 @@ fn a_group_asks_for_the_health_of_a_service() {
     second.is_now(2);
     let group = |check: &str| {
         let site = "example.org {\nlisten 127.0.0.1:0\nrules off\napp grpc://shop\n}\n";
-        format!("{site}group shop {{\n{}\n{}\ncheck {check} every 100ms\n}}\n", first.address, second.address)
+        format!("{site}group shop {{\n{}\n{}\ncheck {check} every 100ms within 5s\n}}\n", first.address, second.address)
     };
     let server = Server::with(&group("grpc shop.Cart"), &[]);
     let count = |calls: &Calls| calls.count(":path: /one\n");
@@ -438,15 +438,19 @@ fn a_group_asks_for_the_health_of_a_service() {
     ask(&server);
     assert!(count(&first) == 6 && count(&second) == 0);
     second.is_now(1);
-    assert!(server.logged("is back after"));
+    assert!(server.logged(&format!("{} in the group shop is back after ", second.address)));
     ask(&server);
     assert!(count(&second) > 0);
     // One that does not know the service is out as well, unless somebody says that this is enough.
     first.is_now(0);
     assert!(server.logged("it does not know a service \"shop.Cart\""));
+    drop(server);
     let before = count(&first);
+    first.is_now(2);
     let server = Server::with(&group("grpc shop.Cart status 5"), &[]);
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(server.logged("it says about \"shop.Cart\" that it is not ready"));
+    first.is_now(0);
+    assert!(server.logged(&format!("{} in the group shop is back after ", first.address)));
     ask(&server);
     assert!(count(&first) > before);
 }

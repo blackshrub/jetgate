@@ -75,6 +75,8 @@ within version 1.
 
 ### Reliability and HTTP
 
+- The [health check tests](docs/applications.md#self-healing-load-balancing) give gRPC and HTTPS servers time to respond on busy machines.
+  The gRPC test also verifies that the expected server returns to service.
 - Conditional requests use entity tags before dates. A client that already has the file can receive a 304 even if its copy is newer than
   the file on the server. Range requests with a different validator return the entire file.
 - The [cache](docs/cache.md#time-to-live) accounts for time already spent in other caches and respects the revalidation required by
