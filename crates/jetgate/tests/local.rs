@@ -58,6 +58,8 @@ fn a_name_in_the_house_has_https_with_the_same_root_after_a_restart() {
             assert_eq!(visit(&server, &root, "127.0.0.1", b"http/1.1").1, b"HTTP/1.1 ");
             let (is_fine, list) = server.say("certificates");
             assert!(is_fine && list.matches("  by this machine, about 20").count() == 2, "{list}");
+            let (is_shown, shown) = server.say("trust show");
+            assert!(is_shown && shown == fs::read_to_string(&root).unwrap(), "{shown}");
             let files = ["root.pem", "root.key"].map(|name| fs::read(authority.join(name)).unwrap());
             kept.push(files);
             let (is_done, said) = server.say("reload");

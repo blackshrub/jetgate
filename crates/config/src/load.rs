@@ -157,7 +157,7 @@ pub(crate) fn is_public(name: &str) -> bool {
 const NEAR: [&str; 8] = ["localhost", "local", "internal", "test", "lan", "home", "corp", "home.arpa"];
 
 /// Whether this machine may give the certificate for a name itself.
-fn is_near(name: &str) -> bool {
+pub(crate) fn is_near(name: &str) -> bool {
     match name.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
         Ok(IpAddr::V4(address)) => address.is_loopback() || address.is_private(),
         Ok(IpAddr::V6(address)) => address.is_loopback() || address.is_unique_local(),
@@ -1819,6 +1819,15 @@ impl Loader {
             }
             draft.tls.certificate = Certificate::Local { names };
             return;
+        }
+        if let Some(host) =
+            hosts.iter().find(|host| !names.is_empty() && draft.renews.is_none() && host.tls == Some(true) && is_near(&host.name))
+        {
+            let name = &host.name;
+            let text =
+                format!("{name} has no certificate here. This block has public names, and one from their authority cannot contain {name}");
+            let fix = format!("Write a block of its own for https://{name}, with the same lines. This machine then makes the certificate.");
+            self.notes.push(Problem::new(host.at, text, Fix::Do(fix)));
         }
         let files = match std::mem::take(&mut draft.tls.certificate) {
             Certificate::Files(files) => files,
@@ -5461,6 +5470,9 @@ mod tests {
             let certificate = &config.sites[0].tls.certificate;
             assert!(matches!(certificate, Certificate::Local { names } if names == &["shop.localhost"]), "{aliases}: {certificate:?}");
         }
+        let (_, notes) = read("shop.example.com, https://nas.lan { respond 200 ok }").unwrap();
+        assert!(matches!(&notes[..], [note] if note.text.starts_with("nas.lan has no certificate here")), "{notes:?}");
+        assert!(read("shop.example.com, http://nas.lan { respond 200 ok }").unwrap().1.is_empty());
         let config = good("shop.example.com, http://legacy.example.com, docs.example.com:8080 { respond 200 ok }");
         let certificate = &config.sites[0].tls.certificate;
         assert!(matches!(certificate, Certificate::Automatic { names, .. } if names == &["shop.example.com"]), "{certificate:?}");

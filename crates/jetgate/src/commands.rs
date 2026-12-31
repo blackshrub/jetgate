@@ -3,6 +3,7 @@ mod allow;
 mod completion;
 mod explain;
 mod top;
+mod trust;
 mod why;
 
 use crate::{
@@ -195,6 +196,15 @@ The result is one file with everything that PATH includes. Paths begin with / in
 It asks the running server, so this is what visitors get. The answer is 0 if all is well, and 1 if one is missing, has ended or
 ends soon, for whoever watches over the server.",
         |asked| show(asked, "certificates", "certificates"),
+    ),
+    (
+        "trust",
+        "[show | remove] [PATH]",
+        "Has the browsers of this machine accept the certificates that jetgate makes itself, as for https://shop.localhost
+It adds the authority of this server to the list of the system and to those of your Firefox and Chrome. This authority can only vouch
+for names such as shop.localhost and nas.lan and for private addresses, and for no site on the internet.
+show prints its certificate, for phones and other computers. remove takes it out of all these lists again.",
+        trust::trust,
     ),
     (
         "top",

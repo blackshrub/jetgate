@@ -1,8 +1,8 @@
 //! The authority of this machine. It gives certificates for names that nobody else can vouch for, such as `shop.localhost` or `nas.lan`.
 use crate::{
     der::{
-        ADDRESS, AUTHORITY_KEY, BITS, BYTES, Certificate, DNS, IDENTIFIER, INTEGER, Key, LIST, alternative_names, element, extension,
-        named, subject,
+        ADDRESS, AUTHORITY_KEY, BITS, BYTES, Certificate, DNS, IDENTIFIER, INTEGER, Key, LIST, alternative_names, common_name, element,
+        extension, named, subject,
     },
     store::write,
     text::{from_pem, to_pem},
@@ -13,6 +13,8 @@ use std::{fs, io::ErrorKind, path::Path};
 
 const ROOT: &str = "root.pem";
 const ROOT_KEY: &str = "root.key";
+/// How the name of each of them begins.
+pub const NAMED: &str = "jetgate on ";
 
 const OWN_KEY: &[u8] = &[0x55, 0x1d, 0x0e];
 const KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
@@ -42,6 +44,29 @@ pub struct Authority {
     root: Vec<u8>,
     /// It was made just now, so no device can trust it yet.
     pub is_new: bool,
+}
+
+/// The certificate of such an authority, for whoever is to trust it.
+pub struct Root {
+    /// What browsers and systems show in their lists.
+    pub name: String,
+    pub pem: String,
+    pub until: u64,
+    /// Its SHA-256, by which people compare it on two devices.
+    pub print: [u8; 32],
+}
+
+impl Root {
+    /// Nothing if it is not one of ours, which can vouch only for names of this machine and of private networks.
+    pub fn read(text: &str) -> Option<Self> {
+        let der = from_pem("CERTIFICATE", text)?.pop()?;
+        let limits = constraints();
+        let name = common_name(&subject(&der)?)?.to_owned();
+        let is_ours = name.starts_with(NAMED.trim_end()) && der.windows(limits.len()).any(|part| part == limits);
+        let until = Certificate::read(&der)?.until;
+        let print = digest(&SHA256, &der).as_ref().try_into().ok()?;
+        is_ours.then(|| Self { name, pem: to_pem("CERTIFICATE", &der), until, print })
+    }
 }
 
 /// The certificate of a site.
@@ -108,7 +133,7 @@ impl Authority {
         let key = Key::new()?;
         // A common name has 64 signs at most.
         let machine: String = machine.chars().filter(|sign| !sign.is_control()).take(53).collect();
-        let name = named(format!("jetgate on {machine}").trim_end());
+        let name = named(format!("{NAMED}{machine}").trim_end());
         let own = element(BYTES, &[&key_name(&key)]);
         let extensions = [
             extension(BASIC, true, &element(LIST, &[&[0x01, 1, 0xff], &[INTEGER, 1, 0]])),
@@ -200,7 +225,17 @@ mod tests {
         ] {
             assert!(root.contains(part), "{part} is missing in {root}");
         }
+        let pem = fs::read_to_string(folder.join(ROOT)).unwrap();
+        let known = Root::read(&pem).unwrap();
+        assert_eq!((&*known.name, &known.pem, known.until), ("jetgate on atlas", &pem, NOW - DAY + TEN_YEARS));
+        let (_, print) = openssl("x509 -in root.pem -noout -fingerprint -sha256", &folder).unwrap();
+        let own: Vec<_> = known.print.iter().map(|byte| format!("{byte:02X}")).collect();
+        assert!(print.trim_end().ends_with(&format!("={}", own.join(":"))), "{print}");
         verify("nas.lan 192.168.1.5");
+        // Nobody is asked to trust anything else, such as the certificate of a site or an authority that can vouch for every name.
+        assert!(Root::read(&fs::read_to_string(folder.join("leaf.pem")).unwrap()).is_none());
+        openssl("req -x509 -newkey ed25519 -nodes -keyout any.key -out any.pem -subj /CN=jetgate_on_atlas", &folder).unwrap();
+        assert!(Root::read(&fs::read_to_string(folder.join("any.pem")).unwrap()).is_none());
         let (_, leaf) = openssl("x509 -in leaf.pem -noout -text", &folder).unwrap();
         for part in
             ["Issuer: CN = jetgate on atlas", "DNS:nas.lan, IP Address:192.168.1.5", "TLS Web Server Authentication", "Digital Signature"]

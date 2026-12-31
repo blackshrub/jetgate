@@ -174,6 +174,16 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - [`certificates letsencrypt you@example.com dns cloudflare FILE`](docs/certificates.md) verifies domain ownership through a DNS record.
   This works for wildcard certificates and servers where port 80 is closed. `hetzner` and `digitalocean` work the same way, and `dns run` calls a program of yours.
 
+### HTTPS inside your network
+
+- **`https://nas.lan`:** jetgate makes and renews the certificates for names such as `shop.localhost` and `nas.lan` and for private addresses, if
+  they [begin with `https://`](docs/certificates.md#names-inside-your-network).
+- **`jetgate trust`:** the system, Firefox and Chrome accept these certificates without a warning after this command. `jetgate trust show` prints
+  the file for [phones and other computers](docs/certificates.md#phones-and-other-computers), and `jetgate trust remove` undoes it.
+- **Files of Caddy:** `localhost` and other local names use HTTPS as in Caddy, and `tls internal` and `local_certs` are read. Version 1.0.0
+  served `localhost` over HTTP and refused the others.
+- `jetgate check` names a local name with `https://` that shares a block with public names and therefore has no certificate.
+
 ### Sites from labels of containers
 
 - [`jetgate.site=shop.example.com`](docs/running.md#sites-from-labels) as a label gives a container its site, with a certificate. Sites come

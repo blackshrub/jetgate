@@ -188,6 +188,16 @@ The result is one file that includes everything
 refers to.
 .It Cm certificates Op Ar path
 Show how long the certificate of each name is valid and who renews it.
+.It Cm trust Op Ar path
+Have the browsers of this machine accept the certificates that the server makes
+itself, such as those for shop.localhost and nas.lan.
+The command adds the authority of the server to the list of the system and to
+those of Firefox and Chrome of the user who calls it.
+This authority signs only for names of a local network and private addresses.
+.It Cm trust show Op Ar path
+Print the certificate of this authority, for other devices.
+.It Cm trust remove
+Remove it from all these lists.
 .It Cm top Oo Ar path Oc Oo Fl -once Oc Oo Fl -json Oc
 Show whether all is well, and what each site does at this moment: requests,
 errors, and how long answers take.

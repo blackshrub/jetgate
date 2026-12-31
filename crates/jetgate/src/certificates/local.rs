@@ -3,7 +3,48 @@ use super::state;
 use crate::{clock, say, setup::Live};
 use certificates::{Authority, Control};
 use config::model::Certificate;
-use std::{fs, path, slice, sync::Arc, sync::PoisonError, time::Duration};
+use std::{
+    fs, io,
+    path::{self, PathBuf},
+    process, slice,
+    sync::{Arc, PoisonError},
+    time::Duration,
+};
+
+fn folder() -> PathBuf {
+    let folder = state().join("authority");
+    path::absolute(&folder).unwrap_or(folder)
+}
+
+/// The certificate that devices have to trust, if there is one.
+pub fn root() -> Result<Option<String>, String> {
+    let path = folder().join("root.pem");
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{} cannot be read: {e}\n", path.display())),
+    }
+}
+
+/// The names that this machine vouches for, and in the lines below the certificate that devices have to trust.
+pub fn authority(live: &Live) -> Result<String, String> {
+    let own = live.config.all_tls().filter_map(|(_, tls)| match &tls.certificate {
+        Certificate::Local { names } => Some(names),
+        _ => None,
+    });
+    let names: Vec<_> = own.flatten().map(String::as_str).collect();
+    if names.is_empty() {
+        return Err(UNUSED.to_owned());
+    }
+    let root = root()?.ok_or("This machine could not make its certificates. The reason stands in: jetgate certificates\n")?;
+    Ok(format!("{}\n{root}", names.join(" ")))
+}
+
+/// Nobody has to trust anything then.
+const UNUSED: &str = "No site here has a certificate that this machine makes itself, so there is nothing to trust. Names such as
+shop.localhost and nas.lan get one if they begin with https:// in the configuration, as in: https://shop.localhost
+Then take that over with: jetgate reload
+";
 
 pub struct Local {
     live: Arc<Live>,
@@ -52,15 +93,16 @@ impl Local {
     }
 
     fn give(&self, now: u64) -> Result<(u64, u64), String> {
-        let folder = state().join("authority");
-        let folder = path::absolute(&folder).unwrap_or(folder);
+        let folder = folder();
         let machine = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
         let authority = Authority::open(&folder, machine.trim(), now)?;
         if authority.is_new {
-            let root = folder.join("root.pem");
+            let how = match process::id() {
+                1 => "install what this prints: docker exec NAME jetgate trust show",
+                _ => "run: sudo jetgate trust",
+            };
             say::info!(
-                "This machine now gives certificates for names in its own network. A browser accepts them once it trusts {}.",
-                root.display()
+                "jetgate now signs the certificates for local names such as shop.localhost itself. To stop the warnings of browsers, {how}"
             );
         }
         let mut good = (0, u64::MAX);

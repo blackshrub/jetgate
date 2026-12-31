@@ -103,7 +103,11 @@ fn addresses_say_how_visitors_come() {
     assert_eq!(head("all", ":80"), "http://*");
     assert_eq!(head("http", "http://example.com,\nhttp://a.example.com:8080"), "http://example.com, http://a.example.com:8080");
     assert_eq!(head("https", "https://example.com"), "example.com");
-    assert_eq!(head("here", "localhost, localhost:8443"), "http://localhost, http://localhost:8443");
+    assert_eq!(head("here", "localhost, localhost:8443"), "https://localhost, https://localhost:8443");
+    assert_eq!(head("house", "nas.lan, 192.168.1.5, http://nas.home"), "https://nas.lan, https://192.168.1.5, http://nas.home");
+    assert_eq!(head("house-too", "shop.localhost, example.com"), "https://shop.localhost\nexample.com");
+    assert_eq!(head("house-off", "{\n\tauto_https disable_redirects\n}\nnas.lan"), "https://nas.lan");
+    assert_eq!(head("house-plain", "{\n\tauto_https off\n}\nlocalhost, localhost:8080"), "http://localhost, http://localhost:8080");
     let both = "http://example.com {\n\trespond 204\n}\nexample.com";
     assert_eq!(head("both", both), "http://example.com\nhttps://example.com");
     let other = "https://example.com:8443\nhttp://example.com {\n    redirect 308 https://example.com:8443{uri}\n}";
@@ -132,9 +136,12 @@ fn settings_and_certificates() {
     let (_, checked) = folder("own", &[("Caddyfile", "app.internal {\n\ttls /etc/a.pem /etc/a.key\n\trespond 204\n}\n")]);
     assert!(write(&checked.lines).contains("app.internal {\n    certificate /etc/a.pem /etc/a.key\n"));
     let one = |name, text| problems(name, text).first().cloned().unwrap_or_default();
-    let internal = "1 \"tls internal\" and \"local_certs\" want a certificate authority on this server, and jetgate has none";
+    let internal =
+        "1 \"tls internal\" and \"local_certs\" are for names such as shop.localhost and nas.lan. This machine vouches for no others";
     assert_eq!(one("internal", "example.com {\n\ttls internal\n\trespond 204\n}\n"), internal);
-    assert_eq!(one("lan", "app.internal {\n\trespond 204\n}\n"), "1 jetgate cannot get a certificate for app.internal by itself");
+    let own = "{\n\tlocal_certs\n}\napp.internal {\n\ttls internal\n\trespond 204\n}\n";
+    assert_eq!(sites("lan", own), "https://app.internal {\n    respond 204\n}");
+    assert_eq!(one("far", "app.example {\n\trespond 204\n}\n"), "1 jetgate cannot get a certificate for app.example by itself");
     assert_eq!(one("off", "{\n\tauto_https off\n}\nexample.com {\n}\n"), "4 \"auto_https\" leaves example.com without a certificate");
     assert_eq!(one("path", "example.com/a {\n}\n"), "1 the address example.com/a has a path, which is an old form");
 }

@@ -2,7 +2,7 @@
 use config::model::Config;
 use std::{
     collections::BTreeSet,
-    ffi::{CStr, CString},
+    ffi::{CStr, CString, OsStr},
     io, mem,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -105,14 +105,24 @@ pub fn own_name() -> String {
 
 /// The name of a user, or the number if this machine has no name for it.
 pub fn user_name(number: u32) -> String {
+    // SAFETY: the name ends with a zero.
+    let name = entry(number, |found| unsafe { CStr::from_ptr(found.pw_name) }.to_string_lossy().into_owned());
+    name.unwrap_or_else(|| number.to_string())
+}
+
+/// The main group of a user, and the folder that is its home.
+pub fn home(number: u32) -> Option<(u32, PathBuf)> {
+    // SAFETY: the path ends with a zero.
+    entry(number, |found| (found.pw_gid, PathBuf::from(OsStr::from_bytes(unsafe { CStr::from_ptr(found.pw_dir) }.to_bytes()))))
+}
+
+/// What the machine knows about a user. Its texts are only there as long as `take` runs.
+fn entry<T>(number: u32, take: impl FnOnce(&libc::passwd) -> T) -> Option<T> {
     let (mut entry, mut text, mut found) = (mem::MaybeUninit::<libc::passwd>::uninit(), [0; 4096], ptr::null_mut());
     // SAFETY: everything that is written to is ours and as long as it says.
     let result = unsafe { libc::getpwuid_r(number, entry.as_mut_ptr(), text.as_mut_ptr(), text.len(), &raw mut found) };
-    if result != 0 || found.is_null() {
-        return number.to_string();
-    }
-    // SAFETY: the name lies in `text`, and ends with a zero.
-    unsafe { CStr::from_ptr((*found).pw_name) }.to_string_lossy().into_owned()
+    // SAFETY: if it was found, it is `entry`, and its texts lie in `text`.
+    if result == 0 { unsafe { found.as_ref() }.map(take) } else { None }
 }
 
 fn group(name: &str) -> Option<u32> {

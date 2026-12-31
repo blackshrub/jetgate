@@ -1,12 +1,11 @@
 //! Sites of Caddy, and what they become.
 use crate::{
-    load::is_public,
+    load::{is_near, is_public},
     nginx::{Translated, make, word},
     tree::{At, Fix, Line, Problem, Sources, Word},
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    net::IpAddr,
     path::Path,
 };
 
@@ -159,10 +158,11 @@ pub fn translate(sources: &Sources, blocks: &[Line], said: Translated) -> Transl
     sites.said
 }
 
-/// Names that only this machine can mean.
-fn is_here(host: &str) -> bool {
-    let is_loopback = |ip: IpAddr| ip.is_loopback();
-    host == "localhost" || host.ends_with(".localhost") || host.trim_matches(['[', ']']).parse().is_ok_and(is_loopback)
+/// A block for these names.
+fn together(mut names: Vec<Word>, block: Vec<Line>) -> Line {
+    let commas = names.len() - 1;
+    names.iter_mut().take(commas).for_each(|name| name.comma = true);
+    Line { words: names, block: Some(block), remarks: Vec::new() }
 }
 
 /// Whether Caddy puts something in here for each request, such as `{host}` or `{?query}`.
@@ -300,6 +300,8 @@ impl<'a> Sites<'a> {
         self.has_calls = site.words.iter().any(|word| crate::convert::names_grpc(&word.text));
         let lines = site.block.as_deref().unwrap_or_default();
         let (mut names, mut leads, mut block) = (Vec::new(), Vec::new(), Vec::new());
+        // Those that this machine vouches for itself, and whether there are others. One block has one kind of certificate.
+        let (mut near, mut has_far) = (Vec::new(), false);
         let (has_files, inside) = self.tls(lines, &mut block);
         let (bound, mut ports) = (self.bind(lines), BTreeSet::new());
         for &Address { word: from, ref host, port, tls } in addresses {
@@ -314,21 +316,28 @@ impl<'a> Sites<'a> {
                 ports.insert((port, false));
                 continue;
             }
-            if !has_files && is_here(host) {
-                self.note(from.at, "jetgate has no certificate authority of its own, so names of this machine such as localhost get HTTP");
+            // As with Caddy, this machine vouches for names of its own network by itself.
+            let is_own = !has_files && is_near(host);
+            if is_own && !self.gets && !inside {
+                self.note(from.at, "\"auto_https\" leaves this name without a certificate, so it gets HTTP");
                 let port = if port == self.https { self.http } else { port };
                 names.push(word(from, plain(port)));
                 ports.insert((port, false));
                 continue;
             }
-            if !has_files && (inside || !self.gets || host.contains('*') || !is_public(host)) {
+            if !has_files && !is_own && (inside || !self.gets || host.contains('*') || !is_public(host)) {
                 self.without_certificate(from, host, inside);
             }
             ports.insert((port, true));
+            if is_own {
+                near.push(names.len());
+            } else {
+                has_far = true;
+            }
             let leads_here = self.leads && !host.is_empty() && !taken.contains(&**host);
             let shown = if host.is_empty() { "*" } else { host };
             if bound.is_empty() && (port, self.http, self.https) == (443, 80, 443) {
-                names.push(word(from, format!("{}{shown}", if leads_here { "" } else { "https://" })));
+                names.push(word(from, format!("{}{shown}", if leads_here && !is_own { "" } else { "https://" })));
                 continue;
             }
             names.push(word(from, format!("https://{shown}{}", if port == 443 { String::new() } else { format!(":{port}") })));
@@ -357,9 +366,12 @@ impl<'a> Sites<'a> {
         if names.is_empty() {
             return;
         }
-        let commas = names.len() - 1;
-        names.iter_mut().take(commas).for_each(|name| name.comma = true);
-        out.push(Line { words: names, block: Some(block), remarks: Vec::new() });
+        if has_far && !near.is_empty() {
+            let mut own: Vec<_> = near.into_iter().rev().map(|at| names.remove(at)).collect();
+            own.reverse();
+            out.push(together(own, block.clone()));
+        }
+        out.push(together(names, block));
         out.append(&mut leads);
     }
 
@@ -367,7 +379,8 @@ impl<'a> Sites<'a> {
         let mut fix = format!("Write the files of a certificate into the site: {FILES}. Or write http:// in front of the address");
         let text = if inside {
             fix = format!("Take it out, and jetgate gets a public certificate by itself. Or write the files of one: {FILES}");
-            "\"tls internal\" and \"local_certs\" want a certificate authority on this server, and jetgate has none".to_owned()
+            "\"tls internal\" and \"local_certs\" are for names such as shop.localhost and nas.lan. This machine vouches for no others"
+                .to_owned()
         } else if !self.gets {
             format!("\"auto_https\" leaves {} without a certificate", from.text)
         } else if host.is_empty() {

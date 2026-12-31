@@ -26,7 +26,7 @@ const FIRST: &str = include_str!("../../../packaging/files/jetgate.conf");
 /// Where the part of it begins that shows the start page.
 const START_PAGE: &str = "\n# Answers until a site takes its place.";
 const ANYBODY: &str = ":80";
-const DOCS: &str = "https://jetgate.io/docs/";
+pub const DOCS: &str = "https://jetgate.io/docs/";
 
 /// A site that is wanted.
 struct Site {

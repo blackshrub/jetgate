@@ -569,6 +569,7 @@ impl Keeper {
                 self.look_at_files();
                 certificates::list(&self.live, clock::since_1970() / 1000)
             }
+            "authority" => certificates::authority(&self.live),
             "apps" => self.apps(false),
             "apps json" => self.apps(true),
             "top" => {

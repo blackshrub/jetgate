@@ -132,6 +132,13 @@ pub fn subject(der: &[u8]) -> Option<Vec<u8>> {
     Some(element(LIST, &[content.take(LIST)?]))
 }
 
+/// The first common name in such a name.
+pub fn common_name(subject: &[u8]) -> Option<&str> {
+    let identifier = element(IDENTIFIER, &[COMMON_NAME]);
+    let at = subject.windows(identifier.len()).position(|part| part == identifier)?;
+    std::str::from_utf8(Reader(&subject[at + identifier.len()..]).take(TEXT)?).ok()
+}
+
 /// A tag, the length and the content.
 pub fn element(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
     let length: usize = parts.iter().map(|part| part.len()).sum();

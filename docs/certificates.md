@@ -126,6 +126,69 @@ program must exit with status 0 on success. jetgate logs its error output.
 
 `jetgate check` reports a program that cannot be run, and a token file that is missing or that every user of the machine can read.
 
+## Names inside your network
+
+Public certificate authorities issue no certificates for `localhost`, `nas.lan` or `192.168.1.10`. Begin such a name with `https://`, and
+jetgate makes the certificate itself and renews it:
+
+```jetgate
+https://shop.localhost, https://nas.lan, https://192.168.1.10 {
+  app 127.0.0.1:3000
+}
+```
+
+This works for `localhost`, for names that end in `.localhost`, `.local`, `.internal`, `.test`, `.lan`, `.home`, `.corp` or `.home.arpa`, and for
+private addresses. Give these names a block of their own, separate from public names such as `example.com`.
+
+A browser shows a warning until it trusts the certificate authority of your server. On the server itself, one command is enough:
+
+```sh
+sudo jetgate trust
+```
+
+```text
+   jetgate trust   For local names such as shop.localhost and nas.lan, never for sites on the internet.
+
+  ✓ System       trusts certificates from jetgate, and so do programs such as curl
+  ✓ Firefox      trusts certificates from jetgate, for the user ana
+  ✓ Chrome       trusts certificates from jetgate, for the user ana. Chromium, Edge and Brave use the same list
+
+  Close the browser and open it again. It reads its list only at the start.
+  Your site     https://shop.localhost
+  Other devices install this file there: sudo jetgate trust show > jetgate.crt
+```
+
+`sudo jetgate trust remove` removes the authority from all these lists.
+
+**What you trust:** the authority can only sign certificates for the names and addresses above. Browsers reject one that it signs for any
+other name, so it cannot be used to imitate a site on the internet. Its key never leaves the server, where only root can read it.
+
+### Phones and other computers
+
+Every device that opens the site needs the certificate of the authority once. Write it into a file:
+
+```sh
+sudo jetgate trust show > jetgate.crt
+```
+
+If jetgate runs in a container, use `docker exec NAME jetgate trust show > jetgate.crt`. Copy the file to the device, or put it into the folder of a site
+that the device can open over `http://`. Then install it there:
+
+| Device | What to do |
+| --- | --- |
+| Windows | In a terminal with administrator rights: `certutil -addstore -f ROOT jetgate.crt`. This also applies if jetgate runs in WSL and the browser in Windows |
+| macOS | `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain jetgate.crt` |
+| iPhone, iPad | Open the file and install the profile in Settings. Then switch it on under General, About, Certificate Trust Settings |
+| Android | In Settings, search for "CA certificate" and choose the file. Chrome uses it, while some other apps have a list of their own |
+| Debian, Ubuntu | Copy the file to `/usr/local/share/ca-certificates/` and run `sudo update-ca-certificates` |
+| Fedora, RHEL | Copy the file to `/etc/pki/ca-trust/source/anchors/` and run `sudo update-ca-trust` |
+| Node.js | Set `NODE_EXTRA_CA_CERTS=/path/to/jetgate.crt` |
+
+In a terminal, `jetgate trust show` also prints the SHA-256 fingerprint, so you can compare it with the one that the device shows.
+
+The authority is valid for ten years and lies in `/var/lib/jetgate/authority`. **In a container, keep `/var/lib/jetgate` on a volume.**
+Otherwise a new container has a new authority, and every device has to trust that one again.
+
 ## Existing certificates
 
 To use a certificate from another source, such as an internal certificate authority, specify the files in the site block.

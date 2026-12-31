@@ -14,7 +14,7 @@ pub use client::{Client, Timed};
 pub use der::{Certificate, covers};
 pub use dns::{Dns, Way};
 pub use hosts::DnsHost;
-pub use local::{Authority, Leaf};
+pub use local::{Authority, Leaf, NAMED, Root};
 use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer},
     sign::CertifiedKey,

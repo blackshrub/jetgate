@@ -298,8 +298,12 @@ jetgate uses the longest matching path. The conversion preserves the response th
 | `forward_auth 127.0.0.1:9091 { uri /verify; copy_headers Remote-User }` | `ask 127.0.0.1:9091/verify { pass Remote-User }` |
 | `handle_errors 404 { rewrite * /404.html; file_server }` | `errors 404 /404.html` |
 | `tls /etc/ssl/shop.pem /etc/ssl/shop.key` | `certificate /etc/ssl/shop.pem /etc/ssl/shop.key` |
+| `nas.lan { tls internal }` | `https://nas.lan { ... }` |
 
 - **Certificates:** jetgate obtains new ones for the same names. It does not read the storage of Caddy.
+- **`localhost` and other local names:** as in Caddy, they use HTTPS with a certificate of this server. Its certificate authority is new, so run
+  [`sudo jetgate trust`](certificates.md#names-inside-your-network) once in place of `caddy trust`. `tls internal` for a public name is not
+  read, because this authority signs local names only.
 - **Changed paths:** `uri strip_suffix` and `uri path_regexp` are read for a whole site without lines for single paths. The check names every other `uri` line and says what to do about it. With
   `handle_path` and `uri strip_prefix`, `%2F` in an address reaches the application as a slash, and capitals count in the prefix.
 - **Upper and lower case:** Caddy treats `/Admin` and `/admin` as the same path. jetgate preserves this behavior on paths that require

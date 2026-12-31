@@ -81,7 +81,8 @@ Start a site block with its host name. For multiple names, separate them with co
 | `https://example.com:8443` | This name on port 8443, over HTTPS |
 | `*`, `:8080` | Every name on port 80, and every name on port 8080 |
 
-Names that exist only inside a network, such as `localhost`, `shop.lan` or `192.168.1.10`, use HTTP on port 80. A site with the line
+Names that exist only inside a network, such as `localhost`, `shop.lan` or `192.168.1.10`, use HTTP on port 80. With `https://` in front, they
+use HTTPS with [a certificate that jetgate makes itself](certificates.md#names-inside-your-network). A site with the line
 `listen` uses the addresses and ports given there. Use `tcp://` or `tls://` for [TCP services](tcp.md) that forward whole connections.
 Use `udp://` for [UDP services](udp.md) that
 forward datagrams.

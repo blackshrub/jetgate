@@ -5,6 +5,7 @@ mod local;
 
 pub use files::{Files, Stamp, stamp};
 pub use list::{list, numbers};
+pub use local::{authority, root};
 
 use crate::{clock, faults, say, setup::Live};
 use certificates::{Control, Dns, DnsHost, Event, Issuer, Settings, Wanted, Way, covers, run};
