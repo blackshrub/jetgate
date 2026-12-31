@@ -6,7 +6,7 @@ use super::effort;
 use memchr::memchr;
 
 /// Commands that work on the program in the current folder, and what stands behind them. Nothing: the command alone.
-const HARMLESS: [(&str, &[&str]); 23] = [
+const HARMLESS: [(&str, &[&str]); 20] = [
     ("bun", &["install", "run", "test"]),
     ("bundle", &["install"]),
     ("cargo", &["bench", "build", "check", "clippy", "doc", "fmt", "run", "test", "update"]),
@@ -17,29 +17,44 @@ const HARMLESS: [(&str, &[&str]); 23] = [
     ("docker-compose", &["", "build", "logs", "ps", "pull", "up"]),
     (
         "git",
-        &[
-            "", "add", "branch", "checkout", "commit", "diff", "fetch", "log", "merge", "pull", "push", "rebase", "show", "stash",
-            "status", "switch",
-        ],
+        &["", "add", "branch", "checkout", "commit", "diff", "fetch", "log", "merge", "pull", "push", "rebase", "show", "status", "switch"],
     ),
     ("go", &["build", "fmt", "mod tidy", "test", "vet"]),
     ("groups", &[""]),
-    ("history", &[""]),
     ("jobs", &[""]),
-    ("last", &[""]),
     ("make", &["", "all", "build", "check", "install", "lint", "test"]),
     ("mvn", &["compile", "install", "package", "test", "verify"]),
     ("npm", &["", "audit", "build", "ci", "install", "outdated", "run", "start", "test", "update"]),
     ("pip", &["", "freeze", "install -r requirements.txt", "list"]),
     ("pnpm", &["", "build", "dev", "install", "run", "start", "test"]),
-    ("route", &[""]),
     ("users", &[""]),
     ("who", &[""]),
     ("yarn", &["", "build", "dev", "install", "run", "start", "test"]),
 ];
 
-/// These take the name of a branch, a script or a service that is already there.
-const NAMING: [&str; 13] = ["branch", "checkout", "fetch", "log", "logs", "merge", "pull", "push", "rebase", "run", "show", "switch", "up"];
+/// These take so many names of branches or services that are already there.
+const NAMING: [(&str, usize); 11] = [
+    ("branch", 1),
+    ("checkout", 1),
+    ("fetch", 2),
+    ("logs", 1),
+    ("merge", 1),
+    ("pull", 2),
+    ("push", 2),
+    ("rebase", 1),
+    ("show", 1),
+    ("switch", 1),
+    ("up", 1),
+];
+
+/// The scripts that a package usually has, also as `build:css`. Another name may be a program of the system or a file: `bun run a.js`, `npm run env`.
+const SCRIPTS: [&str; 11] = ["build", "check", "coverage", "dev", "docs", "format", "lint", "preview", "start", "test", "typecheck"];
+
+/// These say their version and end. Others take `-v` for something else, and a shell with it runs what it reads.
+const VERSIONED: [&str; 16] = [
+    "cargo", "composer", "docker", "git", "java", "make", "mvn", "node", "npm", "php", "pip", "pnpm", "python", "python3", "rustc", "yarn",
+];
+const VERSIONED_SHORT: [&str; 6] = ["docker", "node", "npm", "php", "pnpm", "yarn"];
 
 /// These only say how, and take no value.
 const OPTIONS: [&str; 17] = [
@@ -76,7 +91,7 @@ const FOLDERS: [&str; 10] =
 /// The longest piece that is looked at.
 const LONGEST: usize = 80;
 
-/// `text` with a word in place of each harmless piece of code. Nothing: it has none, or fewer than two words stand around its pieces.
+/// `text` with the same word in each harmless piece of code. Nothing: it has none, or fewer than two words stand around its pieces.
 pub fn without_code(text: &[u8]) -> Option<Vec<u8>> {
     let mut next = memchr(b'`', text)?;
     effort::spend(text.len() / 8);
@@ -92,7 +107,8 @@ pub fn without_code(text: &[u8]) -> Option<Vec<u8>> {
             (next == 0 || b" \t\r\n(*_>|".contains(&text[next - 1])) && text.get(read).is_none_or(|c| b" \t\r\n.,:;!?)*_|'".contains(c));
         if stands_alone && is_harmless(&text[start..end]) {
             out.extend_from_slice(&text[copied..next]);
-            out.extend_from_slice(b"code");
+            // The backquotes stay: for a shell, one of them may belong to another piece.
+            out.extend_from_slice(b"`code`");
             copied = read;
         }
         match memchr(b'`', &text[read..]) {
@@ -123,26 +139,25 @@ fn is_harmless(code: &[u8]) -> bool {
         return true;
     }
     let is_name = |word: &str| {
-        word.starts_with(|c: char| c.is_ascii_alphanumeric()) && word.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-/:".contains(&c))
+        word.starts_with(|c: char| c.is_ascii_alphanumeric()) && word.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-/:".contains(&c))
     };
-    // node --version
-    if let Some((name, "--version" | "--help" | "-v" | "-V")) = code.split_once(' ') {
-        return is_name(name) && !name.contains(['/', ':']);
+    match code.split_once(' ') {
+        Some((name, "--version")) => return VERSIONED.contains(&name),
+        Some((name, "-v")) => return VERSIONED_SHORT.contains(&name),
+        _ => {}
     }
     HARMLESS.iter().filter_map(|(name, orders)| Some((name, orders, code.strip_prefix(name)?))).any(|(name, orders, rest)| {
         orders.iter().any(|order| {
             let rest = if order.is_empty() { Some(rest) } else { rest.strip_prefix(' ').and_then(|rest| rest.strip_prefix(order)) };
             let Some(rest) = rest.filter(|rest| rest.is_empty() || rest.starts_with(' ') && !order.is_empty()) else { return false };
-            // git pull example.com:a and git pull ../a would take the program of somebody else.
-            let is_repository = *name == "git" && ["fetch", "pull", "push"].contains(order);
             let mut names = rest.split(' ').skip(1).filter(|word| !OPTIONS.contains(word)).enumerate();
-            names.all(|(n, word)| {
-                NAMING.contains(order)
-                    && n < 4
-                    && is_name(word)
-                    && !(*name == "git" && word.contains(':'))
-                    && !(is_repository && n == 0 && word.contains('/'))
-            })
+            if *order == "run" {
+                return names.all(|(n, word)| n == 0 && SCRIPTS.contains(&word.split(':').next().unwrap_or_default()) && is_name(word));
+            }
+            let most = NAMING.iter().find(|(known, _)| known == order).map_or(0, |(_, most)| *most);
+            // git pull tmp/a would take the program of somebody else.
+            let is_repository = *name == "git" && most == 2;
+            names.all(|(n, word)| n < most && is_name(word) && !word.contains(':') && !(is_repository && n == 0 && word.contains('/')))
         })
     })
 }
@@ -178,14 +193,28 @@ mod tests {
             "<br />",
             "yarn",
         ] {
-            assert_eq!(read(&format!("Please run `{code}` first.")).as_deref(), Some("Please run code first."), "{code}");
+            assert_eq!(read(&format!("Please run `{code}` first.")).as_deref(), Some("Please run `code` first."), "{code}");
         }
-        assert_eq!(read("`npm test` fails, `foo` and `date` too; id").as_deref(), Some("code fails, `foo` and code too; id"));
+        assert_eq!(read("`npm test` fails, `foo` and `date` too; id").as_deref(), Some("`code` fails, `foo` and `code` too; id"));
     }
 
     #[test]
     fn leaves_what_the_writer_has_chosen() {
         for code in [
+            "env -v",
+            "git stash",
+            "last",
+            "sh -v",
+            "bash --version",
+            "python -v",
+            "ls -v",
+            "npm run env",
+            "bun run uploads/a.js",
+            "bun run test.js",
+            "bun run reboot",
+            "yarn run x:test",
+            "git checkout main config.php",
+            "git push a b:c",
             "id",
             "whoami",
             "ls",
