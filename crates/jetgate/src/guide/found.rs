@@ -42,7 +42,7 @@ pub fn all() -> Vec<Source> {
     around::servers(&around::listeners()).into_iter().map(of_server).collect()
 }
 
-fn of_server(holder: Holder) -> Source {
+pub(super) fn of_server(holder: Holder) -> Source {
     match holder.path.clone() {
         Some(path) => match (beside::original(&path), &holder.service) {
             (Some(own), Some(service)) => {
@@ -67,6 +67,8 @@ fn of_server(holder: Holder) -> Source {
 
 /// The sites in the files that begin here.
 pub fn of_file(path: &Path) -> Source {
+    // Preparing a configuration enters its folder. The next file may be relative to the caller.
+    let here = std::env::current_dir();
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let base = if path.is_dir() { path.clone() } else { path.parent().map_or_else(PathBuf::new, Path::to_path_buf) };
     let (mut checked, left) = apart::check(&path, |checked| {
@@ -97,6 +99,11 @@ pub fn of_file(path: &Path) -> Source {
         piece: None,
     });
     let sites = ready.chain(left).collect();
+    if let Ok(folder) = here
+        && let Err(why) = std::env::set_current_dir(&folder)
+    {
+        trouble = Some(format!("cannot return to {}: {why}. Run jetgate switch from a folder that can be entered.", folder.display()));
+    }
     Source { name, path, holder: None, is_beside: false, shared, sites, trouble }
 }
 

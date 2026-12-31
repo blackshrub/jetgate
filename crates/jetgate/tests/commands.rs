@@ -89,6 +89,25 @@ fn json(text: &str) -> &str {
 }
 
 #[test]
+fn switching_reads_each_relative_file_from_the_callers_folder() {
+    let other = GOOD.replace("example.org", "other.test");
+    let folder = Folder::with(&[("first/jetgate.conf", GOOD), ("second/jetgate.conf", &other)]);
+    for (one, two) in [("first", "second"), ("second", "first")] {
+        let (code, out, errors) = folder.run(&["switch", "--json", &format!("{one}/jetgate.conf"), &format!("{two}/jetgate.conf")]);
+        // SAFETY: this call only reads the effective user ID.
+        if unsafe { libc::geteuid() } != 0 {
+            assert_ne!(code, 0);
+            has(&errors, &["needs root"]);
+            continue;
+        }
+        assert_eq!(code, 0, "{errors}");
+        assert!(json(&out).trim().is_empty(), "{out}");
+        assert_eq!(out.matches("\"can_move\":true").count(), 2, "{out}");
+        has(&out, &["example.org", "other.test"]);
+    }
+}
+
+#[test]
 fn a_good_configuration_is_fine() {
     let folder = Folder::with(&[("jetgate.conf", GOOD)]);
     for args in [&["check"][..], &["check", "jetgate.conf"], &["check", "-c", "jetgate.conf"]] {

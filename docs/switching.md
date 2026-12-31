@@ -86,7 +86,11 @@ the last successful move before trying again.
 
 You can select a site by any of its names, including an alias that appears only in the HTTPS block.
 For scripts, `jetgate switch --json` prints the list, `jetgate switch shop.example.com --yes` moves one site, and `jetgate switch --all --yes`
-moves all of them. A server that does not run at the moment is read from its file: `jetgate switch /etc/nginx/nginx.conf`.
+moves all eligible sites. If a name you give cannot move, the command reports the reason and leaves the other sites in place too.
+If two servers have the same name, give the file first, for example `jetgate switch /etc/nginx/nginx.conf shop.example.com`.
+You can also name the file of a server that is currently stopped. Relative paths start in the folder where you ran the command.
+jetgate reads the selected configurations again before writing files. If the list has changed or cannot be read, correct the files
+and run `jetgate switch` again.
 
 To keep the file of the previous server in use instead:
 

@@ -51,9 +51,16 @@ pub fn run(wish: &Wish) -> bool {
         return back(&screen, wish.is_agreed);
     }
     let (files, names): (Vec<&String>, Vec<&String>) = wish.words.iter().partition(|word| word.contains('/') || Path::new(word).is_file());
+    let files: Vec<_> = files
+        .into_iter()
+        .map(|file| {
+            std::path::absolute(file)
+                .unwrap_or_else(|why| fail(format_args!("Cannot locate {file}: {why}. Give the full path to the file.")))
+        })
+        .collect();
     let mut sources = found::all();
     if !files.is_empty() {
-        sources = files.iter().map(|file| of(&mut sources, Path::new(file))).collect();
+        sources = files.iter().map(|file| of(&mut sources, file)).collect();
     }
     if wish.json {
         println!("{}", json(&sources));
@@ -64,15 +71,8 @@ pub fn run(wish: &Wish) -> bool {
         return nothing(&screen, &sources);
     }
     let mut rows = rows(&sources);
-    for name in &names {
-        if !rows.iter().any(|(_, place)| names_at(&sources, *place).any(|one| one == name.as_str())) {
-            fail(format_args!("No server here has a site with the name {name}. See all of them with: jetgate switch"));
-        }
-    }
     if !names.is_empty() {
-        for (row, place) in rows.iter_mut().filter(|(row, _)| row.tick == Tick::On || row.tick == Tick::Off) {
-            row.tick = if names_at(&sources, *place).any(|one| names.iter().any(|name| *name == one)) { Tick::On } else { Tick::Off };
-        }
+        select(&sources, &mut rows, &names).unwrap_or_else(|why| fail(why));
     } else if !wish.all && files.is_empty() && screen.is_there() {
         let twins = twins(&sources, &rows);
         let (mut shown, places): (Vec<Row>, Vec<_>) = rows.into_iter().unzip();
@@ -96,10 +96,9 @@ pub fn run(wish: &Wish) -> bool {
 
 /// The server with these files, or only the files if none runs with them.
 fn of(sources: &mut Vec<Source>, file: &Path) -> Source {
-    let file = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
     match sources.iter().position(|source| source.path == file) {
         Some(at) => sources.remove(at),
-        None => found::of_file(&file),
+        None => found::of_file(file),
     }
 }
 
@@ -130,6 +129,42 @@ fn asleep(screen: &Screen, sources: &[Source]) {
 }
 
 type Placed = (Row, (usize, Option<usize>));
+
+/// Every name given on the command line must have an unambiguous destination.
+fn select(sources: &[Source], rows: &mut [Placed], wanted: &[&String]) -> Result<(), String> {
+    let mut chosen = BTreeMap::new();
+    for (row, place) in rows.iter_mut().filter(|(row, _)| row.tick != Tick::Title) {
+        if !names_at(sources, *place).any(|one| wanted.iter().any(|name| *name == one)) {
+            if row.tick != Tick::Never {
+                row.tick = Tick::Off;
+            }
+            continue;
+        }
+        if row.tick == Tick::Never {
+            return Err(format!("{} cannot move: {}. Correct the file or leave the site out of the command.", row.what, row.more));
+        }
+        row.tick = Tick::On;
+        let server = &sources[place.0];
+        for name in names_at(sources, *place) {
+            if let Some(at) = chosen.insert(name, place.0)
+                && at != place.0
+            {
+                let other = &sources[at];
+                return Err(format!(
+                    "{name} is in both {} ({}) and {} ({}). Run jetgate switch with one file path followed by the site name.",
+                    other.name,
+                    other.path.display(),
+                    server.name,
+                    server.path.display()
+                ));
+            }
+        }
+    }
+    if let Some(name) = wanted.iter().find(|name| !chosen.contains_key(name.as_str())) {
+        return Err(format!("No server here has a site with the name {name}. See all of them with: jetgate switch"));
+    }
+    Ok(())
+}
 
 /// What there is, as a list. Everything that can move is ticked, and of two sites with one name the one that visitors get today.
 fn rows(sources: &[Source]) -> Vec<Placed> {
@@ -274,6 +309,51 @@ impl Fate<'_> {
     }
 }
 
+/// A selection refers to the sites as they were shown, including those that stay behind.
+fn unchanged(before: &Source, now: &Source) -> Result<(), String> {
+    let file = before.path.display();
+    if let Some(why) = now.trouble.as_ref().or(before.trouble.as_ref()) {
+        return Err(format!("Cannot list the sites of {file}: {why}. Correct the file and run jetgate switch again."));
+    }
+    let same = |(one, other): (&One, &One)| {
+        one.names == other.names
+            && one.why == other.why
+            && match (&one.piece, &other.piece) {
+                (Some(a), Some(b)) => a.parts == b.parts && a.text() == b.text(),
+                (None, None) => true,
+                _ => false,
+            }
+    };
+    fn service(source: &Source) -> Option<&str> {
+        source.holder.as_ref()?.service.as_deref()
+    }
+    if before.is_beside != now.is_beside
+        || service(before) != service(now)
+        || before.sites.len() != now.sites.len()
+        || !before.sites.iter().zip(&now.sites).all(same)
+        || tree::write(&before.shared) != tree::write(&now.shared)
+    {
+        return Err(format!(
+            "The configuration of {file} changed after the sites were listed. Run jetgate switch again to see the new list."
+        ));
+    }
+    Ok(())
+}
+
+fn listed(sources: &[Source], source: &Source) -> Result<(usize, String), String> {
+    let known = sources.iter().position(|one| one.path == source.path && !one.path.as_os_str().is_empty());
+    let holder = source.holder.as_ref();
+    let (Some(number), Some(service)) = (known, holder.and_then(|holder| holder.service.clone())) else {
+        let process = holder.map_or(0, |holder| holder.process);
+        return Err(format!(
+            "{} has the ports that these sites need (process {process}), and jetgate cannot move its sites.\n  Stop it first, then come back with: jetgate switch",
+            source.name
+        ));
+    };
+    unchanged(&sources[number], source)?;
+    Ok((number, service))
+}
+
 fn move_them(screen: &Screen, sources: &[Source], chosen: &[(usize, usize)], is_agreed: bool) -> bool {
     let care = Care::find();
     let is_chosen = |source: usize, site: usize| chosen.contains(&(source, site));
@@ -286,16 +366,13 @@ fn move_them(screen: &Screen, sources: &[Source], chosen: &[(usize, usize)], is_
         has_port || (source.is_beside && sites.iter().any(|(from, _)| from.path == source.path))
     };
     for source in found::all().into_iter().filter(is_touched) {
-        let known = sources.iter().position(|one| one.path == source.path && !one.path.as_os_str().is_empty());
-        let holder = source.holder.as_ref();
-        let (Some(number), Some(service)) = (known, holder.and_then(|holder| holder.service.clone())) else {
-            let process = holder.map_or(0, |holder| holder.process);
-            screen.warn(format_args!(
-                "{} has the ports that these sites need (process {process}), and jetgate cannot move its sites.",
-                source.name
-            ));
-            println!("  Stop it first, then come back with: jetgate switch\n\n  Nothing was changed.");
-            return false;
+        let (number, service) = match listed(sources, &source) {
+            Ok(pair) => pair,
+            Err(why) => {
+                screen.warn(why);
+                println!("\n  Nothing was changed.");
+                return false;
+            }
         };
         let source = &sources[number];
         let rest: Vec<&One> = source.sites.iter().enumerate().filter(|(at, _)| !is_chosen(number, *at)).map(|(_, site)| site).collect();
@@ -335,6 +412,18 @@ fn move_them(screen: &Screen, sources: &[Source], chosen: &[(usize, usize)], is_
     // How each site answers until now.
     let staying = fates.iter().filter_map(Fate::rest).flat_map(|(source, _, rest)| rest.iter().map(move |site| (source, *site)));
     let asked: Vec<Asked> = sites.iter().copied().chain(staying).flat_map(|(source, site)| Asked::all(source, site)).collect();
+    // Someone may have edited a file while the question was on the screen or a site was slow to answer.
+    for (number, source) in sources.iter().enumerate() {
+        if !is_touched(source) && !chosen.iter().any(|&(at, _)| at == number) {
+            continue;
+        }
+        let now = source.holder.clone().map_or_else(|| found::of_file(&source.path), found::of_server);
+        if let Err(why) = unchanged(source, &now) {
+            screen.warn(why);
+            println!("\n  Nothing was changed.");
+            return false;
+        }
+    }
     let mut record = Record::read();
     let mut changes = Changes::default();
     let written = write(&sites, &mut changes);
@@ -860,6 +949,78 @@ mod tests {
             lines: Vec::new(),
         };
         One { names: name, does: String::new(), piece: Some(piece), why: None }
+    }
+
+    fn source(name: &str) -> Source {
+        let path = PathBuf::from(format!("/etc/{name}/sites.conf"));
+        let holder =
+            around::Holder { name: name.to_owned(), process: 1, ports: vec![80], path: Some(path.clone()), service: Some(name.to_owned()) };
+        Source {
+            name: name.to_owned(),
+            path,
+            holder: Some(holder),
+            is_beside: false,
+            shared: Vec::new(),
+            sites: vec![on("http")],
+            trouble: None,
+        }
+    }
+
+    #[test]
+    fn a_named_move_cannot_silently_leave_a_requested_site_behind() {
+        let mut server = source("nginx");
+        server.sites.push(One {
+            names: "old.test".to_owned(),
+            does: String::new(),
+            piece: None,
+            why: Some("unknown directive at line 7".to_owned()),
+        });
+        let all = [server];
+        let mut list = rows(&all);
+        let why = select(&all, &mut list, &[&"shop.test".into(), &"old.test".into()]).unwrap_err();
+        assert!(why.contains("old.test") && why.contains("line 7"), "{why}");
+        let why = select(&all, &mut list, &[&"absent.test".into()]).unwrap_err();
+        assert!(why.contains("absent.test") && why.contains("jetgate switch"), "{why}");
+        select(&all, &mut list, &[&"shop.test".into()]).unwrap();
+        assert!(list[1].0.tick == Tick::On && list[2].0.tick == Tick::Never);
+    }
+
+    #[test]
+    fn a_named_move_does_not_choose_both_servers_for_an_alias() {
+        let mut other = source("Caddy");
+        other.sites[0].names = "other.test, shop.test".into();
+        let all = [source("nginx"), other];
+        let mut list = rows(&all);
+        let why = select(&all, &mut list, &[&"shop.test".into()]).unwrap_err();
+        assert!(why.contains("shop.test") && why.contains("nginx") && why.contains("Caddy"), "{why}");
+        select(&all, &mut list, &[&"other.test".into()]).unwrap();
+        assert!(list[1].0.tick == Tick::Off && list[3].0.tick == Tick::On);
+    }
+
+    #[test]
+    fn an_unreadable_list_is_not_a_server_with_no_sites_left() {
+        let mut server = source("nginx");
+        server.sites.clear();
+        server.trouble = Some("file is not readable".to_owned());
+        let why = listed(&[source("nginx")], &server).unwrap_err();
+        assert!(why.contains("not readable") && why.contains("sites.conf"), "{why}");
+    }
+
+    #[test]
+    fn a_changed_site_list_invalidates_the_selection() {
+        let before = [source("nginx")];
+        let mut current = source("nginx");
+        assert_eq!(listed(&before, &current).unwrap(), (0, "nginx".to_owned()));
+        current.sites[0].names = "new.test".to_owned();
+        let why = listed(&before, &current).unwrap_err();
+        assert!(why.contains("sites.conf") && why.contains("jetgate switch"), "{why}");
+        current.sites[0] = on("https");
+        assert!(listed(&before, &current).is_err());
+        current.sites[0] = on("http");
+        current.shared.push(tree::Line::new(Default::default(), ["workers", "2"]));
+        assert!(listed(&before, &current).is_err());
+        current.shared.clear();
+        assert!(listed(&before, &current).is_ok());
     }
 
     #[test]
