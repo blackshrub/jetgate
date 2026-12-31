@@ -302,6 +302,8 @@ pub struct Site {
     pub named: HashMap<String, Arc<Area>>,
     /// Those of its names of which it fills in what they have found.
     pub patterns: Vec<Pattern>,
+    /// Some of its steps, or of those in its blocks, are late.
+    pub asks_who: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -690,6 +692,8 @@ pub enum Step {
     Respond(Respond),
     /// Leaves out the steps that follow.
     Break,
+    /// One that asks who the visitor is. It is only done once that is known.
+    Late(Box<Step>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -708,8 +712,14 @@ impl Step {
         match self {
             Self::Respond(said) => said.status >= 400,
             Self::If(branches) => branches.iter().any(|branch| branch.steps.iter().any(Self::turns_away)),
+            Self::Late(step) => step.turns_away(),
             _ => false,
         }
+    }
+
+    /// The step itself, whenever it is done.
+    pub fn inner(&self) -> &Self {
+        if let Self::Late(step) = self { step } else { self }
     }
 }
 

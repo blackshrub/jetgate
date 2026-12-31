@@ -100,6 +100,7 @@ impl Aside {
 /// Asks whether a request may pass. Returns what is done then, or nothing if the visitor has the answer of the one who was asked.
 pub async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, question: &'s Ask) -> io::Result<Option<Next<'s>>> {
     let known = &plan.known;
+    let own_state = known.as_asked();
     super::tell_about_front(known);
     let own = if question.is_short { &[][..] } else { &ABOUT_REQUESTS };
     // What the application does not believe from a visitor is not to be believed here either.
@@ -134,7 +135,7 @@ pub async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, question: &'s
             // What the visitor has asked for stands elsewhere, so the old query is of no use here.
             let (path, query) = known.way(path, None, false);
             asked.known.go_to(path, Some(query.unwrap_or_default()));
-            route::go(&mut asked.known)
+            route::set_out(&mut asked.known)
         }
         Beside::App(area) => application(&mut asked.known, area),
     };
@@ -161,7 +162,7 @@ pub async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, question: &'s
         keep(&["set-cookie"], &mut known.cookies);
     }
     if is_yes {
-        known.agreed = Some(question);
+        known.agree(question, own_state);
         return Ok(Some(route::answer(known)));
     }
     let is_no = matches!(status, 401 | 403);
@@ -325,7 +326,7 @@ async fn send(
     plan.next = match &whom {
         Whom::Path(path, query) => {
             plan.known.go_to(path.clone(), query.clone());
-            route::go(&mut plan.known)
+            route::set_out(&mut plan.known)
         }
         Whom::App(area) => application(&mut plan.known, area),
     };

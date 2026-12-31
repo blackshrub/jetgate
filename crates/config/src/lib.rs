@@ -11,6 +11,7 @@ mod convert;
 pub mod encodings;
 pub mod glob;
 pub mod haproxy;
+mod late;
 pub mod load;
 pub mod model;
 pub mod nginx;

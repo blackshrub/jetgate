@@ -84,25 +84,25 @@ pub fn mark(config: &mut Config) -> Vec<Problem> {
 }
 
 /// Goes through a block and all those in it.
-fn visit(area: &mut Arc<Area>, each: &mut impl FnMut(&mut Area)) {
+pub fn visit(area: &mut Arc<Area>, each: &mut impl FnMut(&mut Area)) {
     let area = Arc::make_mut(area);
     each(area);
     area.below.iter_mut().chain(&mut area.cases).for_each(|inner| visit(inner, each));
 }
 
 fn branches(step: &Step) -> &[Branch] {
-    if let Step::If(branches) = step { branches } else { &[] }
+    if let Step::If(branches) = step.inner() { branches } else { &[] }
 }
 
 fn new_paths(step: &Step, out: &mut Vec<Text>) {
-    if let Step::Rewrite { to, .. } = step {
+    if let Step::Rewrite { to, .. } = step.inner() {
         out.push(to.clone());
     }
     branches(step).iter().flat_map(|branch| &branch.steps).for_each(|step| new_paths(step, out));
 }
 
 fn new_values(step: &Step, out: &mut HashMap<usize, Vec<Text>>) {
-    if let Step::Set(slot, text) = step {
+    if let Step::Set(slot, text) = step.inner() {
         out.entry(*slot).or_default().push(text.clone());
     }
     branches(step).iter().flat_map(|branch| &branch.steps).for_each(|step| new_values(step, out));
@@ -182,10 +182,12 @@ fn tell_apart(config: &mut Config) {
 /// Whether the conditions of a site send some of those who ask for an address to another path than the others.
 fn chooses_paths(site: &Site) -> bool {
     fn has_path(step: &Step) -> bool {
-        matches!(step, Step::Rewrite { .. }) || is_chosen(step)
+        matches!(step.inner(), Step::Rewrite { .. }) || is_chosen(step)
     }
     fn is_chosen(step: &Step) -> bool {
-        branches(step).iter().flat_map(|branch| &branch.steps).any(has_path)
+        // The new path says who the visitor is.
+        matches!(step, Step::Late(step) if matches!(**step, Step::Rewrite { .. }))
+            || branches(step).iter().flat_map(|branch| &branch.steps).any(has_path)
     }
     let tries = |area: &&Arc<Area>| area.cases.iter().any(|case| case.settings.tries != area.settings.tries);
     site.steps.iter().chain(site.areas().iter().flat_map(|area| &area.steps)).any(is_chosen) || site.areas().iter().any(tries)
@@ -422,9 +424,9 @@ impl<'c> Sources<'c> {
                 }
             }
         }
-        let is_always = |step: &Step| if let Step::Set(slot, _) = step { sets[slot].len() == 1 } else { false };
+        let is_always = |step: &Step| if let Step::Set(slot, _) = step.inner() { sets[slot].len() == 1 } else { false };
         let always = site.steps.iter().filter(|step| is_always(step));
-        let always = always.filter_map(|step| if let Step::Set(slot, _) = step { Some(*slot) } else { None }).collect();
+        let always = always.filter_map(|step| if let Step::Set(slot, _) = step.inner() { Some(*slot) } else { None }).collect();
         Self { maps, sets, asked, has_all: matches!(site.tls.clients, Some((_, true))), always }
     }
 

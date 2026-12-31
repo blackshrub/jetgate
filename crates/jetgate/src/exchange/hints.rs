@@ -214,6 +214,8 @@ fn is_open(known: &Known) -> bool {
         || settings.sign_in.is_some()
         || settings.ask.is_some()
         || settings.signed.is_some();
+    // A login on the way there may have let them in.
+    let is_known = is_known || known.signed_in.is_some() || !known.user.is_empty();
     for_all && !asks && !is_known && !has(b"cookie") && !has(b"authorization")
 }
 

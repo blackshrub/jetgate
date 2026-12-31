@@ -168,24 +168,31 @@ pub struct Plan<'s> {
 /// The blocks whose limits judge a request. Most requests only get to one.
 struct Judges<'s> {
     first: &'s Settings,
+    /// Those of the site around it.
+    site: &'s Settings,
     /// Those that it has got to by `try`, an index page, the page for an error or the word of an application.
     later: Vec<&'s Settings>,
     /// Some limits of the last one may need to know who logs in, and nobody knows that yet.
     is_open: bool,
+    /// The counters that have judged it, in a site where the visitor may get to another block once it is known who they are.
+    counted: Vec<usize>,
 }
 
 impl Judges<'_> {
     /// Whether a limit of the last block has had nothing to say so far. The limits of a path come on top of those of the site, so the first block
     /// has these too, or does without them. nginx goes by the first block with a limit of that kind.
     fn leave(&self, known: &Known, limit: &Limit) -> bool {
+        let has = |block: &Settings| block.limits.iter().any(|other| other.counter == limit.counter);
+        if known.site.asks_who {
+            return !self.counted.contains(&limit.counter) && (has(self.first) || !has(self.site));
+        }
         let Some((_, before)) = self.later.split_last() else { return true };
         let before = std::iter::once(self.first).chain(before.iter().copied());
         if known.area.settings.like_nginx {
             let is_about = |limit: &Limit| known.setup.live.counters[limit.counter].counts_connections();
             return !before.flat_map(|block| &block.limits).any(|other| is_about(other) == is_about(limit));
         }
-        let site = &*known.site.area.in_case(known.site_case).settings;
-        !before.chain([site]).flat_map(|block| &block.limits).any(|other| other.counter == limit.counter)
+        !before.chain([self.site]).any(has)
     }
 }
 
@@ -251,7 +258,13 @@ impl<'s> Plan<'s> {
             asks_page: false,
             section: None,
             wait: Duration::ZERO,
-            judges: Judges { first: &site.area.settings, later: Vec::new(), is_open: false },
+            judges: Judges {
+                first: &site.area.settings,
+                site: &site.area.settings,
+                later: Vec::new(),
+                is_open: false,
+                counted: Vec::new(),
+            },
             places: Vec::new(),
             attempts: Vec::new(),
             counting: None,
@@ -362,7 +375,7 @@ fn prepare_as<'s>(setup: &'s Rc<Setup>, visitor: &'s Visitor, r: &http::Request,
         Some(target) if is_misplaced(target) => Next::Refuse(421),
         Some(target) => {
             let next = route::begin(&mut plan.known, https(target));
-            plan.judges.first = plan.settings();
+            (plan.judges.first, plan.judges.site) = (plan.settings(), &site.area.in_case(plan.known.site_case).settings);
             next.map(|next| before_login(&mut plan, next))
                 .or_else(|| hold_back(&mut plan, r, if is_renewal { Limits::None } else { Limits::All }))
                 .unwrap_or_else(|| choose(&mut plan, r))
@@ -526,6 +539,9 @@ fn limit<'s>(plan: &mut Plan<'s>, settings: &'s Settings, limits: Limits) -> Opt
         // Whoever has no key is not meant.
         if key.is_empty() {
             continue;
+        }
+        if known.site.asks_who {
+            plan.judges.counted.push(limit.counter);
         }
         if counter.counts_connections() {
             match counter.enter(&key, limit.burst) {
@@ -1042,15 +1058,16 @@ async fn first_words(client: &mut Client<'_>, link: &Socket, time: Duration) -> 
     Ok(from_app(client, link).await?.map_err(|e| Fault::silent(&e, time)))
 }
 
-/// Has the password checked, once the limits allow another try.
+/// Has the password checked, once the limits allow another try. Whoever is known may get to a block with another login.
 async fn log_in(client: &Client<'_>, plan: &mut Plan<'_>) -> io::Result<()> {
-    sleep(mem::take(&mut plan.wait)).await;
-    if plan.waits_for_others()
-        && let Some(refusal) = queue(client.gone(), plan).await?
-    {
-        plan.next = refusal;
-    }
-    if let Next::Check(login) = plan.next {
+    while let Next::Check(login) = plan.next {
+        sleep(mem::take(&mut plan.wait)).await;
+        if plan.waits_for_others()
+            && let Some(refusal) = queue(client.gone(), plan).await?
+        {
+            plan.next = refusal;
+            break;
+        }
         login::check(&mut plan.known, login).await;
         plan.next = after_login(plan);
     }
@@ -1066,6 +1083,9 @@ fn after_login<'s>(plan: &mut Plan<'s>) -> Next<'s> {
     // A stream can have a body without a Content-Length header.
     r.body = plan.body;
     plan.judges.is_open = false;
+    if let Some(next @ Next::Check(_)) = denied {
+        return limit_later(plan, &next).unwrap_or(next);
+    }
     hold_back(plan, &r, Limits::OfLogin).or(denied).unwrap_or_else(|| choose(plan, &r))
 }
 
@@ -1115,7 +1135,7 @@ async fn judge_here<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, next: Next
 /// What a request would come to that is only tried. Nothing is answered, and nobody else is asked.
 pub fn tried<'s>(setup: &'s Rc<Setup>, visitor: &'s Visitor, r: &http::Request) -> Reused<Plan<'s>> {
     let mut plan = prepare(setup, visitor, r);
-    if let Next::Check(login) = plan.next {
+    while let Next::Check(login) = plan.next {
         login::check_here(&mut plan.known, login);
         plan.next = after_login(&mut plan);
     }

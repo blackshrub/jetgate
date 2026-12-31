@@ -313,6 +313,7 @@ fn fixed(steps: &[Step], all: &mut HashSet<At>) {
         match step {
             Step::Respond(respond) => all.extend(refuses(respond)),
             Step::If(branches) => branches.iter().for_each(|branch| fixed(&branch.steps, all)),
+            Step::Late(step) => fixed(std::slice::from_ref(step), all),
             _ => {}
         }
     }

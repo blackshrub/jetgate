@@ -42,6 +42,11 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   page or `X-Accel-Redirect`, and to scripts such as `/admin.php/x`. For a path that only the server itself may use, write
   [`internal`](docs/configuration.md#named-blocks-and-internal-paths) in place of `deny all`. In files of nginx, `if (…) { return 403; }` of
   a server now also applies to internal redirects, as in nginx.
+- **Conditions about the visitor:** `if {user} is bob { deny all }` had no effect, because conditions were evaluated before the login, when no
+  name was known. An account that such a condition refuses was admitted, and `if {user} is not alice { respond 403 }` refused everybody. The
+  same applied to `{login.email}`, to claims of a token that only a path requires, to names that `ask` fills with `set`, and to `map`, `set`
+  and `rewrite` lines with such a value. These conditions now [apply as soon as the visitor is known](docs/access.md#conditions-about-the-visitor).
+  In files of nginx, `if ($remote_user = …)` uses the name that the request contains, as in nginx.
 - **`try` with another name:** with `try {path} {path}.html`, `/secret` delivered the file `/secret.html` without the login, the refusal or
   the limit that the block for `/secret.html` contains. These rules now apply. Files of Caddy with `try_files` had the same gap.
 - **External authentication:** the service received the path as the client had written it, while jetgate selects the file by the resolved

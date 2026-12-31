@@ -46,6 +46,11 @@ impl<'s> Checked<'s> {
         }
     }
 
+    /// What a good token says.
+    pub fn claims(&self) -> Option<&Claims> {
+        self.claims.as_ref()
+    }
+
     /// The status for a visitor who does not come in, and the header that goes with it: how they come in, or when to try again.
     /// The last part says what is wrong with the token, if one was sent.
     pub fn refusal(&self, known: &Known) -> Option<(u16, &'static [u8], String, &'static str)> {

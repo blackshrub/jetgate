@@ -453,6 +453,7 @@ impl Loader {
         if !self.problems.is_empty() {
             return Err(self.problems);
         }
+        self.notes.extend(crate::late::mark(&mut self.config));
         self.notes.extend(crate::visitor::mark(&mut self.config));
         Ok((self.config, self.notes))
     }
@@ -1627,7 +1628,8 @@ impl Loader {
         let steps = std::mem::take(&mut area.steps);
         let patterns = hosts.iter().filter_map(|host| host.pattern.clone());
         let patterns = patterns.filter(|pattern| area.keeps_parts || !pattern.names().is_empty()).collect();
-        let site = Site { at: line.at(), names, tls: draft.tls, steps, area: Arc::new(area), named: draft.named, patterns };
+        let area = Arc::new(area);
+        let site = Site { at: line.at(), names, tls: draft.tls, steps, area, named: draft.named, patterns, asks_who: false };
         self.look_at_drives(&site);
         self.look_at_logins(&site);
         self.look_at_front(line.at(), &draft.listens, site.area.settings.trust_front.as_ref());

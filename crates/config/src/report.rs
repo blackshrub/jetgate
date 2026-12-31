@@ -703,7 +703,7 @@ pub fn explain(checked: &Checked, url: &str) -> Result<String, String> {
         line("block", format!("{}  ({})", area.title, checked.sources.place(area.at)));
     }
     let steps = || site.steps.iter().chain(&area.steps);
-    let always = steps().filter(|step| !matches!(step, Step::If(_))).count();
+    let always = steps().filter(|step| !matches!(step.inner(), Step::If(_))).count();
     if always > 0 {
         line("steps", format!("{} before that", count(always, "step")));
     }
@@ -758,7 +758,7 @@ pub fn explain(checked: &Checked, url: &str) -> Result<String, String> {
 
 /// Where the conditions of a step stand, also those in others.
 fn conditions(step: &Step) -> Vec<At> {
-    let Step::If(branches) = step else { return Vec::new() };
+    let Step::If(branches) = step.inner() else { return Vec::new() };
     branches.iter().flat_map(|branch| std::iter::once(branch.at).chain(branch.steps.iter().flat_map(conditions))).collect()
 }
 

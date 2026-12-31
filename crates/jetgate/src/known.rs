@@ -33,6 +33,8 @@ use std::{
 };
 use tls::Identity;
 
+pub mod again;
+
 /// What is known about a connection.
 #[derive(Clone)]
 pub struct Visitor {
@@ -94,7 +96,7 @@ impl Visitor {
 }
 
 /// What the last pattern found.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Groups {
     text: Vec<u8>,
     ends: Vec<usize>,
@@ -103,13 +105,17 @@ struct Groups {
 }
 
 /// What a name stands for that the configuration has made.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 struct Slot {
     text: Vec<u8>,
     /// It is the path of the visitor or a part of it, so it is decoded.
     is_of_path: bool,
     /// All of it stands in the configuration.
     is_ours: bool,
+    /// A service has said it on a way that the request went before.
+    is_told: bool,
+    /// It comes from a step that asks who the visitor is.
+    is_late: bool,
 }
 
 /// How an application has answered.
@@ -295,6 +301,10 @@ pub struct Known<'s> {
     depth: Cell<u8>,
     /// Why it was refused, if it was.
     pub why: Option<Box<Why>>,
+    /// Where it has set out, in a site with steps that ask who the visitor is.
+    start: Option<Box<again::Start<'s>>>,
+    /// What services have said about it, in such a site.
+    told: Vec<(usize, Slot)>,
 }
 
 /// With these a visitor asks for a part, or only for something that is new.
@@ -458,6 +468,7 @@ pub struct Carried {
     is_final: bool,
     read_by: Option<(usize, Purpose, bool)>,
     is_refused: bool,
+    told: Vec<(usize, Slot)>,
 }
 
 impl<'s> Known<'s> {
@@ -496,6 +507,7 @@ impl<'s> Known<'s> {
             is_final: self.is_final,
             read_by: self.read_by,
             is_refused: self.is_refused,
+            told: self.told.clone(),
         }
     }
 
@@ -506,13 +518,18 @@ impl<'s> Known<'s> {
         (self.client, self.began, self.slots, self.user) = (from.client, from.began, from.slots, from.user);
         (self.path, self.query, self.is_rewritten, self.is_final) = (from.path, from.query, from.is_rewritten, from.is_final);
         (self.read_by, self.is_refused) = (from.read_by, from.is_refused);
-        self.signed_in = from.signed_in;
+        (self.signed_in, self.told) = (from.signed_in, from.told);
+        self.slots.iter_mut().flatten().for_each(|slot| slot.is_told = false);
         self.id.set(from.id);
     }
 
     /// Takes over the values that were set for a request beside this one.
     pub fn learn(&mut self, beside: &mut Self) {
         mem::swap(&mut self.slots, &mut beside.slots);
+        if self.site.asks_who {
+            let is_new = |&slot: &usize| self.slots.get(slot) != beside.slots.get(slot);
+            (0..self.slots.len()).filter(is_new).collect::<Vec<_>>().into_iter().for_each(|slot| self.keep_said(slot));
+        }
     }
 
     /// A request of which nothing can be read.
@@ -597,6 +614,8 @@ impl<'s> Known<'s> {
             login: None,
             depth: Cell::new(0),
             why: None,
+            start: None,
+            told: Vec::new(),
         }
     }
 
@@ -774,7 +793,8 @@ impl<'s> Known<'s> {
 
     /// Does something as if no line and no pattern had given a value to a name yet. What they have given counts again afterwards.
     pub fn afresh<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
-        let nothing = vec![None; self.slots.len()];
+        let mut nothing = vec![None; self.slots.len()];
+        self.told.iter().for_each(|(slot, said)| nothing[*slot] = Some(said.clone()));
         let before = (mem::replace(&mut self.slots, nothing), self.groups.take(), self.by_maps.take());
         let result = work(self);
         self.slots = before.0;
@@ -782,19 +802,26 @@ impl<'s> Known<'s> {
         result
     }
 
+    /// Gives a name what a service has said.
     pub fn set(&mut self, slot: usize, text: Vec<u8>) {
-        self.put(slot, Slot { text, is_of_path: false, is_ours: false });
+        if let Some(place) = self.slots.get_mut(slot) {
+            *place = Some(Slot { text, ..Slot::default() });
+            self.keep_said(slot);
+        }
     }
 
     /// The same with a text of the configuration.
     pub fn set_to(&mut self, slot: usize, text: &Text) {
         let (is_of_path, is_ours) = (self.is_path(text), self.is_ours(text));
-        self.put(slot, Slot { text: self.filled(text), is_of_path, is_ours });
+        self.put(slot, Slot { text: self.filled(text), is_of_path, is_ours, ..Slot::default() });
     }
 
     fn put(&mut self, slot: usize, new: Slot) {
-        if let Some(place) = self.slots.get_mut(slot) {
-            *place = Some(new);
+        let is_late = self.is_doing_late();
+        if self.may_put(slot)
+            && let Some(place) = self.slots.get_mut(slot)
+        {
+            *place = Some(Slot { is_late, ..new });
         }
     }
 
@@ -864,7 +891,7 @@ impl<'s> Known<'s> {
             .names()
             .iter()
             .filter_map(|(number, name)| Some((slots.iter().position(|slot| slot == name)?, groups.get(*number)?.to_vec())));
-        found.map(|(slot, text)| (slot, Slot { text, is_of_path: groups.is_of_path, is_ours: false })).collect()
+        found.map(|(slot, text)| (slot, Slot { text, is_of_path: groups.is_of_path, ..Slot::default() })).collect()
     }
 
     pub fn fill(&self, text: &Text, out: &mut Vec<u8>) {

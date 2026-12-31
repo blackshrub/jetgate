@@ -1,9 +1,10 @@
 //! Finds out who answers a request.
 use crate::{
-    careless, drive, exchange,
+    careless, drive,
+    exchange::{self, fault},
     files::{Entry, What},
     http::write_field,
-    known::{AtHand, Door, Known, clean, doors, encode},
+    known::{AtHand, Door, Known, again::Aim, clean, doors, encode},
     login, signin, why,
 };
 use config::{
@@ -21,6 +22,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     ptr,
     rc::Rc,
+    slice,
     sync::Arc,
 };
 
@@ -134,19 +136,62 @@ pub fn begin<'s>(known: &mut Known<'s>, https: Option<u16>) -> Option<Next<'s>> 
     if moved.is_none() && signin::is_leaving(known) {
         return Some(Next::Out);
     }
-    let turn = in_order(known, &site.area, &site.steps, &mut false, Look::No);
-    known.site_case = known.case;
-    let found = if let Turn::Done(reply) = turn {
-        reply.after_access(known)
-    } else {
-        // With `go-on`, everything counts in the order of the file. Otherwise only its answers do: a login for a path holds as well if a line
-        // behind it leads there.
-        known.is_elsewhere &= !matches!(turn, Turn::GoOn);
-        look_again(known, Look::Rules);
-        find(known)
-    };
+    known.set_out(Aim::Asked);
+    let found = past_the_site(known);
     // Whoever may take pages out needs no TLS for it.
     if known.purge.is_some() { found } else { moved.or(found) }
+}
+
+/// Does the steps of the site and finds the block.
+fn past_the_site<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
+    let site = known.site;
+    let turn = in_order(known, &site.area, &site.steps, &mut false, Look::No);
+    known.site_case = known.case;
+    if let Turn::Done(reply) = turn {
+        return reply.after_access(known);
+    }
+    // With `go-on`, everything counts in the order of the file. Otherwise only its answers do: a login for a path holds as well if a line
+    // behind it leads there.
+    known.is_elsewhere &= !matches!(turn, Turn::GoOn);
+    look_again(known, Look::Rules);
+    find(known)
+}
+
+/// Has a request go its way again as soon as nobody has anything to ask the visitor any more, if steps on it have to know who that is. Returns
+/// nothing if the block that is found now has to answer.
+fn settle<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
+    let is_open = known.question.is_some() || known.behind.is_some() || !known.rules.is_empty();
+    if is_open || !known.is_unsettled() {
+        return None;
+    }
+    let site = known.site;
+    let Some(aim) = known.go_back() else {
+        let text = "the conditions about the visitor lead in a circle, because each block that they lead to has another login. Give these blocks \
+                    the same \"login\", or write it in front of them, for the whole site";
+        fault::say(format!("{}: {text}", String::from_utf8_lossy(known.asked_path())), known);
+        return Some(Next::Refuse(500));
+    };
+    if !matches!(aim, Aim::Asked) && known.is_new() {
+        // What the lines of the site have said about somebody else, or about nobody, does not hold for them.
+        known.only_late(|known| {
+            stand(known, &site.area, 0);
+            let _ = judge(known, &site.area, &site.steps, Look::Rules);
+        });
+    }
+    known.is_elsewhere = !matches!(aim, Aim::Asked);
+    match aim {
+        Aim::Asked => {
+            stand(known, &site.area, 0);
+            past_the_site(known)
+        }
+        Aim::Path => find(known),
+        Aim::Block(name) => {
+            if let Some(refused) = look_again(known, Look::Refusals) {
+                return refused.after_access(known);
+            }
+            called(known, &name)
+        }
+    }
 }
 
 /// Keeps what the pattern of the site finds in the name that the visitor asks for.
@@ -219,11 +264,7 @@ fn find<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
         }
         // With `stop`, the new path is only for this block.
         known.is_elsewhere = false;
-        for case in mem::take(&mut known.site_cases) {
-            let own = known.case - known.site_case;
-            note_rules(known, block.in_case(own + case));
-            known.site_cases.push(case);
-        }
+        note_site(known, block);
         return if let Turn::Done(reply) = turn { reply.after_access(known) } else { allowed(known) };
     }
 }
@@ -311,6 +352,15 @@ fn note_rules<'s>(known: &mut Known<'s>, area: &'s Area) {
     };
     if !known.rules.iter().chain([&known.area]).any(is_same) {
         known.rules.push(area);
+    }
+}
+
+/// The same for a block as it is in the cases that the site has at the paths on the way.
+fn note_site<'s>(known: &mut Known<'s>, block: &'s Area) {
+    for case in mem::take(&mut known.site_cases) {
+        let own = known.case - known.site_case;
+        note_rules(known, block.in_case(own + case));
+        known.site_cases.push(case);
     }
 }
 
@@ -424,6 +474,17 @@ fn in_order<'s>(known: &mut Known<'s>, block: &'s Area, all: &'s [Step], changed
             }
             Step::Respond(_) => {}
             Step::Break => return Turn::Break,
+            Step::Late(step) => {
+                if known.leaves_out() {
+                    continue;
+                }
+                let moves = known.moves;
+                let turn = known.as_late(|known| in_order(known, block, slice::from_ref(step), changed, look));
+                known.is_led |= known.moves != moves;
+                if !matches!(turn, Turn::GoOn) {
+                    return turn;
+                }
+            }
         }
     }
     Turn::GoOn
@@ -467,7 +528,7 @@ pub fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
     known.question = None;
     // A page shows no more than its visitor may open. nginx does not look at that again for the parts of a page.
     if known.is_beside && (known.within.is_none() || settings.like_nginx) {
-        return None;
+        return settle(known);
     }
     // The page for an error does without the rules that have judged this visitor already. nginx asks again for every page.
     let (doors, mut is_open, mut is_shared) = (doors(settings), [false; 5], [false; 5]);
@@ -595,11 +656,16 @@ pub fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
             None => return Some(signin::refusal(known, rule)),
         }
     }
-    known.question = ask.filter(|ask| !is_enough && !known.agreed.is_some_and(|agreed| is_same(agreed, ask)));
-    if known.question.is_some() && known.is_over {
-        return Some(Next::Refuse(429));
+    if let Some(ask) = ask.filter(|ask| !is_enough && !known.agreed.is_some_and(|agreed| is_same(agreed, ask))) {
+        if known.was_agreed(|agreed| is_same(agreed, ask)) {
+            known.agreed = Some(ask);
+        } else if known.is_over {
+            return Some(Next::Refuse(429));
+        } else {
+            known.question = Some(ask);
+        }
     }
-    None
+    settle(known)
 }
 
 /// Refuses a visitor who can do something about it. A page for an error that asks for more than the block that has failed says so itself, or
@@ -667,27 +733,45 @@ fn is_same(one: &Ask, other: &Ask) -> bool {
     is_same_one && one.sets == other.sets
 }
 
+/// Lets a request set out for a path that the configuration or an application has named.
+pub fn set_out<'s>(known: &mut Known<'s>) -> Next<'s> {
+    known.set_out(Aim::Path);
+    go(known)
+}
+
 /// Finds the block for another path, and what it answers.
-pub fn go<'s>(known: &mut Known<'s>) -> Next<'s> {
+fn go<'s>(known: &mut Known<'s>) -> Next<'s> {
+    known.go_on();
     (known.is_inside, known.is_elsewhere) = (true, true);
     find(known).unwrap_or_else(|| answer(known))
 }
 
 /// Goes on in a block that is called by its name.
 fn named<'s>(known: &mut Known<'s>, name: &str) -> Next<'s> {
+    known.go_on();
+    called(known, name).unwrap_or_else(|| answer(known))
+}
+
+/// Finds the block with this name.
+fn called<'s>(known: &mut Known<'s>, name: &str) -> Option<Next<'s>> {
     known.turns += 1;
-    let Some((name, area)) = known.site.named.get_key_value(name).filter(|_| known.turns < TURNS) else { return Next::Refuse(500) };
+    let Some((name, area)) = known.site.named.get_key_value(name).filter(|_| known.turns < TURNS) else { return Some(Next::Refuse(500)) };
     (known.area, known.block, known.is_inside) = (area, name, true);
     entered(known)
 }
 
-/// What comes of a block that nobody has looked for by its path.
-fn entered<'s>(known: &mut Known<'s>) -> Next<'s> {
+/// What comes of a block that nobody has looked for by its path. Nothing if it has to answer.
+fn entered<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
+    let block = known.area;
     match enter(known) {
         // It is still the visitor who asks, unless somebody inside has sent the request on.
-        Turn::Again => find(known).unwrap_or_else(|| answer(known)),
-        Turn::Done(reply) => reply.after_access(known).unwrap_or_else(|| answer(known)),
-        _ => come_in(known),
+        Turn::Again => find(known),
+        turn => {
+            if known.is_settling() {
+                note_site(known, block);
+            }
+            if let Turn::Done(reply) = turn { reply.after_access(known) } else { allowed(known) }
+        }
     }
 }
 
@@ -729,6 +813,10 @@ fn found<'s>(known: &mut Known<'s>) -> Next<'s> {
     }
     if let Some(area) = known.behind.take() {
         be_in(known, area, known.case);
+    }
+    // All of them have said who the visitor is, so steps may have to be done that ask for it.
+    if known.is_unsettled() {
+        return settle(known).unwrap_or_else(|| found(known));
     }
     if let Some(reply) = known.pending.take() {
         return reply.answer(known);
@@ -879,7 +967,7 @@ fn in_its_block<'s>(known: &mut Known<'s>, script: &[u8]) -> Option<Next<'s>> {
         if mem::replace(&mut known.is_known_script, true) {
             return None;
         }
-        return judge_at(known, script.to_vec()).or_else(|| (!known.rules.is_empty()).then(|| answer(known)));
+        return judge_at(known, script.to_vec()).or_else(|| (!known.rules.is_empty() || known.is_unsettled()).then(|| answer(known)));
     }
     known.turns += 1;
     if known.turns >= TURNS {
@@ -887,7 +975,7 @@ fn in_its_block<'s>(known: &mut Known<'s>, script: &[u8]) -> Option<Next<'s>> {
     }
     known.area = block;
     patterns.into_iter().for_each(|pattern| _ = known.fits(pattern, script, true));
-    Some(entered(known))
+    Some(entered(known).unwrap_or_else(|| answer(known)))
 }
 
 /// The numbers of the server are for its owner. Unless the configuration says who may read them, that is only somebody on this machine.
@@ -1045,14 +1133,20 @@ fn say<'s>(known: &mut Known<'s>, respond: &'s Respond) -> Next<'s> {
 pub fn inside<'s>(known: &mut Known<'s>, to: &[u8]) -> Next<'s> {
     known.is_led = true;
     if to.first() == Some(&b'@') {
-        return named(known, &String::from_utf8_lossy(to));
+        return set_out_for(known, &String::from_utf8_lossy(to));
     }
     let end = to.iter().position(|&c| c == b'?').unwrap_or(to.len());
     // It comes as it would in a link, so it may have signs in it that stand for others.
     let Some(path) = clean(&to[..end]).filter(|_| to.first() == Some(&b'/')) else { return Next::Refuse(404) };
     let path = path.unwrap_or_else(|| to[..end].to_vec());
     known.go_to(path, Some(to.get(end + 1..).unwrap_or_default().to_vec()));
-    go(known)
+    set_out(known)
+}
+
+/// Lets a request set out for a block that the configuration or an application has called by its name.
+fn set_out_for<'s>(known: &mut Known<'s>, name: &str) -> Next<'s> {
+    known.set_out(Aim::Block(name.to_owned()));
+    named(known, name)
 }
 
 /// Whether there is a page for this error.
@@ -1107,11 +1201,11 @@ pub fn page<'s>(known: &mut Known<'s>, status: u16) -> Option<Next<'s>> {
     known.is_led = true;
     let walk = |known: &mut Known<'s>| {
         known.turns = 0;
-        let Some((path, own_query)) = &aim else { return named(known, &String::from_utf8_lossy(&to)) };
+        let Some((path, own_query)) = &aim else { return set_out_for(known, &String::from_utf8_lossy(&to)) };
         known.gets = true;
         known.query.clone_from(&query);
         known.go_to(path.clone(), own_query.clone().or_else(|| no_query.clone()));
-        go(known)
+        set_out(known)
     };
     known.failed = doors(settings);
     // Some errors come before anybody was asked for anything. Everybody gets a text or a file for them that the line itself names, but nothing

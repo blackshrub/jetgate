@@ -603,6 +603,44 @@ block. You cannot put a path block inside a condition.
 - One block can have up to 256 combinations of conditions, which is enough for eight independent ones. The parts of an `else if` chain
   exclude each other and need fewer.
 
+### Conditions about the visitor
+
+A condition can depend on who the visitor is: on the name of a [login](#names-and-passwords), a claim of a [token](#json-web-tokens), the
+account of a [sign-in](#one-line-sign-on) or a value from an [authentication service](#external-authentication). In this example, one account
+is closed, and one has no limit and reads the reports:
+
+```jetgate
+app.example.com {
+  login /etc/jetgate/users
+  limit 100/m per {user}
+  app 127.0.0.1:3000
+
+  if {user} is bob { respond 403 "This account is closed." }
+  if {user} is alice {
+    limit none
+    app-header X-Role admin
+  }
+
+  /reports/* {
+    if {user} is not alice { deny all }
+  }
+}
+```
+
+The same applies to `{login.email}` and the other values of a sign-in, to `{token.role}`, to a name that `ask` fills with `set`, and to `map`,
+`set` and `rewrite` lines that contain one of these values.
+
+- **Order:** jetgate first asks for the login that the path requires. As soon as the visitor is known, the condition applies to the request
+  from its first line on, also after `rewrite`, `try` or an index page.
+- **Paths without a login:** no name is known there, even if the request contains a password. `{user}` is empty, so
+  `if {user} is not alice { respond 403 }` refuses everybody.
+- **Address rules:** `deny` refuses an address before anybody is asked for a password. Next to `deny all`, the line
+  `if {user} is alice { allow all }` therefore admits nobody, and `jetgate check` says so. Write `login /etc/jetgate/users for alice` instead.
+- **`need any`:** a correct password is sufficient there, so `deny` in a condition does not refuse this account. Use `respond 403`.
+- **Limits:** a limit by address counts before the password is checked, also for visitors whose condition contains `limit none`.
+- **Files of nginx:** in `if ($remote_user = bob)`, `$remote_user` is the name that the request contains, before the password is checked, as in
+  nginx.
+
 ### Conditions and internal redirects
 
 A request can continue under another path of the site: through `rewrite`, `try`, `errors`, an index page or the header
