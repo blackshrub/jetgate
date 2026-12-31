@@ -10,7 +10,11 @@ pub(super) struct Application {
     files: &'static [&'static str],
     /// Addresses whose names only look like those of files that nobody should get.
     names: &'static [&'static str],
+    /// Addresses below which every PUT is a file, whatever its type says.
+    stores: &'static [&'static str],
 }
+
+const PLAIN: Application = Application { name: "", texts: &[], files: &[], names: &[], stores: &[] };
 
 /// The kinds of attacks that a text can look like. Rules about the protocol, such as those about bytes that are zero, hold for it too.
 const LOOKS_LIKE: &[&str] = &[
@@ -41,6 +45,7 @@ const GITEA: Application = Application {
     ],
     files: &["/[^/.][^/]*/[^/]+/(?:git-upload-pack|git-receive-pack|info/lfs/objects/)", "/api/packages/", "/v2/"],
     names: &[REPOSITORY],
+    ..PLAIN
 };
 
 pub(super) const ALL: &[Application] = &[
@@ -52,8 +57,7 @@ pub(super) const ALL: &[Application] = &[
             ("/rest/(?:dynamic-node-parameters|executions|ai|expressions)(?:/|$)", "."),
             ("/rest/credentials(?:/|$)", "(?:credentials\\.)?(?:data|name)\\b"),
         ],
-        files: &[],
-        names: &[],
+        ..PLAIN
     },
     Application {
         name: "grafana",
@@ -65,8 +69,7 @@ pub(super) const ALL: &[Application] = &[
             ("/apis/", "(?:spec|metadata)\\."),
             ("/(?:explore|d|d-solo)(?:/|$)", "(?:panes|left|right|var-.*)$"),
         ],
-        files: &[],
-        names: &[],
+        ..PLAIN
     },
     GITEA,
     Application { name: "forgejo", ..GITEA },
@@ -77,8 +80,7 @@ pub(super) const ALL: &[Application] = &[
             ("/api/(?:ciphers|folders|sends|collections|organizations|accounts|emergency-access)(?:/|$)", "."),
             ("/identity/accounts/register(?:/|$)", "(?:key|userSymmetricKey|.*\\.encryptedPrivateKey)$"),
         ],
-        files: &[],
-        names: &[],
+        ..PLAIN
     },
     Application {
         name: "immich",
@@ -89,21 +91,19 @@ pub(super) const ALL: &[Application] = &[
             ),
             ("/api/system-config(?:/|$)", "."),
         ],
-        files: &[],
-        names: &[],
+        ..PLAIN
     },
     Application {
         name: "jellyfin",
         texts: &[("/(?:System/Configuration|Plugins|Library)(?:/|$)", "."), ("/(?:Items|Playlists|Collections|LiveTv)(?:/|$)", ".")],
         files: &["/(?:Items/[^/]+/Images|UserImage|Users/[^/]+/Images|ClientLog)(?:/|$)"],
-        names: &[],
+        ..PLAIN
     },
     // The addresses below /api/webhook and /auth belong to strangers as well.
     Application {
         name: "home-assistant",
         texts: &[("/api/(?:template|config|services|states|events|intent|conversation)(?:/|$)", ".")],
-        files: &[],
-        names: &[],
+        ..PLAIN
     },
     Application {
         name: "ghost",
@@ -111,8 +111,147 @@ pub(super) const ALL: &[Application] = &[
             "/ghost/api/admin/(?:posts|pages|snippets|settings|members|webhooks|newsletters|tags|tiers|offers|users|email_previews|integrations)(?:/|$)",
             "(?:posts|pages|snippets|settings|members|webhooks|newsletters|tags|tiers|offers|users|email_previews|integrations)\\.",
         )],
-        files: &[],
-        names: &[],
+        ..PLAIN
+    },
+    Application {
+        name: "bookstack",
+        texts: &[
+            ("/(?:books|shelves)(?:/|$)", "(?:name|description_html|html|markdown|summary|tags\\[\\w+\\]\\[(?:name|value)\\])$"),
+            ("/ajax/page/\\d+/save-draft$", "(?:name|html|markdown)$"),
+            ("/comment/\\d+", "html$"),
+            ("/attachments/(?:link|\\d+)", "attachment_(?:link|edit)_(?:url|name)$"),
+            ("/settings/customization$", "setting-app-custom-head$"),
+            ("/settings/webhooks/", "endpoint$"),
+        ],
+        ..PLAIN
+    },
+    // Wiki.js has one address for everybody. The fields are those of an editor. The login and the search are not among them.
+    Application {
+        name: "wikijs",
+        texts: &[("/graphql$", "(?:array_\\d+\\.)?variables\\.(?:content|description|scriptJs|scriptCss|injectHead|injectBody)$")],
+        ..PLAIN
+    },
+    Application {
+        name: "memos",
+        texts: &[
+            ("/memos\\.api\\.(?:v1\\.)?MemoService/(?:Create|Update)Memo$", "memo\\.content$"),
+            ("/memos\\.api\\.(?:v1\\.)?UserService/UpdateUser$", "user\\.description$"),
+            ("/api/(?:v1/)?memos(?:/|$)", "content$"),
+        ],
+        ..PLAIN
+    },
+    Application {
+        name: "paperless-ngx",
+        texts: &[
+            ("/api/documents/", "(?:title|content|note|query|title_content)$"),
+            ("/api/saved_views/", "filter_rules\\."),
+            ("/api/workflows/", "(?:actions|triggers)\\."),
+            ("/api/mail_accounts/", "password$"),
+            ("/api/mail_rules/", "filter_\\w+$"),
+        ],
+        ..PLAIN
+    },
+    Application {
+        name: "vikunja",
+        texts: &[("/api/v1/(?:projects|tasks|labels|filters|teams)(?:/|$)", "(?:title|description|comment|filters\\.filter|filter|s)$")],
+        ..PLAIN
+    },
+    Application {
+        name: "docmost",
+        texts: &[
+            ("/api/(?:pages|comments|spaces|groups)/", "(?:title|content|selection|description)$"),
+            ("/api/search$", "query$"),
+            ("/api/workspace/update$", "description$"),
+        ],
+        ..PLAIN
+    },
+    Application {
+        name: "open-webui",
+        texts: &[
+            ("/api/v1/chats/", "chat\\."),
+            ("/api/v1/notes/", "(?:title$|data\\.)"),
+            ("/api/v1/(?:prompts|tools|functions|models|knowledge)/", "(?:content|description|meta\\.description|params\\.system)$"),
+            ("/api/v1/folders/", "data\\.system_prompt$"),
+            ("/api/v1/(?:files|memories)/", "content$"),
+            ("/api/v1/users/user/settings/update$", "ui\\.system$"),
+            ("/api/v1/configs/banners$", "banners\\."),
+        ],
+        ..PLAIN
+    },
+    Application {
+        name: "mealie",
+        texts: &[
+            ("/api/recipes(?:/|$)", "(?:description$|data$|search$|queryFilter$|recipeInstructions\\.|notes\\.|extras\\.)"),
+            ("/api/comments(?:/|$)", "text$"),
+            ("/api/households/(?:cookbooks|mealplans|webhooks)(?:/|$)", "(?:description|text|url)$"),
+        ],
+        ..PLAIN
+    },
+    Application {
+        name: "karakeep",
+        texts: &[
+            ("/api/trpc/(?:bookmarks|highlights|prompts)\\.", "(?:input|\\d+\\.json\\.(?:text|title|note))$"),
+            ("/api/v1/bookmarks(?:/|$)", "(?:text|title|note)$"),
+        ],
+        ..PLAIN
+    },
+    // FreshRSS has one address for everybody. The fields are those of its settings.
+    Application {
+        name: "freshrss",
+        texts: &[("/i/$", "(?:description|path_entries_conditions|filteractions_\\w+|xPath\\w+|queries\\[\\d+\\]\\[search\\]|css-rules)$")],
+        ..PLAIN
+    },
+    Application {
+        name: "metabase",
+        texts: &[("/api/(?:dataset|card|dashboard|collection|native-query-snippet|timeline|timeline-event|table)(?:/|$)", ".")],
+        ..PLAIN
+    },
+    // A webhook of a flow can be called by everybody.
+    Application {
+        name: "directus",
+        texts: &[
+            ("/(?:items|collections|fields|operations|panels|dashboards|comments|files|settings|translations)(?:/|$)", "."),
+            ("/flows(?:/[0-9a-f-]{36})?$", "."),
+        ],
+        ..PLAIN
+    },
+    Application {
+        name: "nocodb",
+        texts: &[
+            ("/api/v[12]/db/data/", "."),
+            ("/api/v2/tables/", "."),
+            ("/api/v2/meta/(?:bases|tables|views|forms|comments)(?:/|$)", "."),
+        ],
+        ..PLAIN
+    },
+    Application { name: "node-red", texts: &[("/(?:flows|flow|inject|library)(?:/|$)", ".")], ..PLAIN },
+    Application { name: "umami", texts: &[("/api/reports(?:/|$)", "(?:name|description)$")], ..PLAIN },
+    Application {
+        name: "pgadmin",
+        texts: &[("/browser/[a-z_]+/(?:obj|msql)/", "."), ("/sqleditor/(?:query_tool|save_file)/", "."), ("/settings/store", "value$")],
+        ..PLAIN
+    },
+    // Adminer has one address for everybody. It reads these fields only after a login, whose own fields stay checked.
+    Application { name: "adminer", texts: &[("/(?:adminer[^/]*\\.php)?$", "(?:query|sql|select|Comment|fields\\[|where\\[)")], ..PLAIN },
+    Application { name: "keycloak", texts: &[("/admin/realms(?:/|$)", ".")], ..PLAIN },
+    Application {
+        name: "mattermost",
+        texts: &[
+            (
+                "/api/v4/(?:posts|drafts|channels|teams|commands|hooks|config)(?:/|$)",
+                "(?:message|purpose|header|terms|description|command|url|TeamSettings\\.CustomDescriptionText)$",
+            ),
+            ("/api/v4/users/(?:me|[a-z0-9]{26})/patch$", "(?:position|nickname)$"),
+        ],
+        ..PLAIN
+    },
+    // A store of files checks the signature of each request itself.
+    Application {
+        name: "s3",
+        texts: &[("/[^/]+/?$", "(?:prefix|start-after|marker)$")],
+        names: &["/[^/]+/."],
+        stores: &["/[^/]+/."],
+        ..PLAIN
     },
 ];
 
@@ -145,7 +284,14 @@ pub(super) fn rules(name: &str) -> String {
     }
     for address in application.names {
         rules += &format!(
-            "SecRule REQUEST_FILENAME \"@rx {BELOW}{address}\" \"id:{},phase:1,t:none,pass,nolog,ctl:ruleRemoveById=930130\"\n",
+            "SecRule REQUEST_FILENAME \"@rx {BELOW}{address}\" \"id:{},phase:1,t:none,pass,nolog,ctl:ruleRemoveById=930130,ctl:ruleRemoveById=920440\"\n",
+            next()
+        );
+    }
+    for address in application.stores {
+        rules += &format!(
+            "SecRule REQUEST_FILENAME \"@rx {BELOW}{address}\" \"id:{},phase:1,t:none,pass,nolog,chain\"\n    \
+             SecRule REQUEST_METHOD \"@streq PUT\" \"t:none,ctl:ruleRemoveById=920420,ctl:requestBodyAccess=Off\"\n",
             next()
         );
     }

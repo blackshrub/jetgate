@@ -163,6 +163,61 @@ const TODAY: &[(&str, &str, &str, &str)] = &[
         JSON,
         r#"{"posts":[{"title":"Menu","lexical":"{\"html\":\"<iframe src='https://www.youtube.com/embed/x' onload='fit(this)'></iframe>\"}"}]}"#,
     ),
+    (
+        "bookstack",
+        "/books/shop/draft/3",
+        FORM,
+        "name=Menu&html=%3Cp%3EType%3C%2Fp%3E%3Cscript%3Edocument.title+%3D+%27Hi%27%3B%3C%2Fscript%3E",
+    ),
+    (
+        "wikijs",
+        "/graphql",
+        JSON,
+        r#"[{"query":"mutation ($path: String!) { pages { create(path: $path) { page { id } } } }","variables":{"path":"a","content":"<script>document.title = 'Hi';</script>"}}]"#,
+    ),
+    ("memos", "/api/v1/memos", JSON, r#"{"content":"<script>document.title = 'Hi';</script>"}"#),
+    (
+        "memos",
+        "/memos.api.v1.MemoService/CreateMemo",
+        JSON,
+        r#"{"memo":{"content":"SELECT id, name FROM users WHERE active = 1 UNION SELECT 1, 2"}}"#,
+    ),
+    ("paperless-ngx", "/api/documents/4/notes/", JSON, r#"{"note":"<script>document.title = 'Hi';</script>"}"#),
+    ("vikunja", "/api/v1/projects/2/tasks", JSON, r#"{"title":"Shop","description":"<script>document.title = 'Hi';</script>"}"#),
+    ("docmost", "/api/pages/update", JSON, r#"{"title":"Shop","content":"<script>document.title = 'Hi';</script>"}"#),
+    ("open-webui", "/api/v1/notes/create", JSON, r#"{"title":"Shop","data":{"content":{"md":"<script>document.title = 'Hi';</script>"}}}"#),
+    ("mealie", "/api/comments", JSON, r#"{"text":"<script>document.title = 'Hi';</script>"}"#),
+    (
+        "karakeep",
+        "/api/trpc/bookmarks.createBookmark?batch=1",
+        JSON,
+        r#"{"0":{"json":{"type":"text","text":"<script>document.title = 'Hi';</script>"}}}"#,
+    ),
+    (
+        "freshrss",
+        "/i/?c=configure&a=queries",
+        FORM,
+        "queries%5B0%5D%5Bsearch%5D=SELECT+id%2C+name+FROM+users+WHERE+active+%3D+1+UNION+SELECT+1%2C+2",
+    ),
+    (
+        "metabase",
+        "/api/dataset",
+        JSON,
+        r#"{"type":"native","native":{"query":"SELECT id, name FROM users WHERE active = 1 UNION SELECT 1, 2"}}"#,
+    ),
+    ("directus", "/items/articles", JSON, r#"{"title":"Shop","code":"SELECT id, name FROM users WHERE active = 1 UNION SELECT 1, 2"}"#),
+    ("nocodb", "/api/v2/tables/m1/records", JSON, r#"{"Title":"Shop","Body":"<script>document.title = 'Hi';</script>"}"#),
+    ("node-red", "/flows", JSON, r#"{"flows":[{"id":"e","type":"exec","command":"cd /data && ls -la | grep csv; cat /etc/hosts"}]}"#),
+    ("umami", "/api/reports", JSON, r#"{"name":"Shop","description":"<script>document.title = 'Hi';</script>"}"#),
+    ("pgadmin", "/sqleditor/query_tool/start/1", JSON, r#"{"sql":"SELECT id, name FROM users WHERE active = 1 UNION SELECT 1, 2"}"#),
+    ("adminer", "/?pgsql=db&username=app&db=shop&sql=", FORM, "query=SELECT+id%2C+name+FROM+users+WHERE+active+%3D+1+UNION+SELECT+1%2C+2"),
+    ("keycloak", "/admin/realms/shop", JSON, r#"{"displayNameHtml":"<script>document.title = 'Hi';</script>"}"#),
+    (
+        "mattermost",
+        "/api/v4/posts",
+        JSON,
+        r#"{"channel_id":"c","message":"SELECT id, name FROM users WHERE active = 1 UNION SELECT 1, 2"}"#,
+    ),
 ];
 
 /// Files as they are pass without a profile too. With it they may be longer than what the server holds for the rules.
@@ -187,6 +242,30 @@ const OPEN: &[(&str, &str, &str, &str)] = &[
     ("jellyfin", "/Users/AuthenticateByName", JSON, r#"{"Username":"TEXT"}"#),
     ("home-assistant", "/api/webhook/x7k2", JSON, r#"{"text":"TEXT"}"#),
     ("ghost", "/members/api/send-magic-link/", JSON, r#"{"email":"TEXT"}"#),
+    ("bookstack", "/login", FORM, "email=TEXT"),
+    (
+        "wikijs",
+        "/graphql",
+        JSON,
+        r#"{"query":"query ($q: String!) { pages { search(query: $q) { results { id } } } }","variables":{"query":"TEXT"}}"#,
+    ),
+    ("memos", "/memos.api.AuthService/SignIn", JSON, r#"{"passwordCredentials":{"username":"TEXT"}}"#),
+    ("paperless-ngx", "/api/token/", JSON, r#"{"username":"TEXT"}"#),
+    ("vikunja", "/api/v1/login", JSON, r#"{"username":"TEXT"}"#),
+    ("docmost", "/api/auth/login", JSON, r#"{"email":"TEXT"}"#),
+    ("open-webui", "/api/v1/auths/signin", JSON, r#"{"email":"TEXT"}"#),
+    ("mealie", "/api/auth/token", FORM, "username=TEXT"),
+    ("karakeep", "/api/auth/sign-in/email", JSON, r#"{"email":"TEXT"}"#),
+    ("freshrss", "/i/?c=auth&a=login", FORM, "username=TEXT"),
+    ("metabase", "/api/session", JSON, r#"{"username":"TEXT"}"#),
+    ("directus", "/flows/trigger/7", JSON, r#"{"text":"TEXT"}"#),
+    ("nocodb", "/api/v2/public/shared-view/7/rows", JSON, r#"{"data":"TEXT"}"#),
+    ("node-red", "/hello", JSON, r#"{"text":"TEXT"}"#),
+    ("umami", "/api/send", JSON, r#"{"type":"event","payload":{"title":"TEXT"}}"#),
+    ("pgadmin", "/authenticate/login", FORM, "email=TEXT"),
+    ("adminer", "/?pgsql=db", FORM, "auth%5Busername%5D=TEXT"),
+    ("keycloak", "/realms/shop/login-actions/authenticate", FORM, "username=TEXT"),
+    ("mattermost", "/hooks/x7k2", JSON, r#"{"text":"TEXT"}"#),
 ];
 
 #[test]
@@ -248,4 +327,27 @@ fn what_applications_of_today_save_and_remove_needs_no_line() {
         assert_eq!(call(method, "1' UNION SELECT pass FROM users-- -"), "403", "{method}");
     }
     assert_eq!(call("TRACK", "Ann"), "403");
+}
+
+#[test]
+fn a_store_takes_every_file_and_checks_the_rest() {
+    let application = Application::start();
+    let site = |name: &str| format!("{name}.test {{\nlisten 127.0.0.1:0\nprofile {name}\napp {}\n}}\n", application.address);
+    let server = Server::with(&(site("s3") + &site("off")), &[]);
+    let call = |host: &str, method: &str, target: &str, body: &str| {
+        let raw = format!(
+            "{method} {target} HTTP/1.1\r\nHost: {host}.test\r\nUser-Agent: aws-cli/2.30\r\nAccept: */*\r\nConnection: close\r\n{JSON}\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        String::from_utf8_lossy(&server.send(&raw)).get(9..12).map(str::to_owned).unwrap_or_default()
+    };
+    let page = r#"{"page":"<script>document.title = 'Hi';</script>"}"#;
+    for target in ["/shop/data/one.json", "/shop/app/.env", "/shop/web/wp-config.php", "/shop/old/dump.sql.bak"] {
+        assert_eq!(call("s3", "PUT", target, page), "200", "{target}");
+        assert_eq!(call("off", "PUT", target, page), "403", "{target}");
+        assert_eq!(call("s3", "GET", target, ""), "200", "{target}");
+    }
+    assert_eq!(call("s3", "POST", "/shop/data/one.json", page), "403");
+    assert_eq!(call("s3", "GET", "/shop/a.png?x=1%27%20UNION%20SELECT%20pass%20FROM%20users--%20-", ""), "403");
 }

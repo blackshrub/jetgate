@@ -190,6 +190,8 @@ pub enum Control {
     Remove(usize),
     /// Hides targets from the rules of a set.
     RemoveTargets(usize, Vec<Target>),
+    /// Hides the value that has just matched from the rules of a set, and no other one of the same name.
+    RemoveValue(usize),
 }
 
 /// One `SecRule`. A chain is several of them.
@@ -1178,6 +1180,9 @@ impl Builder {
         let targets = |b: &mut Self, which: &dyn Fn(&str) -> Result<Which, String>| {
             let (which_text, list) = value.split_once(';').ok_or_else(|| format!("ctl:{text} needs a target"))?;
             let set = b.set(which(which_text)?, all)?;
+            if list.trim().eq_ignore_ascii_case("MATCHED_VAR") {
+                return Ok(Control::RemoveValue(set));
+            }
             let hidden = |s| Selector { exclude: true, ..s };
             let list: Result<Vec<Target>, String> = seclang::selectors(list)?.into_iter().map(|s| b.target(&hidden(s))).collect();
             Ok::<_, String>(Control::RemoveTargets(set, list?))

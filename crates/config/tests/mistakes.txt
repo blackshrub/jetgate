@@ -3950,7 +3950,7 @@ jetgate.conf:2:13: there is no profile "wordpres"
 jetgate.conf:6:13: there is no profile "joomla"
   6 |     profile joomla
     |             ^^^^^^
-  Take this line out, or write one of these names: n8n, grafana, gitea, forgejo, vaultwarden, immich, jellyfin, home-assistant, ghost, wordpress, nextcloud, drupal, phpmyadmin, phpbb, dokuwiki
+  Take this line out, or write one of these names: n8n, grafana, gitea, forgejo, vaultwarden, immich, jellyfin, home-assistant, ghost, bookstack, wikijs, memos, paperless-ngx, vikunja, docmost, open-webui, mealie, karakeep, freshrss, metabase, directus, nocodb, node-red, umami, pgadmin, adminer, keycloak, mattermost, s3, wordpress, nextcloud, drupal, phpmyadmin, phpbb, dokuwiki
 
 jetgate.conf:10:5: "profile" needs the name of an application, like wordpress, or off
   10 |     profile

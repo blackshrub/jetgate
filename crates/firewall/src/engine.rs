@@ -217,6 +217,8 @@ pub struct Inspection {
     removed: Bits,
     /// Targets that a `ctl` action hides: the rule, link and action that say so.
     hidden: Vec<(u32, u16, u16)>,
+    /// Single values that one hides, each with the set of rules.
+    hidden_values: Vec<(usize, Span)>,
     has_hidden: Bits,
     /// Rules that no guard skips.
     active: Bits,
@@ -304,6 +306,7 @@ impl Default for Inspection {
             hits: Hits::default(),
             removed: Bits::default(),
             hidden: Vec::new(),
+            hidden_values: Vec::new(),
             has_hidden: Bits::default(),
             active: Bits::default(),
             stale: true,
@@ -856,6 +859,9 @@ impl Firewall {
     /// The first target of `link` that covers a value.
     fn covered(&self, t: &Inspection, rule: usize, link: &Link, value: usize) -> Option<Item> {
         let v = &t.values[value];
+        if t.hides_value(&self.program, rule, v.data) {
+            return None;
+        }
         let name = &t.arena[v.name.range()];
         let target = link.covering(v.source, name).find(|target| !t.hides(&self.program, rule, target.var, name))?;
         Some(Item { var: target.var, name: Label::Text(v.name), data: Data::Text(v.data) })
@@ -946,7 +952,7 @@ impl Firewall {
         }
         for (n, c) in link.controls.iter().enumerate() {
             t.control(program, link, n, c);
-            if let Control::Remove(set) | Control::RemoveTargets(set, _) = c {
+            if let Control::Remove(set) | Control::RemoveTargets(set, _) | Control::RemoveValue(set) = c {
                 t.stale |= program.sets[*set].meets(&self.filter(t, t.rule).guard_rules);
             }
             t.upset |= t.folded && self.fold.is_upset_by(c);
@@ -1063,6 +1069,7 @@ impl Inspection {
         self.covered.reset(p.rules.len());
         self.forget_scans();
         self.hidden.clear();
+        self.hidden_values.clear();
         self.has_hidden.reset(p.rules.len());
         self.mode = p.settings.mode;
         (self.audit, self.parts) = (p.settings.audit.engine, p.settings.audit.parts);
@@ -1587,6 +1594,11 @@ impl Inspection {
             })
     }
 
+    /// Whether a rule has found out that this very value is harmless for `rule`.
+    fn hides_value(&self, p: &Program, rule: usize, value: Span) -> bool {
+        self.hidden_values.iter().any(|(set, hidden)| *hidden == value && p.sets[*set].has(rule))
+    }
+
     fn is_hidden(&self, p: &Program, rule: usize, link: &Link, var: Var, name: &[u8]) -> bool {
         lists(&link.hidden, var, name) || self.hides(p, rule, var, name)
     }
@@ -1664,7 +1676,7 @@ impl Inspection {
         } else {
             for v in self.values.iter().filter(|v| v.source.is(var)) {
                 let name = &self.arena[v.name.range()];
-                if picks(target, name) && !(guarded && self.is_hidden(p, rule, link, var, name)) {
+                if picks(target, name) && !(guarded && (self.is_hidden(p, rule, link, var, name) || self.hides_value(p, rule, v.data))) {
                     out.push(Item { var, name: Label::Text(v.name), data: Data::Text(v.data) });
                 }
             }
@@ -1985,6 +1997,12 @@ impl Inspection {
                 let at = p.rules[self.rule].links.iter().position(|l| std::ptr::eq(l, link)).unwrap_or(0);
                 self.hidden.push((self.rule as u32, at as u16, n as u16));
                 self.has_hidden.add(&p.sets[*set]);
+            }
+            Control::RemoveValue(set) => {
+                if let Some(Item { data: Data::Text(value), .. }) = self.matched {
+                    self.hidden_values.push((*set, value));
+                    self.has_hidden.add(&p.sets[*set]);
+                }
             }
         }
     }

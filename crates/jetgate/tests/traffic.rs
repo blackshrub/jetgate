@@ -138,6 +138,12 @@ fn models_databases_and_tools_are_asked_without_a_line_for_them() {
     check(&read(include_str!("traffic/interfaces.http")), true);
 }
 
+/// Sentences about files of the system, HTML of editors and mails, code in Markdown, formulas.
+#[test]
+fn texts_of_people_pass() {
+    check(&read(include_str!("traffic/texts.http")), true);
+}
+
 #[test]
 fn attacks_are_refused_in_every_form() {
     check(&read(include_str!("traffic/attacks.http")), false);

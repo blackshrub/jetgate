@@ -33,8 +33,11 @@ and the values of a JSON or XML document.
   form receives status 400. Browsers and common libraries do not send any.
 - **gRPC calls:** the address and the header fields are inspected. The [messages](applications.md#grpc) are binary and are not. A form or a
   JSON document for a gRPC application is inspected as for any other application.
-- **GraphQL:** a query in the field `query` is recognized by its form. Four rules that mistake its brackets and dollar signs for commands or
+- **GraphQL:** a query in the field `query` is recognized by its form. The rules that mistake its brackets and dollar signs for commands or
   code are not applied to it. All other rules check it, and every rule checks its variables.
+- **Texts of people:** a sentence that only names a file of the system, such as "Edit ~/.ssh/config, then restart", passes in every field.
+  HTML from an editor or a mail passes if none of its tags and attributes can run a program; with a script in it, it is refused. In fields
+  for long texts, such as `body` and `description`, a block of code in Markdown is not taken for a command.
 - **Language models:** people ask them about code, commands and SQL. The texts of a call to the interfaces of OpenAI, Ollama, Gemini, Cohere
   and the servers that speak like them are therefore not taken for attacks, and neither are the arguments of a tool that is called over MCP.
   Everything else in such a call is checked.
@@ -190,18 +193,44 @@ The firewall still checks everything else on this site, and other sites keep all
 
 | Line | Application | What the rules refuse without it |
 | --- | --- | --- |
+| `profile adminer` | Adminer | SQL, and values that look like it |
+| `profile bookstack` | BookStack | Pages and comments with code, HTML for the head of the site |
+| `profile directus` | Directus | Entries, flows and panels with code or SQL |
+| `profile docmost` | Docmost | Pages and comments with code |
 | `profile forgejo` | Forgejo | The same as for Gitea |
+| `profile freshrss` | FreshRSS | Searches that are saved, XPath and CSS in the settings of a feed |
 | `profile ghost` | Ghost | Posts with HTML or code, code for the head of the site |
 | `profile gitea` | Gitea | `git clone` and `git push`, files and issues with code, packages |
 | `profile grafana` | Grafana | Dashboards and queries in SQL, PromQL and LogQL |
 | `profile home-assistant` | Home Assistant | Automations with templates and commands |
 | `profile immich` | Immich | Descriptions with code, the text and the style of the login page |
 | `profile jellyfin` | Jellyfin | Pictures of films and users, the text and the style of the login page |
+| `profile karakeep` | Karakeep | Notes, highlights and prompts with code |
+| `profile keycloak` | Keycloak | HTML of the login page and of mails, rules for passwords |
+| `profile mattermost` | Mattermost | Messages with code, SQL or commands |
+| `profile mealie` | Mealie | Recipes and comments with code, filters |
+| `profile memos` | Memos | Notes with code |
+| `profile metabase` | Metabase | Questions in SQL, texts of dashboards |
 | `profile n8n` | n8n | Workflows with code, commands, SQL, HTML or expressions |
+| `profile nocodb` | NocoDB | Rows with code or SQL, formulas |
+| `profile node-red` | Node-RED | Flows with code, commands or templates |
+| `profile open-webui` | Open WebUI | Chats that are saved, notes, prompts, tools and functions with code |
+| `profile paperless-ngx` | Paperless-ngx | Notes and contents of documents, searches, workflows |
+| `profile pgadmin` | pgAdmin | SQL, and objects of a database |
+| `profile s3` | RustFS and other stores that speak S3 | Files with names such as `.env` or `dump.bak`, JSON and XML files with code |
+| `profile umami` | Umami | Descriptions of reports with code |
 | `profile vaultwarden` | Vaultwarden | Now and then an encrypted entry that looks like a command by chance |
+| `profile vikunja` | Vikunja | Tasks and comments with code, filters |
+| `profile wikijs` | Wiki.js | Pages with code, scripts and styles of a page |
 
 Each of these was tried with the application itself, with every rule of the firewall active. A place that strangers can reach has no
-exception: the login, the webhooks of n8n and Home Assistant, the registration.
+exception: the login, the registration, and webhooks such as those of n8n, Home Assistant and Mattermost.
+
+- **Adminer, FreshRSS and Wiki.js** have one address for everybody. Their profiles name only the fields that belong to somebody who is logged
+  in. The fields of the login stay checked.
+- **Node-RED** has no login until you set `adminAuth`. Set it before you use this profile.
+- **Directus** can open a collection to visitors, for example for a contact form. The profile then holds for what they send too.
+- **S3:** the store checks the signature of each request. The profile takes every `PUT` as a file and does not read it.
 
 For six more applications, the profile contains the exceptions that the OWASP project publishes:
 

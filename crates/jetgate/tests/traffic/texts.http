@@ -1,0 +1,145 @@
+### Note with a path
+POST /api/memos
+Content-Type: application/json
+
+{"content":"Edit ~/.ssh/config"}
+
+### Note with hosts
+POST /api/posts
+Content-Type: application/json
+
+{"message":"see /etc/hosts"}
+
+### Bahasa
+POST /api/posts
+Content-Type: application/json
+
+{"message":"Tolong ubah /etc/hosts lalu nyalakan ulang, terima kasih"}
+
+### Form with a path
+POST /tasks
+Content-Type: application/x-www-form-urlencoded
+
+title=Update+the+file+%2Fetc%2Ffstab&done=no
+
+### Monitor
+GET /api/push/abc?status=down&msg=disk%20/dev/sda1:%2095%25%20used;%20see%20/etc/fstab
+
+### Heading
+POST /api/posts
+Content-Type: application/json
+
+{"body":"## Setup\n\nPut the key into .env and never into git."}
+
+### Keycloak user
+POST /admin/realms/shop/users
+Content-Type: application/json
+
+{"username":"bob","credentials":[]}
+
+### Keycloak mapper
+POST /admin/realms/shop/client-scopes/x/protocol-mappers/models
+Content-Type: application/json
+
+{"name":"role","config":{"jsonType.label":"String","claim.name":"role"}}
+
+### Editor
+POST /api/posts
+Content-Type: application/json
+
+{"html":"<h2>News</h2><p style=\"color:#333; background: rgb(1, 2, 3)\">We <strong>moved</strong> to <a href=\"https://example.org\" target=\"_blank\" rel=\"noopener\">a new shop</a>.</p><img src=\"/a.jpg\" alt=\"Shop\"><ul><li>One</li></ul>"}
+
+### Editor in a form
+POST /posts/7
+Content-Type: application/x-www-form-urlencoded
+
+body=%3Cp%3EHello%20%3Cem%3Ethere%3C%2Fem%3E%2C%20it%26%2339%3Bs%20nice%3Cbr%3E%3C%2Fp%3E&title=Hi
+
+### Blocks
+POST /api/posts
+Content-Type: application/json
+
+{"content":"<!-- wp:paragraph {\"align\":\"center\"} -->\n<p class=\"has-text-align-center\">Hi</p>\n<!-- /wp:paragraph -->"}
+
+### Editor with a picture inside
+POST /api/posts
+Content-Type: application/json
+
+{"html":"<p>Look: <img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==\" alt=\"dot\"></p>"}
+
+### Formula
+GET /calc?f=%3DIF%28A1%3E10%2C%22big%22%2C%22small%22%29
+
+### Terraform
+POST /state/shop
+Content-Type: application/json
+
+{"version":4,"terraform_version":"1.9.0","serial":3,"lineage":"4c1","resources":[{"type":"aws_instance","instances":[{"attributes":{"user_data":"#!/bin/bash\napt-get update && apt-get install -y nginx"}}]}]}
+
+### Mail as a whole
+POST /api/emails
+Content-Type: application/json
+
+{"to":"ann@example.org","html":"<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Hello</title><style>body{margin:0;color:#111}</style></head><body><!--[if mso]><table><tr><td><![endif]--><p style=\"color:red\">Your order is on its way. <a href=\"https://shop.example.org/o/7?a=1&amp;b=2\">See it</a></p><!--[if mso]></td></tr></table><![endif]--></body></html>"}
+
+### Issue with code
+POST /api/issues
+Content-Type: application/json
+
+{"title":"Crash on start","body":"Run this:\n\n```sh\n$ cat /var/log/app.log | tail -n 20\n$ make build && make test\n```\n\nIt ends."}
+
+### Strong password
+POST /api/login
+Content-Type: application/json
+
+{"email":"ann@example.org","password":"q<b>7{{Kz}}=<?x&%"}
+
+### Sign in from a program
+GET /oauth/authorize?client_id=cli&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A53121%2Fcallback
+
+### Sign in on localhost
+GET /realms/shop/protocol/openid-connect/auth?client_id=web&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fdone
+
+### Device at home
+POST /api/datasources
+Content-Type: application/json
+
+{"name":"Prometheus","type":"prometheus","url":"http://192.168.1.20:9090"}
+
+### Variables of GraphQL
+POST /graphql
+Content-Type: application/json
+
+[{"variables":{"path":"a"},"query":"mutation ($path: String!, $home: Boolean) { pages { create(path: $path) { page { id } } } }"}]
+
+### File with an apostrophe
+POST /upload
+Content-Type: multipart/form-data; boundary=limit
+
+--limit
+Content-Disposition: form-data; name="file"; filename="Ann's photo (1) a=b.png"
+Content-Type: image/png
+
+x
+--limit--
+
+### List in Markdown
+POST /api/posts
+Content-Type: application/json
+
+{"body":"1. Open /etc/fstab\n2. Add a line\n3. Restart"}
+
+### Editor with a path
+POST /books/1/draft/2
+Content-Type: application/x-www-form-urlencoded
+
+html=%3Cp%3EEdit+~%2F.ssh%2Fconfig%2C+then+see+%3Ca+href%3D%22%2Fdocs%2Fssh%22%3Ethe+guide%3C%2Fa%3E%3C%2Fp%3E
+
+### GraphQL with a mutation that is called like a command
+POST /graphql
+Content-Type: application/json
+
+[{"operationName":null,"variables":{"id":1,"path":"docs/a"},"query":"mutation ($id: Int!, $path: String!) { pages { update(id: $id, path: $path) { responseResult { succeeded } } } }"}]
+
+### Sign-in of a program on the own computer, with a page to return to
+GET /authorize?client_id=web&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fback%3Fnext%3D%2Fa%26b%3D1

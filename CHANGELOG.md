@@ -21,10 +21,12 @@ within version 1.
 - JSON, XML and forms are checked under every type of content, so an attack does not hide behind a wrong one.
 - Documents of up to 8 MB and 100,000 values are checked instead of 1 MB and 10,000. Long ones are checked on other threads, so other clients
   do not wait.
-- 238 requests of browsers, applications and devices, and 50 attacks, are [part of the tests](crates/jetgate/tests/traffic).
+- Sentences that name a system file, HTML from editors and mails, and code in Markdown pass in every application. A script or a command in them
+  is refused as before.
+- 263 requests of browsers, applications and devices, and 86 attacks, are [part of the tests](crates/jetgate/tests/traffic).
 - [`profile immich`](docs/firewall.md#application-profiles) lets the users of an application work with code, queries and templates that look
-  like an attack. There are 15 profiles, among them n8n, Grafana, Gitea, Forgejo, Vaultwarden, Jellyfin, Home Assistant and Ghost, each
-  tried with the application itself. Its login and everything else that strangers can reach stay checked.
+  like an attack. There are 35 profiles, among them n8n, Grafana, Gitea, Forgejo, Vaultwarden, Jellyfin, Home Assistant and Ghost, each
+  tried with the application itself. The login of each application stays checked.
 
 ### Certificates through the DNS
 
