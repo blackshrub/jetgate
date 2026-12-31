@@ -152,14 +152,19 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 - The [firewall](docs/firewall.md#what-is-checked) now accepts common application traffic without extra rules. Previously, you had to
   allow methods such as `PUT`, `PATCH` and `DELETE`, most content types, compressed request bodies and many header fields explicitly.
-- The firewall recognises legitimate requests to language models and MCP tools, as well as Prometheus, Loki and OData queries
-  that contain code or commands.
-- jetgate checks JSON, XML and form data even when a request specifies the wrong content type.
+- The firewall recognises legitimate requests to language models at the addresses of OpenAI, Azure, Gemini, Vertex AI and Bedrock, calls of MCP
+  tools, and queries of Loki and OData that contain code or commands.
+- [Profiles for interfaces](docs/firewall.md#interfaces-and-kinds-of-text) that many applications share: `profile llm`, `profile markdown`,
+  `profile npm`, `profile prometheus` and `profile tempo`. Without the line, the firewall checks these requests in full.
+- jetgate checks JSON, XML and form data even when a request specifies the wrong content type. Any other text in a body is checked as one
+  value, and objects of Java and .NET are refused.
+- Dumps, databases, logs, settings and keys that were left in a website receive status 403 under their
+  [usual names](docs/firewall.md#what-is-checked). A `PUT` that would store a program for the server is refused.
 - The inspection limits rose from 1 MB and 10,000 values to 8 MB and 100,000 values. Separate threads handle large documents
   so other clients can continue to make requests.
-- People can now mention system files in prose, paste HTML from editors and email, and include code blocks and tables in Markdown.
-  The firewall continues to reject scripts and commands.
-- The [test suite](crates/jetgate/tests/traffic) now includes 266 requests from browsers, applications and devices, along with 98 attack cases.
+- People can now mention system files in prose and paste HTML from editors and email. The firewall continues to reject scripts and
+  commands.
+- The [test suite](crates/jetgate/tests/traffic) now includes 291 requests from browsers, applications and devices, along with 159 attack cases.
 - Application profiles such as [`profile immich`](docs/firewall.md#application-profiles) let users submit code, queries and templates
   that might otherwise trigger the firewall. We tested each of the 35 profiles with its application, including n8n, Grafana, Gitea,
   Forgejo, Vaultwarden, Jellyfin, Home Assistant and Ghost. The firewall still checks login requests.

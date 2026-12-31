@@ -65,7 +65,9 @@ pub enum Purpose {
 /// The rule of the OWASP project that compares the kind of content with a list,
 const ABOUT_KINDS: &[u32] = &[920420];
 /// and those that know no other methods, headers and names of files than those of pages.
-const ABOUT_FILES: &[u32] = &[911100, 920340, 920420, 920440, 920450, 920451, 920500, 920640, 930130];
+const ABOUT_FILES: &[u32] = &[
+    200_027, 200_074, 200_075, 200_076, 200_077, 200_078, 911_100, 920_340, 920_420, 920_440, 920_450, 920_451, 920_500, 920_640, 930_130,
+];
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -248,6 +250,8 @@ pub struct Inspection {
     processor: Option<Processor>,
     xml_arguments: xml::Mode,
     force_body: bool,
+    /// The body is stored as a file, as a PUT to /files/build.sh does.
+    is_stored: bool,
     request_body: bool,
     response_body: bool,
     /// The rules want to see a response of this type.
@@ -327,6 +331,7 @@ impl Default for Inspection {
             processor: None,
             xml_arguments: xml::Mode::Off,
             force_body: false,
+            is_stored: false,
             request_body: false,
             response_body: false,
             response_fits: false,
@@ -1246,6 +1251,7 @@ impl Inspection {
         decoded.clear();
         percent_decode(path, &mut decoded);
         let path = &decoded[..];
+        self.is_stored = matches!(r.method, b"PUT" | b"PATCH") && guess::names_a_file(path);
         self.add(p, RequestFilename, b"", path);
         self.add(p, PathInfo, b"", path);
         let base = path.iter().rposition(|b| matches!(b, b'/' | b'\\')).map_or(0, |n| n + 1);
@@ -1331,7 +1337,15 @@ impl Inspection {
     /// Whether this is a text in which the rules look for values, or could be one behind a lot of blanks.
     fn reads(&self, body: &[u8]) -> bool {
         let is_blank = || body.iter().take(4096).all(|byte| guess::is_blank(*byte));
-        self.processor.is_some() || is_blank() || guess::guess(body, !self.content_type.range().is_empty()) != Guess::Nothing
+        self.processor.is_some()
+            || is_blank()
+            || guess::guess(body, !self.content_type.range().is_empty()) != Guess::Nothing
+            || self.is_one_value(body)
+    }
+
+    /// Whether somebody sends this text to an application that reads it as it is, and not as a file to keep.
+    fn is_one_value(&self, body: &[u8]) -> bool {
+        !self.is_stored && guess::is_text(body)
     }
 
     fn read_body(&mut self, p: &Program, body: &[u8]) {
@@ -1360,7 +1374,7 @@ impl Inspection {
                 self.read_arguments(p, body, Source::BODY);
                 // Some send JSON and forget to say so, and some applications read it all the same.
                 if let Guess::Json(text) = guess::guess(body, true) {
-                    self.read_loose_json(p, &text);
+                    self.read_loose_json(p, &text, false);
                 }
                 None
             }
@@ -1371,7 +1385,7 @@ impl Inspection {
                     let (message, next) = more.split_at(more.len().min(u32::from_be_bytes([*a, *b, *c, *d]) as usize));
                     // The first bit says that this one is packed.
                     if sign & 1 == 0 {
-                        self.read_loose_json(p, message);
+                        self.read_loose_json(p, message, false);
                     }
                     rest = next;
                 }
@@ -1485,7 +1499,7 @@ impl Inspection {
         }
         let limit = p.settings.request_limit_without_files;
         match guess::guess(body, !kind.is_empty()) {
-            Guess::Json(text) => self.read_loose_json(p, &text),
+            Guess::Json(text) => self.read_loose_json(p, &text, is_outside),
             Guess::Xml if body.len() > limit => self.complain(body::TOO_BIG),
             Guess::Xml => {
                 let mut text = Vec::new();
@@ -1499,12 +1513,28 @@ impl Inspection {
                     }
                     // An application that opens such an entity reads a file of the machine. A drawing may declare names of its own.
                     Err(_) if xml::opens_files(body) => self.complain(xml::OPENS_FILES),
+                    Err(_) if is_outside => self.read_text(p, body),
                     Err(_) => {}
                 }
             }
             Guess::Form if body.len() > limit => self.complain(body::TOO_BIG),
             Guess::Form => self.read_arguments(p, body, Source::BODY),
+            Guess::Nothing if is_outside => self.read_text(p, body),
+            // A part of several is a file if it has no name.
             Guess::Nothing => {}
+        }
+    }
+
+    /// A text in no form that is known here. An application that reads it reads it as it is, so it is one value.
+    fn read_text(&mut self, p: &Program, body: &[u8]) {
+        if !self.is_one_value(body) {
+            return;
+        }
+        if body.len() > p.settings.request_limit_without_files {
+            return self.complain(body::TOO_BIG);
+        }
+        if let Err(e) = self.add_argument(p, Source::BODY, b"request_body", Some(&guess::in_utf8(body))) {
+            self.complain(e);
         }
     }
 
@@ -1523,18 +1553,18 @@ impl Inspection {
 
     /// Reads JSON that nobody has announced. Some applications read the beginning of a text that is not JSON to its end, or JSON in a looser
     /// way than this, so what follows is one value.
-    fn read_loose_json(&mut self, p: &Program, text: &[u8]) {
+    fn read_loose_json(&mut self, p: &Program, text: &[u8], is_outside: bool) {
         let each = &mut |name: &[u8], value: Option<&[u8]>| self.add_argument(p, Source::BODY, name, value);
         let Err((why, at)) = json::parse_all(text, p.settings.json_depth, p.reads_all, each) else { return };
         if [body::TOO_MANY, body::TOO_BIG, json::TOO_DEEP, json::TOO_LONG].contains(&why) {
             return self.complain(why);
         }
-        if text.starts_with(b"{")
-            && !text.starts_with(b"{{")
-            && !text.starts_with(b"{\\")
-            && let Err(e) = self.add_argument(p, Source::BODY, b"json", Some(&text[at..]))
-        {
-            self.complain(e);
+        if text.starts_with(b"{") && !text.starts_with(b"{{") && !text.starts_with(b"{\\") {
+            if let Err(e) = self.add_argument(p, Source::BODY, b"json", Some(&text[at..])) {
+                self.complain(e);
+            }
+        } else if is_outside {
+            self.read_text(p, text);
         }
     }
 

@@ -34,7 +34,7 @@ const LOOKS_LIKE: &[&str] = &[
 ];
 
 /// What a sentence can look like that only speaks about commands and files.
-const NAMES_COMMANDS: &[&str] = &["attack-rce", "attack-lfi"];
+const NAMES_COMMANDS: &[&str] = &["language-shell", "attack-lfi"];
 
 /// The files of a repository, and the calls of git.
 const REPOSITORY: &str = "/[^/.][^/]*/[^/]+/";
@@ -270,6 +270,45 @@ pub(super) const ALL: &[Application] = &[
         stores: &["/[^/]+/."],
         ..PLAIN
     },
+    // From here on it is no single application, but an interface that many of them have, or a kind of application. The addresses are not theirs
+    // alone, so the default rules cannot know them.
+    Application {
+        name: "llm",
+        texts: &[(
+            "(?:/[\\w.-]+){0,2}/(?:v\\d+(?:(?:alpha|beta)\\d*)?/(?:responses(?:/[\\w-]+)?|embed|chat|rerank(?:ings)?|moderations|messages(?:/count_tokens|/batches)?|audio/speech|images/(?:generations|edits)|score|classify|realtime/sessions)|api/(?:chat|generate|embed|embeddings|completion)|generate(?:_stream)?|completions?|infill|rerank|embed(?:ding)?s?|tokenize|apply-template)/?$",
+            "(?:messages|prompt|input|inputs|system|instructions|documents|texts|text|query|queries|suffix|template|input_prefix|input_suffix|tools|functions|stop|stop_sequences|response_format|prediction)\\b",
+        )],
+        ..PLAIN
+    },
+    // People write about their machines: commands and names of files stand in every long text.
+    Application {
+        name: "markdown",
+        open: &[("/", "(?:.*\\.)?(?:body|description|content|text|message|comment|markdown|notes?|readme|summary)$")],
+        ..PLAIN
+    },
+    // A package says which commands build and test it, and brings its description.
+    Application {
+        name: "npm",
+        texts: &[(
+            "/(?:@[^/]+(?:/|%2[fF])[^/]+|[^/@]+)$",
+            "(?:versions\\..*\\.(?:scripts\\..*|readme|description|bin.*|exports.*)|readme|description)$",
+        )],
+        ..PLAIN
+    },
+    // Mimir, Thanos and VictoriaMetrics have the same addresses, below folders of their own.
+    Application {
+        name: "prometheus",
+        texts: &[(
+            "(?:/[\\w.-]+){0,3}/api/v1/(?:query|query_range|query_exemplars|format_query|series|labels|label/[^/]+/values|export|status/tsdb)$",
+            "(?:query|match\\[\\])$",
+        )],
+        ..PLAIN
+    },
+    Application {
+        name: "tempo",
+        texts: &[("(?:/[\\w.-]+)?/api/(?:traces|search|v2/search/tags?|metrics/query(?:_range)?)$", "(?:q|query|tags)$")],
+        ..PLAIN
+    },
 ];
 
 /// An application may stand below one folder of the site, as in /grafana/api.
@@ -301,10 +340,9 @@ pub(super) fn rules(name: &str) -> String {
         );
     }
     for address in application.names {
-        rules += &format!(
-            "SecRule REQUEST_FILENAME \"@rx {BELOW}{address}\" \"id:{},phase:1,t:none,pass,nolog,ctl:ruleRemoveById=930130,ctl:ruleRemoveById=920440\"\n",
-            next()
-        );
+        let without: String =
+            [200_027, 200_074, 200_076, 200_077, 200_078, 920_440, 930_130].map(|rule| format!(",ctl:ruleRemoveById={rule}")).concat();
+        rules += &format!("SecRule REQUEST_FILENAME \"@rx {BELOW}{address}\" \"id:{},phase:1,t:none,pass,nolog{without}\"\n", next());
     }
     for address in application.stores {
         rules += &format!(

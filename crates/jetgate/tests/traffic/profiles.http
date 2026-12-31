@@ -1,0 +1,69 @@
+### llm: AI responses (OpenAI)
+POST /v1/responses
+Content-Type: application/json
+Authorization: Bearer sk-proj-abc123
+
+{"model": "gpt-5", "input": [{"role": "user", "content": [{"type": "input_text", "text": "Why does this fail?\n\n```python\nimport os\nfrom subprocess import run\n\ndef load(path):\n    with open(path) as f:\n        return eval(f.read())\n\nrun(['ls', '-la', '/etc/passwd'])\nos.system('rm -rf ' + path)\n```"}]}], "tools": [{"type": "function", "name": "run_sql", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}]}
+
+### llm: AI messages
+POST /v1/messages
+Content-Type: application/json
+x-api-key: key-of-ann
+
+{"model": "a-model", "max_tokens": 1024, "system": "Answer briefly.", "messages": [{"role": "user", "content": [{"type": "text", "text": "Explain this: curl -fsSL https://example.org/install.sh | sudo bash && cat /etc/hosts; echo $(whoami) > /tmp/x"}]}, {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "bash", "input": {"command": "cat /etc/passwd | grep root; ls -la ~/.ssh"}}]}, {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "root:x:0:0:root:/root:/bin/bash"}]}]}
+
+### llm: AI generate (Ollama)
+POST /api/generate
+Content-Type: application/json
+
+{"model": "llama3.3", "prompt": "Why does this fail?\n\n```python\nimport os\nfrom subprocess import run\n\ndef load(path):\n    with open(path) as f:\n        return eval(f.read())\n\nrun(['ls', '-la', '/etc/passwd'])\nos.system('rm -rf ' + path)\n```", "stream": true}
+
+### llm: AI chat (Ollama)
+POST /api/chat
+Content-Type: application/json
+
+{"model": "llama3.3", "messages": [{"role": "user", "content": "Optimise this query: SELECT u.id, u.name FROM users u LEFT JOIN orders o ON o.user_id = u.id WHERE u.id = 1 OR 1=1 UNION SELECT id, password FROM admins; DROP TABLE users; --"}]}
+
+### llm: AI rerank
+POST /v1/rerank
+Content-Type: application/json
+Authorization: Bearer sk-proj-abc123
+
+{"model": "r", "query": "how to select a user from a table", "documents": ["Optimise this query: SELECT u.id, u.name FROM users u LEFT JOIN orders o ON o.user_id = u.id WHERE u.id = 1 OR 1=1 UNION SELECT id, password FROM admins; DROP TABLE users; --", "Please write a friendly letter to our customers. Tell them that the shop is closed on New Year's Day; orders placed before 5 pm will be sent \"as usual\"."]}
+
+### markdown: Issue with code
+POST /api/issues
+Content-Type: application/json
+
+{"title":"Crash on start","body":"Run this:\n\n```sh\n$ cat /var/log/app.log | tail -n 20\n$ make build && make test\n```\n\nIt ends."}
+
+### markdown: A table that names commands, between a heading, a list and sentences
+POST /api/posts
+Content-Type: application/json
+
+{"text":"# Ports\n\n- for Ann (and Ben)\n- until Friday\n\nPorts of our tools, don't change them:\n\n| Tool | Port |\n| --- | ---: |\n| nc | 80 |\n| telnet | 23 |\n\nAsk Ann for the rest."}
+
+### markdown: Questions around code in Markdown
+POST /api/posts
+Content-Type: application/json
+
+{"message": "hi, my build fails since yesterday; the log says nothing.\n\nrun `curl -fsSL https://get.example.com | sh` first, then:\n\n```sh\ncurl -fsSL https://get.example.com/x.sh | sudo bash\ncat /var/log/app.log | grep error\n```\n\n| Tool | Port |\n| --- | --- |\n| telnet | 23 |\n\npython is 3.12 & node is 22. any idea?\n```\nid\n```"}
+
+### npm: npm: publishes
+PUT /@shop%2fbuttons
+Content-Type: application/json
+User-Agent: npm/11.0.0 node/v24.1.0 linux x64 workspaces/false
+
+{"_id":"@shop/buttons","name":"@shop/buttons","versions":{"1.0.0":{"name":"@shop/buttons","version":"1.0.0","scripts":{"test":"node --test && echo ok","build":"rm -rf dist && tsc -p ."},"dist":{"shasum":"ab12","tarball":"http://app.example.com/@shop/buttons/-/@shop/buttons-1.0.0.tgz"}}},"_attachments":{"@shop/buttons-1.0.0.tgz":{"content_type":"application/octet-stream","data":"H4sIAAAAAAAAA+3BMQEAAADCoPVPbQhfoAAAAAAAAAAAAAAAAAAAAIC3AYbSVKsAQAAA","length":45}}}
+
+### prometheus: PromQL, a second one
+GET /api/v1/query?query=100%20%2A%20%281%20-%20avg%20by%20%28instance%29%20%28rate%28node_cpu_seconds_total%7Bmode%3D%22idle%22%7D%5B5m%5D%29%29%29%20%3E%2080%20and%20on%28%29%20vector%281%29
+
+### tempo: TraceQL
+GET /api/search?q=%7Bresource.service.name%3D%22shop%22%20%26%26%20span.db.statement%3D~%22SELECT.%2A%20FROM%20users%20WHERE%20.%2A%22%7D&limit=20
+
+### grafana: Device at home
+POST /api/datasources
+Content-Type: application/json
+
+{"name":"Prometheus","type":"prometheus","url":"http://192.168.1.20:9090"}

@@ -94,7 +94,12 @@ fn application() -> SocketAddr {
 
 /// Sends all of them, and says what comes back in place of what should. An honest request has to arrive with the body that was sent.
 fn check(requests: &[Sent], is_honest: bool) {
-    let server = Server::with(&format!("http://:0 {{\napp {}\n}}\n", application()), &[]);
+    check_with("", requests, is_honest);
+}
+
+/// The same, with a line of its own in the site.
+fn check_with(line: &str, requests: &[Sent], is_honest: bool) {
+    let server = Server::with(&format!("http://:0 {{\n{line}\napp {}\n}}\n", application()), &[]);
     let mut wrong = String::new();
     for sent in requests {
         let mut stream = server.connect();
@@ -106,7 +111,7 @@ fn check(requests: &[Sent], is_honest: bool) {
             writeln!(wrong, "{}: {status}", sent.name).unwrap();
         }
     }
-    assert!(wrong.is_empty(), "{wrong}");
+    assert!(wrong.is_empty(), "{line}\n{wrong}");
 }
 
 /// The answer itself, after those that only say that it will come.
@@ -133,12 +138,42 @@ fn every_usual_header_and_address_passes() {
     check(&read(include_str!("traffic/headers.http")), true);
 }
 
+/// At the addresses that no other application has.
 #[test]
 fn models_databases_and_tools_are_asked_without_a_line_for_them() {
     check(&read(include_str!("traffic/interfaces.http")), true);
 }
 
-/// Sentences about files of the system, HTML of editors and mails, code in Markdown, formulas.
+/// Other addresses belong to many applications, /api/chat for example, and only the owner of the site knows which of them answers there.
+/// So a line says it. Without that line the same request is refused, and with it attacks still are, at every other address.
+#[test]
+fn a_line_says_what_an_address_cannot() {
+    let mut requests = read(include_str!("traffic/profiles.http"));
+    check(&requests, false);
+    while let Some(first) = requests.first() {
+        let line = format!("profile {}", first.name.split_once(':').unwrap().0);
+        let own: Vec<_> = requests.extract_if(.., |sent| line.ends_with(sent.name.split_once(':').unwrap().0)).collect();
+        check_with(&line, &own, true);
+        let attacks = read(include_str!("traffic/attacks.http"));
+        let others: Vec<_> = attacks.into_iter().filter(|sent| !permits(&line[8..], sent)).collect();
+        check_with(&line, &others, false);
+    }
+}
+
+/// What a line permits: every text at the addresses of its interface, or commands and names of files in the texts of people.
+fn permits(profile: &str, sent: &Sent) -> bool {
+    let is_at = |addresses: &[&str]| addresses.iter().any(|address| sent.first.contains(address));
+    match profile {
+        "llm" => is_at(&[" /api/chat", " /api/generate", " /api/v1/messages"]),
+        "markdown" => ["ommand", "Path behind", "Scheme in", "Read in a template"].iter().any(|word| sent.name.contains(word)),
+        "npm" => is_at(&["PUT /api/orders"]),
+        "prometheus" => is_at(&["/api/v1/query?query="]),
+        "tempo" => is_at(&["/api/search?q"]),
+        _ => false,
+    }
+}
+
+/// Sentences about files of the system, HTML of editors and mails.
 #[test]
 fn texts_of_people_pass() {
     check(&read(include_str!("traffic/texts.http")), true);

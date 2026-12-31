@@ -164,13 +164,6 @@ GET /@shop%2fbuttons
 Accept: application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*
 User-Agent: npm/11.0.0 node/v24.1.0 linux x64 workspaces/false
 
-### npm: publishes
-PUT /@shop%2fbuttons
-Content-Type: application/json
-User-Agent: npm/11.0.0 node/v24.1.0 linux x64 workspaces/false
-
-{"_id":"@shop/buttons","name":"@shop/buttons","versions":{"1.0.0":{"name":"@shop/buttons","version":"1.0.0","scripts":{"test":"node --test && echo ok","build":"rm -rf dist && tsc -p ."},"dist":{"shasum":"ab12","tarball":"http://app.example.com/@shop/buttons/-/@shop/buttons-1.0.0.tgz"}}},"_attachments":{"@shop/buttons-1.0.0.tgz":{"content_type":"application/octet-stream","data":"H4sIAAAAAAAAA+3BMQEAAADCoPVPbQhfoAAAAAAAAAAAAAAAAAAAAIC3AYbSVKsAQAAA","length":45}}}
-
 ### pip: the simple index
 GET /simple/requests/
 User-Agent: pip/25.0 {"ci":null,"cpu":"x86_64","distro":{"id":"trixie","libc":{"lib":"glibc","version":"2.41"},"name":"Debian GNU/Linux"},"implementation":{"name":"CPython","version":"3.13.1"}}
@@ -553,3 +546,24 @@ POST /hooks/telegram
 Content-Type: application/json
 
 {"update_id":1,"message":{"message_id":2,"from":{"id":3,"is_bot":false,"first_name":"Ann","language_code":"id"},"chat":{"id":3,"type":"private"},"date":1735614000,"text":"/start"}}
+
+### A database in a repository
+GET /raw/main/data/app.db
+
+### The settings of a server in a repository
+GET /ann/shop/raw/branch/main/nginx.conf
+
+### A log of a build
+GET /api/v4/jobs/17/build.log
+
+### The key of a store of packages
+GET /repo/gpg.key
+
+### A key that everybody may know
+GET /.well-known/signing-key.pem
+
+### A page about logs
+GET /docs/access.log.html
+
+### A page about settings
+GET /config/

@@ -67,9 +67,6 @@ Content-Type: application/json
 
 {"html":"<p>Look: <img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==\" alt=\"dot\"></p>"}
 
-### Formula
-GET /calc?f=%3DIF%28A1%3E10%2C%22big%22%2C%22small%22%29
-
 ### Terraform
 POST /state/shop
 Content-Type: application/json
@@ -82,12 +79,6 @@ Content-Type: application/json
 
 {"to":"ann@example.org","html":"<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Hello</title><style>body{margin:0;color:#111}</style></head><body><!--[if mso]><table><tr><td><![endif]--><p style=\"color:red\">Your order is on its way. <a href=\"https://shop.example.org/o/7?a=1&amp;b=2\">See it</a></p><!--[if mso]></td></tr></table><![endif]--></body></html>"}
 
-### Issue with code
-POST /api/issues
-Content-Type: application/json
-
-{"title":"Crash on start","body":"Run this:\n\n```sh\n$ cat /var/log/app.log | tail -n 20\n$ make build && make test\n```\n\nIt ends."}
-
 ### Strong password
 POST /api/login
 Content-Type: application/json
@@ -99,12 +90,6 @@ GET /oauth/authorize?client_id=cli&response_type=code&redirect_uri=http%3A%2F%2F
 
 ### Sign in on localhost
 GET /realms/shop/protocol/openid-connect/auth?client_id=web&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fdone
-
-### Device at home
-POST /api/datasources
-Content-Type: application/json
-
-{"name":"Prometheus","type":"prometheus","url":"http://192.168.1.20:9090"}
 
 ### Variables of GraphQL
 POST /graphql
@@ -149,15 +134,3 @@ POST /api/posts
 Content-Type: application/json
 
 {"text":"Try telnet mail.example 25 or nc -vz db.example 5432; both show whether the port is open."}
-
-### A table that names commands, between a heading, a list and sentences
-POST /api/posts
-Content-Type: application/json
-
-{"text":"# Ports\n\n- for Ann (and Ben)\n- until Friday\n\nPorts of our tools, don't change them:\n\n| Tool | Port |\n| --- | ---: |\n| nc | 80 |\n| telnet | 23 |\n\nAsk Ann for the rest."}
-
-### Questions around code in Markdown
-POST /api/posts
-Content-Type: application/json
-
-{"message": "hi, my build fails since yesterday; the log says nothing.\n\nrun `curl -fsSL https://get.example.com | sh` first, then:\n\n```sh\ncurl -fsSL https://get.example.com/x.sh | sudo bash\ncat /var/log/app.log | grep error\n```\n\n| Tool | Port |\n| --- | --- |\n| telnet | 23 |\n\npython is 3.12 & node is 22. any idea?\n```\nid\n```"}

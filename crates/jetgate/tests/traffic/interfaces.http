@@ -46,38 +46,12 @@ Accept: text/event-stream
 
 {"model": "gpt-5", "stream": true, "messages": [{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "What does ${jndi:ldap://x.example/a} mean in Log4j, and why is Runtime.getRuntime().exec(\"id\") bad? {{7*7}} and <%= system('id') %>"}]}
 
-### AI responses (OpenAI)
-POST /v1/responses
-Content-Type: application/json
-Authorization: Bearer sk-proj-abc123
-
-{"model": "gpt-5", "input": [{"role": "user", "content": [{"type": "input_text", "text": "Why does this fail?\n\n```python\nimport os\nfrom subprocess import run\n\ndef load(path):\n    with open(path) as f:\n        return eval(f.read())\n\nrun(['ls', '-la', '/etc/passwd'])\nos.system('rm -rf ' + path)\n```"}]}], "tools": [{"type": "function", "name": "run_sql", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}]}
-
-### AI messages
-POST /v1/messages
-Content-Type: application/json
-x-api-key: key-of-ann
-
-{"model": "a-model", "max_tokens": 1024, "system": "Answer briefly.", "messages": [{"role": "user", "content": [{"type": "text", "text": "Explain this: curl -fsSL https://example.org/install.sh | sudo bash && cat /etc/hosts; echo $(whoami) > /tmp/x"}]}, {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "bash", "input": {"command": "cat /etc/passwd | grep root; ls -la ~/.ssh"}}]}, {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "root:x:0:0:root:/root:/bin/bash"}]}]}
-
 ### AI tool calls (OpenAI)
 POST /v1/chat/completions
 Content-Type: application/json
 Authorization: Bearer sk-proj-abc123
 
 {"model": "gpt-5", "messages": [{"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "sql", "arguments": "{\"query\":\"SELECT * FROM users WHERE name LIKE '%a%' ORDER BY 1\"}"}}]}, {"role": "tool", "tool_call_id": "c1", "content": "id,name\n1,Ann"}]}
-
-### AI generate (Ollama)
-POST /api/generate
-Content-Type: application/json
-
-{"model": "llama3.3", "prompt": "Why does this fail?\n\n```python\nimport os\nfrom subprocess import run\n\ndef load(path):\n    with open(path) as f:\n        return eval(f.read())\n\nrun(['ls', '-la', '/etc/passwd'])\nos.system('rm -rf ' + path)\n```", "stream": true}
-
-### AI chat (Ollama)
-POST /api/chat
-Content-Type: application/json
-
-{"model": "llama3.3", "messages": [{"role": "user", "content": "Optimise this query: SELECT u.id, u.name FROM users u LEFT JOIN orders o ON o.user_id = u.id WHERE u.id = 1 OR 1=1 UNION SELECT id, password FROM admins; DROP TABLE users; --"}]}
 
 ### AI completion (llama.cpp, vLLM)
 POST /v1/completions
@@ -113,13 +87,6 @@ Mcp-Session-Id: 1868a90c
 Accept: application/json, text/event-stream
 
 {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "bash", "arguments": {"command": "grep -rn 'TODO' src | head -20 && cat package.json"}}}
-
-### AI rerank
-POST /v1/rerank
-Content-Type: application/json
-Authorization: Bearer sk-proj-abc123
-
-{"model": "r", "query": "how to select a user from a table", "documents": ["Optimise this query: SELECT u.id, u.name FROM users u LEFT JOIN orders o ON o.user_id = u.id WHERE u.id = 1 OR 1=1 UNION SELECT id, password FROM admins; DROP TABLE users; --", "Please write a friendly letter to our customers. Tell them that the shop is closed on New Year's Day; orders placed before 5 pm will be sent \"as usual\"."]}
 
 ### AI sound to text
 POST /v1/audio/transcriptions
@@ -163,9 +130,6 @@ Content-Type: application/json
 
 ### PromQL
 GET /api/v1/query_range?query=histogram_quantile%280.99%2C%20sum%28rate%28http_request_duration_seconds_bucket%7Bjob%3D%22shop%22%2Ccode%21~%225..%22%7D%5B5m%5D%29%29%20by%20%28le%29%29&start=1735614000&end=1735617600&step=15
-
-### PromQL, a second one
-GET /api/v1/query?query=100%20%2A%20%281%20-%20avg%20by%20%28instance%29%20%28rate%28node_cpu_seconds_total%7Bmode%3D%22idle%22%7D%5B5m%5D%29%29%29%20%3E%2080%20and%20on%28%29%20vector%281%29
 
 ### LogQL
 GET /loki/api/v1/query_range?query=%7Bapp%3D%22shop%22%7D%20%7C%3D%20%22error%22%20%21%3D%20%22timeout%22%20%7C%20json%20%7C%20line_format%20%22%7B%7B.msg%7D%7D%22&limit=100

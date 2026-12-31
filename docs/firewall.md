@@ -34,7 +34,14 @@ and the values of a JSON or XML document.
   `TRACK`, `CONNECT` and `DEBUG` are refused. A rule file can leave less for a site that only shows pages:
   `SecRule REQUEST_METHOD "!@within GET HEAD POST" "id:1,phase:1,deny,status:403"`.
 - **Types of content:** a body of any type passes. If it could be read as JSON, XML or a form, the rules read it that way, whatever its
-  `Content-Type` says. Any other body, such as a picture or a binary message, is a file: it passes, and the rules do not search it.
+  `Content-Type` says. Any other text, such as CSV or YAML, is one value with the name `request_body`. A body with bytes that no text has,
+  such as a picture or a binary message, is a file: it passes, and the rules do not search it. A `PUT` or `PATCH` to the name of a file, such as
+  `/files/build.sh`, also stores a file.
+- **Programs for the server:** a `PUT` that would store a program where the server runs it, such as `/shell.jsp`, receives status 403. So does
+  an object of Java or .NET in a body, which runs when an application opens it.
+- **Files left behind:** addresses under which people look for dumps, databases, logs, settings and keys receive status 403, for example
+  `/backup/shop.sql`, `/storage/logs/app.log`, `/nginx.conf` and `/ssl/server.key`. Downloads such as `/install.sh`, and the files of a
+  repository such as `/raw/main/db/schema.sql`, pass.
 - **Unreadable bodies:** a body that is not what its `Content-Type` says, such as a broken JSON document, receives status 400.
 - **Ambiguous forms:** applications read some forms with uploads in different ways, for example one with two names for the same field. Such a
   form receives status 400. Browsers and common libraries do not send any.
@@ -43,13 +50,15 @@ and the values of a JSON or XML document.
 - **GraphQL:** a query in the field `query` is recognized by its form. The rules that mistake its brackets and dollar signs for commands or
   code are not applied to it. All other rules check it, and every rule checks its variables.
 - **User submissions:** people can mention a system file in a sentence. The firewall accepts HTML from editors and email when its
-  tags and attributes cannot run code. It rejects scripts. In long text fields such as `body` and `description`, it recognises
-  Markdown code blocks and tables.
-- **Language models:** people ask them about code, commands and SQL. The texts of a call to the interfaces of OpenAI, Ollama, Gemini, Cohere
-  and the servers that speak like them are therefore not taken for attacks, and neither are the arguments of a tool that is called over MCP.
-  Everything else in such a call is checked.
-- **Queries of databases:** Prometheus, Loki, OData, Strapi and PostgREST have signs in their addresses that look like an attack. The rules
-  know where these signs belong and check the rest.
+  tags and attributes cannot run code. It rejects scripts. If your users write about commands and programs, use
+  [`profile markdown`](#interfaces-and-kinds-of-text).
+- **Language models:** people ask them about code, commands and SQL. The texts of a call to `/v1/chat/completions`, `/v1/completions`,
+  `/v1/embeddings` and the interfaces of Azure, Gemini, Vertex AI and Bedrock are therefore not taken for attacks. Neither are the arguments of
+  a tool that is called over MCP at `/mcp` or `/messages`. Everything else in such a call is checked. Other addresses, such as `/api/chat`,
+  belong to many applications, and a site says with [`profile llm`](#interfaces-and-kinds-of-text) that a model answers there.
+- **Queries of databases:** the interfaces of Loki and VictoriaLogs, `/api/v1/query_range` of Prometheus, OData, Strapi and PostgREST have signs
+  in their addresses that look like an attack. The rules know where these signs belong and check the rest. An operator of MongoDB in the field
+  of a password or a token, as in `filter[password][$ne]`, is refused.
 - **Long bodies:** up to 8 MB and 100,000 values are checked, without uploaded files. A longer form, JSON or XML document, and a
   longer body of any other type that the rules can read, receives status 413, because its rest would reach the application without a check.
 - **Files within a document:** of a picture or another file that is written as Base64 within JSON, the rules read the beginning. It does not
@@ -243,6 +252,37 @@ pages and for webhooks such as those in n8n and Home Assistant.
 - **BookStack, FreshRSS, Memos, NocoDB and Umami** have fields that visitors without a login fill in: a search, a shared form or the title
   of a page. With the profile, these may name commands and files, such as `ls -la /etc`. The firewall still rejects SQL injection and
   scripts in them.
+
+#### Interfaces and kinds of text
+
+Some addresses belong to many applications: `/api/chat` can be a language model, or a chat between customers and a shop. The firewall
+therefore checks these requests in full until a line says what answers there. The tests of jetgate send
+[requests of each kind](../crates/jetgate/tests/traffic/profiles.http) through all firewall rules.
+
+| Line | For | What the rules refuse without it |
+| --- | --- | --- |
+| `profile llm` | Language models at `/v1/responses`, `/v1/messages`, `/v1/rerank`, `/api/chat`, `/api/generate`, `/completion` and similar addresses: Ollama, llama.cpp, vLLM, LiteLLM | Questions with code, commands or SQL |
+| `profile markdown` | Applications whose users write about commands, for example an issue tracker | Commands, also in blocks of code and in tables, and names of system files in the fields `body`, `comment`, `content`, `description`, `markdown`, `message`, `note`, `readme`, `summary` and `text` |
+| `profile npm` | A registry for npm packages, such as Verdaccio | `npm publish`, because a package has scripts and a description |
+| `profile prometheus` | Prometheus, Mimir, Thanos and VictoriaMetrics | PromQL at `/api/v1/query` |
+| `profile tempo` | Tempo | TraceQL at `/api/search` |
+
+Write the line into the block of the path where the interface is, so that the other pages of the site keep every check:
+
+```jetgate
+example.com {
+    files /var/www
+    /api/chat {
+        profile llm
+        app 127.0.0.1:11434
+    }
+}
+```
+
+With `profile markdown`, a command in one of these fields passes at every address of the block. The firewall still refuses SQL injection,
+scripts and code in PHP, JavaScript or Java there.
+
+#### Profiles of the OWASP project
 
 For six other applications, the profile includes the exceptions published by the OWASP project.
 

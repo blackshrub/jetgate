@@ -1,6 +1,6 @@
 //! Bodies whose type says something else than what they hold, or nothing. Many applications read JSON or a form without a look at the
-//! type, so the rules have to see the values in it. And whatever nobody could take for one of them passes as it is: a picture, a file, a
-//! text, a message in Protobuf.
+//! type, so the rules have to see the values in it. Another text is one value. And whatever nobody could take for one of them passes as it
+//! is: a picture, a file, a message in Protobuf.
 use std::borrow::Cow;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -26,6 +26,32 @@ pub fn guess(body: &[u8], is_named: bool) -> Guess<'_> {
         _ if is_form(body, is_named) => Guess::Form,
         _ => Guess::Nothing,
     }
+}
+
+/// Whether this is a text, in the letters of whatever language. Pictures, programs and messages in Protobuf have bytes that no text has.
+pub fn is_text(body: &[u8]) -> bool {
+    in_utf8(body).iter().all(|byte| (*byte >= b' ' && *byte != 0x7f) || matches!(byte, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b))
+}
+
+/// Whether a PUT to this address stores a file, as in /files/build.sh. If the name of a program stands in it, the program gets the body. Only
+/// the two of Nextcloud store whatever comes.
+pub fn names_a_file(path: &[u8]) -> bool {
+    const PROGRAMS: [&[u8]; 11] = [b"phtml", b"asp", b"aspx", b"ashx", b"asmx", b"jsp", b"jspx", b"cfm", b"cgi", b"fcgi", b"do"];
+    let ending = |name: &[u8]| {
+        let ending = &name[name.iter().rposition(|byte| *byte == b'.')? + 1..];
+        ((1..=10).contains(&ending.len()) && ending.iter().all(u8::is_ascii_alphanumeric)).then(|| ending.to_ascii_lowercase())
+    };
+    let is_program = |name: &[u8]| {
+        let name = name.split(|byte| *byte == b';').next().unwrap_or(name);
+        ending(name).is_some_and(|ending| ending.starts_with(b"php") || PROGRAMS.contains(&&ending[..]))
+    };
+    let names = || path.split(|byte| *byte == b'/');
+    if names().any(|name| name == b"remote.php" || name == b"public.php") {
+        return true;
+    }
+    // Behind a semicolon stand values of the name in front of it, and not its ending.
+    let last = names().next_back().unwrap_or_default();
+    !last.contains(&b';') && ending(last).is_some() && !names().any(is_program)
 }
 
 /// The sign between the documents of a sequence (RFC 7464) counts as well.
@@ -208,6 +234,22 @@ pub fn parameter<'a>(line: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_put_to_the_name_of_a_file_stores_it() {
+        for path in ["/files/build.sh", "/a.txt", "/repo/shop-1.4.tgz", "/remote.php/dav/files/ann/Makefile", "/v1.2/notes.md"] {
+            assert!(names_a_file(path.as_bytes()), "{path}");
+        }
+        for path in "/ /notes /v1.2/notes /notes/ /import.php /import.PHP7/x.txt /note;x.txt /a.jsp;v=1/x.txt /x.".split(' ') {
+            assert!(!names_a_file(path.as_bytes()), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_text_has_no_bytes_of_a_file() {
+        assert!(is_text("Žluťoučký kůň\r\n\t; ls".as_bytes()) && is_text(b"caf\xe9") && is_text(b"\xff\xfea\0b\0"));
+        assert!(!is_text(b"\x0a\x05hello\x12\x01") && !is_text(b"PK\x03\x04") && !is_text(b"a\0"));
+    }
 
     #[test]
     fn finds_json_whatever_stands_in_front_and_however_it_is_written() {
