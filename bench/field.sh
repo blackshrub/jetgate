@@ -10,6 +10,9 @@ set -euo pipefail
 jetgate=$(realpath "${1:?the binary of jetgate}")
 bench=$(dirname "$(realpath "$0")")
 started=$SECONDS
+# Two at once would share the cores, and every number of both would be wrong. A run that was started by a service outlives that service.
+exec 9> /run/lock/jetgate-field
+flock --nonblock 9 || { echo "This test runs already. Stop it with: systemctl stop bench.slice" >&2; exit 1; }
 rounds=${ROUNDS:-5}
 export BENCH_ROUNDS=1
 read -ra order <<<"${CORES:-32 2 16 4 8}"

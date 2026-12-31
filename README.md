@@ -1,7 +1,7 @@
 <p>
 <picture>
   <source media="(max-width: 600px)" srcset="docs/pictures/hero-phone.svg">
-  <img src="docs/pictures/hero.svg" width="100%" alt="jetgate, the fastest web server, complete in one program: load balancer, cache, firewall, web server and certificates. 522,992 requests per second on 32 processor cores with the firewall on, 40 times the second fastest server. 1,748,765 with the firewall off, the highest rate of 15 web servers. No requests lost in our planned upgrade test. Free, with the functions that others sell.">
+  <img src="docs/pictures/hero.svg" width="100%" alt="jetgate, the fastest web server, complete in one program: load balancer, cache, firewall, web server and certificates. 520,178 requests per second on 32 processor cores with the firewall on, 40 times the second fastest server. 1,720,114 with the firewall off, the highest rate of 15 web servers. No requests lost in our planned upgrade test. Free, with the functions that others sell.">
 </picture>
 </p>
 
@@ -65,23 +65,23 @@ A developer running one site has another question. Who will keep that protection
 <p>
 <picture>
   <source media="(max-width: 600px)" srcset="docs/pictures/speed-phone.svg">
-  <img src="docs/pictures/speed.svg" width="100%" alt="Requests per second of eleven web servers with the firewall off and with the OWASP Core Rule Set. jetgate has the longest bar in both: 1,748,765 and 522,992. The second fastest are nginx with 1,237,654 without and Zentinel with 13,108 with the firewall. All values are in docs/numbers.md.">
+  <img src="docs/pictures/speed.svg" width="100%" alt="Requests per second of eleven web servers with the firewall off and with the OWASP Core Rule Set. jetgate has the longest bar in both: 1,720,114 and 520,178. The second fastest are Angie with 1,244,962 without and Zentinel with 13,107 with the firewall. All values are in docs/numbers.md.">
 </picture>
 </p>
 
 <!-- speed -->
 | On 32 processor cores | jetgate | Second best |
 | --- | ---: | ---: |
-| Requests per second, firewall off | **1,748,765** | 1,237,654 (nginx) |
-| Requests per second, firewall on | **522,992** | 13,108 (Zentinel) |
+| Requests per second, firewall off | **1,720,114** | 1,244,962 (Angie) |
+| Requests per second, firewall on | **520,178** | 13,107 (Zentinel) |
 | Extra CPU time per request with the firewall on | **0.044 ms** | 0.89 ms |
 | 99th percentile response time at full load, firewall on | **2.4 ms** | 82 ms |
 
 We compare servers with the firewall off in one test and with the same OWASP rules enabled in another. The runner-up can differ by metric.
 
-**What explains the gap?** With the same rules enabled, jetgate used 0.062 ms of CPU time per request. OpenResty with ModSecurity 3
-used 2.6 ms. At full CPU use, 32 cores provide 32 seconds of CPU time each second. That gives an estimate of 515,000 requests per second for
-jetgate and 12,300 for OpenResty. We measured 522,992 and 12,622, respectively.
+**What explains the gap?** With the same rules enabled, jetgate used 0.063 ms of CPU time per request. OpenResty with ModSecurity 3
+used 2.6 ms. At full CPU use, 32 cores provide 32 seconds of CPU time each second. That gives an estimate of 512,000 requests per second for
+jetgate and 12,400 for OpenResty. We measured 520,178 and 12,684, respectively.
 <!-- end -->
 
 ### How much CPU time would a billion requests take?
@@ -92,10 +92,10 @@ jetgate with the next fastest server by throughput in that test.
 
 | Firewall | jetgate | Next fastest server | Difference in core-hours |
 | --- | ---: | ---: | ---: |
-| On | **17.24** | 293.67 (Zentinel) | 276.43 |
-| Off | **4.96** | 7.23 (nginx) | 2.27 |
+| On | **17.37** | 292.61 (Zentinel) | 275.24 |
+| Off | **5.08** | 7.22 (Angie) | 2.14 |
 
-With the firewall on, peak memory was **63.9 MB** for jetgate and **227.1 MB** for Zentinel (proportional set size). We measured memory
+With the firewall on, peak memory was **63.6 MB** for jetgate and **227.0 MB** for Zentinel (proportional set size). We measured memory
 during the run. Only CPU time scales with request count in this estimate.
 <!-- end -->
 
@@ -117,15 +117,16 @@ Compare throughput across workloads and processor counts. The largest difference
 <!-- leads -->
 |  | Highest rate of jetgate | Against the best other server | Where the lead is smallest |
 | --- | ---: | ---: | --- |
-| Firewall on | 1,174,531 | 9.9 to 49× | Every request different, 4 cores (Zentinel) |
-| Firewall on, by connections | 529,170 | 7.3 to 44× | 1 connection, 32 cores (Zentinel) |
-| Firewall on, HTTPS | 477,222 | 4.8 to 41× | 64 KB, 4 cores (Zentinel) |
-| Reverse proxy | 1,772,022 | 1.22 to 2.3× | Few connections, 2 cores (Angie) |
-| Files | 4,260,641 | 1.09 to 2.5× | 1 KB, few connections, 2 cores (lighttpd) |
-| Cache | 4,239,014 | 1.71 to 4.6× | 64 KB, 2 cores (OpenResty) |
-| HTTPS | 1,555,102 | 1.08 to 2.0× | 64 KB, 2 cores (H2O) |
-| HTTP/2 | 1,688,128 | 1.32 to 2.0× | 1 KB, few connections, 2 cores (H2O) |
-| HTTP/3 | 1,690,737 | 1.41 to 2.2× | 1 KB, 32 cores (OpenResty) |
+| Firewall on | 1,157,129 | 10 to 49× | Every request different, 4 cores (Zentinel) |
+| Firewall on, by connections | 520,685 | 7.0 to 43× | 1 connection, 32 cores (Zentinel) |
+| Firewall on, HTTPS | 472,824 | 4.7 to 40× | 64 KB, 4 cores (Zentinel) |
+| Reverse proxy | 1,737,396 | 1.17 to 2.2× | Few connections, 32 cores (Angie) |
+| Reverse proxy, by connections | 1,761,307 | 0.91 to 1.65× | 4 connections, 2 cores (Angie) |
+| Files | 3,973,632 | 1.09 to 2.5× | 1 KB, few connections, 4 cores (lighttpd) |
+| Cache | 4,050,979 | 1.70 to 4.5× | 64 KB, 2 cores (OpenResty) |
+| HTTPS | 1,479,119 | 1.06 to 1.88× | 64 KB, 2 cores (H2O) |
+| HTTP/2 | 1,762,150 | 1.29 to 2.1× | 1 KB, few connections, 2 cores (H2O) |
+| HTTP/3 | 1,617,787 | 1.45 to 2.2× | 1 KB, few connections, 2 cores (H2O) |
 <!-- end -->
 
 <p>
@@ -136,8 +137,19 @@ Compare throughput across workloads and processor counts. The largest difference
 </p>
 
 <!-- every -->
-jetgate leads in **827 of 833** comparisons across 2 to 32 cores. We recorded 6 ties. With the firewall on, we tested 1 to 10,240 connections.
-We are still measuring the following workloads with the firewall off (1 to 10,240 connections).
+jetgate leads in **1,022 of 1,033** comparisons across 2 to 32 cores. We recorded 7 ties. We tested 1 to 10,240 connections.
+
+<details>
+<summary>The 4 comparisons in which another server leads</summary>
+
+| Load | Measured | jetgate | Best | Difference | Server |
+| --- | --- | ---: | ---: | ---: | --- |
+| Reverse proxy, by connections, 4 connections, 2 cores | 99.9% of responses within | 0.089 ms | 0.072 ms | Angie 19.1% less | Angie |
+| Reverse proxy, by connections, 4 connections, 2 cores | 99% of responses within | 0.079 ms | 0.067 ms | Angie 15.2% less | Angie |
+| Reverse proxy, by connections, 4 connections, 2 cores | Requests per second | 62,280 | 68,470 | jetgate 9.0% fewer | Angie |
+| Reverse proxy, by connections, 4 connections, 4 cores | Processor time per request | 27.9 µs | 26.1 µs | Angie 6.4% less | Angie |
+
+</details>
 <!-- end -->
 
 Compare the same workloads by [99th percentile response time](docs/pictures/every-p99.svg), [99.9%](docs/pictures/every-p999.svg),

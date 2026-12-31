@@ -266,7 +266,8 @@ def field_round(path, cores, field, clock, topology, reserved):
                     or (row["busy"] >= 0.95 and row["mhz"] < clock * 0.97)):
                 raise ValueError(f"check CPU use and frequency for {key}")
             samples[key] = row
-    if pending or not samples:
+    # A competitor whose attempts were all disturbed has no result at this load, and the table says so. Ours needs a clean one.
+    if any(name == OURS for _, name in pending) or not samples:
         raise ValueError(f"no clean measurement for {sorted(pending) or path.name}")
     if guarded(field) and field != "guardedcurve":
         said = path.with_suffix(".txt").read_text().splitlines()
@@ -336,7 +337,7 @@ def field_tables(cores, field, samples, overloaded):
         if slow:
             out.append("Measured four times as long, after an attempt without a usable answer: " + ", ".join(slow) + ".")
         if absent := sorted(names - entries.keys() - silent.keys()):
-            out.append("No measurement at this load for " + ", ".join(absent) + ".")
+            out.append("No measurement at this load, or only disturbed ones: " + ", ".join(absent) + ".")
     return "\n\n".join(out)
 
 

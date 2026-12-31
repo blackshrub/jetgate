@@ -1,67 +1,67 @@
 all 11 servers answered 403 to the 4 attacks
 
 every request different       requests/s    99% within   CPU/request       memory
-Angie                              6,158     532.22 ms     2667.0 us     223.4 MB
+Angie                              6,252     538.76 ms     2633.8 us     224.6 MB
 
 every request different       requests/s    99% within   CPU/request       memory
-nginx                              6,152     466.80 ms     2664.1 us     216.3 MB
+nginx                              6,162     599.53 ms     2654.9 us     218.2 MB
 
 every request different       requests/s    99% within   CPU/request       memory
-OpenResty                          6,334     471.92 ms     2594.5 us     219.4 MB
+OpenResty                          6,246     504.07 ms     2636.8 us     220.3 MB
 
 every request different       requests/s    99% within   CPU/request       memory
-OpenLiteSpeed                      5,490     173.40 ms     2981.3 us     129.0 MB
+OpenLiteSpeed                      5,513     175.01 ms     2981.8 us     129.0 MB
 
 every request different       requests/s    99% within   CPU/request       memory
-Apache                             3,000     889.10 ms     5427.0 us     217.8 MB
+Apache                             3,096     909.70 ms     5247.6 us     226.9 MB
 
 every request different       requests/s    99% within   CPU/request       memory
-HAProxy                            4,368     299.74 ms     3644.1 us     181.9 MB
+HAProxy                            4,370     298.58 ms     3649.4 us     191.9 MB
 
 every request different       requests/s    99% within   CPU/request       memory
-Envoy                              5,152     182.09 ms     2983.1 us     273.4 MB
+Envoy                              5,088     184.12 ms     2994.8 us     278.3 MB
 
 every request different       requests/s    99% within   CPU/request       memory
-Zentinel                          15,678      35.03 ms      830.6 us     148.4 MB  not the limit, used 81% of its cores
+Zentinel                          15,419      35.58 ms      829.8 us     152.1 MB  not the limit, used 80% of its cores
 
 every request different       requests/s    99% within   CPU/request       memory
-Caddy                              4,047     367.11 ms     3940.5 us     306.4 MB
+Caddy                              4,074     349.11 ms     3919.8 us     308.9 MB
 
 every request different       requests/s    99% within   CPU/request       memory
-jetgate                          264,082       2.32 ms       61.7 us      36.8 MB
+jetgate                          262,460       2.35 ms       62.1 us      37.0 MB
 
 same request                  requests/s    99% within   CPU/request       memory
-Angie                             11,203     210.54 ms     1461.4 us     224.0 MB
+Angie                             11,199     238.14 ms     1458.9 us     225.5 MB
 
 same request                  requests/s    99% within   CPU/request       memory
-nginx                             10,669     246.43 ms     1533.2 us     216.7 MB
+nginx                             10,770     240.75 ms     1516.2 us     218.7 MB
 
 same request                  requests/s    99% within   CPU/request       memory
-OpenResty                         10,883     220.83 ms     1500.3 us     219.7 MB
+OpenResty                         10,797     287.94 ms     1509.0 us     221.7 MB
 
 same request                  requests/s    99% within   CPU/request       memory
-OpenLiteSpeed                      9,245      90.21 ms     1773.2 us     129.9 MB
+OpenLiteSpeed                      9,149     108.37 ms     1794.6 us     131.5 MB
 
 same request                  requests/s    99% within   CPU/request       memory
-Apache                             5,488     494.88 ms     2942.3 us     236.9 MB
+Apache                             5,525     476.86 ms     2906.1 us     238.4 MB
 
 same request                  requests/s    99% within   CPU/request       memory
-HAProxy                           13,996      97.01 ms     1121.5 us     192.4 MB
+HAProxy                           13,858      96.95 ms     1131.5 us     187.6 MB
 
 same request                  requests/s    99% within   CPU/request       memory
-Envoy                              8,577      90.93 ms     1803.6 us     255.9 MB
+Envoy                              8,550      83.24 ms     1804.8 us     243.5 MB
 
 same request                  requests/s    99% within   CPU/request       memory
-Zentinel                          16,166      33.30 ms      674.3 us     166.7 MB  not the limit, used 68% of its cores
+Zentinel                          16,140      33.60 ms      669.3 us     162.8 MB  not the limit, used 68% of its cores
 
 same request                  requests/s    99% within   CPU/request       memory
-Caddy                             12,277     136.52 ms     1311.4 us     291.8 MB
+Caddy                             12,352     181.13 ms     1301.2 us     283.5 MB
 
 same request                  requests/s    99% within   CPU/request       memory
-jetgate                          591,643       1.00 ms       27.5 us      36.7 MB
+jetgate                          582,548       1.01 ms       27.9 us      36.7 MB
 
 every request different       requests/s    99% within   CPU/request       memory
-Traefik                            2,062     117.91 ms     7716.5 us   17544.4 MB
+Traefik                            2,122     107.13 ms     7596.0 us   18865.6 MB
 
 same request                  requests/s    99% within   CPU/request       memory
-Traefik                            3,175      80.10 ms     4981.3 us   17557.9 MB
+Traefik                            3,010     149.65 ms     4931.2 us   18879.2 MB  not the limit, used 93% of its cores

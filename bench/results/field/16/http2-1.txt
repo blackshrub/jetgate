@@ -1,90 +1,90 @@
 
 HTTP/2, 1 KB                  requests/s    99% within   CPU/request       memory
-Angie                            433,260      22.46 ms       37.3 us     198.1 MB
+Angie                            433,444      22.46 ms       37.3 us     197.9 MB
 
 HTTP/2, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
-Angie                              448,807       3.09 ms       35.7 us     184.6 MB
+Angie                              442,762       2.62 ms       36.1 us     183.7 MB
 
 HTTP/2, 1 KB                  requests/s    99% within   CPU/request       memory
-nginx                            472,512      19.58 ms       34.5 us     191.6 MB
+nginx                            468,696      17.53 ms       34.3 us     194.3 MB
 
 HTTP/2, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
-nginx                              482,382       2.37 ms       33.2 us     188.4 MB
+nginx                              466,777       2.86 ms       34.3 us     194.2 MB
 
 HTTP/2, 1 KB                  requests/s    99% within   CPU/request       memory
-OpenResty                        470,721      22.29 ms       34.3 us     211.4 MB
+OpenResty                        451,482      23.64 ms       35.8 us     210.9 MB
 
 HTTP/2, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
-OpenResty                          485,415       4.55 ms       32.7 us     207.1 MB
+OpenResty                          478,782       2.46 ms       33.5 us     203.3 MB
 
 HTTP/2, 1 KB                  requests/s    99% within   CPU/request       memory
-H2O                              560,839      16.39 ms       25.9 us      83.7 MB  not the limit, used 91% of its cores
+H2O                              586,251      14.29 ms       24.9 us      83.7 MB  not the limit, used 91% of its cores
 
 HTTP/2, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
-H2O                                489,592       2.85 ms       30.9 us      83.7 MB  not the limit, used 94% of its cores
+H2O                                526,982       2.66 ms       29.0 us      83.7 MB
 
 HTTP/2, 1 KB                  requests/s    99% within   CPU/request       memory
-HAProxy                          293,937      69.78 ms       52.5 us     111.8 MB
+HAProxy                          283,086      72.98 ms       54.4 us     114.7 MB
 
 HTTP/2, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
-HAProxy                            327,603       2.64 ms       48.9 us      87.7 MB
+HAProxy                            299,831       2.94 ms       53.2 us      87.7 MB
 
 HTTP/2, 1 KB                  requests/s    99% within   CPU/request       memory
-Envoy                            117,822     140.90 ms      130.9 us     241.6 MB
+Envoy                            125,756     124.95 ms      125.2 us     257.7 MB
 
 HTTP/2, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
-Envoy                              146,520       6.78 ms      109.2 us     242.1 MB
+Envoy                              148,920       6.60 ms      107.4 us     258.0 MB
 
 HTTP/2, 1 KB                  requests/s    99% within   CPU/request       memory
-Pingora                          145,243      70.07 ms      103.4 us     124.0 MB  not the limit, used 94% of its cores
+Pingora                          143,497      62.61 ms      105.4 us     127.9 MB  not the limit, used 94% of its cores
 
 HTTP/2, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
-Pingora                            160,594       7.55 ms       97.2 us     121.2 MB
+Pingora                            161,362       7.64 ms       96.7 us     124.9 MB
 
 HTTP/2, 1 KB                  requests/s    99% within   CPU/request       memory
-Zentinel                          45,961     135.11 ms      206.7 us     518.8 MB  not the limit, used 59% of its cores
+Zentinel                          44,694     137.08 ms      212.8 us     517.9 MB  not the limit, used 59% of its cores
 
 HTTP/2, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
-Zentinel                            59,091      13.68 ms      159.4 us     533.2 MB  not the limit, used 59% of its cores
+Zentinel                            64,147      10.89 ms      159.2 us     535.8 MB  not the limit, used 64% of its cores
 
 HTTP/2, 1 KB                  requests/s    99% within   CPU/request       memory
-Caddy                             50,106     204.14 ms      297.8 us     548.3 MB  not the limit, used 93% of its cores
+Caddy                             50,292     195.10 ms      296.9 us     554.9 MB  not the limit, used 93% of its cores
 
 HTTP/2, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
-Caddy                               64,664      30.25 ms      246.2 us     499.4 MB
+Caddy                               63,256      32.82 ms      249.9 us     525.4 MB
 
 HTTP/2, 1 KB                  requests/s    99% within   CPU/request       memory
-Traefik                           92,134     141.98 ms      159.7 us     566.0 MB  not the limit, used 92% of its cores
+Traefik                           92,251     153.22 ms      160.9 us     523.4 MB  not the limit, used 93% of its cores
 
 HTTP/2, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
-Traefik                            112,264      17.61 ms      143.2 us     570.1 MB
+Traefik                            114,979      16.56 ms      138.7 us     535.2 MB
 
 HTTP/2, 1 KB                  requests/s    99% within   CPU/request       memory
-Apache                            75,829     272.29 ms      218.0 us     447.2 MB
+Apache                            74,989     272.11 ms      220.7 us     456.6 MB
 
 HTTP/2, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
-Apache                              81,196      39.18 ms      193.6 us     411.6 MB
+Apache                              80,148      39.10 ms      197.0 us     411.0 MB
 
 HTTP/2, 1 KB                  requests/s    99% within   CPU/request       memory
-lighttpd                         261,594      23.83 ms       61.3 us      64.1 MB
+lighttpd                         256,556      24.67 ms       62.5 us      64.4 MB
 
 HTTP/2, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
-lighttpd                           257,325       2.90 ms       62.0 us      64.9 MB
+lighttpd                           267,721       3.04 ms       59.4 us      65.2 MB
 
 HTTP/2, 1 KB                  requests/s    99% within   CPU/request       memory
-OpenLiteSpeed                    559,626      16.53 ms       28.4 us     103.2 MB
+OpenLiteSpeed                    565,624      16.60 ms       28.4 us     101.9 MB
 
 HTTP/2, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
-OpenLiteSpeed                      552,056       2.99 ms       28.3 us      97.1 MB
+OpenLiteSpeed                      562,812       2.81 ms       28.1 us      96.0 MB
 
 HTTP/2, 1 KB                  requests/s    99% within   CPU/request       memory
-Varnish                           36,384     446.75 ms      426.8 us    2135.7 MB
+Varnish                           36,680     452.64 ms      423.9 us    2128.1 MB
 
 HTTP/2, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
-Varnish                             53,505      44.00 ms      274.9 us    2266.4 MB  not the limit, used 92% of its cores
+Varnish                             53,130      44.15 ms      275.9 us    2267.2 MB  not the limit, used 92% of its cores
 
 HTTP/2, 1 KB                  requests/s    99% within   CPU/request       memory
-jetgate                        1,130,800       5.67 ms       14.2 us      42.5 MB
+jetgate                        1,125,537       5.81 ms       14.4 us      42.8 MB
 
 HTTP/2, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
-jetgate                          1,080,437       0.75 ms       14.8 us      42.6 MB
+jetgate                          1,050,552       0.77 ms       15.2 us      42.9 MB

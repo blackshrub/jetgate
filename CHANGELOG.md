@@ -5,6 +5,12 @@ within version 1.
 
 ## Changes since 1.0.0
 
+### Measurements
+
+- All [benchmark results](docs/numbers.md) now come from the released version 1.0.0. They include the reverse proxy with 1 to 10,240 connections
+  and the firewall off, and the page lists the four comparisons in which another server leads.
+- [`bench/against.py`](bench/against.py) compares two versions of jetgate in every test of the benchmark.
+
 ### Moving from another web server
 
 - [`jetgate switch`](docs/switching.md#change-over) lists the sites it finds on this machine. Choose which ones to move.

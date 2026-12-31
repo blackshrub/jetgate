@@ -1,5 +1,5 @@
 cores for everything else: 0,1
-0::/bench.slice/run-u1673.service
+0::/bench.slice/run-u6053.service
 system.slice 0-1
 user.slice 0-1
 init.scope 0-1

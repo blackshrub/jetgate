@@ -1,60 +1,60 @@
 
 HTTP/3, 1 KB                  requests/s    99% within   CPU/request       memory
-Angie                            114,643      63.80 ms       34.9 us      79.1 MB
+Angie                            115,694      62.06 ms       34.7 us      77.8 MB
 
 HTTP/3, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
-Angie                               95,703       3.30 ms       40.2 us      75.2 MB
+Angie                               96,973       3.21 ms       40.0 us      66.1 MB
 
 HTTP/3, 1 KB                  requests/s    99% within   CPU/request       memory
-nginx                            117,325      62.35 ms       34.1 us      82.7 MB
+nginx                            117,657      66.09 ms       34.0 us      80.7 MB
 
 HTTP/3, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
-nginx                               99,263       2.51 ms       38.8 us      74.4 MB
+nginx                               89,912       3.65 ms       44.6 us      72.7 MB
 
 HTTP/3, 1 KB                  requests/s    99% within   CPU/request       memory
-OpenResty                        118,875      63.52 ms       33.7 us      83.3 MB
+OpenResty                        117,963      62.74 ms       34.2 us      83.8 MB
 
 HTTP/3, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
-OpenResty                           90,165       2.46 ms       44.4 us      76.4 MB
+OpenResty                          100,403       4.04 ms       37.9 us      70.1 MB
 
 HTTP/3, 1 KB                  requests/s    99% within   CPU/request       memory
-H2O                               49,983      44.08 ms       27.0 us      30.5 MB  not the limit, used 34% of its cores
+H2O                               49,403      47.76 ms       26.7 us      31.3 MB  not the limit, used 33% of its cores
 
 HTTP/3, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
-H2O                                114,600      24.99 ms       28.0 us      30.7 MB  not the limit, used 80% of its cores
+H2O                                112,130      25.03 ms       27.7 us      31.3 MB  not the limit, used 78% of its cores
 
 HTTP/3, 1 KB                  requests/s    99% within   CPU/request       memory
-HAProxy                           58,623      81.32 ms       64.8 us      73.6 MB
+HAProxy                           57,113      77.39 ms       67.2 us      74.7 MB
 
 HTTP/3, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
-HAProxy                             58,801       6.78 ms       51.2 us      76.2 MB  not the limit, used 75% of its cores
+HAProxy                             74,330       5.34 ms       53.8 us      74.4 MB
 
 HTTP/3, 1 KB                  requests/s    99% within   CPU/request       memory
-Envoy                             18,889     143.82 ms      207.5 us     117.8 MB
+Envoy                             19,773     126.42 ms      197.7 us     117.8 MB
 
 HTTP/3, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
-Envoy                               18,277      18.30 ms      219.4 us     118.0 MB
+Envoy                               18,192      13.68 ms      220.4 us     117.9 MB
 
 HTTP/3, 1 KB                  requests/s    99% within   CPU/request       memory
-Caddy                             15,277     192.59 ms      252.0 us     165.2 MB
+Caddy                             15,322     205.37 ms      251.3 us     168.2 MB
 
 HTTP/3, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
-Caddy                               22,453      16.73 ms      177.7 us     100.0 MB
+Caddy                               22,196      16.95 ms      178.9 us     103.3 MB
 
 HTTP/3, 1 KB                  requests/s    99% within   CPU/request       memory
-Traefik                           22,940     166.21 ms      167.8 us     267.0 MB
+Traefik                           23,865     122.47 ms      159.2 us     287.8 MB
 
 HTTP/3, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
-Traefik                             38,008      11.30 ms      105.0 us     299.3 MB
+Traefik                             38,387      11.80 ms      104.2 us     279.2 MB
 
 HTTP/3, 1 KB                  requests/s    99% within   CPU/request       memory
-OpenLiteSpeed                    101,525      23.45 ms       39.2 us      45.9 MB
+OpenLiteSpeed                     98,013      24.31 ms       40.8 us      47.8 MB
 
 HTTP/3, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
-OpenLiteSpeed                      107,652       2.92 ms       37.2 us      43.8 MB
+OpenLiteSpeed                      109,159       4.11 ms       36.6 us      45.1 MB
 
 HTTP/3, 1 KB                  requests/s    99% within   CPU/request       memory
-jetgate                          194,437       7.56 ms       20.7 us      19.8 MB
+jetgate                          194,639       7.50 ms       20.7 us      20.3 MB
 
 HTTP/3, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
-jetgate                            200,123       1.34 ms       20.0 us      20.2 MB
+jetgate                            196,403       1.57 ms       20.4 us      20.5 MB

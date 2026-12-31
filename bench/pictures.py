@@ -446,7 +446,9 @@ def every(w, everything, measure):
     out, top, foot, said = "", 158 if wide else 252, 0, []
     for left, part in columns:
         y, first = top, left + room - cell * len(sizes)
-        out += text(first - 8, y + 14, "Cores", 14 if wide else 16, "q", True)
+        # Once is enough, and a long title in the second column would run into it.
+        if left == columns[0][0]:
+            out += text(first - 8, y + 14, "Cores", 14 if wide else 16, "q", True)
         for group in part:
             out += text(left, y + 14, group["title"], 16 if wide else 19, "b") + "".join(middle_text(first + cell * (i + 0.5), y + 14, n, 14 if wide else 16, "q") for i, n in enumerate(sizes))
             y += head

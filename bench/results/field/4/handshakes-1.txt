@@ -1,45 +1,45 @@
 
 HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
-Angie                                     7,266       2.19 ms      533.1 us      39.5 MB  the wrk may be the limit, 97% busy
+Angie                                     7,250       2.18 ms      533.9 us      39.9 MB  the wrk may be the limit, 97% busy
 
 HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
-nginx                                     7,258       2.15 ms      525.9 us      42.8 MB  the wrk may be the limit, 97% busy
+nginx                                     7,435       2.13 ms      523.4 us      43.0 MB  the wrk may be the limit, 97% busy
 
 HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
-OpenResty                                 7,942       2.00 ms      488.8 us      47.5 MB  the wrk may be the limit, 97% busy
+OpenResty                                 7,822       2.02 ms      493.5 us      44.7 MB  the wrk may be the limit, 97% busy
 
 HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
-H2O                                      11,260       7.02 ms      342.4 us       6.9 MB  the wrk may be the limit, 94% busy
+H2O                                      11,296       7.02 ms      341.2 us       6.8 MB  the wrk may be the limit, 95% busy
 
 HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
-HAProxy                                   6,122      11.73 ms      630.1 us      40.4 MB  the wrk may be the limit, 92% busy
+HAProxy                                   6,116      11.78 ms      633.1 us      40.3 MB  the wrk may be the limit, 91% busy
 
 HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
-Envoy                                     4,749      56.02 ms      794.7 us      65.8 MB  not the limit, used 94% of its cores
+Envoy                                     4,694      61.57 ms      796.9 us      65.6 MB  not the limit, used 94% of its cores
 
 HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
-Pingora                                   6,499      19.88 ms      588.5 us      29.9 MB
+Pingora                                   6,496      20.21 ms      588.8 us      31.1 MB
 
 HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
-Zentinel                                  4,552      28.52 ms      847.5 us      66.8 MB
+Zentinel                                  4,577      29.47 ms      849.3 us      64.0 MB
 
 HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
-Caddy                                     6,632      23.66 ms      577.2 us      61.6 MB  the wrk may be the limit, 91% busy
+Caddy                                     6,613      25.51 ms      577.8 us      63.3 MB  the wrk may be the limit, 92% busy
 
 HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
-Traefik                                   7,557      17.59 ms      511.3 us     136.7 MB  the wrk may be the limit, 92% busy
+Traefik                                   7,521      21.00 ms      513.4 us     135.8 MB  the wrk may be the limit, 93% busy
 
 HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
-Apache                                    5,517      29.05 ms      707.8 us     122.6 MB
+Apache                                    5,494      30.57 ms      711.0 us     122.5 MB
 
 HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
-lighttpd                                  7,646      15.49 ms      507.2 us      14.3 MB
+lighttpd                                  7,597      15.60 ms      510.9 us      14.4 MB
 
 HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
-OpenLiteSpeed                             5,271      71.85 ms      708.9 us      19.6 MB  not the limit, used 93% of its cores
+OpenLiteSpeed                             5,282      66.47 ms      710.9 us      18.4 MB  not the limit, used 94% of its cores
 
 HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
-Varnish                                   5,166     126.90 ms      751.2 us     188.5 MB
+Varnish                                   5,202     117.41 ms      747.5 us     182.5 MB
 
 HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
-jetgate                                  17,738       0.53 ms      220.2 us       4.3 MB  the wrk may be the limit, 97% busy
+jetgate                                  17,761       0.53 ms      219.7 us       4.4 MB  the wrk may be the limit, 97% busy
