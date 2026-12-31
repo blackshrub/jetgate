@@ -39,6 +39,9 @@ struct Known {
 
 /// Whether this server can go on with the rest of its sites, while this one has the ports in `needed`.
 pub fn can(source: &Source, rest: &[&One], needed: &[u16], care: Care) -> Result<(), String> {
+    if source.holder.as_ref().is_some_and(|holder| holder.container.is_some()) {
+        return Err("it runs in a container, and the ports of that cannot change".to_owned());
+    }
     if care != Care::Systemd {
         return Err("this needs systemd".to_owned());
     }
@@ -770,7 +773,7 @@ mod tests {
         fs::remove_dir_all(folder).unwrap();
         assert_eq!(pieces.sites.len(), 1);
         let piece = pieces.sites.remove(0);
-        let site = One { names: piece.names.clone(), does: String::new(), piece: Some(piece), why: None };
+        let site = One { names: piece.names.clone(), piece: Some(piece), ..One::default() };
         let known = Known { file: PathBuf::new(), http: 1, https: 2, name: "nginx".to_owned() };
         let text = hand_on(&known, &[&site], &mut BTreeSet::new());
         assert!(text.contains("tcp://secure.test:443") && text.contains("tcp://shop.test:443"), "{text}");
@@ -784,7 +787,7 @@ mod tests {
             let parts = vec![(port.to_owned(), String::new())];
             let lines = vec![config::tree::Line::new(Default::default(), [name])];
             let piece = Piece { name: name.to_owned(), names: name.to_owned(), parts, at: String::new(), lines };
-            One { names: name.to_owned(), does: String::new(), piece: Some(piece), why: None }
+            One { names: name.to_owned(), piece: Some(piece), ..One::default() }
         };
         let (safe, plain) = (site("safe.example.com", "https"), site("plain.example.com", "http"));
         let known = |name: &str| Known { file: PathBuf::new(), http: 1, https: 2, name: name.to_owned() };

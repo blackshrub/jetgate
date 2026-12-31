@@ -4,6 +4,7 @@ mod asking;
 pub mod attempt;
 mod beside;
 mod found;
+mod inside;
 pub mod screen;
 pub mod switch;
 
@@ -86,7 +87,7 @@ pub fn run(words: &[String], is_agreed: bool) -> bool {
 fn meet(screen: &Screen, holder: &Holder, is_agreed: bool) -> bool {
     let ports = holder.ports.iter().map(u16::to_string).collect::<Vec<_>>().join(" and ");
     screen.warn(format_args!("{} answers on port {ports} of this server (process {}).", holder.name, holder.process));
-    if holder.path.is_none() {
+    if !holder.is_known() {
         screen.warn(" \nTwo servers cannot share a port. Stop that one, then come back with: jetgate setup");
         return false;
     }
@@ -410,7 +411,16 @@ impl Changes {
     /// A new file. One that is there stays as it is.
     fn file(&mut self, path: &Path, text: &str) -> Result<(), String> {
         let has_secret = text.lines().any(|line| !secret::find(line).is_empty());
-        let mode = if has_secret { 0o600 } else { 0o644 };
+        self.new_file(path, text, if has_secret { 0o600 } else { 0o644 })
+    }
+
+    /// A file that only root can read, such as the key of a certificate, in a folder that only root can open.
+    fn secret(&mut self, path: &Path, text: &str) -> Result<(), String> {
+        self.folder(path.parent().unwrap_or(Path::new("/")), 0o700)?;
+        if path.exists() { self.write(path, text) } else { self.new_file(path, text, 0o600) }
+    }
+
+    fn new_file(&mut self, path: &Path, text: &str, mode: u32) -> Result<(), String> {
         let file = OpenOptions::new().write(true).create_new(true).mode(mode).open(path);
         let written = file.and_then(|mut file| {
             self.made.push(path.to_owned());

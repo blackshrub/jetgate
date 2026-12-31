@@ -224,6 +224,22 @@ starts, without a reload.
 - **jetgate directly on the system** reads the labels as well. Write the line `docker` above the sites, or `docker /run/podman/podman.sock`
   for Podman.
 
+### Containers as applications
+
+With the line `docker`, a site can also name the container of its application. The container needs no label and no published port:
+
+```nginx
+docker
+
+shop.example.com {
+    app shop:3000
+}
+```
+
+jetgate looks for a container with this name first, then for a service of Docker Compose, and last for a computer in the network. Requests
+go to the new address as soon as the container has been replaced. If two Compose projects have a service with the same name, write the full
+name of the container, as in `web-shop-1`.
+
 ### With a configuration file
 
 For everything that a label cannot say, mount a folder with a configuration. The application of this example listens on port 3000 of its

@@ -6,18 +6,20 @@ use super::{
     beside::{self, Beside},
     check, fail,
     found::{self, One, Source},
-    give_up, go, running,
+    give_up, go, inside, running,
     screen::{Row, Screen, Tick},
 };
 use crate::{
     USUAL, certificates,
     http::{self, Head},
+    rights,
 };
 use config::{report::count, tree};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs, io,
     net::SocketAddr,
+    os::unix::fs::{PermissionsExt, chown},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -112,7 +114,7 @@ fn of(sources: &mut Vec<Source>, file: &Path) -> Source {
 /// Nobody has a site that could move.
 pub fn nothing(screen: &Screen, sources: &[Source]) -> bool {
     for source in sources {
-        let place = if source.path.as_os_str().is_empty() { String::new() } else { format!(" ({})", source.path.display()) };
+        let place = if source.path.as_os_str().is_empty() { String::new() } else { format!(" ({})", source.place()) };
         match &source.trouble {
             Some(why) => screen.warn(format_args!("{}{place}: {why}", source.name)),
             None => screen.note(format_args!("{}{place} has no site.", source.name)),
@@ -160,9 +162,9 @@ fn select(sources: &[Source], rows: &mut [Placed], wanted: &[&String]) -> Result
                 return Err(format!(
                     "{name} is in both {} ({}) and {} ({}). Run jetgate switch with one file path followed by the site name.",
                     other.name,
-                    other.path.display(),
+                    other.place(),
                     server.name,
-                    server.path.display()
+                    server.place()
                 ));
             }
         }
@@ -180,8 +182,8 @@ fn rows(sources: &[Source]) -> Vec<Placed> {
     for (number, source) in sources.iter().enumerate() {
         let more = match &source.trouble {
             Some(why) => format!("cannot move: {why}"),
-            None if source.is_beside => format!("{}, runs behind jetgate", source.path.display()),
-            None => source.path.display().to_string(),
+            None if source.is_beside => format!("{}, runs behind jetgate", source.place()),
+            None => source.place(),
         };
         rows.push((Row { what: source.name.clone(), more, tick: Tick::Title }, (number, None)));
         for (at, site) in source.sites.iter().enumerate() {
@@ -254,7 +256,7 @@ fn json(sources: &[Source]) -> String {
         format!(
             "{{\"server\":{},\"file\":{},\"runs\":{},\"why_not\":{trouble},\"sites\":[{sites}]}}",
             text(&source.name),
-            text(&source.path.display().to_string()),
+            text(&source.place()),
             source.holder.is_some()
         )
     });
@@ -318,7 +320,7 @@ impl Fate<'_> {
 
 /// A selection refers to the sites as they were shown, including those that stay behind.
 fn unchanged(before: &Source, now: &Source) -> Result<(), String> {
-    let file = before.path.display();
+    let file = before.place();
     if let Some(why) = now.trouble.as_ref().or(before.trouble.as_ref()) {
         return Err(format!("Cannot list the sites of {file}: {why}. Correct the file and run jetgate switch again."));
     }
@@ -382,7 +384,8 @@ fn move_them(screen: &Screen, sources: &[Source], chosen: &[(usize, usize)], is_
             }
         };
         let source = &sources[number];
-        let rest: Vec<&One> = source.sites.iter().enumerate().filter(|(at, _)| !is_chosen(number, *at)).map(|(_, site)| site).collect();
+        let rest: Vec<&One> =
+            source.sites.iter().enumerate().filter(|(at, site)| !site.ends && !is_chosen(number, *at)).map(|(_, site)| site).collect();
         if rest.is_empty() {
             fates.push(Fate::Stops(source, service));
             continue;
@@ -545,6 +548,14 @@ fn say(screen: &Screen, sites: &[(&Source, &One)], fates: &[Fate]) {
     if !stops.is_empty() {
         println!("  Stop {}, then start jetgate", stops.join(" and "));
     }
+    let copies = fates.iter().filter_map(|fate| if let Fate::Stops(source, _) = fate { source.copies.as_ref() } else { None });
+    if let Some(ports) = copies.filter_map(|files| files.own_page.as_ref()).next() {
+        println!("  Its own page{ports} ends with it. From then on each site is a file in {USUAL}/sites");
+    }
+    for (service, names) in proved_by_dns(sites) {
+        screen.warn(format_args!("The certificate of {names} was renewed through {service}. Say so to jetgate as well before it expires:"));
+        println!("  {DOCS}switching/#nginx-proxy-manager");
+    }
     for (source, _, rest) in fates.iter().filter_map(Fate::rest) {
         let stay = rest.iter().map(|site| shown(site)).collect::<Vec<_>>().join(", ");
         println!("  Keep {} for {stay}. jetgate has the ports, and hands these on to it", source.name);
@@ -558,6 +569,21 @@ fn say(screen: &Screen, sites: &[(&Source, &One)], fates: &[Fate]) {
         );
     }
     println!("  {}", screen.quiet("The files of the other servers stay as they are. The way back, at any time: jetgate switch back"));
+}
+
+/// The DNS services that have proved names in a container, and nobody asks them after the move.
+fn proved_by_dns(sites: &[(&Source, &One)]) -> BTreeMap<String, String> {
+    let mut found: BTreeMap<String, String> = BTreeMap::new();
+    for (source, site) in sites {
+        let (Some(files), Some(piece)) = (&source.copies, &site.piece) else { continue };
+        let text = piece.text();
+        for (_, service) in files.by_dns.iter().filter(|(folder, _)| text.contains(&**folder)) {
+            let names = found.entry(service.clone()).or_default();
+            names.push_str(if names.is_empty() { "" } else { ", " });
+            names.push_str(&shown(site));
+        }
+    }
+    found
 }
 
 /// Whether our own files have this line, apart from the one that is written now.
@@ -575,23 +601,63 @@ fn write(sites: &[(&Source, &One)], changes: &mut Changes) -> Result<Vec<PathBuf
     let mut files = Vec::new();
     for (source, site) in sites {
         let Some(piece) = &site.piece else { continue };
-        let shared = folder.join(format!("shared-{}.conf", source.name.to_lowercase()));
+        let shared = folder.join(format!("shared-{}.conf", source.name.to_lowercase().replace(|c: char| !c.is_ascii_alphanumeric(), "-")));
         // Two servers may both say who they are. Only one can.
-        let lines: Vec<_> =
-            source.shared.iter().filter(|line| !matches!(line.name(), "user" | "dns") || !is_said(line.name(), &shared)).collect();
+        let lines: Vec<_> = source
+            .shared
+            .iter()
+            .filter(|line| !matches!(line.name(), "user" | "dns" | "docker") || !is_said(line.name(), &shared))
+            .collect();
         if !lines.is_empty() && !files.contains(&shared) {
-            let text = tree::write(&lines.into_iter().cloned().collect::<Vec<_>>());
-            changes.write(&shared, &format!("# What several sites of {} use, from {}\n{text}", source.name, source.path.display()))?;
+            let text = with_files(source, tree::write(&lines.into_iter().cloned().collect::<Vec<_>>()), changes)?;
+            changes.write(&shared, &format!("# What several sites of {} use, from {}\n{text}", source.name, source.place()))?;
             files.push(shared);
         }
         let file = folder.join(format!("{}.conf", piece.file()));
         if file.exists() {
             return Err(format!("{} is there already. Take its site out of this move, or rename the file.", file.display()));
         }
-        changes.file(&file, &piece.text())?;
+        let text = with_files(source, piece.text(), changes)?;
+        changes.file(&file, &text)?;
         files.push(file);
     }
     Ok(files)
+}
+
+/// The text of a site with the files of a container in the place where they stay, and these files.
+fn with_files(source: &Source, text: String, changes: &mut Changes) -> Result<String, String> {
+    let Some(files) = &source.copies else { return Ok(text) };
+    let look = files.look.display().to_string();
+    let mut text = files.with_places(&text).replace(&files.main.display().to_string(), &source.place());
+    for folder in inside::WRITTEN {
+        let before = format!("{look}{folder}/");
+        if text.contains(&before) {
+            changes.folder(Path::new(folder), 0o755)?;
+            text = text.replace(&before, &format!("{folder}/"));
+        }
+    }
+    let text = text.replace(&look, &files.to.display().to_string());
+    for path in files.copied.iter().filter(|path| text.contains(&files.to.join(path).display().to_string())) {
+        let from = files.look.join(path);
+        let own = fs::read_to_string(&from).map_err(|why| format!("Cannot copy /{} from the container: {why}", path.display()))?;
+        changes.secret(&files.to.join(path), &own)?;
+        if files.passwords.contains(path) {
+            open_to_workers(&files.to, path).map_err(|why| format!("Nobody but root can read {}: {why}", files.to.join(path).display()))?;
+        }
+    }
+    Ok(text)
+}
+
+/// Lets the workers read a list of passwords. They look into it with each login, and a key they never see.
+fn open_to_workers(folder: &Path, path: &Path) -> io::Result<()> {
+    let group = rights::usual_group();
+    let open = |path: &Path, mode: u32| {
+        chown(path, None, group)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    };
+    let file = folder.join(path);
+    open(&file, 0o640)?;
+    file.ancestors().skip(1).take_while(|one| one.starts_with(folder)).try_for_each(|one| open(one, 0o750))
 }
 
 /// How a site answered on one port before the move.
@@ -631,6 +697,9 @@ pub fn host(site: &One) -> String {
 impl<'a> Asked<'a> {
     /// Each port of a site, asked now.
     fn all(source: &'a Source, site: &'a One, open: &[Listener]) -> Vec<Self> {
+        if source.is_for_the_rest(site) {
+            return Vec::new();
+        }
         let ask = |(is_encrypted, port)| {
             let to = asking::reached(open, port);
             let mut one = Self { server: &source.name, site: &site.names, host: host(site), to, port, is_encrypted, before: None };
@@ -822,6 +891,9 @@ fn back(screen: &Screen, is_agreed: bool) -> bool {
     for service in &record.beside {
         beside::forget(service);
     }
+    for container in record.stopped.iter().filter_map(|service| service.strip_prefix(inside::SERVICE)) {
+        let _ = fs::remove_dir_all(inside::kept(container));
+    }
     for service in services {
         match care.stop(service).and_then(|()| care.start(service)) {
             Ok(()) => screen.done("Back", format_args!("{} answers again", around::proper(service))),
@@ -926,33 +998,26 @@ mod tests {
             at: String::new(),
             lines: Vec::new(),
         };
-        One { names: name, does: String::new(), piece: Some(piece), why: None }
+        One { names: name, piece: Some(piece), ..One::default() }
     }
 
     fn source(name: &str) -> Source {
         let path = PathBuf::from(format!("/etc/{name}/sites.conf"));
-        let holder =
-            around::Holder { name: name.to_owned(), process: 1, ports: vec![80], path: Some(path.clone()), service: Some(name.to_owned()) };
-        Source {
+        let holder = around::Holder {
             name: name.to_owned(),
-            path,
-            holder: Some(holder),
-            is_beside: false,
-            shared: Vec::new(),
-            sites: vec![on("http")],
-            trouble: None,
-        }
+            process: 1,
+            ports: vec![80],
+            path: Some(path.clone()),
+            service: Some(name.to_owned()),
+            container: None,
+        };
+        Source { name: name.to_owned(), path, holder: Some(holder), sites: vec![on("http")], ..Source::default() }
     }
 
     #[test]
     fn a_named_move_cannot_silently_leave_a_requested_site_behind() {
         let mut server = source("nginx");
-        server.sites.push(One {
-            names: "old.test".to_owned(),
-            does: String::new(),
-            piece: None,
-            why: Some("unknown directive at line 7".to_owned()),
-        });
+        server.sites.push(One { names: "old.test".to_owned(), why: Some("unknown directive at line 7".to_owned()), ..One::default() });
         let all = [server];
         let mut list = rows(&all);
         let why = select(&all, &mut list, &[&"shop.test".into(), &"old.test".into()]).unwrap_err();

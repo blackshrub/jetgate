@@ -1,6 +1,6 @@
 //! Sites from the labels of containers. One thread hears from Docker or Podman when a container starts or ends, and hands the list of
 //! the sites to the server in our own words.
-use crate::{faults, rules, say, setup::Live};
+use crate::{application, faults, rules, say, setup::Live};
 use certificates::{Control, write};
 use config::{
     containers::{FILE, FOLDER, state},
@@ -11,9 +11,9 @@ use std::{
     fmt::Write as _,
     fs,
     io::{self, BufRead, BufReader, Read, Write},
-    net::{TcpStream, ToSocketAddrs},
+    net::{IpAddr, TcpStream, ToSocketAddrs},
     os::{fd::OwnedFd, unix::net::UnixStream},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock},
     thread,
     time::{Duration, Instant},
 };
@@ -36,12 +36,14 @@ const MOST: usize = 2_000_000;
 
 const LIST: &str = "/containers/json?filters=";
 const EVENTS: &str = "/events?filters=";
-const ASKS_FOR_A_SITE: &str = r#"{"label":["jetgate.site"]}"#;
+const ALL: &str = "{}";
 const CHANGES: &str =
     r#"{"type":["container","network"],"event":["start","die","pause","unpause","health_status","connect","disconnect"]}"#;
 
 /// The sites that the server is to take over. Whoever puts them in sends it the signal for news.
 static NEW: Mutex<Option<String>> = Mutex::new(None);
+/// The addresses of the containers, by the names that applications have in a configuration.
+static KNOWN: RwLock<BTreeMap<String, Vec<IpAddr>>> = RwLock::new(BTreeMap::new());
 
 fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
     what.lock().unwrap_or_else(PoisonError::into_inner)
@@ -50,6 +52,30 @@ fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The sites of the containers, if they are not the same any more.
 pub fn news() -> Option<String> {
     lock(&NEW).take()
+}
+
+/// Where the containers with this name are. Only a configuration with the line `docker` knows them.
+pub fn addresses(name: &str) -> Vec<IpAddr> {
+    // A name with a dot belongs to the DNS.
+    if name.contains('.') {
+        return Vec::new();
+    }
+    KNOWN.read().unwrap_or_else(PoisonError::into_inner).get(name).cloned().unwrap_or_default()
+}
+
+/// Looks once where the containers are. For a server that only stands beside another for a moment.
+pub fn look_once(docker: &config::model::Docker) {
+    let list = request(&docker.place, "GET", "/containers/json", "", PATIENCE);
+    know(list.map_or_else(|_| BTreeMap::new(), |(_, list)| names(&list, None)));
+}
+
+fn know(names: BTreeMap<String, Vec<IpAddr>>) {
+    let mut known = KNOWN.write().unwrap_or_else(PoisonError::into_inner);
+    if *known != names {
+        *known = names;
+        drop(known);
+        application::look_again();
+    }
 }
 
 /// The thread, and what it and the server know of each other.
@@ -115,7 +141,10 @@ pub fn start(live: &Live, before: Option<Running>) -> Option<Running> {
     before.iter().for_each(Running::stop);
     // What it has said last is about a configuration that is not in use any more.
     lock(&NEW).take();
-    let docker = docker?;
+    let Some(docker) = docker else {
+        know(BTreeMap::new());
+        return None;
+    };
     let talk = Arc::new(Mutex::new(Talk { used: docker.sites.clone(), ..Talk::default() }));
     let control = Arc::<Control>::default();
     let mut listener = Listener {
@@ -228,9 +257,10 @@ impl Listener {
 
     /// Asks for the list, and tells the server if it is another one.
     fn look(&mut self) -> Result<(), String> {
-        let list = self.list(ASKS_FOR_A_SITE)?;
+        let list = self.list(ALL)?;
         let own = own_number().map(|number| self.list(&format!(r#"{{"id":["{number}"]}}"#))).transpose()?;
         let own = own.as_ref().and_then(|list| list.list().first()).map(Networks::of);
+        know(names(&list, own.as_ref()));
         let (sites, warnings) = sites(&list, own.as_ref(), &firewall::profiles::names().collect::<Vec<_>>());
         for warning in &warnings {
             if !self.said.contains(warning) {
@@ -356,6 +386,27 @@ fn connect(place: &DockerPlace) -> io::Result<UnixStream> {
     }
 }
 
+/// Asks Docker or Podman one question for a command. Returns the status and the answer.
+pub fn request(place: &DockerPlace, method: &str, path: &str, body: &str, patience: Duration) -> Result<(u16, Value), String> {
+    let ask = || -> io::Result<Vec<u8>> {
+        let mut stream = connect(place)?;
+        stream.set_read_timeout(Some(patience))?;
+        stream.set_write_timeout(Some(PATIENCE))?;
+        let length = body.len();
+        let head = "HTTP/1.0\r\nHost: docker\r\nContent-Type: application/json";
+        stream.write_all(format!("{method} {path} {head}\r\nContent-Length: {length}\r\n\r\n{body}").as_bytes())?;
+        let mut answer = Vec::new();
+        stream.take(LONGEST).read_to_end(&mut answer)?;
+        Ok(answer)
+    };
+    let answer = ask().map_err(|error| format!("{} does not answer: {error}", shown(place)))?;
+    let end = answer.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap_or(answer.len());
+    let head = String::from_utf8_lossy(&answer[..end]);
+    let status = head.split(' ').nth(1).and_then(|text| text.parse().ok());
+    let status = status.ok_or_else(|| format!("{} does not answer like Docker or Podman", shown(place)))?;
+    Ok((status, answer.get(end + 4..).and_then(|text| Value::read_most(text, MOST)).unwrap_or(Value::Null)))
+}
+
 fn escaped(text: &str) -> String {
     text.bytes().fold(String::new(), |mut out, byte| {
         if byte.is_ascii_alphanumeric() {
@@ -428,6 +479,31 @@ impl Networks {
     }
 }
 
+/// The addresses of all containers by name. The name of a service in a file of Compose counts too, unless two projects have it.
+fn names(list: &Value, own: Option<&Networks>) -> BTreeMap<String, Vec<IpAddr>> {
+    let mut names = BTreeMap::new();
+    let mut services: BTreeMap<&str, (&str, Vec<IpAddr>, bool)> = BTreeMap::new();
+    for container in list.list() {
+        let networks = Networks::of(container);
+        let Some(address) = networks.address(own).ok().and_then(|text| text.trim_matches(['[', ']']).parse().ok()) else { continue };
+        for name in container.get("Names").list().iter().filter_map(Value::text) {
+            names.insert(name.trim_start_matches('/').to_owned(), vec![address]);
+        }
+        let label = |name: &str| container.get("Labels").get(name).text();
+        if let (Some(service), Some(project)) = (label("com.docker.compose.service"), label("com.docker.compose.project")) {
+            let (first, addresses, is_clear) = services.entry(service).or_insert((project, Vec::new(), true));
+            *is_clear &= *first == project;
+            addresses.push(address);
+        }
+    }
+    for (service, (_, addresses, is_clear)) in services {
+        if is_clear && !names.contains_key(service) {
+            names.insert(service.to_owned(), addresses);
+        }
+    }
+    names
+}
+
 /// What a container asks for.
 struct Wish<'a> {
     names: Vec<String>,
@@ -443,7 +519,8 @@ struct Wish<'a> {
 /// jetgate runs.
 fn sites(list: &Value, own: Option<&Networks>, profiles: &[&str]) -> (Vec<Site>, Vec<String>) {
     let mut warnings = Vec::new();
-    let mut containers: Vec<&Value> = list.list().iter().collect();
+    // The others have no wish. They are only in the list because an application may have their name.
+    let mut containers: Vec<&Value> = list.list().iter().filter(|one| one.get("Labels").get("jetgate.site").text().is_some()).collect();
     let name = |container: &'_ Value| {
         container.get("Names").list().first().and_then(Value::text).map(|name| name.trim_start_matches('/').to_owned())
     };
@@ -651,6 +728,29 @@ mod tests {
         listener.keep(vec![site("shop.example.org", "new")], now);
         let by: Vec<_> = listener.kept.iter().map(|(site, until)| (site.by.as_str(), until.is_some())).collect();
         assert_eq!(by, [("news", true), ("new", false)]);
+    }
+
+    #[test]
+    fn applications_are_found_by_the_names_of_containers_and_services() {
+        let one = |name: &str, project: &str, service: &str, address: &str| {
+            format!(
+                r#"{{"Names":["/{name}"],"Labels":{{"com.docker.compose.project":"{project}","com.docker.compose.service":"{service}"}},
+                "NetworkSettings":{{"Networks":{{"n":{{"NetworkID":"1","IPAddress":"{address}"}}}}}}}}"#
+            )
+        };
+        let all = [
+            one("shop-web-1", "shop", "web", "10.0.0.2"),
+            one("shop-web-2", "shop", "web", "10.0.0.3"),
+            one("shop-db-1", "shop", "db", "10.0.0.4"),
+            one("blog-db-1", "blog", "db", "10.0.0.5"),
+            one("cron", "blog", "cron", ""),
+        ];
+        let list = Value::read(format!("[{}]", all.join(",")).as_bytes()).unwrap();
+        let known: Vec<_> = names(&list, None).into_iter().map(|(name, all)| (name, all.len())).collect();
+        assert_eq!(
+            known.iter().map(|(name, count)| (name.as_str(), *count)).collect::<Vec<_>>(),
+            [("blog-db-1", 1), ("shop-db-1", 1), ("shop-web-1", 1), ("shop-web-2", 1), ("web", 2)]
+        );
     }
 
     #[test]

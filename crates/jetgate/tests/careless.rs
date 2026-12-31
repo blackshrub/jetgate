@@ -376,7 +376,9 @@ fn no_value_of_a_request_leads_to_the_folder_of_all_sites() {
                 assert!(!text.ends_with(&format!("\r\n\r\n{path}")), "{name} {host:?} {target} {more}: {text}");
             }
         };
-        assert_eq!(get("a.example", "/", ""), get("a.example.:80", "/", ""));
+        // The second may be another one by the time of the next answer.
+        let undated = |(status, text): (u16, String)| (status, text.lines().filter(|line| !line.starts_with("date:")).collect::<String>());
+        assert_eq!(undated(get("a.example", "/", "")), undated(get("a.example.:80", "/", "")));
         assert!(get("a.example", "/", "").1.ends_with("\r\n\r\na.example/index.html"), "{name}: {}", get("a.example", "/", "").1);
         for host in ["", ".", "..", "...", ".:80", ".git", "..x", "x..", "b.example.."] {
             for path in ["/secret.txt", "/b.example/secret.txt", "/.git/secret.txt"] {

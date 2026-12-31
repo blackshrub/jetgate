@@ -1,4 +1,5 @@
 //! What is there on this machine already: applications that listen, PHP, another web server, and who starts services.
+use super::inside::{self, Container};
 use std::{
     collections::{BTreeMap, HashMap},
     fs, io,
@@ -79,6 +80,8 @@ pub struct Holder {
     /// Its configuration, if jetgate can read it.
     pub path: Option<PathBuf>,
     pub service: Option<String>,
+    /// It has the server and its files.
+    pub container: Option<Container>,
 }
 
 /// Who starts and stops services here.
@@ -173,6 +176,7 @@ pub fn servers(all: &[Listener]) -> Vec<Holder> {
             found.push(holder_of(one, ports));
         }
     }
+    let mut found = inside::together(found);
     found.sort_by_key(|one| !one.is_on_web());
     found
 }
@@ -188,9 +192,24 @@ impl Holder {
     pub fn is_on_web(&self) -> bool {
         self.ports.iter().any(|port| matches!(port, 80 | 443))
     }
+
+    /// Whether jetgate can read its files.
+    pub fn is_known(&self) -> bool {
+        self.path.is_some() || self.container.as_ref().is_some_and(Container::is_known)
+    }
 }
 
 fn holder_of(first: &Listener, ports: Vec<u16>) -> Holder {
+    if let Some(container) = Container::of(first.process, &first.program, first.port) {
+        return Holder {
+            name: container.server(),
+            process: first.process,
+            ports: container.ports().unwrap_or(ports),
+            path: None,
+            service: container.is_known().then(|| format!("{}{}", inside::SERVICE, container.name)),
+            container: Some(container),
+        };
+    }
     let link = |what: &str| fs::read_link(format!("/proc/{}/{what}", first.process)).ok();
     // One in a container has files that are not here.
     let is_here = link("ns/mnt") == fs::read_link("/proc/self/ns/mnt").ok() || link("root").is_some_and(|root| root == Path::new("/"));
@@ -208,6 +227,7 @@ fn holder_of(first: &Listener, ports: Vec<u16>) -> Holder {
         ports,
         path: known.and_then(|known| told(first.process, known.0).or_else(|| usual(known))),
         service: service.or_else(|| known.map(|(program, ..)| (*program).to_owned())).filter(|_| is_here),
+        container: None,
     }
 }
 
@@ -236,6 +256,7 @@ fn told_in(line: &str, program: &str) -> Option<PathBuf> {
 
 /// How people write the name of a server.
 pub fn proper(name: &str) -> &str {
+    let name = name.strip_prefix(inside::SERVICE).unwrap_or(name);
     SERVERS.iter().map(|(_, proper, _)| *proper).find(|proper| proper.eq_ignore_ascii_case(name)).unwrap_or(name)
 }
 
@@ -325,6 +346,9 @@ impl Care {
     }
 
     pub fn start(self, service: &str) -> Result<(), String> {
+        if let Some(container) = service.strip_prefix(inside::SERVICE) {
+            return inside::start(container);
+        }
         match self {
             Self::Systemd => run(&["systemctl", "enable", "--now", service]),
             Self::OpenRc => run(&["rc-update", "add", service]).and_then(|()| run(&["rc-service", service, "start"])),
@@ -333,6 +357,9 @@ impl Care {
     }
 
     pub fn stop(self, service: &str) -> Result<(), String> {
+        if let Some(container) = service.strip_prefix(inside::SERVICE) {
+            return inside::stop(container);
+        }
         match self {
             Self::Systemd => run(&["systemctl", "stop", service]),
             Self::OpenRc => run(&["rc-service", service, "stop"]),
@@ -342,6 +369,9 @@ impl Care {
 
     /// It does not come back when the machine starts again.
     pub fn forget(self, service: &str) -> Result<(), String> {
+        if let Some(container) = service.strip_prefix(inside::SERVICE) {
+            return inside::forget(container);
+        }
         match self {
             Self::Systemd => run(&["systemctl", "disable", service]),
             Self::OpenRc => run(&["rc-update", "del", service]),
@@ -351,7 +381,7 @@ impl Care {
 
     /// What a service has said last.
     pub fn said(self, service: &str) -> String {
-        if self != Self::Systemd {
+        if self != Self::Systemd || service.starts_with(inside::SERVICE) {
             return String::new();
         }
         let out = Command::new("journalctl").args(["-u", service, "-n", "12", "--no-pager", "-o", "cat"]).output();

@@ -6,7 +6,7 @@ pub mod sticky;
 mod translate;
 
 use crate::{
-    clock, faults,
+    clock, containers, faults,
     grpc::Link,
     known::Known,
     net::{self, Address},
@@ -33,7 +33,7 @@ use std::{
     pin::{Pin, pin},
     rc::{Rc, Weak},
     sync::{
-        Arc, LazyLock, Mutex, PoisonError, RwLock,
+        Arc, Condvar, LazyLock, Mutex, PoisonError, RwLock,
         atomic::{AtomicU32, Ordering::Relaxed},
     },
     task::Poll,
@@ -49,6 +49,8 @@ pub type Found = Arc<RwLock<Vec<SocketAddr>>>;
 pub struct Names(Arc<RwLock<HashMap<(String, u16), Found>>>);
 
 const LOOKED_UP_AGAIN: Duration = Duration::from_secs(10);
+/// Whether to do that at once.
+static AGAIN: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
 /// PHP-FPM and its like keep a process busy with each connection, also with one that nobody uses. A request that has waited this long may
 /// be waiting for such a process.
@@ -85,7 +87,9 @@ impl Names {
         let names = Arc::downgrade(&self.0);
         let mut look = move || {
             loop {
-                std::thread::sleep(LOOKED_UP_AGAIN);
+                let is_new = AGAIN.0.lock().unwrap_or_else(PoisonError::into_inner);
+                let waited = AGAIN.1.wait_timeout_while(is_new, LOOKED_UP_AGAIN, |is_new| !*is_new);
+                *waited.unwrap_or_else(PoisonError::into_inner).0 = false;
                 let Some(names) = names.upgrade() else { return };
                 let all: Vec<_> = {
                     let mut names = names.write().unwrap_or_else(PoisonError::into_inner);
@@ -100,10 +104,19 @@ impl Names {
     }
 }
 
+/// Has all names looked up now, because containers have other addresses.
+pub fn look_again() {
+    *AGAIN.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    AGAIN.1.notify_one();
+}
+
 fn look_up(name: &str, port: u16, found: &Found) {
-    // While nobody answers, the old addresses are the best guess.
-    let Ok(addresses) = (name, port).to_socket_addrs() else { return };
-    let mut addresses: Vec<SocketAddr> = addresses.collect();
+    let mut addresses: Vec<SocketAddr> = containers::addresses(name).into_iter().map(|address| (address, port).into()).collect();
+    if addresses.is_empty() {
+        // While nobody answers, the old addresses are the best guess.
+        let Ok(found) = (name, port).to_socket_addrs() else { return };
+        addresses = found.collect();
+    }
     addresses.sort();
     addresses.dedup();
     if !addresses.is_empty() && *found.read().unwrap_or_else(PoisonError::into_inner) != addresses {

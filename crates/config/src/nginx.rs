@@ -17,6 +17,9 @@ use std::{
 mod oidc;
 mod stream;
 mod sync;
+mod write;
+
+pub use write::write;
 
 /// What came out.
 #[derive(Default)]

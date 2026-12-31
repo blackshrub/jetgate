@@ -144,6 +144,41 @@ To keep the file of the previous server in use instead:
 3. Start jetgate with the same file: `jetgate /etc/nginx/nginx.conf`.
 4. If something is wrong, stop jetgate and start the previous server again.
 
+## Nginx Proxy Manager
+
+The same two commands move the sites of Nginx Proxy Manager. They find its container by themselves. `jetgate try` compares the sites
+while the container goes on answering, and `jetgate switch` moves them:
+
+```text
+$ sudo jetgate try
+
+  Nginx Proxy Manager  container npm
+  ✓ shop.example.com, www.shop.example.com   the same, 4 addresses compared
+  ✓ office.example.com                       the same, 2 addresses compared
+  ! npm.example.com                          cannot move: it shows the pages of Nginx Proxy Manager, which end with it
+
+$ sudo jetgate switch
+```
+
+- **All sites move together.** Redirections, access lists, custom locations and streams come along. A site that jetgate cannot serve is in
+  the list with the reason, and the others wait until you have removed or changed it.
+- **Applications keep their names.** jetgate finds the containers behind the sites through the line
+  [`docker`](running.md#containers-as-applications), and follows them to a new address.
+- **Certificates and passwords are copied** to `/etc/jetgate/from-NAME`, with the name of the container, and only root can read the keys. jetgate
+  renews the certificates of Let's Encrypt from then on. For a certificate through DNS, such as `*.example.com`, tell jetgate your DNS
+  service with [one line](certificates.md#certificates-through-dns).
+- **Names without a site get 404** in place of the start page of Nginx Proxy Manager.
+- **The page on port 81 ends with the container.** From then on each site is a short file in `/etc/jetgate/sites`. Edit it and run
+  `sudo jetgate reload`.
+- **Symbolic links in the folders of a container are not followed**, because outside the container they can lead to other files.
+- **Nothing is deleted.** The container and its volumes stay. It is stopped, and Docker no longer starts it by itself. Do not run
+  `docker compose up` for it while jetgate has its ports.
+
+`sudo jetgate switch back` starts the container again, with all its sites and settings.
+
+Any other nginx in a container with ports of this machine moves in the same way, if its files and applications can be reached from outside
+the container. With Podman, jetgate uses the socket `/run/podman/podman.sock`.
+
 ## Switch the firewall on
 
 When you use an nginx configuration, the firewall starts in detection mode. It checks every request against the OWASP Core Rule Set

@@ -1,7 +1,7 @@
 //! The web servers of this machine with their sites, and which of these can move here.
 use super::{
     around::{self, Holder},
-    beside,
+    beside, inside,
     switch::Record,
 };
 use crate::commands::Found;
@@ -15,6 +15,7 @@ use std::{
 };
 
 /// A server, or files of one that does not run.
+#[derive(Default)]
 pub struct Source {
     pub name: String,
     pub path: PathBuf,
@@ -26,8 +27,11 @@ pub struct Source {
     pub sites: Vec<One>,
     /// Why none of them can move.
     pub trouble: Option<String>,
+    /// Its files come out of a container.
+    pub copies: Option<inside::Files>,
 }
 
+#[derive(Default)]
 pub struct One {
     pub names: String,
     /// Its ports, and what answers there.
@@ -35,6 +39,24 @@ pub struct One {
     /// The site in our own words, if it can move.
     pub piece: Option<Piece>,
     pub why: Option<String>,
+    /// It shows the server itself, and ends with it.
+    pub ends: bool,
+}
+
+impl Source {
+    /// Whether this is only for names that no other site has, in place of a page that comes with the program in a container.
+    pub fn is_for_the_rest(&self, site: &One) -> bool {
+        let is_of_ours = self.copies.as_ref().is_some_and(|files| files.own_page.is_some()) && site.does.starts_with("answers 404");
+        is_of_ours && super::switch::names(&site.names).all(|name| name == "_")
+    }
+
+    /// Where its files are, as people say it. Empty if nobody can tell.
+    pub fn place(&self) -> String {
+        match self.holder.as_ref().and_then(|holder| holder.container.as_ref()).filter(|_| self.copies.is_some()) {
+            Some(container) => format!("container {}", container.name),
+            None => self.path.display().to_string(),
+        }
+    }
 }
 
 /// Everything that runs here as a web server.
@@ -43,6 +65,10 @@ pub fn all() -> Vec<Source> {
 }
 
 pub(super) fn of_server(holder: Holder) -> Source {
+    if let Some(container) = &holder.container {
+        let source = container.files().map_or_else(|why| Source { trouble: Some(why), ..Source::default() }, of_container);
+        return Source { name: holder.name.clone(), holder: Some(holder), ..source };
+    }
     match holder.path.clone() {
         Some(path) => match (beside::original(&path), &holder.service) {
             (Some(own), Some(service)) => {
@@ -55,14 +81,33 @@ pub(super) fn of_server(holder: Holder) -> Source {
         },
         None => Source {
             name: holder.name.clone(),
-            path: PathBuf::new(),
-            is_beside: false,
-            shared: Vec::new(),
-            sites: Vec::new(),
             trouble: Some("jetgate does not read the files of this server".to_owned()),
             holder: Some(holder),
+            ..Source::default()
         },
     }
+}
+
+/// The sites of a server whose files have been put together here.
+fn of_container(files: inside::Files) -> Source {
+    let mut source = of_file(&files.main);
+    source.trouble = source.trouble.map(|why| files.placed(&why));
+    for site in &mut source.sites {
+        site.why = site.why.take().map(|why| files.placed(&why));
+        let Some(piece) = &mut site.piece else { continue };
+        piece.at = files.placed(&piece.at);
+        site.why = piece.lines.iter().find_map(|line| files.missing(line));
+        if site.why.is_some() {
+            site.piece = None;
+        }
+    }
+    let lost =
+        files.lost.iter().map(|lost| One { names: lost.names.clone(), why: Some(lost.why.to_owned()), ends: lost.ends, ..One::default() });
+    source.sites.extend(lost);
+    if files.needs_docker {
+        source.shared.push(Line::new(Default::default(), [config::containers::WORD]));
+    }
+    Source { copies: Some(files), ..source }
 }
 
 /// The sites in the files that begin here.
@@ -90,21 +135,16 @@ pub fn of_file(path: &Path) -> Source {
     let ready = sites.into_iter().map(|mut piece| {
         let does = in_words(&piece);
         keep_certificates(&mut piece, &name);
-        One { names: piece.names.clone(), does, piece: Some(piece), why: None }
+        One { names: piece.names.clone(), does, piece: Some(piece), ..One::default() }
     });
-    let left = left.into_iter().map(|left| One {
-        why: Some(reason(&left.why, &checked.sources)),
-        names: left.names,
-        does: String::new(),
-        piece: None,
-    });
+    let left = left.into_iter().map(|left| One { why: Some(reason(&left.why, &checked.sources)), names: left.names, ..One::default() });
     let sites = ready.chain(left).collect();
     if let Ok(folder) = here
         && let Err(why) = std::env::set_current_dir(&folder)
     {
         trouble = Some(format!("cannot return to {}: {why}. Run jetgate switch from a folder that can be entered.", folder.display()));
     }
-    Source { name, path, holder: None, is_beside: false, shared, sites, trouble }
+    Source { name, path, shared, sites, trouble, ..Source::default() }
 }
 
 /// A mistake in one line, with its place.
@@ -116,13 +156,15 @@ fn reason(problem: &Problem, sources: &Sources) -> String {
 /// The certificates that a site has go on, and jetgate renews them from now on: whoever has done that until now asks the old server.
 fn keep_certificates(piece: &mut Piece, server: &str) {
     let names: Vec<String> = piece.names.split(", ").map(str::to_owned).collect();
+    // Only a DNS service proves all names of a domain at once, and somebody has to say which.
+    let is_provable = !names.iter().any(|name| name.starts_with(['*', '.', '~']));
     for line in &mut piece.lines {
         let Some(block) = &mut line.block else { continue };
         let mut has_one = false;
         for line in block.iter_mut().filter(|line| line.name() == "certificate") {
             has_one = true;
-            let is_of_certbot = line.words.get(1).is_some_and(|word| word.text.starts_with("/etc/letsencrypt/live/"));
-            if is_of_certbot && line.words.len() == 3 {
+            let is_of_certbot = line.words.get(1).is_some_and(|word| word.text.contains("/etc/letsencrypt/live/"));
+            if is_of_certbot && is_provable && line.words.len() == 3 {
                 line.words.push(Word { text: "renew".to_owned(), ..Word::default() });
             }
         }

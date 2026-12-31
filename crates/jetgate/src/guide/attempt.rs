@@ -8,6 +8,7 @@ use super::{
     screen::Screen,
     switch::{self, names, shown},
 };
+use crate::containers;
 use config::{
     model::{Address, Certificate, Config},
     report::count,
@@ -104,7 +105,7 @@ pub fn run(words: &[String], is_json: bool) -> bool {
             continue;
         }
         if !is_json {
-            println!("  {}  {}", screen.bold(&source.name), screen.quiet(source.path.display()));
+            println!("  {}  {}", screen.bold(&source.name), screen.quiet(source.place()));
             if let Some(why) = unavailable(source) {
                 screen.warn(format_args!("cannot compare: {why}"));
             }
@@ -227,7 +228,7 @@ fn json(all: &[(&Source, Vec<Outcome>)]) -> String {
         )
     };
     let server = |(source, outcomes): &(&Source, Vec<Outcome>)| {
-        let file = quote(&source.path.display().to_string());
+        let file = quote(&source.place());
         let why = unavailable(source).map_or_else(String::new, |why| format!(",\"why\":{}", quote(why)));
         format!("{{\"server\":{},\"file\":{file}{why},\"sites\":[{}]}}", quote(&source.name), list(&mut outcomes.iter().map(site)))
     };
@@ -330,7 +331,8 @@ pub fn settle(config: &mut Config) {
     // SAFETY: the call takes no pointer. Whoever has started it may be killed, and it would stay.
     unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
     (config.workers, config.pid_file, config.temporary) = (Some(1), None, None);
-    (config.docker, config.cluster, config.keeps_rules) = (None, None, true);
+    config.docker.take().iter().for_each(containers::look_once);
+    (config.cluster, config.keeps_rules) = (None, true);
     config.logs.iter_mut().for_each(|log| log.path = "/dev/null".into());
     config.rule_logs.iter_mut().for_each(|path| *path = "/dev/null".into());
     config.caches.iter_mut().for_each(|cache| cache.disk = None);
@@ -414,6 +416,9 @@ fn compare<'a>(source: &Source, site: &'a One, beside: Result<&Beside, &String>,
     let not = |why: String| Outcome { site, asked: Vec::new(), why: Some(why) };
     if let Some(why) = &site.why {
         return not(why.clone());
+    }
+    if source.is_for_the_rest(site) {
+        return not(format!("jetgate answers 404 for a name that no site has. {} has a page of its own there", source.name));
     }
     if !has_pages(site) {
         return not("sends connections on as they are, so there is no page to compare".to_owned());

@@ -195,6 +195,14 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - [`jetgate.site=shop.example.com`](docs/running.md#sites-from-labels) as a label gives a container its site, with a certificate. Sites come
   and go with their containers, without a reload. `docker` in the configuration switches this on, and in the container image it is enough
   to mount the socket of Docker.
+- **`app shop:3000`** also finds a [container by its name](docs/running.md#containers-as-applications), without a label and without a published
+  port, and follows it to its new address.
+
+### Nginx Proxy Manager
+
+- [`jetgate try` and `jetgate switch`](docs/switching.md#nginx-proxy-manager) read the sites of Nginx Proxy Manager from its container, compare
+  them, and move them with their certificates and passwords. `jetgate switch back` starts the container again. A plain nginx in a container
+  moves in the same way.
 
 ### All sites at a glance
 

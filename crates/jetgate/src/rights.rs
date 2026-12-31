@@ -97,6 +97,11 @@ pub fn user(name: &str) -> Option<(u32, u32)> {
     found.map(|found| (found.pw_uid, found.pw_gid)).or_else(|| name.parse().ok().map(|number| (number, number)))
 }
 
+/// The main group of the user that the workers become, if the configuration names nobody else.
+pub fn usual_group() -> Option<u32> {
+    USUAL.iter().find_map(|name| user(name)).map(|(_, group)| group)
+}
+
 /// The name of the user that this process is.
 pub fn own_name() -> String {
     // SAFETY: this call only reads.

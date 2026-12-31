@@ -52,7 +52,7 @@ impl Docker {
                 if first.starts_with("GET /events?") {
                     listeners.lock().unwrap().push(stream);
                 } else {
-                    assert!(first.starts_with("GET /containers/json?filters=%7B%22label%22%3A%5B%22jetgate%2Esite%22%5D%7D "), "{first}");
+                    assert!(first.starts_with("GET /containers/json?filters=%7B%7D "), "{first}");
                     let _ = stream.write_all(list.lock().unwrap().as_bytes());
                 }
             }
@@ -106,6 +106,30 @@ fn answers(application: &Application) -> bool {
     let before = application.seen.lock().unwrap().len();
     (0..4).for_each(|_| _ = visit("shop.example.com", "/bytes/3"));
     application.seen.lock().unwrap().len() > before
+}
+
+/// An application by the name of its container, which gets another address when it starts again.
+#[test]
+fn an_application_is_found_by_the_name_of_its_container() {
+    if !has_network() {
+        return;
+    }
+    let docker = Docker::start("names");
+    let application = Application::start();
+    let config = format!(
+        "docker {}\nhttp://own.example.com {{\nlisten 127.0.0.1:80\napp shop-web-1:{}\n}}\n",
+        docker.path.display(),
+        application.address.port()
+    );
+    let _server = Server::with(&config, &[]);
+    assert!(!is_there("own.example.com"));
+    // Nothing listens at the first address.
+    docker.runs(&[shop(1, &application, r#""a":"b""#).replace("\"127.0.0.1\"", "\"127.0.0.9\"")]);
+    until("a refusal", || visit("own.example.com", "/").is_some_and(|answer| answer.starts_with("HTTP/1.1 502")));
+    docker.runs(&[shop(1, &application, r#""a":"b""#)]);
+    let start = Instant::now();
+    until("the new address", || is_there("own.example.com"));
+    assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
 }
 
 #[test]
