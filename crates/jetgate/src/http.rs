@@ -811,6 +811,21 @@ impl Request<'_> {
     }
 }
 
+/// A health check or site comparison needs the final status, even when several answers arrive together.
+pub fn final_status(bytes: &mut Vec<u8>) -> Head<u16> {
+    loop {
+        match response(bytes, false, &mut Fields::new()) {
+            Head::Ok(answer) if answer.status >= 200 || answer.status == 101 => return Head::Ok(answer.status),
+            Head::Ok(answer) => {
+                let used = answer.head_len;
+                bytes.drain(..used);
+            }
+            Head::Partial if bytes.len() < 64 * 1024 => return Head::Partial,
+            _ => return Head::Bad,
+        }
+    }
+}
+
 /// Reads one response head.
 pub fn response<'a>(b: &'a [u8], to_head: bool, fields: &'a mut Fields<'a>) -> Head<Response<'a>> {
     let lines = match Lines::read(b, fields) {
@@ -1203,6 +1218,18 @@ mod tests {
         ] {
             assert!(req(bad).is_none(), "accepted {bad:?}");
         }
+    }
+
+    #[test]
+    fn the_final_status_survives_any_split_after_interim_responses() {
+        let all = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n";
+        for split in 0..all.len() {
+            let mut came = all[..split].to_vec();
+            assert_eq!(final_status(&mut came), Head::Partial, "split at {split}");
+            came.extend_from_slice(&all[split..]);
+            assert_eq!(final_status(&mut came), Head::Ok(204), "split at {split}");
+        }
+        assert_eq!(final_status(&mut b"HTTP/1.1 101 Switching Protocols\r\n\r\n".to_vec()), Head::Ok(101));
     }
 
     #[test]

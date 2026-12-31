@@ -57,8 +57,10 @@ $ sudo jetgate switch
     3 of 4 ticked
 ```
 
-Before anything changes, the command says which server stops and which one goes on, and asks for your consent. Then it asks every site for
-its first page, before and after the move. If one of them answers worse than before, it takes all of it back.
+Before anything changes, the command says which server stops and which one goes on, and asks for your consent. It requests the first page
+of each site before and after the move. For sites that answered with a 2xx, 3xx or 4xx status, it compares the final status class over
+HTTP and HTTPS where configured. It skips interim responses such as 103 Early Hints. If a site stops answering or changes status class,
+jetgate retries for a few seconds and then reverses the move if the difference persists.
 
 - **The files of the other servers stay as they are.** jetgate writes a file for each site to `/etc/jetgate/sites`.
 - **Sites that you do not tick go on.** With nginx, Angie and Caddy 2.7 or newer, jetgate takes ports 80 and 443 and hands these sites on by
@@ -72,6 +74,9 @@ Return to the previous servers at any time, with their files as they are now:
 ```sh
 sudo jetgate switch back
 ```
+
+The command saves the site files before it stops jetgate. If a copy fails, the active files and services stay in place.
+Correct the file permissions or free the disk space indicated by the error, then run the same command again.
 
 For scripts, `jetgate switch --json` prints the list, `jetgate switch shop.example.com --yes` moves one site, and `jetgate switch --all --yes`
 moves all of them. A server that does not run at the moment is read from its file: `jetgate switch /etc/nginx/nginx.conf`.

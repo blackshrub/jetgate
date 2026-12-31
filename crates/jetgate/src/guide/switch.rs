@@ -8,7 +8,10 @@ use super::{
     give_up, go, running,
     screen::{Row, Screen, Tick},
 };
-use crate::{USUAL, certificates};
+use crate::{
+    USUAL, certificates,
+    http::{self, Head},
+};
 use config::{report::count, tree};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -521,19 +524,26 @@ impl<'a> Asked<'a> {
         let mut stream = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, self.port).into(), Duration::from_secs(1)).ok()?;
         stream.set_read_timeout(Some(PATIENCE)).ok()?;
         let request = format!("GET / HTTP/1.1\r\nHost: {}\r\nUser-Agent: jetgate switch\r\nConnection: close\r\n\r\n", self.host);
-        let answer = if self.is_encrypted {
-            ask_encrypted(&mut stream, &self.host, request.as_bytes())?
-        } else {
-            let mut start = vec![0; 12];
-            stream.write_all(request.as_bytes()).and_then(|()| stream.read_exact(&mut start)).ok()?;
-            start
-        };
-        std::str::from_utf8(answer.get(..12)?).ok()?.split(' ').nth(1)?.parse().ok()
+        if self.is_encrypted {
+            return ask_encrypted(&mut stream, &self.host, request.as_bytes());
+        }
+        stream.write_all(request.as_bytes()).ok()?;
+        let mut answer = Vec::new();
+        let mut part = [0; 4096];
+        loop {
+            let length = stream.read(&mut part).ok().filter(|&length| length > 0)?;
+            answer.extend_from_slice(&part[..length]);
+            match http::final_status(&mut answer) {
+                Head::Ok(status) => return Some(status),
+                Head::Bad => return None,
+                Head::Partial => {}
+            }
+        }
     }
 }
 
-/// The beginning of an answer that comes over TLS. Nobody checks the certificate: both servers are on this machine.
-fn ask_encrypted(stream: &mut TcpStream, name: &str, request: &[u8]) -> Option<Vec<u8>> {
+/// The final status over TLS. Both servers are on this machine.
+fn ask_encrypted(stream: &mut TcpStream, name: &str, request: &[u8]) -> Option<u16> {
     let mut session = ::tls::Client::any().connect(name).ok()?;
     let (mut input, mut plain, mut out, mut answer) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut is_asked = false;
@@ -541,8 +551,10 @@ fn ask_encrypted(stream: &mut TcpStream, name: &str, request: &[u8]) -> Option<V
     loop {
         stream.write_all(&out).ok()?;
         out.clear();
-        if answer.len() >= 12 {
-            return Some(answer);
+        match http::final_status(&mut answer) {
+            Head::Ok(status) => return Some(status),
+            Head::Bad => return None,
+            Head::Partial => {}
         }
         let start = input.len();
         input.resize(start + 20_000, 0);
@@ -671,21 +683,25 @@ fn back(screen: &Screen, is_agreed: bool) -> bool {
         return false;
     }
     println!();
+    if let Err(why) = keep_sites(&made, &kept()) {
+        screen
+            .warn(format_args!("{why}\nThe sites are still in place. Check the files and free space, then run jetgate switch back again."));
+        return false;
+    }
     if let Err(why) = care.stop("jetgate").and_then(|()| care.forget("jetgate")) {
         screen.warn(format_args!("jetgate does not stop: {why}"));
         return false;
     }
-    let keep = kept();
-    let moved = fs::create_dir_all(&keep).and_then(|()| {
-        made.iter().try_for_each(|path| {
-            let to = keep.join(path.file_name().unwrap_or_default());
-            fs::copy(path, to).and_then(|_| fs::remove_file(path))
-        })
-    });
-    if let Err(e) = moved {
-        screen.warn(format_args!("Some files are still in {}: {e}", folder.display()));
-    }
     let mut is_fine = true;
+    for path in made {
+        if let Err(why) = fs::remove_file(path) {
+            is_fine = false;
+            screen.warn(format_args!(
+                "{} was saved but could not be removed: {why}. Check its permissions and run jetgate switch back again.",
+                path.display()
+            ));
+        }
+    }
     for service in &record.beside {
         beside::forget(service);
     }
@@ -699,7 +715,10 @@ fn back(screen: &Screen, is_agreed: bool) -> bool {
         }
     }
     if is_fine {
-        let _ = fs::remove_file(Record::path());
+        if let Err(why) = fs::remove_file(Record::path()) {
+            screen.warn(format_args!("The previous servers are back. Remove the old record {} by hand: {why}", Record::path().display()));
+            return false;
+        }
         println!("\n  To move them once more: jetgate switch\n");
     }
     is_fine
@@ -707,4 +726,104 @@ fn back(screen: &Screen, is_agreed: bool) -> bool {
 
 fn kept() -> PathBuf {
     certificates::state().join("switched-back")
+}
+
+/// Save every site before stopping the server or removing any of its files.
+fn keep_sites(made: &[&PathBuf], keep: &Path) -> Result<(), String> {
+    if made.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(keep).map_err(|why| format!("Cannot create {}: {why}", keep.display()))?;
+    for path in made {
+        let to = keep.join(path.file_name().unwrap_or_default());
+        fs::copy(path, &to).map_err(|why| format!("Cannot save {} in {}: {why}", path.display(), to.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        sync::Arc,
+    };
+
+    fn answer(mut stream: impl Read + Write, reply: &[u8]) {
+        let mut input = BufReader::new(&mut stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(input.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        stream.write_all(reply).unwrap();
+        stream.flush().unwrap();
+    }
+
+    fn asked(is_encrypted: bool, reply: &'static [u8]) -> Option<u16> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(PATIENCE)).unwrap();
+            if is_encrypted {
+                let folder = std::env::temp_dir().join(format!("jetgate-switch-tls-{}-{port}", std::process::id()));
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+                let authority = ::certificates::Authority::open(&folder, "test", now).unwrap();
+                let leaf = authority.give(&["shop.test".to_owned()], now).unwrap();
+                fs::remove_dir_all(folder).unwrap();
+                let builder = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+                let config = builder
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(leaf.chain, leaf.key)
+                    .unwrap();
+                let session = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+                answer(rustls::StreamOwned::new(session, stream), reply);
+            } else {
+                answer(stream, reply);
+            }
+        });
+        let site = Asked { server: "old", site: "shop.test", host: "shop.test".to_owned(), port, is_encrypted, before: None };
+        let status = site.look();
+        server.join().unwrap();
+        status
+    }
+
+    #[test]
+    fn a_move_compares_the_page_after_early_hints() {
+        let response = b"HTTP/1.1 103 Early Hints\r\nLink: </site.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(asked(false, response), Some(200));
+    }
+
+    #[test]
+    fn a_move_sees_the_final_status_over_tls() {
+        let response = b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(asked(true, response), Some(503));
+    }
+
+    #[test]
+    fn a_failed_backup_leaves_all_sites_in_place() {
+        let folder = std::env::temp_dir().join(format!("jetgate-switch-sites-{}", std::process::id()));
+        let keep = folder.join("kept");
+        let first = folder.join("first.conf");
+        let second = folder.join("second.conf");
+        fs::create_dir_all(keep.join("second.conf")).unwrap();
+        fs::write(&first, "one").unwrap();
+        fs::write(&second, "two").unwrap();
+        let why = keep_sites(&[&first, &second], &keep).unwrap_err();
+        assert!(why.contains("second.conf"), "{why}");
+        fs::remove_dir(keep.join("second.conf")).unwrap();
+        keep_sites(&[&first, &second], &keep).unwrap();
+        assert_eq!(fs::read_to_string(keep.join("first.conf")).unwrap(), "one");
+        assert_eq!(fs::read_to_string(keep.join("second.conf")).unwrap(), "two");
+        let left = [fs::read_to_string(first).ok(), fs::read_to_string(second).ok()];
+        fs::remove_dir_all(folder).unwrap();
+        assert_eq!(left, [Some("one".to_owned()), Some("two".to_owned())]);
+    }
 }

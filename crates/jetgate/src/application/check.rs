@@ -122,16 +122,10 @@ async fn answer(member: &Rc<Member>, check: &Check, contact: &Contact) -> Result
     link.send(Part::from(request), false).await.map_err(silent)?;
     let mut came = Vec::new();
     let status = loop {
-        match http::response(&came, false, &mut http::Fields::new()) {
-            Head::Ok(answer) if answer.status >= 200 || answer.status == 101 => break answer.status,
-            // An answer before the answer, such as 103.
-            Head::Ok(answer) => {
-                let used = answer.head_len;
-                came.drain(..used);
-                continue;
-            }
-            Head::Partial if came.len() < MOST => {}
-            _ => return Err(format!("what it answers to GET {path} is not HTTP")),
+        match http::final_status(&mut came) {
+            Head::Ok(status) => break status,
+            Head::Partial => {}
+            Head::Bad => return Err(format!("what it answers to GET {path} is not HTTP")),
         }
         let part = link.receive().await.map_err(silent)?;
         if part.is_empty() {
