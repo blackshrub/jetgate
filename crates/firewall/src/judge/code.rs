@@ -1129,7 +1129,12 @@ pub fn hides_php(s: &[u8]) -> bool {
 
 /// Whether PHP would run something in `s`. What stands in the brackets of a template, `in_template` finds.
 pub fn in_php(s: &[u8]) -> bool {
-    in_tag(s) || calls_php(s) || sets_php(s) || runs_shell(s) || in_text(s) || ends_php(s)
+    in_tag(s) || calls_php(s, false) || sets_php(s) || runs_shell(s) || in_text(s) || ends_php(s)
+}
+
+/// Whether that is so without a doubt: what is called gets a text or a variable, and not the names of fields as in GraphQL.
+pub fn surely_in_php(s: &[u8]) -> bool {
+    in_tag(s) || calls_php(s, true) || sets_php(s) || in_text(s) || ends_php(s)
 }
 
 /// `exit(1);` where a statement begins, and `$GLOBALS['a']`
@@ -1218,7 +1223,7 @@ fn in_tag(s: &[u8]) -> bool {
 }
 
 /// name(…) with something in the brackets that PHP can work with.
-fn calls_php(s: &[u8]) -> bool {
+fn calls_php(s: &[u8], is_strict: bool) -> bool {
     for at in effort::tries(memchr::memchr_iter(b'(', s)) {
         let before = s[..at].trim_ascii_end();
         let gap = at - before.len();
@@ -1253,7 +1258,11 @@ fn calls_php(s: &[u8]) -> bool {
             && front.len() > 1
             && is_name(front[front.len() - 2])
             && !inside.iter().any(|c| matches!(c, b'\'' | b'"' | b'$'));
-        if !(is_word || is_list || is_method || gap > 0 && inside.trim_ascii().is_empty()) {
+        let is_unclear = is_strict
+            && !(name.eq_ignore_ascii_case(b"phpinfo")
+                || inside.trim_ascii_start().first().is_some_and(|c| b"'\"$`".contains(c))
+                || acts.calls);
+        if !(is_word || is_list || is_method || is_unclear || gap > 0 && inside.trim_ascii().is_empty()) {
             return true;
         }
     }

@@ -39,9 +39,11 @@ another block. What the firewall has refused is passed to no application, also n
 
 Most requests contain nothing that resembles an attack, so the engine spends its time on the few values that do.
 
-1. **Model:** a statistical model reads each value once and says how much it resembles an attack. Most values end here.
+1. **Model:** a statistical model reads each value once and says how much it resembles an attack.
 2. **Readers:** for a value that is in doubt, readers for shell, SQL, HTML, PHP, templates, addresses and further languages examine whether it would
    run as code or reach something that is not public. `drop table` in a sentence is harmless, `1; drop table users` is not.
+   In all other values, they look only for code that no sentence, list or filter contains. This way, they also find an attack that somebody has
+   hidden between ordinary words, such as `1/* good */union/* morning */select/* to you */password from users`.
 3. **Decision:** the request receives status 403 if a reader finds something that would run. If no reader does, the value passes, unless the
    model is certain.
 
@@ -274,8 +276,9 @@ An error in a rule file prevents the start of the server, and the message names 
 The engine and the OWASP rules have different numbers. An exception for the OWASP rule 942100 has no effect on the engine, and the reverse
 applies as well. `jetgate check` lists such exceptions. Exceptions by tag, such as `attack-sqli`, work with both.
 
-In version 1.0, `rules on` was the OWASP Core Rule Set. If the exceptions of a site are only for OWASP rules, for example a file that sets the
-paranoia level, these rules stay in use after an update, and `jetgate check` says so. To use the engine, take these exceptions out.
+In version 1.0, `rules on` was the OWASP Core Rule Set. If a rule file of a site has lines that only the OWASP rules know, these rules stay in
+use after an update, and `jetgate check` says so. Examples are a paranoia level, a threshold, another setting such as
+`tx.max_num_args`, and an exception by a tag or a message that the engine does not have. To use the engine, take these lines out.
 
 After a refusal by mistake, [`jetgate allow`](help.md#the-firewall-was-wrong) with the reference number of the visitor writes the exception
 for you, and no rule file is necessary.

@@ -186,9 +186,18 @@ fn short(s: &[u8]) -> Option<(u8, usize)> {
 
 /// Takes away one way of writing.
 fn loosen(read: &Read) -> Read {
-    let mut next = Read::default();
+    let length = read.text.len();
+    let mut next = Read { text: Vec::with_capacity(length), is_strange: Vec::with_capacity(length) };
     let mut at = 0;
-    while at < read.text.len() {
+    while at < length {
+        // Most signs stand for themselves.
+        let same = read.text[at..].iter().position(|c| *c >= 0xc0 || matches!(c, b'%' | b'0')).unwrap_or(length - at);
+        next.text.extend_from_slice(&read.text[at..at + same]);
+        next.is_strange.extend_from_slice(&read.is_strange[at..at + same]);
+        at += same;
+        if at == length {
+            break;
+        }
         let (byte, size, is_strange) = match sign(&read.text[at..]) {
             Some((byte, size, is_strange)) => (byte, size, is_strange || read.is_strange[at..at + size].contains(&true)),
             None => (read.text[at], 1, read.is_strange[at]),
@@ -202,6 +211,10 @@ fn loosen(read: &Read) -> Read {
 
 fn leads_out(read: &Read) -> bool {
     let s = &read.text[..];
+    // Without a slash there is no other folder.
+    if memchr::memchr2(b'/', b'\\', s).is_none() {
+        return false;
+    }
     let is_dot = |at: usize| matches!(s.get(at), Some(b'.' | b'?'));
     // What a program leaves out of the name of a file, or takes for its end.
     let is_filler = |at: usize| matches!(s.get(at), Some(0..=0x1f | 0x7f | b'%'));

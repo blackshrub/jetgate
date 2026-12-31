@@ -7,6 +7,11 @@ use std::cell::Cell;
 const FRONT: usize = 512;
 
 /// Whether a text names a file in which a system says what it is, who uses it, or what it keeps secret.
+pub fn surely_names_system(s: &[u8]) -> bool {
+    // With words beside it a file is something that people talk about. Nothing opens it so, unless the way there goes over other folders.
+    (!s.trim_ascii().contains(&b' ') || s.windows(3).any(|w| matches!(w, b"../" | b"..\\"))) && names_system(s)
+}
+
 pub fn names_system(s: &[u8]) -> bool {
     // One slash for \ and for several.
     let mut path: Vec<u8> = Vec::with_capacity(s.len());

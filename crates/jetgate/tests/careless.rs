@@ -151,7 +151,7 @@ fn a_check_tells_about_exceptions_for_rules_that_are_not_in_use() {
     }
     fs::write(folder.join("allowed.rules"), "example.com/a 942100 ARGS:text\n").unwrap();
     let text = said(&folder, "site.conf", "example.com {\napp 127.0.0.1:3000\n}");
-    assert!(text.contains("allowed.rules: exceptions for 942100 are for the OWASP rules, so these rules stay"), "{text}");
+    assert!(text.contains("allowed.rules: the lines for 942100 are for the OWASP rules, so these rules stay"), "{text}");
     fs::write(folder.join("allowed.rules"), "example.com/a 942100 ARGS:text\nexample.com/a 202024 ARGS:text\n").unwrap();
     for (rules, number) in [("on", "942100"), ("owasp", "202024")] {
         let text = said(&folder, "site.conf", &format!("example.com {{\nrules {rules}\napp 127.0.0.1:3000\n}}"));
@@ -174,9 +174,28 @@ fn a_site_with_lines_for_the_owasp_rules_keeps_these_rules() {
     // Only the OWASP rules refuse JSON without its end.
     assert_eq!(["old.test", "new.test"].map(|host| send(host, "{\"a\":")), [400, 200]);
     assert_eq!(["old.test", "new.test"].map(|host| send(host, "{\"a\":\"1\"}")), [200, 200]);
-    for (rules, note) in [("on", "exceptions for 901120 are for the OWASP rules, so these rules stay in use here"), ("owasp", "")] {
-        let text = said(&server.folder, "again.conf", &format!("example.com {{\nrules {rules} own.conf\napp 127.0.0.1:3000\n}}"));
-        assert!(text.contains("is valid") && text.contains(note) && text.contains("901120") != note.is_empty(), "{text}");
+    // What only the OWASP rules know: a number, a level, a threshold, a tag or a message. What the engine has too, or nobody, changes nothing.
+    for (line, name) in [
+        (own, "901120"),
+        ("SecAction \"id:7,phase:1,pass,nolog,setvar:tx.blocking_paranoia_level=3\"\n", "tx.blocking_paranoia_level"),
+        ("SecAction \"id:7,phase:1,pass,nolog,setvar:tx.inbound_anomaly_score_threshold=20\"\n", "tx.inbound_anomaly_score_threshold"),
+        ("SecRule TX:BLOCKING_INBOUND_ANOMALY_SCORE \"@ge 9\" \"id:7,phase:2,pass,nolog\"\n", "tx.blocking_inbound_anomaly_score"),
+        ("SecRuleRemoveByTag \"attack-fixation\"\n", "the tag \"attack-fixation\""),
+        ("SecRuleRemoveByMsg \"SQL Injection Attack Detected via libinjection\"\n", "the message \"SQL Injection Attack Detected via"),
+        (
+            "SecRule REQUEST_URI \"@beginsWith /api\" \"id:7,phase:1,pass,nolog,ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:q\"\n",
+            "the tag \"OWASP_CRS\"",
+        ),
+        ("SecRuleRemoveByTag \"attack-sqli\"\n", ""),
+        ("SecAction \"id:7,phase:1,pass,nolog,setvar:tx.my_own=1\"\n", ""),
+        ("SecAction \"id:7,phase:1,pass,nolog,setvar:'tx.allowed_methods=GET HEAD'\"\n", ""),
+    ] {
+        fs::write(server.folder.join("again.rules"), line).unwrap();
+        for rules in ["on", "owasp"] {
+            let text = said(&server.folder, "again.conf", &format!("example.com {{\nrules {rules} again.rules\napp 127.0.0.1:3000\n}}"));
+            let wanted = format!("the lines for {name}");
+            assert!(text.contains("is valid") && text.contains(&wanted) == (rules == "on" && !name.is_empty()), "{line}{text}");
+        }
     }
 }
 

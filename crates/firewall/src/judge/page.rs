@@ -42,6 +42,14 @@ pub fn runs(s: &[u8]) -> bool {
     }
 }
 
+/// Whether that is so without a doubt: a tag, an event or an address that runs something. A piece of a script alone may be anything.
+pub fn surely_runs(s: &[u8]) -> bool {
+    let s = simple(s);
+    has_tag(&s, true)
+        || memchr2_iter(b'<', b'"', &s).chain(memchr_iter(b'\'', &s)).next().is_some() && handles_event(&s)
+        || in_address(&s, 1)
+}
+
 /// With every %41 as the sign that it stands for. Nothing: there is none.
 fn without_percent(s: &[u8]) -> Option<Vec<u8>> {
     let digit = |at: usize| s.get(at).and_then(|c| char::from(*c).to_digit(16));
@@ -62,13 +70,13 @@ fn in_page(s: &[u8]) -> bool {
     acts(&plain, 1)
         || code::runs(s, Kind::Page)
         || without_marks(&plain).is_some_and(|text| acts(&text, 1))
-        || without_tags(&plain).is_some_and(|text| has_tag(&text) || handles_event(&text) || code::runs(&text, Kind::Page))
+        || without_tags(&plain).is_some_and(|text| has_tag(&text, false) || handles_event(&text) || code::runs(&text, Kind::Page))
 }
 
 /// `depth`: how many texts in base64 are opened.
 fn acts(s: &[u8], depth: u8) -> bool {
     // +ADw- stands for < in UTF-7.
-    has_tag(s) || handles_event(s) || in_address(s, depth) || in_style(s) || contains(s, "+adw") && contains(s, "utf-7")
+    has_tag(s, false) || handles_event(s) || in_address(s, depth) || in_style(s) || contains(s, "+adw") && contains(s, "utf-7")
 }
 
 /// Without the signs that browsers go over within words, and with the plain letters that programs make of some others:
@@ -144,7 +152,9 @@ fn without_tags(s: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// A tag that brings a script, another page or a style with it.
-fn has_tag(s: &[u8]) -> bool {
+///
+/// `is_strict`: only one that brings a script counts, and not the names of tags in a list or in a language of somebody's own.
+fn has_tag(s: &[u8], is_strict: bool) -> bool {
     // A whole page has styles, frames and a head of its own. In a piece of one somebody has put them.
     let start = s.trim_ascii_start();
     let is_whole = [&b"<!doctype html"[..], b"<html", b"<head", b"<body"]
@@ -157,7 +167,7 @@ fn has_tag(s: &[u8]) -> bool {
     effort::tries(memchr_iter(b'<', s)).any(|at| {
         let rest = &s[at + 1..];
         if let Some(rest) = rest.strip_prefix(b"!") {
-            return is_declaration(rest);
+            return !is_strict && is_declaration(rest);
         }
         // An end alone does nothing.
         if rest.first() == Some(&b'/') && rest.get(1).is_some_and(u8::is_ascii_alphabetic) {
@@ -169,7 +179,8 @@ fn has_tag(s: &[u8]) -> bool {
         }
         // <x:script, < script and <?import
         let start = at + 1 + rest.iter().take_while(|c| !c.is_ascii_alphanumeric() && !matches!(c, b'<' | b'>')).take(64).count();
-        if is_active(&s[start..], &s[start..end.max(start)], is_whole, has_data) {
+        let inside = &s[start..end.max(start)];
+        if is_active(&s[start..], inside, is_whole, has_data) && (!is_strict || is_script(&s[start..], inside)) {
             return true;
         }
         quotes += memchr_iter(b'"', &s[mem::replace(&mut from, start)..start]).count();
@@ -189,6 +200,19 @@ fn has_tag(s: &[u8]) -> bool {
         }
         false
     })
+}
+
+/// Whether the tag whose name begins `rest` brings a script or takes the visitor away, whatever else is in the text.
+fn is_script(rest: &[u8], inside: &[u8]) -> bool {
+    let is = |word: &str| {
+        rest.len() > word.len() && rest[..word.len()].eq_ignore_ascii_case(word.as_bytes()) && !rest[word.len()].is_ascii_alphanumeric()
+    };
+    is("script")
+        || is_split(rest, b"script")
+        || is("iframe") && contains(inside, "srcdoc")
+        || is("meta") && contains(inside, "refresh")
+        || is("set")
+        || is("animate")
 }
 
 /// Whether the tag whose name begins `rest` does something by itself. `inside`: the same up to its end.

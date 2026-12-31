@@ -39,7 +39,7 @@ use config::{
 use firewall::{
     engine::{self, Firewall, Inspection},
     memory::Memory,
-    program::{self, Program},
+    program::{self, Program, Stray},
     source::Seen,
 };
 use rules::{Set, Version, state::State, update::Loaded};
@@ -529,20 +529,28 @@ impl Judge {
     }
 }
 
+/// Names the first five of `all` in a sentence.
+fn first(all: &[impl ToString]) -> String {
+    let more = if all.len() > 5 { format!(" and {} more", all.len() - 5) } else { String::new() };
+    all.iter().take(5).map(ToString::to_string).collect::<Vec<_>>().join(", ") + &more
+}
+
 /// The rules of the other set for which there are exceptions: those of OWASP beside the engine, or the engine's beside the OWASP rules.
-fn strangers(set: &RuleSet, program: &Program) -> Option<String> {
-    let numbers = match set.built_in? {
-        BuiltIn::Engine => 900_000..1_000_000,
-        BuiltIn::Owasp => 202_000..202_100,
+fn strangers(set: &RuleSet, program: &Program) -> Vec<Stray> {
+    let numbers = match set.built_in {
+        Some(BuiltIn::Engine) => 900_000..1_000_000,
+        Some(BuiltIn::Owasp) => 202_000..202_100,
+        None => return Vec::new(),
     };
-    let named = program.strays.iter().copied().chain(set.allowed.iter().map(|one| one.rule));
-    let mut idle: Vec<u32> =
-        named.filter(|number| numbers.contains(number) && !program.rules.iter().any(|rule| rule.id == *number)).collect();
+    let named = program.strays.iter().filter_map(|stray| if let Stray::Rule(number) = stray { Some(*number) } else { None });
+    let mut idle: Vec<_> = named
+        .chain(set.allowed.iter().map(|one| one.rule))
+        .filter(|number| numbers.contains(number) && !program.rules.iter().any(|rule| rule.id == *number))
+        .map(Stray::Rule)
+        .collect();
     idle.sort_unstable();
     idle.dedup();
-    let more = if idle.len() > 5 { format!(" and {} more", idle.len() - 5) } else { String::new() };
-    let first: Vec<_> = idle.iter().take(5).map(u32::to_string).collect();
-    (!idle.is_empty()).then(|| first.join(", ") + &more)
+    idle
 }
 
 /// What there is to say about exceptions without effect.
@@ -551,27 +559,37 @@ fn idle(set: &RuleSet, program: &Program) -> Option<String> {
         BuiltIn::Engine => ("OWASP rules", "rules on", "rules owasp"),
         BuiltIn::Owasp => ("rules of the engine of jetgate", "rules owasp", "rules on"),
     };
-    let numbers = strangers(set, program)?;
-    Some(format!(
-        "exceptions for {numbers} have no effect. These are {theirs}, and \"{word}\" does not use them. Take these exceptions out, or write \"{other}\""
-    ))
+    let numbers = strangers(set, program);
+    (!numbers.is_empty()).then(|| {
+        format!(
+            "exceptions for {} have no effect. These are {theirs}, and \"{word}\" does not use them. Take these exceptions out, or write \"{other}\"",
+            first(&numbers)
+        )
+    })
 }
 
-/// Until version 1.0 the OWASP rules stood behind "rules on". Whoever has written exceptions for them, or a stricter level, keeps these rules, so
-/// that a new version changes nothing for this site. Gives the numbers of these rules. An exception for the engine says that somebody knows it.
-/// What was loaded for the answer comes to `known`.
+/// Until version 1.0 the OWASP rules stood behind "rules on". Whoever has written exceptions for them, a stricter level or another threshold, keeps
+/// these rules, so that a new version changes nothing for this site. Gives what in these lines only the OWASP rules know. An exception for the
+/// engine says that somebody knows it. What was loaded for the answer comes to `known`.
 fn keeps_owasp(set: &RuleSet, base: &Path, place: &dyn Fn(At) -> String, known: &mut Vec<Arc<Judge>>) -> Result<Option<String>, String> {
     if set.built_in != Some(BuiltIn::Engine) || set.files.is_empty() && set.allowed.is_empty() {
         return Ok(None);
     }
-    let mut strangers = |set: &RuleSet| {
+    // For both sets of rules: the exceptions for the other one, and all other words that nothing in them has.
+    let mut unknown = |set: &RuleSet| {
         let judge = Judge::new(set, ours(set).map(Set::built_in).as_deref(), base, place, known)?;
         known.push(judge.clone());
-        Ok::<_, String>(strangers(set, &judge.firewall.program))
+        let program = &judge.firewall.program;
+        let words = program.strays.iter().filter(|stray| !matches!(stray, Stray::Rule(_))).cloned().collect::<Vec<_>>();
+        Ok::<_, String>((strangers(set, program), words))
     };
-    let Some(numbers) = strangers(set)? else { return Ok(None) };
-    let before = RuleSet { built_in: Some(BuiltIn::Owasp), ..set.clone() };
-    Ok(strangers(&before)?.is_none().then_some(numbers))
+    let (mut lines, words) = unknown(set)?;
+    if lines.is_empty() && words.is_empty() {
+        return Ok(None);
+    }
+    let (of_engine, strange) = unknown(&RuleSet { built_in: Some(BuiltIn::Owasp), ..set.clone() })?;
+    lines.extend(words.into_iter().filter(|word| !strange.contains(word)));
+    Ok((of_engine.is_empty() && !lines.is_empty()).then(|| first(&lines)))
 }
 
 /// New rules that only watch for now.
@@ -603,8 +621,8 @@ fn judges(sets: &[RuleSet], base: &Path, place: &dyn Fn(At) -> String, known: &[
         }
         kept.push(numbers.map(|numbers| {
             format!(
-                "exceptions for {numbers} are for the OWASP rules, so these rules stay in use here, as in version 1.0. Write \"rules owasp\" to say so, \
-                or take these exceptions out for the engine of jetgate"
+                "the lines for {numbers} are for the OWASP rules, so these rules stay in use here, as in version 1.0. Write \"rules owasp\" to say \
+                so, or take these lines out for the engine of jetgate"
             )
         }));
     }

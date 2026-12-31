@@ -12,7 +12,12 @@ use crate::{
     transform::{Transform, UnicodeMap},
     vars::{Var, VarSet},
 };
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    path::Path,
+    sync::Arc,
+};
 
 pub const PHASES: usize = 5;
 
@@ -263,8 +268,30 @@ pub struct Program {
     pub reads_all: bool,
     /// What was accepted and has no effect here, with the reason.
     pub notes: Vec<String>,
-    /// The numbers in exceptions of the administrator that no rule here has.
-    pub strays: Vec<u32>,
+    /// What lines of the administrator name and nothing here has.
+    pub strays: Vec<Stray>,
+}
+
+/// Something that lines of the administrator name and no rule of this program has. The lines were probably written for other rules.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stray {
+    /// The number of a rule in an exception.
+    Rule(u32),
+    /// A variable without `tx.` that is set and never read, or read and never set.
+    Variable(String),
+    Tag(String),
+    Message(String),
+}
+
+impl fmt::Display for Stray {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Rule(number) => write!(f, "{number}"),
+            Self::Variable(name) => write!(f, "tx.{name}"),
+            Self::Tag(text) => write!(f, "the tag \"{text}\""),
+            Self::Message(text) => write!(f, "the message \"{text}\""),
+        }
+    }
 }
 
 impl Rule {
@@ -332,6 +359,29 @@ impl RawRule {
     fn tags(&self) -> impl Iterator<Item = &str> {
         self.links[0].actions.iter().filter(|a| a.name == "tag").map(|a| &a.value[..])
     }
+
+    /// The names in `TX` that this rule sets, and those that it reads.
+    fn variables(&self) -> [HashSet<String>; 2] {
+        let mut names = [HashSet::new(), HashSet::new()];
+        for link in &self.links {
+            let (targets, operator) = link.test.as_ref().map_or((&[][..], ""), |(targets, operator)| (targets, operator));
+            for target in targets.iter().filter(|target| target.name.eq_ignore_ascii_case("tx")) {
+                if let Some(Key::Exact(name)) = &target.key {
+                    names[1].insert(name.to_ascii_lowercase());
+                }
+            }
+            for action in link.actions.iter().filter(|action| action.name == "setvar") {
+                let name = action.value.trim_start_matches('!').split('=').next().unwrap_or_default().trim().to_ascii_lowercase();
+                names[0].extend(name.strip_prefix("tx.").filter(|name| !name.contains('%')).map(str::to_owned));
+            }
+            for text in link.actions.iter().map(|action| &action.value[..]).chain([operator]) {
+                let text = text.to_ascii_lowercase();
+                names[1].extend(text.split("%{tx.").skip(1).filter_map(|rest| rest.split_once('}')).map(|(name, _)| name.to_owned()));
+            }
+        }
+        // The captures of a pattern have a digit for a name, and the reader of forms sets the other one.
+        names.map(|names| names.into_iter().filter(|name| name.len() > 1 && name != "msc_multipart_filename_mismatch").collect())
+    }
 }
 
 enum Item {
@@ -348,6 +398,23 @@ enum Which {
 }
 
 impl Which {
+    /// What of this no rule has, if `hits` is the number of the rules it is about.
+    fn strays<'a>(&self, rules: impl Iterator<Item = &'a RawRule> + Clone) -> Vec<Stray> {
+        let mut has_rule = false;
+        if self.select(rules.clone(), |_| has_rule = true).is_err() {
+            return Vec::new();
+        }
+        match self {
+            Self::Ids(ranges) => {
+                let is_stray = |range: &&(u32, u32)| !rules.clone().any(|rule| (range.0..=range.1).contains(&rule.id));
+                ranges.iter().filter(is_stray).map(|range| Stray::Rule(range.0)).collect()
+            }
+            _ if has_rule => Vec::new(),
+            Self::Tag(text) => vec![Stray::Tag(text.clone())],
+            Self::Message(text) => vec![Stray::Message(text.clone())],
+        }
+    }
+
     fn ids(text: &str) -> Result<Self, String> {
         let bad = |_| format!("{text:?} is not a rule id or a range");
         text.split([',', ' '])
@@ -394,7 +461,7 @@ struct Reader {
     defaults: [Arc<Vec<Action>>; PHASES],
     settings: Settings,
     notes: Vec<String>,
-    strays: Vec<u32>,
+    strays: Vec<Stray>,
     /// The last rule ends with `chain` and waits for its next link.
     open: bool,
     warn_remote: bool,
@@ -726,8 +793,10 @@ impl Reader {
         let (Update::Remove(which) | Update::Targets(which, ..) | Update::Actions(which, _)) = &update;
         let mut hit = Vec::new();
         which.select(self.rules().map(|r| &*r), |i| hit.push(i))?;
-        if let (true, Which::Ids(ranges)) = (hit.is_empty() && source::is_of_administrator(&place.file), which) {
-            self.strays.extend(ranges.iter().map(|range| range.0));
+        if hit.is_empty() && source::is_of_administrator(&place.file) {
+            let rules = self.items.iter().filter_map(|i| if let Item::Rule(r) = i { Some(r) } else { None });
+            let strays = which.strays(rules);
+            self.strays.extend(strays);
         }
         let mut index = 0..;
         if let Update::Remove(_) = update {
@@ -810,16 +879,28 @@ pub fn compile(directives: Vec<Directive>, errors: &mut Vec<Error>) -> Program {
         *start = order.len();
     }
     let raw: Vec<&RawRule> = order.iter().map(|o| o.1).collect();
-    let own = raw.iter().filter(|r| source::is_of_administrator(&r.links[0].place.file));
-    for action in own.flat_map(|r| &r.links).flat_map(|link| &link.actions) {
-        let control = action.value.split_once('=').filter(|_| action.name == "ctl");
-        let is_exception = |name: &str| ["ruleRemoveById", "ruleRemoveTargetById"].iter().any(|own| own.eq_ignore_ascii_case(name.trim()));
-        let Some((_, value)) = control.filter(|(name, _)| is_exception(name)) else { continue };
-        if let Ok(Which::Ids(ranges)) = Which::ids(value.split(';').next().unwrap_or_default()) {
-            let is_stray = |range: &(u32, u32)| !raw.iter().any(|r| (range.0..=range.1).contains(&r.id));
-            strays.extend(ranges.iter().filter(|range| is_stray(range)).map(|range| range.0));
-        }
+    let (own, theirs): (Vec<&RawRule>, Vec<_>) = raw.iter().partition(|r| source::is_of_administrator(&r.links[0].place.file));
+    for action in own.iter().flat_map(|r| &r.links).flat_map(|link| &link.actions).filter(|action| action.name == "ctl") {
+        let (name, value) = action.value.split_once('=').unwrap_or_default();
+        let text = value.split(';').next().unwrap_or_default();
+        let which = match &name.trim().to_ascii_lowercase()[..] {
+            "ruleremovebyid" | "ruleremovetargetbyid" => Which::ids(text).ok(),
+            "ruleremovebytag" | "ruleremovetargetbytag" => Some(Which::Tag(text.into())),
+            "ruleremovebymsg" | "ruleremovetargetbymsg" => Some(Which::Message(text.into())),
+            _ => None,
+        };
+        strays.extend(which.into_iter().flat_map(|which| which.strays(raw.iter().copied())));
     }
+    if !own.is_empty() {
+        let known: HashSet<String> = theirs.iter().flat_map(|rule| rule.variables()).flatten().collect();
+        let mut all = [HashSet::new(), HashSet::new()];
+        for names in own.iter().map(|rule| rule.variables()) {
+            all.iter_mut().zip(names).for_each(|(all, names)| all.extend(names));
+        }
+        strays.extend(all[0].symmetric_difference(&all[1]).filter(|name| !known.contains(*name)).cloned().map(Stray::Variable));
+    }
+    strays.sort_unstable();
+    strays.dedup();
     let mut seen = HashMap::new();
     let arguments = VarSet::of(&[Var::Args, Var::ArgsNames, Var::ArgsPost, Var::ArgsPostNames, Var::ArgsCombinedSize]);
     let mut reads_all = false;

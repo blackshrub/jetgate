@@ -88,6 +88,11 @@ type Names = fn(&[u8]) -> Option<Use>;
 struct Reader<'a> {
     s: &'a [u8],
     names: Names,
+    /// Only what is certainly no part of a sentence or a list counts.
+    is_strict: bool,
+    /// What would count if it was not strict, and whether a command that does nothing hides it: `: some words`
+    maybe: bool,
+    padded: bool,
     at: usize,
     depth: usize,
     /// A command that would run, in a line that is not over yet.
@@ -199,12 +204,60 @@ fn builds(s: &[u8]) -> bool {
 
 /// Whether a shell would run something in `s`.
 pub fn runs(s: &[u8]) -> bool {
+    runs_somehow(s, false)
+}
+
+/// Whether that is so without a doubt: a command whose name is no word of a language, with an argument that is none either. This does not depend on
+/// what else stands in the text, so nobody can hide a command between ordinary words.
+pub fn surely_runs(s: &[u8]) -> bool {
+    may_be_sure(s) && runs_somehow(s, true)
+}
+
+/// Whether a command that can be sure stands where one can begin, or something that a shell has to work out first. Most texts have none, and are not
+/// read any further.
+fn may_be_sure(s: &[u8]) -> bool {
+    let mut at = 0;
+    effort::spend(s.len() / 8);
+    loop {
+        at += s[at..].iter().take_while(|c| matches!(c, b' ' | b'\t' | b'+' | b'"' | b'\'' | b')' | b'{' | b'}' | b'!')).count();
+        let word = &s[at..];
+        let word = &word[..word.iter().position(|c| !c.is_ascii_alphanumeric() && !b"/._+-:".contains(c)).unwrap_or(word.len())];
+        at += word.len();
+        let next = s.get(at);
+        let short = word.rsplit(|c| *c == b'/').next().unwrap_or(word);
+        let is_blank = |c: Option<&u8>| matches!(c, Some(b' ' | b'\t' | b'+'));
+        if matches!(next, Some(b'$' | b'\\' | b'\'' | b'"' | b'*' | b'?' | b'[' | b'{')) && !word.is_empty()
+            || next == Some(&b'$') && !matches!(s.get(at + 1), None | Some(b' ' | b'&' | b'|' | b';'))
+            || word == b":" && is_blank(next)
+            || matches!(word, b"fi" | b"done")
+            || !short.is_empty() && names::of_unix(short).is_some_and(|kind| kind == Use::Always || is_blank(next))
+        {
+            return true;
+        }
+        if matches!(word, b"if" | b"then" | b"do" | b"else" | b"while" | b"until" | b"time") && is_blank(next) {
+            continue;
+        }
+        // The next place is behind a sign that ends a command, and behind a=b.
+        let Some(length) = s[at..].iter().position(|c| matches!(c, b';' | b'|' | b'&' | b'\n' | b'\r' | b'`' | b'(' | b'\\' | b'=')) else {
+            return false;
+        };
+        at += length + 1;
+        if s[at - 1] == b'=' {
+            let Some(blank) = s[at..].iter().position(|c| !c.is_ascii_alphanumeric() && !b"/._-".contains(c)) else { return false };
+            at += blank;
+        } else if s[at - 1] == b'\\' && matches!(s.get(at), Some(b'n' | b'r')) {
+            at += 1;
+        }
+    }
+}
+
+fn runs_somehow(s: &[u8], is_strict: bool) -> bool {
     if is_only_file(s) || is_told(s) || builds(s) {
         return false;
     }
     // Some programs make a new line of a return.
-    if s.iter().zip(s.iter().skip(1).chain([&b'\n'])).any(|(c, next)| *c == b'\r' && *next != b'\n')
-        && in_any_place(&s.iter().map(|c| if *c == b'\r' { b'\n' } else { *c }).collect::<Vec<_>>(), names::of_unix)
+    if memchr::memchr_iter(b'\r', s).any(|at| s.get(at + 1).is_some_and(|next| *next != b'\n'))
+        && in_any_place(&s.iter().map(|c| if *c == b'\r' { b'\n' } else { *c }).collect::<Vec<_>>(), names::of_unix, is_strict)
     {
         return true;
     }
@@ -218,14 +271,14 @@ pub fn runs(s: &[u8]) -> bool {
             rest = &rest[at + 2..];
         }
         lines.extend_from_slice(rest);
-        if in_any_place(&lines, names::of_unix) {
+        if in_any_place(&lines, names::of_unix, is_strict) {
             return true;
         }
     }
     // A + that stands for a blank, in a text that was written so twice
     let is_twice = s.contains(&b'+') && !s.contains(&b' ') && s.iter().any(|c| b";|&$`\n".contains(c));
-    in_any_place(s, names::of_unix)
-        || is_twice && in_any_place(&s.iter().map(|c| if *c == b'+' { b' ' } else { *c }).collect::<Vec<_>>(), names::of_unix)
+    in_any_place(s, names::of_unix, is_strict)
+        || is_twice && in_any_place(&s.iter().map(|c| if *c == b'+' { b' ' } else { *c }).collect::<Vec<_>>(), names::of_unix, is_strict)
 }
 
 /// Whether the text is about a command and no order: "curl is not working", "nmap tutorial for beginners". It has three words and more, nothing else,
@@ -279,7 +332,7 @@ fn is_told(s: &[u8]) -> bool {
 
 /// Whether a shell would run something in `s` that stands behind another command, or within one of its arguments.
 pub fn runs_behind(s: &[u8]) -> bool {
-    !is_only_file(s) && !builds(s) && reads(s, names::of_unix, false)
+    !is_only_file(s) && !builds(s) && reads(s, names::of_unix, false, false)
 }
 
 /// Whether `s`, which a program gives to a shell as a whole, begins with a command that it knows.
@@ -290,15 +343,18 @@ pub fn is_command_line(s: &[u8]) -> bool {
     let ends = line.get(name.len()).is_none_or(|c| matches!(c, b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'>' | b'<' | b'$'));
     let name = name.rsplit(|c| *c == b'/').next().unwrap_or(name);
     if !ends || name.len() < 2 || names::of_unix(name).is_none() {
-        return reads(s, names::of_unix, true);
+        return reads(s, names::of_unix, true, false);
     }
     // The rest has to be a line of commands as well.
     let mut r = Reader {
         s: line,
         names: names::of_unix,
+        is_strict: false,
         at: 0,
         depth: 0,
         found: false,
+        maybe: false,
+        padded: false,
         assigned: Vec::new(),
         closed: true,
         again: 4096 + 4 * s.len(),
@@ -504,6 +560,15 @@ fn is_cmdlet(name: &[u8]) -> bool {
 /// Whether `s` uses a program of Windows as nobody writes it in a sentence: `& ipconfig /all`, `dir C:\Users`. Without anything behind them
 /// they count only behind a sign that begins a command.
 pub fn orders_windows(s: &[u8]) -> bool {
+    orders_somehow(s, false)
+}
+
+/// Whether that is so without a doubt, and not "cmd.exe tutorial for beginners".
+pub fn surely_orders_windows(s: &[u8]) -> bool {
+    orders_somehow(s, true)
+}
+
+fn orders_somehow(s: &[u8], is_strict: bool) -> bool {
     let mut is_behind = false;
     s.split(|c| matches!(c, b'&' | b'|' | b';' | b'\n' | b'\r')).enumerate().any(|(n, line)| {
         let line = line.trim_ascii();
@@ -527,13 +592,16 @@ pub fn orders_windows(s: &[u8]) -> bool {
         let is_known = || {
             names::of_windows(name).is_some() || is_file && [&b"calc"[..], b"notepad", b"mspaint", b"explorer", b"iexplore"].contains(&name)
         };
-        // wh^oami
-        if is_split && is_over && is_known() && (is_behind || !word.is_empty() || name.len() > 4) {
-            return true;
-        }
         // example.com is the name of a site.
         let is_elsewhere = name.ends_with(b".com") || name == b"ftp" || name == b"cipher";
-        if is_file && is_over && is_known() || is_behind && is_over && !is_elsewhere && names::of_windows(name) == Some(Use::Always) {
+        // wh^oami, and not N^www.example.com^
+        if is_split && !is_elsewhere && is_over && is_known() && (is_behind || !word.is_empty() || name.len() > 4) {
+            return true;
+        }
+        let is_told = is_strict && !is_behind && word.first().is_none_or(u8::is_ascii_alphanumeric);
+        if is_file && is_over && is_known() && !is_told
+            || is_behind && is_over && !is_elsewhere && names::of_windows(name) == Some(Use::Always)
+        {
             return true;
         }
         if is_cmdlet(name) && is_over {
@@ -607,22 +675,25 @@ pub fn orders_windows(s: &[u8]) -> bool {
     })
 }
 
-fn in_any_place(s: &[u8], names: Names) -> bool {
-    let within = |quote: u8| reads(&[&[quote], s, &[quote]].concat(), names, false);
-    reads(s, names, true)
-        || reads(s, names, false)
+fn in_any_place(s: &[u8], names: Names, is_strict: bool) -> bool {
+    let within = |quote: u8| reads(&[&[quote], s, &[quote]].concat(), names, false, is_strict);
+    reads(s, names, true, is_strict)
+        || reads(s, names, false, is_strict)
         || s.iter().any(|c| matches!(c, b'"' | b'`' | b'$')) && within(b'"')
         || s.contains(&b'\'') && within(b'\'')
 }
 
 /// `ours`: the text begins with the name of a command, not with one of its arguments.
-fn reads(s: &[u8], names: Names, ours: bool) -> bool {
+fn reads(s: &[u8], names: Names, ours: bool, is_strict: bool) -> bool {
     let mut r = Reader {
         s,
         names,
+        is_strict,
         at: 0,
         depth: 0,
         found: false,
+        maybe: false,
+        padded: false,
         assigned: Vec::new(),
         closed: false,
         again: 4096 + 4 * s.len(),
@@ -630,13 +701,17 @@ fn reads(s: &[u8], names: Names, ours: bool) -> bool {
         within: false,
     };
     match r.whole(ours) {
-        Ok(()) => r.found,
+        Ok(()) => r.found || r.maybe && r.padded,
         Err(Stop::Broken) => false,
         Err(Stop::Unclear | Stop::Runs) => true,
     }
 }
 
 impl Reader<'_> {
+    fn is_command(&self, name: &Word, rest: &[Word], is_behind: bool) -> bool {
+        if self.is_strict { is_certain(self.names, name, rest, is_behind) } else { is_command(self.names, name, rest) }
+    }
+
     fn peek(&self) -> Option<u8> {
         self.s.get(self.at).copied()
     }
@@ -770,6 +845,7 @@ impl Reader<'_> {
 
     /// Reads one command. Returns whether there was any.
     fn command(&mut self, open: &mut Vec<Block>, ours: bool, end: Option<u8>) -> Read<bool> {
+        let is_behind = !self.s[..self.at.min(self.s.len())].trim_ascii().is_empty();
         let mut words: Vec<Word> = Vec::new();
         let mut is_there = false;
         let before = self.assigned.len();
@@ -851,19 +927,22 @@ impl Reader<'_> {
             words.push(word);
         }
         if ours && let Some((name, rest)) = words.split_first() {
+            if self.is_strict {
+                self.maybe |= (is_sure || name.text.len() > 2 || !rest.is_empty()) && is_command(self.names, name, rest);
+                self.padded |= name.text == b":" && !rest.is_empty();
+            }
             let has_option = || rest.first().is_some_and(|word| word.text.starts_with(b"-"));
             // Nothing is left of a name without a value, so the next word is the command: $x cat /etc/passwd
             let is_nothing = |word: &Word| word.text.is_empty() && !word.quoted && !word.hidden;
             let next = words.iter().position(|word| !is_nothing(word)).unwrap_or(0);
-            let is_next = || next > 0 && is_command(self.names, &words[next], &words[next + 1..]);
+            let is_next = || next > 0 && self.is_command(&words[next], &words[next + 1..], true);
             // $(which python), and not the $(file) of a script in a page
             let is_within = || self.within && !rest.is_empty() && name.text.len() > 1 && (self.names)(&name.text).is_some();
             // Random signs hold such things: `w>?HP[P`
             let is_random = !is_sure && rest.is_empty() && name.text.len() < 3;
-            self.found |= !is_random && is_command(self.names, name, rest)
-                || name.itself && name.text.is_empty() && (is_fed || has_option())
+            self.found |= !is_random && self.is_command(name, rest, is_behind)
                 || is_next()
-                || is_within();
+                || !self.is_strict && (name.itself && name.text.is_empty() && (is_fed || has_option()) || is_within());
         }
         // In the background or in a pipe it has values of its own: a=typekit&b=5|$a
         if matches!(self.peek(), Some(b'&' | b'|')) && !self.follows(b"&&") && !self.follows(b"||") {
@@ -889,9 +968,15 @@ impl Reader<'_> {
             b"then" => change(Block::Then, Some(Block::Fi)),
             b"elif" => change(Block::Fi, Some(Block::Then)),
             b"else" => change(Block::Fi, Some(Block::Fi)),
-            b"fi" => change(Block::Fi, None),
+            b"fi" => {
+                self.padded = true;
+                change(Block::Fi, None)
+            }
             b"do" => change(Block::Do, Some(Block::Done)),
-            b"done" => change(Block::Done, None),
+            b"done" => {
+                self.padded = true;
+                change(Block::Done, None)
+            }
             b"}" => change(Block::Brace, None),
             b"if" | b"while" | b"until" | b"{" => {
                 open.push(match word.text[0] {
@@ -1081,9 +1166,12 @@ impl Reader<'_> {
         let mut r = Reader {
             s: &inside,
             names: self.names,
+            is_strict: self.is_strict,
             at: 0,
             depth: self.depth,
             found: false,
+            maybe: false,
+            padded: false,
             assigned,
             closed: true,
             again: self.again,
@@ -1094,6 +1182,8 @@ impl Reader<'_> {
         self.assigned = r.assigned;
         self.again = r.again;
         self.found |= r.found;
+        self.maybe |= r.maybe;
+        self.padded |= r.padded;
         if r.found && self.s.len() <= SHORT { Err(Stop::Runs) } else { Ok(()) }
     }
 
@@ -1304,6 +1394,26 @@ enum Next {
     End,
     /// It was none, but the name of a command.
     Word,
+}
+
+/// Whether nobody writes this command by chance, wherever it stands: `curl -s example.com`, and not `java` in a list or `mail & more`.
+/// `is_behind`: something else stands before it.
+fn is_certain(names: Names, name: &Word, rest: &[Word], is_behind: bool) -> bool {
+    let name = &name.text[..];
+    let short = name.rsplit(|c| *c == b'/').next().unwrap_or(name);
+    // An option, a path, or what the shell works out
+    let is_argument = |word: &Word| {
+        word.hidden
+            || word.several
+            || word.text.contains(&b'/')
+            || matches!(&word.text[..], [b'-', c, ..] if c.is_ascii_alphabetic() || *c == b'-')
+    };
+    match names(short) {
+        Some(Use::Always) if [&b"printenv"[..], b"whoami"].contains(&short) => is_behind || rest.is_empty() && name.contains(&b'/'),
+        Some(Use::Always) => rest.iter().any(is_argument) || is_behind && rest.first().is_some_and(|word| !word.is_plain()),
+        Some(_) => rest.first().is_some_and(|word| names::is_order(short, &word.text)),
+        None => false,
+    }
 }
 
 /// Whether a command has a name that a server knows, and does something there.

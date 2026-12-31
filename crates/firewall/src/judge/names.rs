@@ -33,7 +33,7 @@ static UNIX: LazyLock<Names> = LazyLock::new(|| {
              perf pidstat pexec pwsh rlwrap run-parts readelf readlink realpath redis-cli restic rmdir rm rmmod rpm rsync rtorrent rustc rvim scp screen scutil sed setfacl setsid sftp sh sha1sum \
              sha256sum sha512sum shred smbclient smbmap socat sqlite3 sqlmap ssh ssh-keygen ssh-keyscan sshpass ssh-agent sshfs start-stop-daemon stdbuf strace \
              su sudo swapon sysctl systemctl systemd-run tac taskset tclsh tcpdump tcsh telnet terraform tftp tmux toybox traceroute truncate tshark \
-             timedatectl torify torsocks twistd unsquashfs update-alternatives uudecode uuencode unalias unshare unxz unzip useradd userdel usermod valgrind vi vigr vim vimdiff vipw virsh visudo wget wget2 whoami whois wish \
+             timedatectl torify torsocks twistd unsquashfs update-alternatives uudecode uuencode unalias unshare unxz unzip useradd userdel usermod valgrind vi vigr vim vimdiff vipw virsh visudo wget wget2 whoami whois \
              x-terminal-emulator xargs xterm xxd xz xzcat yarn yum zcat zgrep zip zsh zypper",
         ),
         (
@@ -46,7 +46,7 @@ static UNIX: LazyLock<Names> = LazyLock::new(|| {
             ". apt at aws batch bind brew bun cat cc chpass column comm command compress convert cut date diff dig docker ed ex expand expect fetch file \
              find fish fold gh git go head helm host install join kotlin less link links logger look lp mail make man more nice nl node open \
              pacman paste patch pr print rev ruby scala script select service set snap sort source split stat strings svn tail tar tee top tree tr type \
-             unlink watch wall whereis which write yes",
+             unlink watch wall whereis which wish write yes",
         ),
         (Use::Number, "factor init kill ping ping6 seq sleep usleep timeout tty"),
     ])

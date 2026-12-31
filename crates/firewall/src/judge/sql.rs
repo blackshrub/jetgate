@@ -7,7 +7,7 @@ use super::{
     words::{Signs, Words},
 };
 use crate::injection::sqli::kind;
-use memchr::{memchr, memmem};
+use memchr::{memchr, memchr2, memchr3, memmem};
 
 /// Brackets within brackets. Nobody who writes a text goes further.
 const DEEPEST: usize = 40;
@@ -54,6 +54,12 @@ struct Reader<'a> {
     strong: bool,
     /// There is an operator with more than a name behind it. Behind the end of a text in quotes that is enough.
     joined: bool,
+    /// There is a comment between two of its words.
+    commented: bool,
+    /// It has what no sentence and no filter has.
+    certain: bool,
+    /// Only what is certain counts.
+    is_strict: bool,
     dollars: usize,
 }
 
@@ -191,6 +197,34 @@ const VALUES: [&str; 9] = [
 
 /// Whether a database would do something else because of `s`.
 pub fn runs(s: &[u8]) -> bool {
+    runs_somehow(s, false)
+}
+
+/// Whether that is so without a doubt: it is a statement of its own, or has comments between its words, as no language for filters has them. This does
+/// not depend on what else stands in the text, so nobody can hide a statement between ordinary words.
+pub fn surely_runs(s: &[u8]) -> bool {
+    may_be_sure(s) && runs_somehow(s, true)
+}
+
+/// Whether there is a comment or one of the words without which nothing in `s` can be sure. Most texts have none, and are not read any further.
+fn may_be_sure(s: &[u8]) -> bool {
+    static JOINING: Words = Words::new(&["OR", "AND", "XOR"]);
+    static ORDERS: Words =
+        Words::new(&["UNION", "DROP", "CREATE", "ALTER", "TRUNCATE", "INSERT", "DELETE", "UPDATE", "WAITFOR", "EXEC", "EXECUTE"]);
+    let compares = memchr3(b'=', b'<', b'>', s).is_some() || memchr2(b'(', b'!', s).is_some();
+    effort::spend(s.len() / 8);
+    memmem::find(s, b"/*").is_some()
+        || memmem::find(s, b"--").is_some()
+        || memchr(b'#', s).is_some_and(|at| memchr(b'\n', &s[at..]).is_some())
+        || compares && memmem::find(s, b"&&").is_some()
+        || s.split(|c| !is_name(*c)).any(|word| {
+            // 1or 1=1
+            let word = &word[word.iter().take_while(|c| c.is_ascii_digit()).count()..];
+            ORDERS.has(word) || compares && JOINING.has(word)
+        })
+}
+
+fn runs_somehow(s: &[u8], is_strict: bool) -> bool {
     // A blank that does not break lines is one for some databases.
     if memmem::find(s, b"\xc2\xa0").is_some() {
         let mut plain = Vec::with_capacity(s.len());
@@ -200,9 +234,9 @@ pub fn runs(s: &[u8]) -> bool {
                 c => plain.push(*c),
             }
         }
-        return runs(&plain);
+        return runs_somehow(&plain, is_strict);
     }
-    in_some_way(s) && !super::condition::is_whole(s) || orders_behind(s) || ends_value(s)
+    in_some_way(s, is_strict) && !super::condition::is_whole(s) || orders_behind(s, is_strict) || !is_strict && ends_value(s)
 }
 
 /// Whether the text ends the value of the program and does nothing more, as somebody does who looks for a place that lets him: `ann';`,
@@ -228,7 +262,7 @@ const TYPES: [&str; 14] =
     ["int", "integer", "int4", "int8", "bigint", "numeric", "float", "text", "varchar", "char", "regclass", "date", "json", "bool"];
 
 /// Statements that do something, behind a semicolon. Whatever stands in front of it, a database that takes several of them runs this one.
-fn orders_behind(s: &[u8]) -> bool {
+fn orders_behind(s: &[u8], is_strict: bool) -> bool {
     effort::tries(memchr::memchr_iter(b';', s)).any(|at| {
         let line = s[at + 1..].trim_ascii_start();
         let word = &line[..line.iter().take(16).take_while(|c| c.is_ascii_alphabetic()).count()];
@@ -239,32 +273,45 @@ fn orders_behind(s: &[u8]) -> bool {
                 "DECLARE", "BACKUP",
             ],
         ) && {
-            let mut r =
-                Reader { s, at: at + 1, next: End, after: at + 1, quote: 0, depth: 0, cut: None, strong: false, joined: false, dollars: 8 };
+            let mut r = Reader {
+                s,
+                at: at + 1,
+                next: End,
+                after: at + 1,
+                quote: 0,
+                depth: 0,
+                cut: None,
+                strong: false,
+                joined: false,
+                commented: false,
+                certain: false,
+                is_strict,
+                dollars: 8,
+            };
             matches!(r.advance().and_then(|()| r.statement()), Err(Stop::Runs))
         }
     })
 }
 
-fn in_some_way(s: &[u8]) -> bool {
-    if in_any_place(s) {
+fn in_some_way(s: &[u8], is_strict: bool) -> bool {
+    if in_any_place(s, is_strict) {
         return true;
     }
     // Some programs take comments out: un/**/ion
     let whole = memmem::find(s, b"/*").filter(|at| *at > 0 && s[at - 1].is_ascii_alphabetic()).and_then(|_| without_comments(s));
-    if whole.as_ref().is_some_and(|whole| in_any_place(whole)) {
+    if whole.as_ref().is_some_and(|whole| in_any_place(whole, is_strict)) {
         return true;
     }
     // A + that stands for a blank, in a text that was written so twice
     let text = whole.as_deref().unwrap_or(s);
     text.contains(&b'+')
         && !text.contains(&b' ')
-        && in_any_place(&text.iter().map(|c| if *c == b'+' { b' ' } else { *c }).collect::<Vec<_>>())
+        && in_any_place(&text.iter().map(|c| if *c == b'+' { b' ' } else { *c }).collect::<Vec<_>>(), is_strict)
 }
 
-fn in_any_place(s: &[u8]) -> bool {
+fn in_any_place(s: &[u8], is_strict: bool) -> bool {
     // As a value without quotes: a whole one, or what comes behind one.
-    if reads(s, 0, 0, true) || reads(s, 0, 0, false) {
+    if reads(s, 0, 0, true, is_strict) || reads(s, 0, 0, false, is_strict) {
         return true;
     }
     b"'\"`".iter().copied().any(|quote| {
@@ -286,7 +333,7 @@ fn in_any_place(s: &[u8]) -> bool {
             }
         }
         ends.dedup();
-        ends.into_iter().any(|end| reads(s, end + 1, quote, false))
+        ends.into_iter().any(|end| reads(s, end + 1, quote, false, is_strict))
     })
 }
 
@@ -302,17 +349,36 @@ fn without_comments(s: &[u8]) -> Option<Vec<u8>> {
     Some(whole)
 }
 
-fn reads(s: &[u8], from: usize, quote: u8, is_value: bool) -> bool {
-    let mut r = Reader { s, at: from, next: End, after: from, quote, depth: 0, cut: None, strong: false, joined: false, dollars: 8 };
+fn reads(s: &[u8], from: usize, quote: u8, is_value: bool, is_strict: bool) -> bool {
+    let mut r = Reader {
+        s,
+        at: from,
+        next: End,
+        after: from,
+        quote,
+        depth: 0,
+        cut: None,
+        strong: false,
+        joined: false,
+        commented: false,
+        certain: false,
+        is_strict,
+        dollars: 8,
+    };
     let read = r.advance().and_then(|()| r.text(is_value));
     match read {
         Err(Stop::Broken) => false,
         Err(Stop::Runs) => true,
-        Ok(()) => r.strong,
+        Ok(()) => r.strong && r.is_enough(),
     }
 }
 
 impl<'a> Reader<'a> {
+    /// Whether what was read so far counts.
+    fn is_enough(&self) -> bool {
+        !self.is_strict || self.commented || self.certain
+    }
+
     // Tokens
 
     fn advance(&mut self) -> Read<()> {
@@ -345,7 +411,10 @@ impl<'a> Reader<'a> {
                 }
                 b'*' if self.follows(b"*/") => self.after += 2,
                 b'/' if self.follows(b"/*") => match memmem::find(&self.s[self.after + 2..], b"*/") {
-                    Some(length) => self.after += length + 4,
+                    Some(length) => {
+                        self.commented = true;
+                        self.after += length + 4;
+                    }
                     None => {
                         self.cut = Some(self.after);
                         self.after = self.s.len();
@@ -358,7 +427,10 @@ impl<'a> Reader<'a> {
 
     fn line_comment(&mut self) {
         match memchr(b'\n', &self.s[self.after..]) {
-            Some(length) => self.after += length + 1,
+            Some(length) => {
+                self.commented = true;
+                self.after += length + 1;
+            }
             None => {
                 self.cut = Some(self.after);
                 self.after = self.s.len();
@@ -607,13 +679,25 @@ impl<'a> Reader<'a> {
                 solid = true;
                 continue;
             }
-            let right = self.is_open_end() || self.comparison(true)?;
+            let right = self.is_open_end() || self.other_side()?;
             self.joined = true;
             self.strong |= solid && !self.is_open_end() || right;
             solid |= right;
         }
         self.depth -= 1;
         Ok(solid)
+    }
+
+    /// What stands behind AND and OR. No sentence and no filter has OR 'a'='b' or OR sleep(5).
+    fn other_side(&mut self) -> Read<bool> {
+        let start = self.at;
+        let is_constant = matches!(self.next, Text(true) | Number);
+        let calls = is_dangerous(self.word()) && self.follows(b"(");
+        let is_more = self.comparison(true)?;
+        // The last text goes on in the program.
+        let end = if self.next == Text(false) { self.s.len() } else { self.at };
+        self.certain |= calls || is_constant && compares_constants(&self.s[start..end]);
+        Ok(is_more)
     }
 
     /// The text ends behind an operator: the program goes on with a value.
@@ -847,7 +931,7 @@ impl<'a> Reader<'a> {
         self.deeper()?;
         self.advance()?;
         if !self.sign(b")")? {
-            if self.is("UNION") {
+            if self.is_enough() && self.is("UNION") {
                 return Err(Stop::Runs);
             }
             if self.is("SELECT") || self.is("WITH") {
@@ -962,7 +1046,7 @@ impl<'a> Reader<'a> {
                 }
                 Sign(b";") if is_outside => {
                     // What comes before it is whole.
-                    if self.strong {
+                    if self.strong && self.is_enough() {
                         return Err(Stop::Runs);
                     }
                     self.advance()?;
@@ -979,11 +1063,14 @@ impl<'a> Reader<'a> {
                         self.advance()?;
                     }
                     while self.sign(b"(")? {}
-                    if self.is("VALUES") || self.is("TABLE") {
+                    if self.is_enough() && (self.is("VALUES") || self.is("TABLE")) {
                         return Err(Stop::Runs);
                     }
                     self.strong = self.is("SELECT");
+                    let start = self.at;
                     self.query()?;
+                    // UNION SELECT 1,2 and UNION SELECT name() are no words of a sentence.
+                    self.certain |= self.s[start..self.at].iter().any(|c| b",(*'\"@".contains(c));
                 }
                 Word(w) if among(w, &["GROUP", "ORDER", "PARTITION"]) => {
                     self.advance()?;
@@ -1073,7 +1160,7 @@ impl<'a> Reader<'a> {
             if is_sign && self.is_open_end() {
                 break;
             }
-            let right = !self.is_open_end() && self.comparison(true)?;
+            let right = !self.is_open_end() && self.other_side()?;
             self.joined = true;
             self.strong |= right || solid;
             solid |= right;
@@ -1210,8 +1297,36 @@ impl<'a> Reader<'a> {
             Number => among(first, &["KILL", "PRINT"]),
             Sign(_) => false,
         };
-        Err(if is_statement { Stop::Runs } else { Stop::Broken })
+        // "start exec now", "shutdown" and "if x > 10 then" are said about other things as well.
+        let is_sure = || match first.to_ascii_uppercase().as_slice() {
+            b"DROP" | b"CREATE" | b"ALTER" | b"TRUNCATE" | b"INSERT" | b"DELETE" | b"UPDATE" | b"WAITFOR" => true,
+            b"EXEC" | b"EXECUTE" => {
+                let name = self.s[self.at.min(self.s.len())..].trim_ascii_start();
+                matches!(second, Word(w) if ["xp_", "sp_", "master"].iter().any(|front| w.len() > front.len() && w[..front.len()].eq_ignore_ascii_case(front.as_bytes())))
+                    || matches!(second, Sign(b"(") | Variable) && name.iter().take(64).any(|c| b"'@".contains(c))
+            }
+            _ => false,
+        };
+        Err(if is_statement && (self.is_enough() || is_sure()) { Stop::Runs } else { Stop::Broken })
     }
+}
+
+/// Whether `s` compares two values that are written out: 1=1, 'a'<'b'. Only somebody who wants a certain answer does.
+fn compares_constants(s: &[u8]) -> bool {
+    let mut sides = 0;
+    let mut quote = None;
+    let mut compares = false;
+    for c in s {
+        match (quote, c) {
+            (Some(open), c) if *c == open => quote = None,
+            (Some(_), _) => {}
+            (None, b'\'' | b'"') => (quote, sides) = (Some(*c), sides + 1),
+            (None, b'=' | b'<' | b'>' | b'!') => compares = true,
+            (None, c) if c.is_ascii_digit() || c.is_ascii_whitespace() || *c == b'.' => {}
+            (None, _) => return false,
+        }
+    }
+    compares && (sides == 2 || sides == 0)
 }
 
 /// What stands in the brackets at the beginning, as far as it decides.

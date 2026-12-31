@@ -208,6 +208,15 @@ enum Host {
 
 /// Whether an address in the text leads inside.
 pub fn leads_inside(s: &[u8]) -> bool {
+    leads_somewhere(s, true)
+}
+
+/// The same without programs of others, as in `http://example.com/a.txt?`: what one of them is depends on who asks for it.
+pub fn surely_leads_inside(s: &[u8]) -> bool {
+    leads_somewhere(s, false)
+}
+
+fn leads_somewhere(s: &[u8], with_programs: bool) -> bool {
     // In a list of addresses each one has the others behind it, so what is asked about the rest of the text is found once.
     let begin = s.len() - s.trim_ascii_start().len();
     let last_blank = s.trim_ascii_end().iter().rposition(|c| *c == b' ');
@@ -244,7 +253,8 @@ pub fn leads_inside(s: &[u8]) -> bool {
             // The program that opens the text finds another one there: the whole text is the address.
             let from = at - scheme.len();
             let is_whole = || (from <= begin || s[from - 1] == b'=') && last_blank.is_none_or(|blank| blank < at);
-            if ["http", "https", "ftp", "ftps"].iter().any(|word| scheme.eq_ignore_ascii_case(word.as_bytes()))
+            if with_programs
+                && ["http", "https", "ftp", "ftps"].iter().any(|word| scheme.eq_ignore_ascii_case(word.as_bytes()))
                 && is_whole()
                 && brings_program(address, &mut files)
             {

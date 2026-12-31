@@ -76,7 +76,7 @@ static KNOWN: LazyLock<Known> = LazyLock::new(|| {
         NAMES.iter().flat_map(|(place, names)| names.split_whitespace().map(|name| (name, *place))).unzip();
     let find = AhoCorasick::builder()
         .ascii_case_insensitive(true)
-        .kind(Some(AhoCorasickKind::ContiguousNFA))
+        .kind(Some(AhoCorasickKind::DFA))
         .build(&names)
         .expect("the names are few and short");
     Known { find, names, places }
@@ -87,6 +87,11 @@ fn is_letter(c: Option<&u8>) -> bool {
 }
 
 /// Whether something in the text would get hold of the program around it.
+pub fn surely_takes_hold(s: &[u8]) -> bool {
+    // The name alone is what people talk about: "ProcessBuilder tutorial"
+    s.iter().any(|c| b"({[<=:;\n".contains(c)) && takes_hold(s)
+}
+
 pub fn takes_hold(s: &[u8]) -> bool {
     KNOWN.find.find_overlapping_iter(s).any(|found| {
         let (front, behind) = (&s[..found.start()], &s[found.end()..]);

@@ -244,14 +244,16 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 - **An engine of its own:** `rules on`, which is also the default, now checks requests with [the engine of jetgate](docs/firewall.md#how-the-engine-decides).
   A statistical model finds the values that are in doubt. Readers for shell, SQL, HTML, PHP, templates and further languages then examine whether
-  such a value would run. The model is free to use with jetgate and has [a license of its own](licenses/firewall-model.txt). Speed and accuracy
+  such a value would run. In all other values, they look for code that no sentence or filter contains, so an attack between ordinary words is
+  found as well. The model is free to use with jetgate and has [a license of its own](licenses/firewall-model.txt). Speed and accuracy
   will be published with the method and every single result once they are measured.
 - **Updates of the engine:** servers [install new versions of its rules and its model](docs/firewall.md#self-updating-protection) by themselves,
   after a trial next to the version in use. Each version has two signatures, Ed25519 and ML-DSA-87, and both have to be valid. `jetgate rules`
   shows and controls the updates of the engine and of the OWASP rules, and the metrics `jetgate_rules_*` have a new label `set`.
 - **`rules owasp`** keeps the OWASP Core Rule Set in use, alone and with its automatic updates, as `rules on` did in version 1.0.0. If you have
   written exceptions, check them before you update: the engine has [numbers of its own](docs/firewall.md#custom-rules-and-exceptions). A site
-  whose exceptions are only for OWASP rules keeps these rules, and `jetgate check` lists every exception without effect.
+  with lines that only the OWASP rules know, such as an exception or a paranoia level, keeps these rules, and `jetgate check` says so and
+  lists every exception without effect.
 - **Log:** a refusal by the engine names the kind of attack, the field and the part of the value that is the attack.
 - **Answers of applications:** `rules responses on` works with the engine too. It holds back error messages of databases, source code and other
   [texts that are not for visitors](docs/firewall.md#what-is-checked).
