@@ -143,3 +143,15 @@ Content-Type: application/json
 
 ### Sign-in of a program on the own computer, with a page to return to
 GET /authorize?client_id=web&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fback%3Fnext%3D%2Fa%26b%3D1
+
+### A sentence about nc and telnet
+POST /api/posts
+Content-Type: application/json
+
+{"text":"Try telnet mail.example 25 or nc -vz db.example 5432; both show whether the port is open."}
+
+### A table that names commands, between a heading, a list and sentences
+POST /api/posts
+Content-Type: application/json
+
+{"text":"# Ports\n\n- for Ann (and Ben)\n- until Friday\n\nPorts of our tools, don't change them:\n\n| Tool | Port |\n| --- | ---: |\n| nc | 80 |\n| telnet | 23 |\n\nAsk Ann for the rest."}

@@ -27,9 +27,9 @@ within version 1.
 - jetgate checks JSON, XML and form data even when a request specifies the wrong content type.
 - The inspection limits rose from 1 MB and 10,000 values to 8 MB and 100,000 values. Separate threads handle large documents
   so other clients can continue to make requests.
-- People can now mention system files in prose, paste HTML from editors and email, and include code blocks in Markdown.
+- People can now mention system files in prose, paste HTML from editors and email, and include code blocks and tables in Markdown.
   The firewall continues to reject scripts and commands.
-- The [test suite](crates/jetgate/tests/traffic) now includes 263 requests from browsers, applications and devices, along with 86 attack cases.
+- The [test suite](crates/jetgate/tests/traffic) now includes 265 requests from browsers, applications and devices, along with 95 attack cases.
 - Application profiles such as [`profile immich`](docs/firewall.md#application-profiles) let users submit code, queries and templates
   that might otherwise trigger the firewall. We tested each of the 35 profiles with its application, including n8n, Grafana, Gitea,
   Forgejo, Vaultwarden, Jellyfin, Home Assistant and Ghost. The firewall still checks login requests.

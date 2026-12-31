@@ -6,6 +6,8 @@ pub(super) struct Application {
     pub name: &'static str,
     /// An address, and the fields there in which people write texts, code and queries. Both are the beginning of a regular expression.
     texts: &'static [(&'static str, &'static str)],
+    /// The same for fields that strangers fill in, with a search or a message. These may name commands and files, and nothing more.
+    open: &'static [(&'static str, &'static str)],
     /// Addresses that receive files as they are, and no form around them.
     files: &'static [&'static str],
     /// Addresses whose names only look like those of files that nobody should get.
@@ -14,7 +16,7 @@ pub(super) struct Application {
     stores: &'static [&'static str],
 }
 
-const PLAIN: Application = Application { name: "", texts: &[], files: &[], names: &[], stores: &[] };
+const PLAIN: Application = Application { name: "", texts: &[], open: &[], files: &[], names: &[], stores: &[] };
 
 /// The kinds of attacks that a text can look like. Rules about the protocol, such as those about bytes that are zero, hold for it too.
 const LOOKS_LIKE: &[&str] = &[
@@ -30,6 +32,9 @@ const LOOKS_LIKE: &[&str] = &[
     "attack-ssti",
     "attack-generic",
 ];
+
+/// What a sentence can look like that only speaks about commands and files.
+const NAMES_COMMANDS: &[&str] = &["attack-rce", "attack-lfi"];
 
 /// The files of a repository, and the calls of git.
 const REPOSITORY: &str = "/[^/.][^/]*/[^/]+/";
@@ -123,6 +128,7 @@ pub(super) const ALL: &[Application] = &[
             ("/settings/customization$", "setting-app-custom-head$"),
             ("/settings/webhooks/", "endpoint$"),
         ],
+        open: &[("/search(?:/suggest)?$", "term$")],
         ..PLAIN
     },
     // Wiki.js has one address for everybody. The fields are those of an editor. The login and the search are not among them.
@@ -138,6 +144,7 @@ pub(super) const ALL: &[Application] = &[
             ("/memos\\.api\\.(?:v1\\.)?UserService/UpdateUser$", "user\\.description$"),
             ("/api/(?:v1/)?memos(?:/|$)", "content$"),
         ],
+        open: &[("/(?:memos\\.api\\.(?:v1\\.)?MemoService/ListMemos|api/v1/memos)$", "filter$")],
         ..PLAIN
     },
     Application {
@@ -199,6 +206,7 @@ pub(super) const ALL: &[Application] = &[
     Application {
         name: "freshrss",
         texts: &[("/i/$", "(?:description|path_entries_conditions|filteractions_\\w+|xPath\\w+|queries\\[\\d+\\]\\[search\\]|css-rules)$")],
+        open: &[("/i/$", "search$")],
         ..PLAIN
     },
     Application {
@@ -222,10 +230,17 @@ pub(super) const ALL: &[Application] = &[
             ("/api/v2/tables/", "."),
             ("/api/v2/meta/(?:bases|tables|views|forms|comments)(?:/|$)", "."),
         ],
+        open: &[("/api/v[12]/public/shared-view/", "data\\b")],
         ..PLAIN
     },
     Application { name: "node-red", texts: &[("/(?:flows|flow|inject|library)(?:/|$)", ".")], ..PLAIN },
-    Application { name: "umami", texts: &[("/api/reports(?:/|$)", "(?:name|description)$")], ..PLAIN },
+    // Everybody who opens a page sends its title.
+    Application {
+        name: "umami",
+        texts: &[("/api/reports(?:/|$)", "(?:name|description)$")],
+        open: &[("/api/(?:send|batch)$", "(?:array_\\d+\\.)?payload\\.(?:title|url|referrer|name|tag|data\\..+)$")],
+        ..PLAIN
+    },
     Application {
         name: "pgadmin",
         texts: &[("/browser/[a-z_]+/(?:obj|msql)/", "."), ("/sqleditor/(?:query_tool|save_file)/", "."), ("/settings/store", "value$")],
@@ -242,6 +257,8 @@ pub(super) const ALL: &[Application] = &[
                 "(?:message|purpose|header|terms|description|command|url|TeamSettings\\.CustomDescriptionText)$",
             ),
             ("/api/v4/users/(?:me|[a-z0-9]{26})/patch$", "(?:position|nickname)$"),
+            // Only who knows its address can call a webhook, and it brings alerts and the output of builds.
+            ("/hooks/[a-z0-9]{26}$", "(?:payload|text|attachments\\..+)$"),
         ],
         ..PLAIN
     },
@@ -268,9 +285,10 @@ pub(super) fn rules(name: &str) -> String {
         number - 1
     };
     let mut rules = String::new();
-    for (address, fields) in application.texts {
+    let texts = application.texts.iter().map(|row| (row, LOOKS_LIKE));
+    for ((address, fields), kinds) in texts.chain(application.open.iter().map(|row| (row, NAMES_COMMANDS))) {
         let without: String =
-            LOOKS_LIKE.iter().map(|kind| format!(",\\\n    ctl:ruleRemoveTargetByTag={kind};ARGS:/^(?:json\\.)?{fields}/")).collect();
+            kinds.iter().map(|kind| format!(",\\\n    ctl:ruleRemoveTargetByTag={kind};ARGS:/^(?:json\\.)?{fields}/")).collect();
         rules +=
             &format!("SecRule REQUEST_FILENAME \"@rx {BELOW}{address}\" \\\n    \"id:{},phase:1,t:none,pass,nolog{without}\"\n", next());
     }
@@ -292,6 +310,14 @@ pub(super) fn rules(name: &str) -> String {
         rules += &format!(
             "SecRule REQUEST_FILENAME \"@rx {BELOW}{address}\" \"id:{},phase:1,t:none,pass,nolog,chain\"\n    \
              SecRule REQUEST_METHOD \"@streq PUT\" \"t:none,ctl:ruleRemoveById=920420,ctl:requestBodyAccess=Off\"\n",
+            next()
+        );
+    }
+    if !application.stores.is_empty() {
+        // A list of names to remove, which is signed like everything else.
+        rules += &format!(
+            "SecRule REQUEST_METHOD \"@streq POST\" \"id:{},phase:1,t:none,pass,nolog,chain\"\n    \
+             SecRule QUERY_STRING \"@rx ^delete=?$\" \"t:none,ctl:requestBodyAccess=Off\"\n",
             next()
         );
     }

@@ -38,7 +38,7 @@ and the values of a JSON or XML document.
   code are not applied to it. All other rules check it, and every rule checks its variables.
 - **User submissions:** people can mention a system file in a sentence. The firewall accepts HTML from editors and email when its
   tags and attributes cannot run code. It rejects scripts. In long text fields such as `body` and `description`, it recognises
-  Markdown code blocks.
+  Markdown code blocks and tables.
 - **Language models:** people ask them about code, commands and SQL. The texts of a call to the interfaces of OpenAI, Ollama, Gemini, Cohere
   and the servers that speak like them are therefore not taken for attacks, and neither are the arguments of a tool that is called over MCP.
   Everything else in such a call is checked.
@@ -208,7 +208,7 @@ The firewall still checks everything else on this site, and other sites keep all
 | `profile jellyfin` | Jellyfin | Pictures of films and users, the text and the style of the login page |
 | `profile karakeep` | Karakeep | Notes, highlights and prompts with code |
 | `profile keycloak` | Keycloak | HTML of the login page and of mails, rules for passwords |
-| `profile mattermost` | Mattermost | Messages with code, SQL or commands |
+| `profile mattermost` | Mattermost | Messages and incoming webhooks with code, SQL or commands |
 | `profile mealie` | Mealie | Recipes and comments with code, filters |
 | `profile memos` | Memos | Notes with code |
 | `profile metabase` | Metabase | Questions in SQL, texts of dashboards |
@@ -218,19 +218,25 @@ The firewall still checks everything else on this site, and other sites keep all
 | `profile open-webui` | Open WebUI | Chats that are saved, notes, prompts, tools and functions with code |
 | `profile paperless-ngx` | Paperless-ngx | Notes and contents of documents, searches, workflows |
 | `profile pgadmin` | pgAdmin | SQL, and objects of a database |
-| `profile s3` | RustFS and other stores that speak S3 | Files with names such as `.env` or `dump.bak`, JSON and XML files with code |
-| `profile umami` | Umami | Descriptions of reports with code |
+| `profile s3` | RustFS and other stores that speak S3 | Files with names such as `.env` or `dump.bak`, JSON and XML files with code, removing several files at once |
+| `profile umami` | Umami | Descriptions of reports with code, titles of pages that name commands |
 | `profile vaultwarden` | Vaultwarden | Now and then an encrypted entry that looks like a command by chance |
 | `profile vikunja` | Vikunja | Tasks and comments with code, filters |
 | `profile wikijs` | Wiki.js | Pages with code, scripts and styles of a page |
 
 We tested each profile with its application and all firewall rules active. The profiles keep checks in place for login and registration
-pages and for webhooks such as those in n8n, Home Assistant and Mattermost.
+pages and for webhooks such as those in n8n and Home Assistant.
 
 - **Adminer, FreshRSS and Wiki.js** use the same URL before and after login. Their profiles cover only fields used after login.
 - **Node-RED** has no login until you set `adminAuth`. Set it before you use this profile.
 - **Directus** can open a collection to visitors, for example for a contact form. The profile also applies to data they submit.
-- **S3** verifies the signature on each request. The profile treats each `PUT` body as a file and skips inspection of its contents.
+- **S3** verifies the signature on each request. The profile treats each `PUT` body as a file and skips inspection of its contents. It also
+  skips the list of names in a request that removes several files at once.
+- **Mattermost** gives each incoming webhook an address that nobody can guess. The profile lets alerts and build logs with commands and SQL
+  through there.
+- **BookStack, FreshRSS, Memos, NocoDB and Umami** have fields that visitors without a login fill in: a search, a shared form or the title
+  of a page. With the profile, these may name commands and files, such as `ls -la /etc`. The firewall still rejects SQL injection and
+  scripts in them.
 
 For six other applications, the profile includes the exceptions published by the OWASP project.
 
