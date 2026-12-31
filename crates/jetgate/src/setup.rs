@@ -820,6 +820,11 @@ impl Live {
             target
         });
         let records = records.collect();
+        if !is_check {
+            // A check refuses them. A server starts all the same: its other sites need no token, and the file is read again for each order.
+            let closed = crate::certificates::complain(&config, base).into_iter();
+            rule_notes.extend(closed.map(|(at, why)| (at, format!("certificates over DNS: {why}"))));
+        }
         let temporary = base.join(config.temporary.as_deref().unwrap_or(Path::new("/var/tmp"))).into();
         let tokens = blocks(&config).into_iter().filter_map(|(_, area)| area.settings.token.as_deref());
         let rules = || blocks(&config).into_iter().filter_map(|(_, area)| area.settings.sign_in.as_ref());

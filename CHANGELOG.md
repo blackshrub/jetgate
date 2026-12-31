@@ -287,6 +287,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   This works for wildcard certificates and servers where port 80 is closed. `hetzner`, `digitalocean` and
   [`route53`](docs/certificates.md#amazon-route-53) work the same way. `rfc2136` changes the record on [your own DNS server](docs/certificates.md#your-own-dns-server),
   such as BIND, and `dns run` calls a program of yours.
+- A start and a reload warn when the file with the token or key is missing or open to every user. Before, only `jetgate check` said so.
 
 ### HTTPS inside your network
 

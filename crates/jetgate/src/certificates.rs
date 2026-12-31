@@ -277,7 +277,7 @@ fn closed(what: &str, path: &Path, advice: &str) -> Option<String> {
 }
 
 /// What keeps those that change the DNS from doing it. Without this look it would show only at the first order.
-pub fn complain(config: &Config, base: &Path, place: &dyn Fn(At) -> String) -> Vec<String> {
+pub fn complain(config: &Config, base: &Path) -> Vec<(At, String)> {
     let complain = |issuer: &model::Issuer| {
         let why = match issuer.dns.as_ref()? {
             model::Dns::Run(program) => {
@@ -301,7 +301,7 @@ pub fn complain(config: &Config, base: &Path, place: &dyn Fn(At) -> String) -> V
                 closed("key", &path, &format!("Make one with \"tsig-keygen acme > {}\", also for the DNS server.", path.display()))?
             }
         };
-        Some(format!("{}: {why}", place(issuer.at)))
+        Some((issuer.at, why))
     };
     config.issuers.iter().filter_map(complain).collect()
 }

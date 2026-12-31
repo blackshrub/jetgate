@@ -120,7 +120,8 @@ valid for the whole project, so keep the zone in a project without servers. A to
 **DigitalOcean.** Create a personal access token with the custom scopes `domain:read`, `domain:create` and `domain:delete`.
 
 **The token file.** Save the token in a file and restrict access with `chmod 600`. jetgate reads the file before each use, so you can replace the token
-without reloading. The same applies to the key files below.
+without reloading. `jetgate check` refuses a file that is missing or that every user can open. A start or a reload goes on and writes a
+warning, because the other sites need no token. The same applies to the key files below.
 
 ### Amazon Route 53
 

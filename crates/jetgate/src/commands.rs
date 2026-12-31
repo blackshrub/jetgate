@@ -892,7 +892,8 @@ impl Found {
         match &live {
             Ok(live) if is_check => {
                 addresses(live, &self.base, &mut wrong);
-                crate::certificates::complain(&live.config, &self.base, &place).iter().for_each(|why| wrong += &format!("{why}\n"));
+                let closed = crate::certificates::complain(&live.config, &self.base);
+                closed.iter().for_each(|(at, why)| wrong += &format!("{}: {why}\n", place(*at)));
                 if let Err(why) = mates::find(live) {
                     wrong += &(why + "\n");
                 }

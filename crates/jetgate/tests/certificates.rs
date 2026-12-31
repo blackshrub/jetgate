@@ -572,3 +572,25 @@ fn connections_that_are_sent_on_get_their_certificate_over_their_own_port() {
     let log = server.written("streams.log", " end=closed");
     assert!(!log.contains("b.example.com") && visits.load(Ordering::Relaxed) == 1, "{log}");
 }
+
+/// "jetgate check" refuses such a file. A server goes on, because its other sites need no token, but it says so.
+#[test]
+fn a_start_and_a_reload_say_that_a_token_is_missing_or_open_to_all() {
+    let config = |token: &str| {
+        format!(
+            "site.test {{\n listen 127.0.0.1:0 tls\n rules off\n certificate a.pem a.key\n respond 200\n}}\n\
+             *.example.com {{\n listen 127.0.0.1:0 tls\n rules off\n certificates https://{HOME}:1/dir dns cloudflare {token}\n respond 200\n}}\n"
+        )
+    };
+    let server = Server::with(&config("no.token"), &certificates());
+    assert!(server.logged("certificates over DNS: the token ") && server.logged("no.token cannot be read: No such file or directory"));
+    shown(&server, "site.test");
+    for (name, mode) in [("open.token", 0o644), ("good.token", 0o600)] {
+        fs::write(server.folder.join(name), "top-secret").unwrap();
+        fs::set_permissions(server.folder.join(name), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let (is_done, said) = server.change(&config("open.token"));
+    assert!(is_done && said.contains("every user of this machine can open the token ") && !said.contains("top-secret"), "{said}");
+    let (is_done, said) = server.change(&config("good.token"));
+    assert!(is_done && !said.contains("over DNS"), "{said}");
+}
