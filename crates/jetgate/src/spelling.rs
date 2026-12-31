@@ -13,7 +13,7 @@ pub fn is_plain(path: &[u8], readings: &Readings) -> bool {
     let is_odd = |sign: u8| matches!(sign, b'%' | b';' | b'\\' | b'?' | b'#' | b'A'..=b'Z' | ..=b' ' | 0x7f);
     let mut has_dot = false;
     for (n, &sign) in path.iter().enumerate() {
-        if is_odd(sign) || sign == b'/' && n > 0 && has_dot {
+        if is_odd(sign) || sign == b'/' && n > 0 && has_dot || sign >= 0xc0 && long_letter(&path[n..]).is_some() {
             return false;
         }
         has_dot = sign == b'.' || has_dot && sign != b'/';
@@ -66,7 +66,7 @@ pub fn read(path: &[u8], with_scripts: bool, all: &mut Vec<Vec<u8>>) -> bool {
             let Some(simple) = simplified(&text, has_marks, may_go_up) else { return false };
             note(all, simple);
         }
-        let next = decode(&text);
+        let next = decode(&text).or_else(|| shorten(&text));
         note(all, text);
         match next {
             Some(_) if rounds == 2 => return false,
@@ -131,6 +131,26 @@ fn decode(text: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
+/// A letter of ASCII in two or three bytes, as `C0 AF` for `/`, and how many bytes these are. UTF-8 forbids it, so no address of today has it.
+fn long_letter(text: &[u8]) -> Option<(u8, usize)> {
+    match *text {
+        [first @ (0xc0 | 0xc1), last @ 0x80..=0xbf, ..] => Some((first << 6 | last & 0x3f, 2)),
+        [0xe0, middle @ (0x80 | 0x81), last @ 0x80..=0xbf, ..] => Some((middle << 6 | last & 0x3f, 3)),
+        _ => None,
+    }
+}
+
+/// The text as an old decoder reads it, which takes a letter in more bytes than it needs.
+fn shorten(text: &[u8]) -> Option<Vec<u8>> {
+    let (mut out, mut at) = (Vec::with_capacity(text.len()), 0);
+    while at < text.len() {
+        let (letter, size) = long_letter(&text[at..]).unwrap_or((text[at], 1));
+        out.push(letter);
+        at += size;
+    }
+    (out.len() < text.len()).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,5 +186,25 @@ mod tests {
         assert_eq!(with_dots(b"/a/%2e./b").unwrap(), b"/a/../b");
         assert_eq!(with_dots(b"/a/..b/./c"), None);
         assert_eq!(all("/a/../b").unwrap(), ["/a/../b", "/a/.."]);
+    }
+
+    /// `C0 AF` and `E0 80 AF` are `/` for GlassFish 4 and other old decoders.
+    #[test]
+    fn a_letter_in_too_many_bytes_is_that_letter() {
+        let readings = Readings::default();
+        for path in [&b"/a\xc0\xafb"[..], b"/a\xe0\x80\xafb", b"/a%C0%AFb", b"/\xc1\xa1/b"] {
+            let mut all = Vec::new();
+            assert!(!is_plain(path, &readings) && read(path, false, &mut all), "{path:?}");
+            assert!(all.contains(&b"/a/b".to_vec()), "{path:?}: {all:?}");
+        }
+        // Upwards, or still encoded after two rounds: nobody can say what an application reads.
+        for path in [&b"/a/\xc0\xae\xc0\xae/b"[..], b"/a/%c0%ae%c0%ae/b", b"/a%25C0%25AFb"] {
+            assert!(!read(path, false, &mut Vec::new()), "{path:?}");
+        }
+        // Letters of other languages, also as old pages write them, stay as they are.
+        for path in ["/\u{c0}-propos/\u{e9}t\u{e9}", "/\u{e01}\u{e32}\u{e23}", "/\u{65e5}\u{672c}"] {
+            assert!(is_plain(path.as_bytes(), &readings) && shorten(path.as_bytes()).is_none(), "{path}");
+        }
+        assert!(is_plain(b"/\xc0-propos", &readings) && shorten(b"/\xc0-propos").is_none());
     }
 }

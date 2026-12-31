@@ -585,6 +585,7 @@ conditions about `{path}` that contain such a line.
 | Leave out spaces, control characters and dots at the end of a part | `/admin%20/users`, `/admin./users` |
 | Read `\` as `/` | `/admin%5Cusers` |
 | Decode the path a second or third time | `/admin%252Fusers` |
+| Accept `/` in a longer form that UTF-8 forbids | `/admin%C0%AFusers` |
 | End the path at an encoded `?` or `#` | `/admin/users%3F.css` |
 | Read `..` as an ordinary name | `/admin/../open` counts as a path below `/admin/` as well |
 | Treat a path with and without a slash at the end alike | `/admin/users/` |

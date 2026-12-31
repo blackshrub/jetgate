@@ -36,6 +36,8 @@ fn a_closed_path_stays_closed_however_it_is_written() {
         "/%5cpapp/x",
         "/papp%5cx",
         "/papp%20/x",
+        "/papp%C0%AFx",
+        "/pap%c1%b0/x",
         "/papp./x",
         "/%2570app/x",
         "/papp%252fx",
@@ -71,7 +73,14 @@ fn a_closed_path_stays_closed_however_it_is_written() {
     ];
     assert_eq!(others(&server, 403, &closed), []);
     // Nobody can say where such a path leads.
-    let doubtful = ["/open/..;/papp/x", "/open/..%5cpapp/x", "/open/%252e%252e/papp/x", "/open/..%20/papp/x", "/%25252570app/x"];
+    let doubtful = [
+        "/open/..;/papp/x",
+        "/open/%c0%ae%c0%ae/papp/x",
+        "/open/..%5cpapp/x",
+        "/open/%252e%252e/papp/x",
+        "/open/..%20/papp/x",
+        "/%25252570app/x",
+    ];
     assert_eq!(others(&server, 400, &doubtful), []);
 }
 
