@@ -571,6 +571,49 @@ Two cases are left to the application:
 An application may also respond to a `GET` that names another method. jetgate marks this response `Cache-Control: private`, so that a cache in
 front of it does not give it to other visitors.
 
+### Other spellings of a path
+
+Many applications respond to `/ADMIN/users` or `/admin;x/users` as they do to `/admin/users`. If a site has rules by path, jetgate checks a
+request against the rules for each path that an application can read in it. An application receives the request only if all of these rules
+allow it. This applies to path blocks with `allow`, `deny`, `login`, `token`, `ask`, `limit`, `internal` or a `respond` from 400 on, and to
+conditions about `{path}` that contain such a line.
+
+| What some applications do | A request that then reaches `/admin/users` |
+| --- | --- |
+| Ignore capital letters | `/Admin/users` |
+| Leave out what follows a `;` in a part of the path | `/admin;a=1/users` |
+| Leave out spaces, control characters and dots at the end of a part | `/admin%20/users`, `/admin./users` |
+| Read `\` as `/` | `/admin%5Cusers` |
+| Decode the path a second or third time | `/admin%252Fusers` |
+| End the path at an encoded `?` or `#` | `/admin/users%3F.css` |
+| Read `..` as an ordinary name | `/admin/../open` counts as a path below `/admin/` as well |
+| Treat a path with and without a slash at the end alike | `/admin/users/` |
+| Run a script and pass on what follows its name | `/xmlrpc.php/x` runs `/xmlrpc.php` |
+
+The application receives the path as it was sent. Three consequences are visible to visitors:
+
+- `/admin/*` applies to `/admin` too if an application responds there.
+- A request receives 400 if one part leads upwards for some applications only, as in `/open/..;/admin`, or if the path is still encoded after
+  three rounds.
+- If two applications in one site differ only by capital letters, as `/Team/*` and `/team/*`, each one keeps its own rules.
+
+A block for exactly one path settles the question for this path. In this example, everybody may open `/team`, and the pages below it
+require a login:
+
+```jetgate
+www.example.com {
+  app 127.0.0.1:3000
+  /team/* login /etc/jetgate/staff
+  /team allow all
+}
+```
+
+Files that jetgate itself sends are not affected: it opens only the file with exactly this name. A pattern such as `~ ^/Admin/` applies to
+capital and small letters as well when an application responds.
+
+An application can have further addresses for the same page, for example `/index.php?page=admin` or a translated name. jetgate does not know
+them. Close them too, or require the login in the application.
+
 ## Conditions
 
 `if` applies its lines to the requests that meet a condition. This example is a filter in front of the Docker socket. A program that
@@ -689,12 +732,14 @@ example.com {
 - Close a path that only the server itself may use with [`internal`](configuration.md#named-blocks-and-internal-paths) in its block. A
   `deny all` or `respond 403` would also refuse internal redirects.
 - `respond` lines of the site itself keep the file order. One that stands before a `rewrite` of the site sees only the path before it.
+- A path block with `login`, `deny`, `limit` or another access rule of its own and a `rewrite` applies its rule first. The rules of the new
+  path follow. What the whole site requires depends on the new path only, so `rewrite` can lead to a block with `login off`.
 
 `jetgate explain https://shop.example.com/` names every condition that can change the response to an address. With `--from 203.0.113.7` it
 says whether this visitor gets in, and which line decides ([Try it as this visitor](help.md#try-it-as-this-visitor)).
 
 Configuration files of nginx keep the rules of nginx. Only the last matching condition in a `location` applies. In `match like nginx` mode,
-a `return` or redirect in the rewrite phase takes effect before the access checks.
+a `return`, a redirect or a `rewrite` to another `location` takes effect before the access checks.
 
 ## Signed links
 

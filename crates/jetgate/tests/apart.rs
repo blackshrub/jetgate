@@ -240,6 +240,28 @@ fn the_page_for_an_error_and_the_page_itself_are_kept_apart() {
     }
 }
 
+/// The login of a path holds for another spelling of it as well, and so does what the application is told about the visitor.
+#[test]
+fn a_page_at_another_spelling_is_for_the_same_visitor() {
+    let bob = format!("Authorization: {}\r\n", basic("bob:bobs"));
+    let alice = format!("Authorization: {}\r\n", basic("alice:secret"));
+    for key in ["", "cache-key {host}{uri}"] {
+        let origin = teller(PUBLIC);
+        let app = origin.address;
+        let lines = format!("{key}\napp-header X-Role {{user}}\n/staff/* login ./users Staff");
+        let config =
+            format!("example.org {{\nlisten 127.0.0.1:0\nrules off\nheader X-Cache {{cache}}\ncache 10m\napp {app}\n{lines}\n}}\n");
+        let server = Server::with(&config, &[("users", USERS)]);
+        for target in ["/STAFF/page", "/staff;a/page", "/staff/page"] {
+            for (who, role) in [(&bob, "role=bob "), (&alice, "role=alice "), (&bob, "role=bob ")] {
+                let answer = ask(&server, target, who);
+                assert!(answer.starts_with("HTTP/1.1 200 ") && answer.contains(role), "{key} {target}\n{answer}");
+            }
+            assert!(ask(&server, target, "").starts_with("HTTP/1.1 401 "), "{key} {target}");
+        }
+    }
+}
+
 /// An application lets somebody have a page of another block. The next one who asks for the same address has to ask it again.
 #[test]
 fn a_page_that_an_application_has_sent_somebody_to_is_not_for_all() {

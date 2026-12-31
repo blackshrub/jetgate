@@ -1,6 +1,9 @@
 //! Patterns for paths, names and values, as nginx and its users write them.
 use pcre2::bytes::RegexBuilder;
-use std::{fmt, sync::Arc};
+use std::{
+    fmt, mem,
+    sync::{Arc, OnceLock},
+};
 
 /// A regular expression. The names of its groups are kept, because what they match gets that name.
 #[derive(Clone)]
@@ -12,6 +15,8 @@ struct Inner {
     /// The number of each group that has a name.
     names: Vec<(usize, String)>,
     has_groups: bool,
+    /// The same pattern where capitals do not count, once somebody has asked for it.
+    any_case: OnceLock<Option<Pattern>>,
 }
 
 enum Engine {
@@ -34,7 +39,13 @@ impl Pattern {
             },
         };
         let (names, groups) = names(text);
-        Ok(Self(Arc::new(Inner { text: whole, engine, names, has_groups: groups > 0 })))
+        Ok(Self(Arc::new(Inner { text: whole, engine, names, has_groups: groups > 0, any_case: OnceLock::new() })))
+    }
+
+    /// The same pattern where capitals do not count. Nothing if it names none, or if they do not count here either.
+    pub fn any_case(&self) -> Option<&Self> {
+        let make = || has_own_capitals(&self.0.text).then(|| Self::new(&self.0.text, true).ok()).flatten();
+        self.0.any_case.get_or_init(make).as_ref()
     }
 
     pub fn text(&self) -> &str {
@@ -122,6 +133,22 @@ fn names(pattern: &str) -> (Vec<(usize, String)>, usize) {
     (names, number)
 }
 
+/// Whether a pattern names capitals, and not only a kind of signs such as `[A-Z]` or `\S`.
+fn has_own_capitals(pattern: &str) -> bool {
+    let (mut is_kind, mut is_behind_mark) = (false, false);
+    !pattern.starts_with("(?i)")
+        && pattern.bytes().any(|sign| {
+            let is_marked = mem::take(&mut is_behind_mark);
+            match sign {
+                b'\\' if !is_marked => is_behind_mark = true,
+                b'[' if !is_marked => is_kind = true,
+                b']' if !is_marked => is_kind = false,
+                _ => return sign.is_ascii_uppercase() && !is_marked && !is_kind,
+            }
+            false
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +177,15 @@ mod tests {
         assert!(Pattern::new("\\.PNG$", true).unwrap().is_match(b"/a.png"));
         assert!(Pattern::new("(", false).is_err());
         assert_eq!(names("^(www\\.)?(?P<host>[(a]+)\\((?<b>.)(?:x)(?=y)"), (vec![(2, "host".to_owned()), (3, "b".to_owned())], 3));
+    }
+
+    #[test]
+    fn kinds_of_signs_are_no_capitals() {
+        for pattern in ["^/admin", "^/[A-Za-z]+", r"^/\S+\D", "(?i)^/Admin", r"[\]A]"] {
+            assert!(!has_own_capitals(pattern), "{pattern}");
+        }
+        for pattern in ["^/Admin", "[a-z]X", r"\\Admin", r"\[A"] {
+            assert!(has_own_capitals(pattern), "{pattern}");
+        }
     }
 }

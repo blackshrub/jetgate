@@ -36,6 +36,21 @@ example.com {
 
 jetgate does not disclose its own name either.
 
+## Content types that a browser may not change
+
+`X-Content-Type-Options: nosniff` tells a browser to use a style sheet or a script only if its content type is right. jetgate does not send this
+header by default: an application that states a wrong type for such a file would lose its design or its functions. If the types of your
+application are right, add the header:
+
+```jetgate
+example.com {
+  app 127.0.0.1:3000
+  header X-Content-Type-Options nosniff
+}
+```
+
+Files that jetgate delivers have the type that belongs to their ending. Set this header for sites on which visitors can upload files.
+
 ## Browser caching
 
 `expires` states how long a browser may use its copy of a file. Errors do not receive this header, so a missing page is not stored for 30

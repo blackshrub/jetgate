@@ -406,6 +406,42 @@ rewrite ^/old/(.*)$ /{1}
     gets(&in_order, "/old/store/s.txt", 401, 200, "store");
 }
 
+/// A block that sends its requests on asks those who come to it first, as it does with "try".
+#[test]
+fn a_rewrite_leaves_no_rule_behind() {
+    let lines = "respond 200 {path}\n/in/* { respond 200 \"in {path}\" }\n\
+         /login/* {\nlogin ./users Staff\nrewrite ^/login/(.*) /in/{1}\n}\n\
+         /deny/* {\ndeny all\nrewrite ^/deny/(.*) /in/{1}\n}\n\
+         /limit/* {\nlimit 1/h per client burst 0\nrewrite ^/limit/(.*) /in/{1}\n}\n\
+         /internal/* {\ninternal\nrewrite ^/internal/(.*) /in/{1}\n}\n\
+         /if/* {\nif {path} is not /if/open { deny all }\nrewrite ^/if/(.*) /in/{1}\n}\n\
+         /way/* rewrite ^/way/(.*) /deny/{1}\n/way/shut/* login ./users Staff\n\
+         /method/* {\nif {method} is DELETE { deny all }\nrewrite ^/method/(.*) /in/{1}\n}\n\
+         /open/* rewrite ^/open/(.*) /in/{1}\n/try/* { try /none @named }\n\
+         @named {\nlogin ./users Staff\nrewrite ^/try/(.*) /in/{1}\n}";
+    let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}\n"), &[("users", USERS)]);
+    let bob = format!("Authorization: {}\r\n", basic("bob:bobs"));
+    let say = |target: &str, more: &str| does(&server, "GET", target, more);
+    for target in ["/login/a", "/try/a"] {
+        assert_eq!(say(target, "").0, 401, "{target}");
+        let (status, answer) = say(target, &bob);
+        assert!(status == 200 && answer.ends_with("in /in/a"), "{target}: {answer}");
+    }
+    assert_eq!(["/deny/a", "/way/a", "/if/a"].map(|target| say(target, "").0), [403; 3]);
+    assert_eq!(["/way/shut/a", "/internal/a"].map(|target| say(target, "").0), [401, 404]);
+    assert_eq!(["/open/a", "/if/open", "/limit/a", "/limit/a"].map(|target| say(target, "").0), [200, 200, 200, 429]);
+    let delete = "X-HTTP-Method-Override: DELETE\r\n";
+    assert_eq!([say("/method/a", ""), say("/method/a", delete)].map(|(status, _)| status), [200, 403]);
+}
+
+/// What the whole site asks for is up to the path that the request gets to, so that a part of it may be open.
+#[test]
+fn a_rewrite_may_lead_to_an_open_part_of_a_closed_site() {
+    let lines = "login ./users Staff\nrespond 200 {path}\n/old/* rewrite ^/old/(.*) /public/{1}\n/public/* login off";
+    let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}\n"), &[("users", USERS)]);
+    assert_eq!(["/old/a", "/public/a", "/a"].map(|target| does(&server, "GET", target, "").0), [200, 200, 401]);
+}
+
 /// A file that `try` finds under another path is as closed as at its own address.
 #[test]
 fn a_file_with_another_name_keeps_its_rules() {

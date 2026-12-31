@@ -4,15 +4,16 @@ use crate::{
     exchange::{self, fault},
     files::{Entry, What},
     http::write_field,
-    known::{AtHand, Door, Known, again::Aim, clean, doors, encode},
-    login, signin, why,
+    known::{AtHand, Door, Known, Place, again::Aim, clean, doors, encode},
+    login, signin, spelling, why,
 };
 use config::{
     model::{
-        Access, Answer, App, Area, Ask, Beside, Drive, Guard, Kind, List, Login, Net, NewPath, NewStatus, Otherwise, Respond, Settings,
-        Step, TakeOut, Test, Then, To, Written,
+        Access, Answer, App, Area, Ask, Beside, Drive, Guard, Kind, List, Login, Net, NewPath, NewStatus, Otherwise, Readings, Respond,
+        Settings, Step, TakeOut, Test, Then, To, Written,
     },
     pattern::Pattern,
+    spelling::Spelling,
     types,
     value::{Piece, Text, Value},
 };
@@ -80,6 +81,8 @@ enum Turn<'s> {
 pub enum Pending<'s> {
     Respond(&'s Respond),
     Redirect(u16, Vec<u8>),
+    /// The request goes on at another path.
+    GoOn(Place),
 }
 
 impl<'s> Pending<'s> {
@@ -87,6 +90,10 @@ impl<'s> Pending<'s> {
         match self {
             Self::Respond(response) => say(known, response),
             Self::Redirect(status, to) => Next::Move(status, to),
+            Self::GoOn(place) => {
+                known.move_to(place);
+                go(known)
+            }
         }
     }
 
@@ -341,16 +348,19 @@ fn judge<'s>(known: &mut Known<'s>, block: &'s Area, steps: &'s [Step], look: Lo
 
 /// Has the rules for another path judge the request as well, because the file or the script that answers it lies there: it is as closed as at its
 /// own address. Returns the answer if they refuse the request without asking for anything.
-fn judge_at<'s>(known: &mut Known<'s>, path: Vec<u8>, called: Option<&'s Area>) -> Option<Next<'s>> {
+fn judge_at<'s>(known: &mut Known<'s>, path: Vec<u8>, called: Option<Led<'s>>) -> Option<Next<'s>> {
     let (area, case) = (known.area, known.case);
     let refused = stand_at(known, path, called);
     let there = known.area;
-    let refused = match (refused, &there.answer) {
-        (Ok(()), Answer::Respond(respond)) if respond.status >= 400 => Err(Pending::Respond(respond)),
-        (refused, _) => refused,
-    };
     if let Err(refused) = refused {
         return Some(refused.after_access(known).unwrap_or_else(|| answer(known)));
+    }
+    if let Answer::Respond(respond) = &there.answer
+        && respond.status >= 400
+    {
+        // Whoever may not come in there does not get this answer either.
+        known.pending = Some(Pending::Respond(respond));
+        return Some(allowed(known).unwrap_or_else(|| answer(known)));
     }
     be_in(known, area, case);
     note_rules(known, there);
@@ -364,7 +374,7 @@ fn judge_named<'s>(known: &mut Known<'s>, called: Option<&'s Area>) -> Option<Ne
         [] => None,
         [_] => {
             let path = known.path().to_vec();
-            known.with_named(|known| judge_at(known, path, called))
+            known.with_named(|known| judge_at(known, path, called.map(Led::to)))
         }
         _ => {
             why::because(
@@ -378,11 +388,26 @@ fn judge_named<'s>(known: &mut Known<'s>, called: Option<&'s Area>) -> Option<Ne
     }
 }
 
-/// Has the request stand in the block of another path or in the one that was called by its name, in the case that holds there. An answer comes back if a
+/// A block that is known already, and the patterns that have led there.
+#[derive(Clone)]
+struct Led<'s> {
+    block: &'s Area,
+    patterns: Vec<&'s Pattern>,
+}
+
+impl<'s> Led<'s> {
+    fn to(block: &'s Area) -> Self {
+        Self { block, patterns: Vec::new() }
+    }
+}
+
+/// Has the request stand in the block of another path or in the one that is known already, in the case that holds there. An answer comes back if a
 /// condition refuses the request.
-fn stand_at<'s>(known: &mut Known<'s>, path: Vec<u8>, called: Option<&'s Area>) -> Result<(), Pending<'s>> {
-    let mut patterns: Vec<&Pattern> = Vec::new();
-    let block = called.unwrap_or_else(|| known.site.find_by(&path, |pattern| patterns.push(pattern)));
+fn stand_at<'s>(known: &mut Known<'s>, path: Vec<u8>, called: Option<Led<'s>>) -> Result<(), Pending<'s>> {
+    let Led { block, patterns } = called.unwrap_or_else(|| {
+        let mut patterns = Vec::new();
+        Led { block: known.site.find_by(&path, |pattern| patterns.push(pattern)), patterns }
+    });
     known.with_path(path.clone(), |known| {
         let case = case_here(known, Look::Refusals)?;
         stand_in(known, block, case);
@@ -391,6 +416,127 @@ fn stand_at<'s>(known: &mut Known<'s>, path: Vec<u8>, called: Option<&'s Area>) 
             judge(known, block, &block.steps, Look::Refusals)
         })
     })
+}
+
+/// Other spellings of a path, and the path itself if conditions judge it.
+struct Others {
+    of: Option<Vec<u8>>,
+    paths: Vec<Vec<u8>>,
+}
+
+/// Has the rules for the other spellings of the path judge the request as well, before a program gets it: nobody knows which one it goes by. `is_file`:
+/// the path names a script that lies there under just this name. Returns nothing if the program may have the request.
+fn reread<'s>(known: &mut Known<'s>, answer: &'s Answer, is_file: bool) -> Option<Next<'s>> {
+    let readings: &'s Readings = known.site.readings.as_deref()?;
+    if mem::replace(&mut known.is_reread, true) {
+        return None;
+    }
+    // The configuration itself names some pages for errors, and those who are asked about a request.
+    let is_ours = known.is_fixed_page && known.block.is_empty() || known.is_beside && known.within.is_none();
+    if is_ours && known.left.is_empty() {
+        return None;
+    }
+    // It gets the path as it was sent as well.
+    let gets_raw = !known.is_page || !known.left.is_empty();
+    let raw = if gets_raw { spelling::with_dots(known.asked_path()) } else { None };
+    // With `stop`, the path that it gets is not one of this site.
+    let own = (!is_ours && !is_file && !known.is_final).then(|| known.path());
+    let left = known.left.iter().map(|path| (&path[..], false)).chain(own.map(|path| (path, true)));
+    let left = left.filter(|(path, _)| !readings.exact.contains(*path) && !spelling::is_plain(path, readings));
+    // Our own way to FastCGI looks for the rules of a script itself if something follows its name.
+    let is_split = !known.area.settings.like_nginx && known.area.fcgi().is_some_and(|fcgi| fcgi.split.is_some());
+    let mut all: Vec<Others> = Vec::new();
+    for (path, is_own, is_raw) in left.map(|(path, is_own)| (path, is_own, false)).chain(raw.iter().map(|path| (&path[..], true, true))) {
+        let mut others = Vec::new();
+        if !spelling::read(path, !(is_own && is_split), &mut others) {
+            return Some(unclear(known));
+        }
+        others.retain(|other| !all.iter().any(|one| one.paths.contains(other)));
+        if !others.is_empty() {
+            spelling::add_slashes(&mut others, readings);
+            all.push(Others { of: (!is_raw && readings.judges).then(|| path.to_vec()), paths: others });
+        }
+    }
+    if all.is_empty() {
+        return None;
+    }
+    // The rules of these have judged the request already.
+    let mut judged = vec![known.area.block];
+    judged.extend(known.left.iter().map(|path| known.site.find(path).number));
+    for Others { of, paths } in all {
+        let usual = of.map(|path| rules_at(known, path, None));
+        for other in paths {
+            if let Some(refused) = judge_spelling(known, readings, other, &judged, usual) {
+                return Some(refused);
+            }
+        }
+    }
+    if known.rules.is_empty() && !known.is_unsettled() {
+        return None;
+    }
+    known.at_hand = Some(AtHand::Answer(answer));
+    Some(self::answer(known))
+}
+
+/// Refuses a path of which nobody can say which rules it has to meet.
+fn unclear<'s>(known: &mut Known) -> Next<'s> {
+    let detail = "The path is written in such a way that some applications take it for another one, and nobody can say for which.";
+    why::because(known, why::Kind::Access, None, detail);
+    Next::Refuse(400)
+}
+
+/// The block for a path in the case that holds there. Nothing if a condition refuses the request there.
+fn rules_at<'s>(known: &mut Known<'s>, path: Vec<u8>, called: Option<Led<'s>>) -> Option<&'s Area> {
+    let (area, case) = (known.area, known.case);
+    let is_let_in = stand_at(known, path, called).is_ok();
+    let there = known.area;
+    be_in(known, area, case);
+    is_let_in.then_some(there)
+}
+
+/// Has the rules for one of these spellings judge the request. `usual`: what `rules_at` says of the path itself. If lines of the site let it pass
+/// there because they change the path later, they let its spellings pass as well.
+fn judge_spelling<'s>(
+    known: &mut Known<'s>,
+    readings: &'s Readings,
+    path: Vec<u8>,
+    judged: &[usize],
+    usual: Option<Option<&'s Area>>,
+) -> Option<Next<'s>> {
+    let small = path.to_ascii_lowercase();
+    // A pattern with capitals may hide behind another one that fits as well.
+    for is_loose in [false, true].into_iter().take(1 + usize::from(readings.has_pattern)) {
+        let mut patterns = Vec::new();
+        let spelling = Spelling { path: &path, small: &small, is_loose };
+        let block = known.site.find_alike(readings, &spelling, |pattern| patterns.push(pattern));
+        let is_judged = judged.contains(&block.number);
+        if is_judged && !readings.judges {
+            continue;
+        }
+        if !is_judged && !patterns.is_empty() && readings.parts.contains(&block.number) {
+            return Some(unclear(known));
+        }
+        let is_small = patterns.iter().any(|pattern| !pattern.is_match(&path));
+        let ways = [(&path, !is_small), (&small, is_small || readings.judges && small != path)];
+        for (path, _) in ways.into_iter().filter(|(_, is_meant)| *is_meant) {
+            let led = Led { block, patterns: patterns.clone() };
+            if let Some(usual) = usual {
+                let is_same = match (usual, rules_at(known, path.clone(), Some(led.clone()))) {
+                    (Some(one), Some(other)) => one.settings.asks_like(&other.settings) && one.settings.limits == other.settings.limits,
+                    (one, other) => one.is_none() && other.is_none(),
+                };
+                if is_same && !matches!(&block.answer, Answer::Respond(respond) if respond.status >= 400) {
+                    continue;
+                }
+            }
+            let judge = |known: &mut Known<'s>| known.with_goal(|known| judge_at(known, path.clone(), Some(led.clone())));
+            let refused = judge(known).or_else(|| if known.named_methods().len() == 1 { known.with_named(judge) } else { None });
+            if refused.is_some() {
+                return refused;
+            }
+        }
+    }
+    None
 }
 
 /// Whether this visitor may do the same at another path as at the one where the request is, by what the conditions say about both.
@@ -424,7 +570,7 @@ fn note_site<'s>(known: &mut Known<'s>, block: &'s Area) {
 }
 
 /// Answers with what was found under another path, once the rules there have let the request pass.
-fn found_there<'s>(known: &mut Known<'s>, found: AtHand) -> Next<'s> {
+fn found_there<'s>(known: &mut Known<'s>, found: AtHand<'s>) -> Next<'s> {
     known.is_inside = true;
     if let Some(refused) = judge_at(known, known.path().to_vec(), None) {
         return refused;
@@ -437,7 +583,20 @@ fn found_there<'s>(known: &mut Known<'s>, found: AtHand) -> Next<'s> {
 fn enter<'s>(known: &mut Known<'s>) -> Turn<'s> {
     let block = known.area;
     stand_in(known, block, known.site_case);
-    steps(known, block, &block.steps)
+    // With nginx, a request leaves a block before anybody has looked at its rules.
+    let before = (!block.settings.like_nginx && !block.steps.is_empty()).then(|| known.place());
+    let turn = steps(known, block, &block.steps);
+    match before {
+        // A rule that somebody has written into the block is there for those who come to it, wherever they are sent on to.
+        Some(before) if matches!(turn, Turn::Again) && has_own_rules(known) => Turn::Done(Pending::GoOn(known.move_to(before))),
+        _ => turn,
+    }
+}
+
+/// Whether the block where the request is asks for anything else than the site, or may do so for the method that the request names.
+fn has_own_rules(known: &Known) -> bool {
+    let (own, site) = (&known.area.settings, &known.site.area.in_case(known.site_case).settings);
+    !own.asks_like(site) || own.limits != site.limits || !known.named_methods().is_empty()
 }
 
 /// Has a block answer as it is in a case of the site.
@@ -503,6 +662,10 @@ fn in_order<'s>(known: &mut Known<'s>, block: &'s Area, all: &'s [Step], changed
                         to.extend_from_slice(query);
                     }
                     return Turn::Done(Pending::Redirect(if let Then::Redirect(status) = then { *status } else { 302 }, to));
+                }
+                // The lines of the site come before the rules for a path.
+                if block.number != known.site.area.number {
+                    known.leave();
                 }
                 known.go_to(to, query);
                 match then {
@@ -895,7 +1058,7 @@ fn found<'s>(known: &mut Known<'s>) -> Next<'s> {
     }
     match known.at_hand.take() {
         Some(AtHand::File(file)) => return Next::File(file),
-        Some(AtHand::Answer) => return by(known, &area.answer),
+        Some(AtHand::Answer(answer)) => return by(known, answer),
         None => {}
     }
     if let Some(next) = by_drive(known, area) {
@@ -932,7 +1095,7 @@ fn found<'s>(known: &mut Known<'s>) -> Next<'s> {
             continue;
         }
         let is_sent = matches!((&area.answer, &found.what), (Answer::Files, What::File(_)));
-        let at_hand = if is_sent { AtHand::File(found) } else { AtHand::Answer };
+        let at_hand = if is_sent { AtHand::File(found) } else { AtHand::Answer(&area.answer) };
         // What follows a script in the path belongs to it.
         if path != known.path() && (area.fcgi().is_none() || known.script().0 != path) {
             known.find_at(path);
@@ -947,6 +1110,7 @@ fn found<'s>(known: &mut Known<'s>) -> Next<'s> {
         Otherwise::Status(status) => Next::Refuse(*status),
         Otherwise::Path(text) => {
             let (path, query) = known.way(text, None, false);
+            known.leave();
             known.go_to(path, Some(query.unwrap_or_default()));
             go(known)
         }
@@ -1001,7 +1165,9 @@ fn by<'s>(known: &mut Known<'s>, answer: &'s Answer) -> Next<'s> {
             }
         }
         Answer::App(app) => {
-            let Some(fcgi) = app.fcgi().filter(|fcgi| fcgi.is_checked || fcgi.split.is_some()) else { return Next::Forward(app) };
+            let Some(fcgi) = app.fcgi().filter(|fcgi| fcgi.is_checked || fcgi.split.is_some()) else {
+                return reread(known, answer, false).unwrap_or(Next::Forward(app));
+            };
             let (script, rest) = known.script();
             if !rest.is_empty()
                 && let Some(next) = in_its_block(known, &script)
@@ -1011,7 +1177,10 @@ fn by<'s>(known: &mut Known<'s>, answer: &'s Answer) -> Next<'s> {
             // Whoever looks for scripts that are not there does not keep the application busy.
             let is_there = || lies_at(known, &script).is_some_and(|entry| entry.file().is_some());
             let is_strange = || known.area.settings.guard == Guard::On && careless::is_uploaded(&script);
-            if fcgi.is_checked && (!is_there() || is_strange()) { Next::Refuse(404) } else { Next::Forward(app) }
+            if fcgi.is_checked && (!is_there() || is_strange()) {
+                return Next::Refuse(404);
+            }
+            reread(known, answer, fcgi.is_checked && rest.is_empty()).unwrap_or(Next::Forward(app))
         }
         Answer::Respond(respond) => say(known, respond),
         Answer::Purge(what) => Next::Purge(what),
@@ -1274,6 +1443,12 @@ pub fn page<'s>(known: &mut Known<'s>, status: u16) -> Option<Next<'s>> {
         set_out(known)
     };
     known.failed = doors(settings);
+    // Whoever was refused gets the page without being judged for that path again.
+    if known.is_reread {
+        known.left.clear();
+    } else if aim.is_some() {
+        known.leave();
+    }
     // Some errors come before anybody was asked for anything. Everybody gets a text or a file for them that the line itself names, but nothing
     // that depends on what they have sent: for that the rules count.
     known.is_lenient = known.failed.iter().zip(&known.judged).any(|(door, judged)| door.is_some() && door != judged);

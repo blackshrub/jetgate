@@ -3,11 +3,12 @@ use crate::{
     allowed::Allowed,
     pattern::Pattern,
     quick::Quick,
+    spelling::Spelling,
     tree::At,
     value::{Piece, Text, Value},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
@@ -310,6 +311,29 @@ pub struct Site {
     /// means.
     pub judging: Vec<(usize, At)>,
     pub by_method: ByMethod,
+    /// What its rules have to know about other spellings of a path. Nothing if they do not go by the path, or if no program answers.
+    pub readings: Option<Box<Readings>>,
+}
+
+/// What programs may take for the same path, as far as the names of the blocks in a site tell it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Readings {
+    /// Conditions judge the path, so each spelling has to be judged by itself.
+    pub judges: bool,
+    /// The names of blocks for just one path, as they are written. Whoever asks for one of them gets it, and nothing else is meant.
+    pub exact: HashSet<Vec<u8>>,
+    /// The blocks for just one path whose names have capitals: those of each block by their names in small letters.
+    pub small: HashMap<usize, HashMap<Vec<u8>, usize>>,
+    /// Some names or patterns have capitals, or one of the patterns has.
+    pub has_capitals: bool,
+    pub has_pattern: bool,
+    /// The numbers of the blocks whose rules need a part that a pattern has found in the path, such as `limit 5/m per {1}`.
+    pub parts: HashSet<usize>,
+    /// Paths in small letters that lead to other rules with a slash at the end more or less.
+    pub slashes: HashSet<Vec<u8>>,
+    /// The same may hold for any path because of a pattern: with a slash more, or with one less.
+    pub adds: bool,
+    pub takes: bool,
 }
 
 /// Whether rules of a site go by the method, and then for which requests a method counts too that a header or the query names for the application.
@@ -1847,6 +1871,16 @@ impl Site {
         area
     }
 
+    /// The same for another spelling of a path.
+    pub fn find_alike<'a>(&'a self, readings: &Readings, spelling: &Spelling, mut each: impl FnMut(&'a Pattern)) -> &'a Arc<Area> {
+        let mut area = &self.area;
+        while let Some((below, pattern, _)) = area.find_as(&Alike(readings, spelling)) {
+            area = below;
+            pattern.filter(|pattern| below.keeps_parts || !pattern.names().is_empty()).into_iter().for_each(&mut each);
+        }
+        area
+    }
+
     /// The block for a script, when something follows its name in the path. Nothing if a block names more of the path than the script itself.
     pub fn find_script<'a>(&'a self, path: &[u8], script: &[u8], each: impl FnMut(&'a Pattern)) -> Option<&'a Arc<Area>> {
         let mut area = &self.area;
@@ -1879,6 +1913,54 @@ impl Site {
     }
 }
 
+/// How a path is compared with the names of the blocks in one.
+trait Compare {
+    fn exact(&self, area: &Area) -> Option<usize>;
+    /// The place in the list of the longest beginning.
+    fn start(&self, area: &Area) -> Option<usize>;
+    fn is_match(&self, pattern: &Pattern) -> bool;
+}
+
+impl Compare for &[u8] {
+    fn exact(&self, area: &Area) -> Option<usize> {
+        area.exact.get(*self).copied()
+    }
+
+    fn start(&self, area: &Area) -> Option<usize> {
+        area.starts.iter().position(|(start, ..)| self.starts_with(start))
+    }
+
+    fn is_match(&self, pattern: &Pattern) -> bool {
+        pattern.is_match(self)
+    }
+}
+
+/// Without a difference between capitals and small letters. If two names differ only by them, the one that is written like the path counts, and
+/// then the one in small letters.
+struct Alike<'a>(&'a Readings, &'a Spelling<'a>);
+
+impl Compare for Alike<'_> {
+    fn exact(&self, area: &Area) -> Option<usize> {
+        let Self(readings, Spelling { path, small, .. }) = self;
+        let found = area.exact.get(*path).or_else(|| area.exact.get(*small)).copied();
+        found.or_else(|| readings.small.get(&area.number)?.get(*small).copied())
+    }
+
+    fn start(&self, area: &Area) -> Option<usize> {
+        let path = self.1.path;
+        let is_alike = |start: &[u8]| path.get(..start.len()).is_some_and(|own| own.eq_ignore_ascii_case(start));
+        let first = area.starts.iter().position(|(start, ..)| is_alike(start))?;
+        let length = area.starts[first].0.len();
+        let same = || area.starts[first..].iter().take_while(|(start, ..)| start.len() == length);
+        let place = [path, self.1.small].into_iter().find_map(|path| same().position(|(start, ..)| path.starts_with(start)));
+        Some(first + place.unwrap_or_default())
+    }
+
+    fn is_match(&self, pattern: &Pattern) -> bool {
+        self.1.is_matched(pattern)
+    }
+}
+
 impl Area {
     /// The block as it is in one of its cases. In the first one no condition is met.
     pub fn in_case(&self, case: usize) -> &Self {
@@ -1894,16 +1976,20 @@ impl Area {
 
     /// An exact or pattern match settles the choice. A prefix alone can still yield to a pattern one level up.
     fn find(&self, path: &[u8]) -> Option<(&Arc<Self>, Option<&Pattern>, bool)> {
-        if let Some(&number) = self.exact.get(path) {
+        self.find_as(&path)
+    }
+
+    fn find_as(&self, path: &impl Compare) -> Option<(&Arc<Self>, Option<&Pattern>, bool)> {
+        if let Some(number) = path.exact(self) {
             return Some((&self.below[number], None, true));
         }
         let mut prefix = None;
-        if let Some(&(_, number, first)) = self.starts.iter().find(|(start, ..)| path.starts_with(start)) {
+        if let Some(&(_, number, first)) = path.start(self).map(|place| &self.starts[place]) {
             let below = &self.below[number];
             prefix = Some((below, None, false));
             if self.settings.like_nginx
                 && !below.below.is_empty()
-                && let Some(found) = below.find(path)
+                && let Some(found) = below.find_as(path)
             {
                 if found.2 {
                     return Some(found);
@@ -1914,7 +2000,7 @@ impl Area {
                 return prefix;
             }
         }
-        if let Some((pattern, number)) = self.patterns.iter().find(|(pattern, _)| pattern.is_match(path)) {
+        if let Some((pattern, number)) = self.patterns.iter().find(|(pattern, _)| path.is_match(pattern)) {
             return Some((&self.below[*number], Some(pattern), true));
         }
         prefix

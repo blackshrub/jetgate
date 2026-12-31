@@ -4,7 +4,7 @@
 use crate::{
     late::inside,
     load::find_drives,
-    model::{Answer, Area, Branch, Config, Map, Site, Step, Test},
+    model::{Answer, Area, Branch, Config, Map, Settings, Site, Step, Test},
     pattern::Pattern,
     tree::{At, Problem},
     value::{Piece, Text, Value},
@@ -34,32 +34,39 @@ fn judging(site: &Site, maps: &[Map], names: &[String]) -> Vec<(usize, At)> {
         return Vec::new();
     }
     let areas = site.areas();
-    let mut paths = Paths { maps, names, slots: HashSet::new() };
-    areas.iter().flat_map(|area| &area.patterns).for_each(|(pattern, _)| paths.note(pattern));
-    // What one step fills may be what the next one goes by.
-    let mut before = None;
-    while before != Some(paths.slots.len()) {
-        before = Some(paths.slots.len());
-        areas.iter().flat_map(|area| &area.steps).chain(&site.steps).for_each(|step| paths.learn(step, false));
-    }
+    let paths = Paths::of(site, maps, names);
+    let is_other = |one: &Settings, other: &Settings| !one.asks_like(other) || one.drive != other.drive;
     let mut found: Vec<(usize, At)> = Vec::new();
     for (drive, start, ..) in drives {
         let Some(area) = areas.iter().find(|area| area.number == drive.block) else { continue };
-        let at = [&site.steps, &area.steps].into_iter().find_map(|steps| paths.judged(area, steps, &start));
+        let at = [&site.steps, &area.steps].into_iter().find_map(|steps| paths.judged(area, steps, &start, is_other));
         found.extend(at.filter(|_| !found.iter().any(|(number, _)| *number == area.number)).map(|at| (area.number, at)));
     }
     found
 }
 
 /// What depends on the path of a request.
-struct Paths<'c> {
+pub struct Paths<'c> {
     maps: &'c [Map],
     /// What the names are called that a line or a pattern can fill.
     names: &'c [String],
     slots: HashSet<usize>,
 }
 
-impl Paths<'_> {
+impl<'c> Paths<'c> {
+    pub fn of(site: &Site, maps: &'c [Map], names: &'c [String]) -> Self {
+        let areas = site.areas();
+        let mut paths = Self { maps, names, slots: HashSet::new() };
+        areas.iter().flat_map(|area| &area.patterns).for_each(|(pattern, _)| paths.note(pattern));
+        // What one step fills may be what the next one goes by.
+        let mut before = None;
+        while before != Some(paths.slots.len()) {
+            before = Some(paths.slots.len());
+            areas.iter().flat_map(|area| &area.steps).chain(&site.steps).for_each(|step| paths.learn(step, false));
+        }
+        paths
+    }
+
     /// Notes the names that a pattern fills with parts of the path.
     fn note(&mut self, pattern: &Pattern) {
         let slots = pattern.names().iter().filter_map(|(_, name)| self.names.iter().position(|known| known == name));
@@ -89,6 +96,26 @@ impl Paths<'_> {
             Test::All(tests) | Test::Any(tests) => tests.iter().for_each(|test| self.learn_parts(test)),
             _ => {}
         }
+    }
+
+    /// Whether a text has a part of the path in it that a pattern has found.
+    pub fn has_part(&self, text: &Text) -> bool {
+        self.has_part_in(text, 0)
+    }
+
+    fn has_part_in(&self, text: &Text, depth: usize) -> bool {
+        text.values().any(|value| match value {
+            Value::Group(_) => true,
+            Value::Slot(slot) | Value::Defined(slot) => self.slots.contains(slot),
+            // Maps may lead to each other in a circle.
+            Value::Map(number) => {
+                depth > 8
+                    || self.maps.get(*number).is_some_and(|map| {
+                        [&map.from, &map.other].into_iter().chain(&map.values).any(|text| self.has_part_in(text, depth + 1))
+                    })
+            }
+            _ => false,
+        })
     }
 
     fn follow(&self, text: &Text) -> bool {
@@ -129,14 +156,14 @@ impl Paths<'_> {
         }
     }
 
-    /// The first condition by which the path decides who may do what in a block.
-    fn judged(&self, area: &Area, steps: &[Step], start: &[u8]) -> Option<At> {
+    /// The first condition by which the path decides who may do what in a block. `is_other` compares the settings in it with those around it.
+    pub fn judged(&self, area: &Area, steps: &[Step], start: &[u8], is_other: fn(&Settings, &Settings) -> bool) -> Option<At> {
         let is_left = steps.iter().any(Step::turns_away);
         steps.iter().find_map(|step| {
             let Step::If(branches) = step.inner() else { return None };
             // If one of them is not met, the next one counts.
             let judging = branches.iter().find(|branch| self.is_judging(branch, start))?;
-            branches.iter().any(|branch| decides(area, branch, 0, is_left)).then_some(judging.at)
+            branches.iter().any(|branch| decides(area, branch, 0, is_left, is_other)).then_some(judging.at)
         })
     }
 
@@ -149,14 +176,13 @@ impl Paths<'_> {
 
 /// Whether some visitors get in or do something else if a condition is met. `case` is that of the conditions around it. `is_left` says that a line
 /// behind it turns visitors away if nothing in it ends the steps before.
-fn decides(area: &Area, branch: &Branch, case: usize, is_left: bool) -> bool {
+fn decides(area: &Area, branch: &Branch, case: usize, is_left: bool, is_other: fn(&Settings, &Settings) -> bool) -> bool {
     let own = case + branch.case.unwrap_or_default();
     let (settings, usual) = (&area.in_case(own).settings, &area.in_case(case).settings);
-    let is_other = || !settings.asks_like(usual) || settings.drive != usual.drive;
     let ends = |step: &Step| step.turns_away() || is_left && matches!(step.inner(), Step::Break | Step::Respond(_));
-    is_other()
+    is_other(settings, usual)
         || branch.steps.iter().any(|step| match step.inner() {
-            Step::If(branches) => branches.iter().any(|branch| decides(area, branch, own, is_left)),
+            Step::If(branches) => branches.iter().any(|branch| decides(area, branch, own, is_left, is_other)),
             step => ends(step),
         })
 }

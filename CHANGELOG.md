@@ -71,6 +71,14 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   header passed and the application deleted the entry. Both methods [now have to be allowed](docs/access.md#methods-named-in-a-header). If you
   use such rules for WordPress, list `PUT`, `PATCH` and `DELETE`, because its editor saves in this way. In files of nginx, this applies to `GET`,
   `HEAD` and `OPTIONS` requests that name another method.
+- **Other spellings of a closed path:** many applications respond to `/ADMIN/x`, `/admin;/x`, `/admin%20/x` or `/xmlrpc.php/` as they do to
+  the path without these signs. jetgate compared a rule such as `/admin/* deny all` only with the path as it was written, so these requests
+  reached the application. The rules now apply to [other spellings of a path](docs/access.md#other-spellings-of-a-path) too. Before you
+  update, check rules like `/admin/*`: they close `/admin` as well if an application responds there. If this path is to stay open, add
+  `/admin allow all`.
+- **Access rules next to `rewrite`:** a path block with `login`, `deny`, `limit` or another access rule and a `rewrite` to another path did not
+  apply its rule. `/admin/* { login ./users; rewrite ^/admin/(.*) /index.php }` admitted everybody. The rule of the block now
+  [applies first](docs/access.md#conditions-and-internal-redirects). In files of nginx, `rewrite` comes before the access rules, as in nginx.
 - **`try` with another name:** with `try {path} {path}.html`, `/secret` delivered the file `/secret.html` without the login, the refusal or
   the limit that the block for `/secret.html` contains. These rules now apply. Files of Caddy with `try_files` had the same gap.
 - **External authentication:** the service received the path as the client had written it, while jetgate selects the file by the resolved
@@ -305,6 +313,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Changes of the configuration
 
+- **Rules that a folder leaves out:** with `*.key deny all` and `/downloads/* expires 30d`, `/downloads/a.key` can be read, because a block for
+  the start of a path comes first. `jetgate check` now names such rules and [where to repeat the line](docs/configuration.md#paths).
 - The [configuration guide](docs/configuration.md) explains how to name a file such as `access` where a keyword is also valid.
 
 - [`jetgate changes`](docs/running.md#returning-to-an-earlier-configuration) lists saved configurations and backups. After a rejected
