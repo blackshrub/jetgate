@@ -15,12 +15,13 @@ with the best result from any other server. For single runs, differences below 3
 - "99% within" shows how long it took to answer 99 out of every 100 requests at full load. Lower is better.
 - The complete tables, one page for each number of cores, are in [`bench/results/field`](../bench/results/field).
 
-## The lead by kind of work
+## Throughput by workload
 
-The highest number of requests per second, and the smallest and the largest lead over all loads and all numbers of cores:
+For each load and core count, we divided jetgate’s request rate by the highest rate among the other servers. The table shows
+the range of those ratios. Below 1×, another server handled more requests per second.
 
 <!-- leads -->
-|  | Highest rate of jetgate | Against the best other server | Where the lead is smallest |
+| Workload | jetgate peak (req/s) | Ratio range | Test with the lowest ratio |
 | --- | ---: | ---: | --- |
 | Firewall on | 1,157,129 | 10 to 49× | Every request different, 4 cores (Zentinel) |
 | Firewall on, by connections | 520,685 | 7.0 to 43× | 1 connection, 32 cores (Zentinel) |
@@ -57,9 +58,10 @@ On 32 cores, the client used 1,015 of 1,024 requested connections, except for Tr
 
 \* The memory of Traefik is no error. Its plugin loads one copy of the firewall, a WebAssembly module, for every request that is checked at
 the same time, and each copy takes about 0.3 GB. Memory use grew with the number of connections (2.3 GB with 8, 4.1 GB with 16, 8.4 GB with
-30, 18.9 GB with 63, 33.9 GB with 116). We requested 4 connections per core for Traefik and 32 for the other servers. For Traefik, remaining
-throughput uses the result with the same connection count and the firewall off. [Users of the plugin report the
-same](https://github.com/jcchavezs/coraza-http-wasm-traefik/issues/9), and its developer calls it an early version.
+30, 18.9 GB with 63, 33.9 GB with 116). We requested 4 connections per core for Traefik and 32 for the other servers. [Other users report
+similar memory use](https://github.com/jcchavezs/coraza-http-wasm-traefik/issues/9). For Traefik’s remaining throughput, we compared runs
+with the same connection count. With the firewall on, every request used a different URL. With it off, the client repeated one URL. The
+percentage reflects both changes.
 <!-- end -->
 
 ### Why the gap is this wide
@@ -201,7 +203,7 @@ On 32 cores, the client split the connections evenly across its threads. The fir
 
 With the firewall on, each request used a different URL.
 
-| Requested | Used | Requests per second | 99% within | Memory | Next best server |
+| Requested | Used | jetgate (req/s) | 99% within | Memory | Fastest competitor (req/s) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | 1 | 10,317 | 0.10&nbsp;ms | 42.8&nbsp;MB | 1,464 (Zentinel) |
 | 4 | 4 | 36,590 | 0.12&nbsp;ms | 42.9&nbsp;MB | 4,994 (Zentinel) |
@@ -214,7 +216,7 @@ With the firewall on, each request used a different URL.
 
 With the firewall off, the client repeated the same request.
 
-| Requested | Used | Requests per second | 99% within | Memory | Next best server |
+| Requested | Used | jetgate (req/s) | 99% within | Memory | Fastest competitor (req/s) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | 1 | 17,796 | 0.06&nbsp;ms | 2.3&nbsp;MB | 16,554 (Angie) |
 | 4 | 4 | 60,251 | 0.08&nbsp;ms | 2.4&nbsp;MB | 56,125 (Angie) |

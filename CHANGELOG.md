@@ -7,6 +7,8 @@ within version 1.
 
 ### Measurements
 
+- [Throughput by workload](docs/numbers.md#throughput-by-workload) now labels the lowest ratio even when another server leads.
+  The connection tables identify the fastest competitor and show both rates in requests per second.
 - The [benchmark tables](docs/numbers.md#throughput-by-core-count) and charts now use the core count from the current samples.
   The [connection tests](docs/numbers.md#from-1-to-10240-connections) show how many connections the client requested and how many it used.
 - [Rebuilding the tables and charts](docs/numbers.md#rebuild-the-tables-and-charts) from `bench/results/field` now preserves the

@@ -114,9 +114,11 @@ For a [disk cache](docs/cache.md#cache-on-disk), measure reads and writes separa
 ### Every comparison in one picture
 
 Compare throughput across workloads and processor counts. The largest difference appears with the firewall on.
+Each ratio compares jetgate with the fastest competitor at the same load and core count.
+Below 1×, the competitor handled more requests per second.
 
 <!-- leads -->
-|  | Highest rate of jetgate | Against the best other server | Where the lead is smallest |
+| Workload | jetgate peak (req/s) | Ratio range | Test with the lowest ratio |
 | --- | ---: | ---: | --- |
 | Firewall on | 1,157,129 | 10 to 49× | Every request different, 4 cores (Zentinel) |
 | Firewall on, by connections | 520,685 | 7.0 to 43× | 1 connection, 32 cores (Zentinel) |

@@ -136,7 +136,7 @@ def few_to_many(measured, cores):
             rival, rate = max(((name, middle(rows, "requests_s")) for name, rows in servers.items() if name != OURS), key=lambda pair: pair[1], default=("", 0))
             own = servers[OURS]
             lines.append((f"{int(case.split()[0]):,}", f"{own[0]['connections']:,}", f"{middle(own, 'requests_s'):,.0f}", f"{middle(own, 'p99_ms'):.2f}&nbsp;ms", f"{middle(own, 'pss_mb'):.1f}&nbsp;MB", f"{rate:,.0f} ({rival})"))
-        parts.append(words + "\n\n" + table(["Requested", "Used", "Requests per second", "99% within", "Memory", "Next best server"], lines))
+        parts.append(words + "\n\n" + table(["Requested", "Used", "jetgate (req/s)", "99% within", "Memory", "Fastest competitor (req/s)"], lines))
     if parts:
         parts.insert(0, f"On {cores} cores, the client split the connections evenly across its threads. The first two columns show how many connections it requested and used.")
     return "\n\n".join(parts)
@@ -148,7 +148,7 @@ def lines(words):
 
 
 def leads(everything):
-    """The lead in requests per second for each kind of work, from the smallest to the largest over all loads and sizes."""
+    """The throughput ratio to the fastest competitor across loads and core counts."""
     rows = []
     for group in everything["groups"]:
         found = [(cell["said"]["rate"], size, load["title"]) for load in group["loads"] for size, cell in load["cells"].items() if "rate" in cell["said"]]
@@ -156,7 +156,7 @@ def leads(everything):
             (least, size, title), (most, *_) = (some(found, key=lambda one: one[0][1]) for some in (min, max))
             top = max(median(cell["servers"][OURS][0]) for load in group["loads"] for cell in load["cells"].values() if cell["servers"].get(OURS, [[]])[0])
             rows.append((group["title"], f"{top:,.0f}", f"{factor(least[1])} to {factor(most[1])}×", f"{title}, {size} cores ({least[0]})"))
-    return table(["", "Highest rate of jetgate", "Against the best other server", ":Where the lead is smallest"], rows)
+    return table([":Workload", "jetgate peak (req/s)", "Ratio range", ":Test with the lowest ratio"], rows)
 
 
 def factor(times):
@@ -189,8 +189,9 @@ def plugin(measured, sizes):
     return "\n\n" + lines(
         "\\* The memory of Traefik is no error. Its plugin loads one copy of the firewall, a WebAssembly module, for every request that is checked at the same time, and each "
         f"copy takes about 0.3 GB. Memory use grew with the number of connections ({grown}). We requested 4 connections per core for Traefik and 32 for the other servers. "
-        "For Traefik, remaining throughput uses the result with the same connection count and the firewall off. [Users of the plugin report the same](https://github.com/jcchavezs/coraza-http-wasm-traefik/issues/9), "
-        "and its developer calls it an early version.")
+        "[Other users report similar memory use](https://github.com/jcchavezs/coraza-http-wasm-traefik/issues/9). "
+        "For Traefik’s remaining throughput, we compared runs with the same connection count. With the firewall on, every request used a different URL. "
+        "With it off, the client repeated one URL. The percentage reflects both changes.")
 
 
 def filled(page, marks):
