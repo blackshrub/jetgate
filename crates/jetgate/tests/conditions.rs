@@ -440,6 +440,20 @@ fn a_file_with_another_name_keeps_its_rules() {
 }
 
 /// nginx goes through the lines of a server again if a request is sent on inside, but not after a "rewrite" in a location.
+/// Whoever comes from nginx may leave out the space between the sign of a pattern and the pattern.
+#[test]
+fn a_pattern_needs_no_space() {
+    let paths = ["/private/a", "/quoted/a", "/b/any", "/old/a", "/open/a", "/x/private/a"];
+    let names = paths.map(|path| format!("www{path}"));
+    let files = names.each_ref().map(|name| (&**name, "text"));
+    let answers = |lines: &str| {
+        let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles www\n{lines}\n}}\n"), &files);
+        paths.map(|path| server.get(path).0)
+    };
+    assert_eq!(answers("~^/private/ deny all\n\"~ ^/quoted/\" deny all\n~/any deny all"), [403, 403, 403, 200, 200, 200]);
+    assert_eq!(answers("~*^/Old/ deny all"), [200, 200, 200, 403, 200, 200]);
+}
+
 #[test]
 fn files_of_nginx_look_at_their_conditions_again() {
     let origin = Origin::new(|head, _, stream| {

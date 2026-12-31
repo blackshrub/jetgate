@@ -5,7 +5,7 @@ use crate::{
     pattern::Pattern,
     quick::Quick,
     tree::{At, Fix, Line, Problem, Word, is_alone, nearest, sorted},
-    value::{Text, Value},
+    value::{Piece, Text, Value},
     words::{self, ELSEWHERE, Place, examples, most},
 };
 use std::{
@@ -2466,7 +2466,15 @@ impl Loader {
                         self.wrong(word.at, "a pattern has to follow here", Fix::Here("~ ^/images/.+\\.png$".to_owned()));
                         break;
                     };
+                    self.note_vain(next, true);
                     self.pattern(next, word.text == "~*").map(Head::Pattern)
+                }
+                // Here the space is missing, as it may in files of nginx. No path begins like this, so nothing else can be meant.
+                glued if glued.starts_with('~') => {
+                    let (text, any_case) = glued[1..].strip_prefix('*').map_or((&glued[1..], false), |text| (text, true));
+                    let pattern = Word { text: text.trim_start().to_owned(), ..word.clone() };
+                    self.note_vain(&pattern, true);
+                    self.pattern(&pattern, any_case).map(Head::Pattern)
                 }
                 "^~" | "=" => {
                     at += 1;
@@ -2474,6 +2482,7 @@ impl Loader {
                         self.wrong(word.at, "a path has to follow here", Fix::Here(format!("{} /images/*", word.text)));
                         break;
                     };
+                    self.note_vain(next, false);
                     let path = next.text.trim_end_matches('*').to_owned();
                     Some(if word.text == "=" { Head::Exact(next.text.clone()) } else { Head::Start(path, true) })
                 }
@@ -2485,8 +2494,14 @@ impl Loader {
                     self.pattern(&Word { text: format!("{end}$"), ..word.clone() }, true).map(Head::Pattern)
                 }
                 path => match path.strip_suffix('*') {
-                    Some(start) if !start.contains('*') => Some(Head::Start(start.to_owned(), !self.alone)),
-                    None if !path.contains('*') => Some(Head::Exact(path.to_owned())),
+                    Some(start) if !start.contains('*') => {
+                        self.note_vain(word, false);
+                        Some(Head::Start(start.to_owned(), !self.alone))
+                    }
+                    None if !path.contains('*') => {
+                        self.note_vain(word, false);
+                        Some(Head::Exact(path.to_owned()))
+                    }
                     _ => {
                         let ends = path.ends_with('*');
                         let inner = path.trim_end_matches('*').replace('.', "\\.").replace('*', "[^/]+");
@@ -2511,6 +2526,20 @@ impl Loader {
             Vec::new()
         };
         Some((heads, inner))
+    }
+
+    /// Says so if this path, or this pattern of one, is written in a way that paths never have when they are compared. Whoever closes a folder with
+    /// it would believe that it is closed. The line has always been accepted, so it is no mistake.
+    fn note_vain(&mut self, word: &Word, is_pattern: bool) {
+        let Some((why, right)) = vain(&word.text, is_pattern) else { return };
+        let then = right.map_or_else(
+            || {
+                let ask = if self.alone { "if ($arg_id = 1) { return 403; }" } else { "if {query.id} is 1 { deny all }" };
+                format!("Leave out what follows it, and ask for it in a condition inside the block, for example: {ask}")
+            },
+            |text| format!("Write {} instead", as_written(&[Word { text, ..word.clone() }], false)),
+        );
+        self.notes.push(Problem::note(word.at, format!("{why}, so a request for this address does not match. {then}")));
     }
 
     /// Reads the lines of a site or of a block. Also returns what others have from it.
@@ -4959,8 +4988,9 @@ impl Loader {
                     _ => return self.needs(line, words.get(2), "nothing more, or again, go-on, stop, 301 or 302"),
                 };
                 let any_case = pattern.text.starts_with("(?i)");
-                let pattern =
-                    self.pattern(&Word { text: pattern.text.trim_start_matches("(?i)").to_owned(), ..pattern.clone() }, any_case)?;
+                let pattern = Word { text: pattern.text.trim_start_matches("(?i)").to_owned(), ..pattern.clone() };
+                self.note_vain(&pattern, true);
+                let pattern = self.pattern(&pattern, any_case)?;
                 Some(Step::Rewrite { pattern, to: self.text(to), then })
             }
             "redirect" | "respond" => self.respond(line).map(Step::Respond),
@@ -5013,6 +5043,7 @@ impl Loader {
             return self.is_last(path, more, advice).then(|| Test::Exists(self.asked(line, path), kind));
         }
         let value = self.asked(line, first);
+        let is_path = matches!(&value.0[..], [Piece::Value(Value::Path)]);
         let sign = rest.first().map_or("", |word| &word.text);
         let (sign, rest) = match (sign, rest.get(1)) {
             ("is", Some(word)) if word.text == "not" && !word.quoted => ("!=", &rest[1..]),
@@ -5024,6 +5055,9 @@ impl Loader {
             ("is" | "=", Some(_)) => {
                 let (mut nets, mut others) = (Vec::new(), Vec::new());
                 for word in &rest[1..] {
+                    if is_path {
+                        self.note_vain(word, false);
+                    }
                     let is_text = is_of_nginx || word.quoted || word.text.contains('{');
                     match net(&word.text).filter(|_| value.is_address() || word.text.contains('/')) {
                         _ if is_text => others.push(self.asked(line, word)),
@@ -5048,6 +5082,9 @@ impl Loader {
                 let advice = "Write several patterns as one, with | between them, and put quotes around a pattern with spaces.";
                 if !self.is_last(pattern, rest.get(2), advice) {
                     return None;
+                }
+                if is_path {
+                    self.note_vain(pattern, true);
                 }
                 let pattern = self.pattern(pattern, sign == "~*")?;
                 // With nginx, even a pattern without groups makes those of another one go away.
@@ -5225,6 +5262,64 @@ fn is_sign_in(line: &Line) -> bool {
 /// Whether the names of a login stand in its own block.
 fn has_users(line: &Line) -> bool {
     !is_sign_in(line) && line.block.iter().flatten().any(|line| line.name() == "user")
+}
+
+/// Why no path looks like this when it is compared, and how it is written if that is clear.
+fn vain(text: &str, is_pattern: bool) -> Option<(&'static str, Option<String>)> {
+    const QUERY: &str = "a path ends before the question mark";
+    const SLASH: &str = "every path begins with a slash";
+    const CODES: &str = "codes such as %20 are decoded before paths are compared";
+    const WAYS: &str = "\"//\", \"/./\" and \"/../\" are resolved before paths are compared";
+    let plain = decoded(text)?;
+    if is_pattern {
+        // What a sign makes optional says nothing about the beginning.
+        let is_name = |rest: &&str| {
+            let mut signs = rest.chars();
+            signs.next().is_some_and(|c| c.is_ascii_alphanumeric()) && !matches!(signs.next(), Some('?' | '*' | '{')) && !rest.contains('|')
+        };
+        return match text.strip_prefix('^').filter(is_name) {
+            _ if text.starts_with("~^") || text.starts_with("~*^") => {
+                Some(("the sign ~ is not a part of the pattern", Some(text.trim_start_matches(['~', '*']).to_owned())))
+            }
+            _ if text.contains("\\?") => Some((QUERY, None)),
+            _ if plain != text => Some((CODES, Some(plain))),
+            Some(rest) => Some((SLASH, Some(format!("^/{rest}")))),
+            None => None,
+        };
+    }
+    // A value may stand for anything.
+    if text.contains(['?', '{']) {
+        return (!text.contains('{')).then_some((QUERY, None));
+    }
+    let mut names: Vec<&str> = Vec::new();
+    for name in plain.split('/') {
+        match name {
+            "" | "." => {}
+            ".." => _ = names.pop(),
+            name => names.push(name),
+        }
+    }
+    let clean = format!("/{}{}", names.join("/"), if plain.ends_with('/') && !names.is_empty() { "/" } else { "" });
+    let why = if plain != text {
+        CODES
+    } else if !text.starts_with('/') {
+        SLASH
+    } else {
+        WAYS
+    };
+    (clean != text).then_some((why, Some(clean)))
+}
+
+/// Resolves the codes in a path. Nothing if what comes out is no text.
+fn decoded(text: &str) -> Option<String> {
+    let (mut out, mut rest) = (Vec::new(), text.as_bytes());
+    while let [first, more @ ..] = rest {
+        let code = more.get(..2).filter(|code| *first == b'%' && code.iter().all(u8::is_ascii_hexdigit));
+        let code = code.and_then(|code| u8::from_str_radix(std::str::from_utf8(code).ok()?, 16).ok());
+        out.push(code.unwrap_or(*first));
+        rest = if code.is_some() { &more[2..] } else { more };
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Whether only this machine itself can mean this name.

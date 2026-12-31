@@ -54,6 +54,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   - Without the slash at the end, as in `PROPFIND /private`, a program saw the names of the files in a folder with a login of its own. The
     rules of the folder now apply with and without the slash.
   - A lock on a folder also locked the drives of other people below it, so they could not save their files. Such a lock is refused.
+- **Patterns without a space:** `~^/private/ deny all`, without a space after `~`, was read as the name of a path that no request has. The
+  line had no effect, the folder stayed open, and `jetgate check` called the file valid. It is now a pattern, as in nginx. If a line contains
+  a path that no request can have, such as `/my%20files/*`, `/a//b` or `/page?id=1`, `jetgate check` says
+  [what to write instead](docs/configuration.md#paths).
 - **`try` with another name:** with `try {path} {path}.html`, `/secret` delivered the file `/secret.html` without the login, the refusal or
   the limit that the block for `/secret.html` contains. These rules now apply. Files of Caddy with `try_files` had the same gap.
 - **External authentication:** the service received the path as the client had written it, while jetgate selects the file by the resolved

@@ -104,6 +104,10 @@ Within a site block, start a line with a path to apply the setting only to that 
 | `~ ^/user/([0-9]+)$` | Every path that matches this regular expression. `^` is the start of the path and `$` its end |
 | `~* ^/photos/` | The same, without a difference between capital and small letters |
 
+Write a path as it is after decoding. The address `/my%20files/a.pdf` in the browser is the path `/my files/a.pdf`, so its line begins with
+`"/my files/*"`. The question mark and the query are not part of the path. `jetgate check` names every path that no request can have. The space
+after `~` is optional.
+
 Separate multiple paths with commas, as in `*.png, *.jpg expires 30d`. jetgate chooses one block for each request, in this order.
 
 1. An exact path match.

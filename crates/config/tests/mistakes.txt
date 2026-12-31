@@ -1132,6 +1132,56 @@ jetgate.conf:3:5: a star may only stand at the end of a path. Anything else is a
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== a pattern without a space
+example.com {
+    files /var/www
+    ~^/private/ deny all
+    ~*^/Old/ deny all
+}
+---
+jetgate.conf is valid: 1 site in 1 file.
+
+  example.com  https  files /var/www
+
+Start it with: jetgate jetgate.conf
+
+=== paths that no request can have
+example.com {
+    files /var/www
+    /my%20files/* deny all
+    /a//b deny all
+    /./private/* deny all
+    = private/a.txt deny all
+    /index.php?id=1 deny all
+    ~ ^secret/ deny all
+    ~ ^/index\.php\?id=1 deny all
+    ~^/my%20files/ deny all
+    rewrite ~^/old/(.*) /new/$1
+    if {path} is /shown/../hidden { deny all }
+    if {path} ~ ^hidden/ { deny all }
+    if {path} is /100% { deny all }
+    ~ ^x?/b deny all
+    ~ ^(a|/b) deny all
+}
+---
+jetgate.conf is valid: 1 site in 1 file.
+
+  example.com  https  files /var/www
+
+Notes:
+  jetgate.conf:3: codes such as %20 are decoded before paths are compared, so a request for this address does not match. Write "/my files/*" instead
+  jetgate.conf:4: "//", "/./" and "/../" are resolved before paths are compared, so a request for this address does not match. Write /a/b instead
+  jetgate.conf:5: "//", "/./" and "/../" are resolved before paths are compared, so a request for this address does not match. Write /private/* instead
+  jetgate.conf:6: every path begins with a slash, so a request for this address does not match. Write /private/a.txt instead
+  jetgate.conf:7: a path ends before the question mark, so a request for this address does not match. Leave out what follows it, and ask for it in a condition inside the block, for example: if {query.id} is 1 { deny all }
+  jetgate.conf:8: every path begins with a slash, so a request for this address does not match. Write ^/secret/ instead
+  jetgate.conf:10: codes such as %20 are decoded before paths are compared, so a request for this address does not match. Write "^/my files/" instead
+  jetgate.conf:11: the sign ~ is not a part of the pattern, so a request for this address does not match. Write ^/old/(.*) instead
+  jetgate.conf:12: "//", "/./" and "/../" are resolved before paths are compared, so a request for this address does not match. Write /hidden instead
+  jetgate.conf:13: every path begins with a slash, so a request for this address does not match. Write ^/hidden/ instead
+
+Start it with: jetgate jetgate.conf
+
 === a pattern that cannot be read
 example.com {
     files /var/www
