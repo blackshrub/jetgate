@@ -318,6 +318,9 @@ To repeat the tests, use a machine with no other workloads.
   connections 9 times or more, as far as the machine has them. With files and the cache the application is idle, so most of these cores
   go to the client. The clock of all cores is fixed at four fifths of the highest, so that no server gets a faster one while others work less.
   Idle cores do not enter their deepest sleep (C6). With it, the same server gave 3,300 or 9,400 requests per second over one connection.
+  On a machine with two sockets, the current runner puts the client and application together on the socket opposite the
+  server when that socket has enough free cores for both. This applies to tests run one at a time. Check the CPU lists
+  in the first line of each JSON Lines file before comparing runs. The results above come from a single socket.
 - **Connections.** Each client thread opens the same number of connections. To divide them evenly, the client may use up to 10% fewer
   connections than requested. The charts group tests by the requested load. The complete tables give the actual count for each test.
 - **Samples.** Every server starts afresh for each pass and a sample takes between one and five seconds. It counts only if other programs

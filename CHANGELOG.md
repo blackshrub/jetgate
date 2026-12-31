@@ -189,6 +189,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Measurements
 
+- On two sockets, the [benchmark runner](docs/numbers.md#test-method) now keeps the client and application together on
+  the socket opposite the server when they fit. Previously, a single connection could reach either socket and change the result.
+
 - [Response comparisons](docs/numbers.md#test-method) now recognise the same cache lifetime across a change of the second.
   Previously, two identical responses a second apart could appear to disagree about `Expires`.
 

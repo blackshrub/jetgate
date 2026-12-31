@@ -37,9 +37,9 @@ TESTS = {
 }
 
 
-def shared():
+def shared(threads):
     """The cores that have a cache of the second level together, one thread of each core, without those for everything else."""
-    threads, groups, seen = topology(), {}, set()
+    groups, seen = {}, set()
     apart = {threads[core][1] for core in APART}
     for core in sorted(threads, key=int):
         if threads[core][1] in seen:
@@ -64,7 +64,8 @@ def workloads(order):
 def run(jetgate, first, last, tests, folder=Path("results"), *, jetgate_only=False):
     if not APART:
         sys.exit("Start the benchmark with bench/calm.sh on a dedicated machine.")
-    groups, spare = shared()
+    threads = topology()
+    groups, spare = shared(threads)
     if not groups or any(cores <= 0 or cores > len(groups) * len(groups[0]) for _, cores in tests):
         sys.exit("Choose a positive core count and leave cores for the application and the load generator.")
     size, most = len(groups[0]), 1 if jetgate_only else int(os.getenv("LANES", "1"))
@@ -86,6 +87,10 @@ def run(jetgate, first, last, tests, folder=Path("results"), *, jetgate_only=Fal
         # First the tests with a firewall, which matter most. Of the rest the large ones first and alone. The next round uses the cores the other way round, so nobody always has the same neighbour.
         jobs.sort(key=lambda job: (not guarded(job[0]), -sum(room(*job)), -TESTS[job[0]][2]))
         free, running = [*groups][:: 1 if number % 2 else -1], []
+        sockets = {}
+        if most == 1:
+            for group in free:
+                sockets.setdefault(threads[group[0]][0], []).append(group)
         while jobs or running:
             for job in [*jobs]:
                 test, cores = job
@@ -95,8 +100,14 @@ def run(jetgate, first, last, tests, folder=Path("results"), *, jetgate_only=Fal
                         break
                     continue
                 mine, free = free[: server + helpers], free[server + helpers :]
-                own = [core for group in mine[:server] for core in group]
-                lane = own[:cores] + [core for group in mine[server:] for core in group]
+                # With one test at a time the other socket can hold all helpers, even if the core numbers alternate.
+                chosen = mine
+                if len(sockets) == 2:
+                    home, away = sockets.values()
+                    if server <= len(home) and helpers <= len(away):
+                        chosen = home[:server] + away[:helpers]
+                own = [core for group in chosen[:server] for core in group]
+                lane = own[:cores] + [core for group in chosen[server:] for core in group]
                 if len(mine) == len(groups):
                     lane += spare
                 script, seconds, _ = TESTS[test]

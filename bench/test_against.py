@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import against
 import common
+import lanes
 from servers import FIREWALLS, JETGATE_ONLY, SERVERS, competitors
 
 
@@ -87,6 +88,30 @@ class Launch(unittest.TestCase):
                 common.enter_namespaces()
             self.assertEqual(start.call_args.args[1][-3:], ["proxy.py", "bin", JETGATE_ONLY])
             self.assertNotIn("BENCH_PARENT_NS", os.environ)
+
+    def test_idle_cores_keep_the_application_together_on_two_sockets(self):
+        threads = {str(i): (str(i % 2), str(i)) for i in range(52)}
+        groups = [[str(i)] for i in range(2, 52)]
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(lanes, "APART", {"0", "1"}),
+            patch.object(lanes, "topology", return_value=threads),
+            patch.object(lanes, "shared", return_value=(groups, [])),
+            patch("subprocess.Popen") as start,
+            patch("time.sleep"),
+            redirect_stdout(io.StringIO()),
+        ):
+            start.return_value.poll.return_value = 0
+            start.return_value.returncode = 0
+            lanes.run("bin", 1, 2, [("curve", 4)], Path(folder), jetgate_only=True)
+        self.assertEqual(start.call_count, 2)
+        for call, home in zip(start.call_args_list, ("0", "1"), strict=True):
+            lane = call.kwargs["env"]["BENCH_LANE"].split(",")
+            server, application, client = common.place({core: threads[core] for core in lane}, 4)
+            self.assertEqual([len(server), len(application), len(client)], [4, 8, 8])
+            self.assertEqual(len(set(server + application + client)), 20)
+            self.assertEqual({threads[core][0] for core in server}, {home})
+            self.assertNotIn(home, {threads[core][0] for core in application + client})
 
     def test_both_namespaces_must_change(self):
         parent = f"{os.getpid()} net0 mnt0"
