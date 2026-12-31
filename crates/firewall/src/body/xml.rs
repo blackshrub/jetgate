@@ -120,6 +120,20 @@ const INVALID: &str = "XML: invalid character";
 
 pub const OPENS_FILES: &str = "XML: an entity from outside is not allowed.";
 
+/// A document of version 1.1 as one of version 1.0, when both mean the same. Programs in Java write 1.1, such as Jenkins. Only there two more signs
+/// end a line, so one that has them stays as it is, and is refused.
+pub fn in_version_1_0(s: &[u8]) -> Cow<'_, [u8]> {
+    let text = s.strip_prefix(b"\xef\xbb\xbf").unwrap_or(s);
+    let declared =
+        text.strip_prefix(b"<?xml version=").and_then(|rest| rest.strip_prefix(b"'1.1'").or_else(|| rest.strip_prefix(b"\"1.1\"")));
+    match declared {
+        Some(rest) if memmem::find(rest, b"\xc2\x85").is_none() && memmem::find(rest, b"\xe2\x80\xa8").is_none() => {
+            [&b"<?xml version='1.0'"[..], rest].concat().into()
+        }
+        _ => s.into(),
+    }
+}
+
 /// Whether this text declares an entity that stands somewhere else, such as `<!ENTITY a SYSTEM "file:///etc/passwd">`.
 pub fn opens_files(s: &[u8]) -> bool {
     let text = super::guess::in_utf8(s);
@@ -499,6 +513,17 @@ mod tests {
             "<a><a><a><a><a><a><a><a><a>",
         ] {
             assert!(run(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn reads_version_1_1_where_it_means_the_same() {
+        for good in ["<?xml version='1.1' encoding='UTF-8'?><a b=\"c\">d</a>", "\u{feff}<?xml version=\"1.1\"?>\n<a/>", "<a/>"] {
+            assert!(run(std::str::from_utf8(&in_version_1_0(good.as_bytes())).unwrap()).is_ok(), "{good}");
+        }
+        for bad in ["<a\u{85}b=\"c\"/>", "<a>\u{2028}</a>", "<a>&#8;</a>"] {
+            let bad = format!("<?xml version='1.1'?>{bad}");
+            assert!(run(std::str::from_utf8(&in_version_1_0(bad.as_bytes())).unwrap()).is_err(), "{bad}");
         }
     }
 }

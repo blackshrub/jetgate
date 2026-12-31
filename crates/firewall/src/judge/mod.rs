@@ -6,6 +6,7 @@ mod code;
 mod condition;
 pub(crate) mod effort;
 mod file;
+mod markdown;
 mod names;
 mod nested;
 mod object;
@@ -401,8 +402,26 @@ fn first(s: &[u8], is: impl Fn(u8) -> bool) -> Option<usize> {
     rest.iter().position(|c| is(*c)).map(|at| s.len() - rest.len() + at)
 }
 
-/// How much a text resembles an attack, and the attacks in it. It is read as it is, and stands alone.
+/// How much a text resembles an attack, and the attacks in it. It stands alone.
 fn alone(model: &Model, text: &[u8]) -> (i32, Kinds) {
+    // What reads a backquote as a sign of its language, and what only the model has seen
+    const QUOTING: [Kind; 3] = [Kind::Command, Kind::Sql, Kind::Unknown];
+    let (score, found) = as_it_is(model, text);
+    if !QUOTING.into_iter().any(|kind| found.has(kind)) || effort::is_over() {
+        return (score, found);
+    }
+    let Some(without) = markdown::without_code(text) else { return (score, found) };
+    let left = as_it_is(model, &without).1;
+    if effort::is_over() {
+        return (score, found);
+    }
+    let fits = |kinds: Kinds, kind: Kind| if left.has(kind) { kinds } else { kinds.without(kind) };
+    let found = QUOTING.into_iter().fold(found, fits);
+    (score, if left.has(Kind::Unknown) { found.with(Kind::Unknown) } else { found })
+}
+
+/// The same for a text as it is.
+fn as_it_is(model: &Model, text: &[u8]) -> (i32, Kinds) {
     let score = model.read(text);
     let is_likely = score >= model.doubtful / 5 * 7;
     let is_doubtful = score >= model.doubtful;

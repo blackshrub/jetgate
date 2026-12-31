@@ -1490,6 +1490,7 @@ impl Inspection {
                 }
             }
             Some(Processor::Xml) => {
+                let body = &*if p.settings.reads_loosely { xml::in_version_1_0(body) } else { body.into() };
                 let mut text = Vec::new();
                 let mode = self.xml_arguments;
                 let result = xml::parse_with(body, 512, &mut text, mode, &mut |var, name, value| {
@@ -1651,6 +1652,7 @@ impl Inspection {
             Guess::Json(text) => self.read_loose_json(p, &text, is_outside),
             Guess::Xml if body.len() > limit => self.complain(body::TOO_BIG),
             Guess::Xml => {
+                let body = &*if p.settings.reads_loosely { xml::in_version_1_0(body) } else { body.into() };
                 let mut text = Vec::new();
                 match xml::parse(body, 512, &mut text, &mut |name, value| {
                     self.add(p, XmlAttributes, name, value);

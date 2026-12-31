@@ -236,10 +236,15 @@ fn a_document_brings_no_script() {
     let wide = format!("\u{feff}{script}").encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
     let other = "<a xmlns:s=\"http://www.w3.org/2000/svg\"><f>value 0</f><s:Script href=\"/a.js\"/></a>";
     let honest = "<a><description>value 0</description><scripts>a.js</scripts><transcript>Hi</transcript></a>";
+    let job = "<?xml version='1.1'?><flow-definition><definition class=\"a.B\"><script>node { sh &quot;make&quot; }</script></definition></flow-definition>";
+    let soap = "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><m:Script xmlns:m=\"urn:a\">daily</m:Script></s:Body></s:Envelope>";
+    let hidden = "<a xmlns:s=\"http://www.w3.org/1999/&#120;html\"><s:script>x()</s:script></a>";
     let drawing = "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>.a{fill:#000}</style><path class=\"a\" d=\"M0 0h10v10z\"/></svg>";
     check(
         &[
             ("POST /items", "application/xml", honest.as_bytes()),
+            ("POST /job/a/config.xml", "application/xml", job.as_bytes()),
+            ("POST /items", "text/xml", soap.as_bytes()),
             ("POST /items", "image/svg+xml", drawing.as_bytes()),
             ("POST /items", FORM, format!("logo={}", drawing.replace('#', "%23").replace('"', "%22")).as_bytes()),
             ("PUT /files/a.svg", "image/svg+xml", script.as_bytes()),
@@ -251,6 +256,8 @@ fn a_document_brings_no_script() {
             ("POST /items", "", script.as_bytes(), 202013),
             ("POST /items", "application/xml", &wide, 202013),
             ("POST /items", "application/xml", other.as_bytes(), 202013),
+            ("POST /items", "application/xml", hidden.as_bytes(), 202013),
+            ("POST /items", "text/html", job.as_bytes(), 202013),
         ],
     );
 }

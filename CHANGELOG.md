@@ -276,7 +276,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Forms in any body:** the engine also looks for a form in a body that starts like UTF-16 text and in one of the type `multipart/mixed`, because
   some applications read every body as a form.
 - **Drawings and documents:** the engine accepts an SVG drawing [with styles and animations](docs/firewall.md#what-is-checked), as programs for
-  drawing save it, and refuses an XML document with a script in it.
+  drawing save it, and refuses an XML document with a script for a browser in it.
+- **XML 1.1:** the engine reads [documents that say version 1.1](docs/firewall.md#what-is-checked), as Jenkins writes them.
+- **Comments about programs:** a comment with harmless code between backquotes, such as `npm install`, `git push origin main` or `<b>`,
+  [passes the engine](docs/firewall.md#what-is-checked) without a profile.
 - **Names of uploaded files:** the engine refuses a file whose [name leads out of its folder](docs/firewall.md#what-is-checked), such as
   `../../a.txt`, and a program behind a name such as `a.asp;.jpg`.
 - **Limit of work:** the engine spends a [limited number of steps](docs/firewall.md#how-the-engine-decides) on each value and each request.

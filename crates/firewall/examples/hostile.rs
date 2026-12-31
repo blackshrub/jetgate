@@ -69,6 +69,8 @@ const TEXTS: &[&str] = &[
     "<form action=//a ",
     "<form action=//a></form>",
     "</title>",
+    "some words `npm install` ",
+    "some words `id",
     "<svg ><style ",
     "<svg ><style>url(#",
     "<svg ><animate attributeName=\"r\"",
