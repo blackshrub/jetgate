@@ -104,6 +104,15 @@ impl Checked {
             // The same name often stands twice: once for port 80, and once for port 443.
             match pieces.sites.iter_mut().find(|site| site.name == name) {
                 Some(site) => {
+                    let mut all: Vec<&str> = site.names.split(", ").collect();
+                    for alias in names.split(", ") {
+                        if !all.contains(&alias) {
+                            // The catch-all, if present, stays at the end of the list.
+                            let at = all.len() - usize::from(all.last() == Some(&"*"));
+                            all.insert(at, alias);
+                        }
+                    }
+                    site.names = all.join(", ");
                     site.lines.push(line);
                     site.parts.push((ports.clone(), answer.clone()));
                 }

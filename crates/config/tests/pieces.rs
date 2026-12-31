@@ -48,6 +48,40 @@ fn the_sites_of_nginx_come_apart() {
     fs::remove_dir_all(folder).unwrap();
 }
 
+#[test]
+fn long_site_names_stay_distinct_and_keep_their_aliases() {
+    let first = "warehouse-public-distribution-north-region.one.test";
+    let second = "warehouse-public-distribution-north-region.two.test";
+    let text = format!(
+        "events {{}}\nhttp {{\nserver {{ listen 80; server_name {first} stock.one.test; return 200 one; }}\n\
+         server {{ listen 80; server_name {second} stock.two.test; return 200 two; }}\n}}\n"
+    );
+    let folder = folder("long-names", &[("nginx.conf", &text)]);
+    let checked = config::report::check(&folder.join("nginx.conf"));
+    assert!(checked.is_fine(), "{}", checked.report(&folder, true));
+    let pieces = checked.pieces(&folder).map_err(|problems| problems[0].text.clone()).unwrap();
+    fs::remove_dir_all(&folder).unwrap();
+    let names: Vec<_> = pieces.sites.iter().map(|site| site.names.as_str()).collect();
+    assert_eq!(names, [format!("{first}, stock.one.test, *"), format!("{second}, stock.two.test")]);
+    assert_ne!(pieces.sites[0].file(), pieces.sites[1].file());
+    assert!(checked.report(&folder, false).contains("..."));
+    assert!(names.iter().all(|name| checked.report(&folder, true).contains(name)));
+}
+
+#[test]
+fn a_site_keeps_aliases_from_each_of_its_ports() {
+    let text = "events {}\nhttp {\nserver { listen 80; server_name shop.test plain.test; return 200 one; }\n\
+                server { listen 443 ssl; server_name shop.test secure.test; ssl_certificate a.pem; ssl_certificate_key a.key; return 200 two; }\n}\n";
+    let folder = folder("both-ports", &[("nginx.conf", text)]);
+    let checked = config::report::check(&folder.join("nginx.conf"));
+    assert!(checked.is_fine(), "{}", checked.report(&folder, true));
+    let pieces = checked.pieces(&folder).map_err(|problems| problems[0].text.clone()).unwrap();
+    fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(pieces.sites.len(), 1);
+    let site = &pieces.sites[0];
+    assert_eq!(site.names, "shop.test, plain.test, secure.test, *", "{}", site.text());
+}
+
 /// One site with a line that this server cannot follow does not keep the others from moving.
 #[test]
 fn a_site_that_cannot_move_is_left_out() {

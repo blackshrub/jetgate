@@ -487,7 +487,15 @@ impl Checked {
     }
 
     fn sites(&self, path: &Path, shown: usize, out: &mut String) {
-        let rows: Vec<_> = self.rows().into_iter().map(|(_, row)| row).collect();
+        let mut rows: Vec<_> = self.rows().into_iter().map(|(_, row)| row).collect();
+        // A shortened name belongs only in the compact table. The same rows also drive site selection.
+        if shown != usize::MAX {
+            for [names, ..] in rows.iter_mut().take(shown) {
+                if names.chars().count() > 44 {
+                    *names = names.chars().take(41).collect::<String>().trim_end().to_owned() + "...";
+                }
+            }
+        }
         let files = self.files().len();
         let _ = writeln!(out, "{} is valid: {} in {}.\n", path.display(), count(rows.len(), "site"), count(files, "file"));
         let widths = [0, 1].map(|column| rows.iter().take(shown).map(|row| row[column].chars().count()).max().unwrap_or(0));
@@ -575,8 +583,7 @@ fn shown(names: &[String]) -> String {
             all.push(bare);
         }
     }
-    let all = all.join(", ");
-    if all.chars().count() > 44 { all.chars().take(41).collect::<String>().trim_end().to_owned() + "..." } else { all }
+    all.join(", ")
 }
 
 fn stream_row(config: &Config, number: usize, stream: &crate::model::Stream) -> [String; 3] {

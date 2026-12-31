@@ -85,24 +85,40 @@ pub fn can(source: &Source, rest: &[&One], needed: &[u16], care: Care) -> Result
 /// Whether it answers on 80, which is "http", or on 443, which is "https". Nobody takes another port away from it.
 fn has(site: &One, kind: &str) -> bool {
     let mut ports = site.piece.iter().flat_map(|piece| &piece.parts).flat_map(|(ports, _)| ports.split(' '));
-    // Who has a site with encryption also sends visitors on to it who come without.
-    site.piece.is_none() || ports.any(|port| port == kind || port == "https")
-}
-
-fn answers_without_encryption(site: &One) -> bool {
-    site.piece.iter().flat_map(|piece| &piece.parts).any(|(ports, _)| ports.split(' ').any(|port| port == "http"))
+    site.piece.is_none() || ports.any(|port| port == kind)
 }
 
 /// The names of a site that can be handed on, in our own words.
 fn handed_on(site: &One, kind: &str) -> Vec<String> {
     // Who comes with encryption and asks for no name that somebody here has gets an answer from jetgate.
     let is_plain = |name: &&str| !name.starts_with('~') && !name.contains([':', ' ', '/']) && !(*name == "*" && kind == "https");
-    let all = site.names.split(", ").filter(|name| has(site, kind) && is_plain(name));
-    all.flat_map(|name| match name.strip_prefix('.') {
-        Some(name) => vec![name.to_owned(), format!("*.{name}")],
-        None => vec![name.to_owned()],
-    })
-    .collect()
+    // A single site can have separate blocks for HTTP and HTTPS, each with aliases of its own.
+    let mut names = Vec::new();
+    if let Some(piece) = &site.piece {
+        for (line, (ports, _)) in piece.lines.iter().zip(&piece.parts) {
+            if !ports.split(' ').any(|port| port == kind) {
+                continue;
+            }
+            let explicit = line.block.iter().flatten().any(|line| line.name() == "listen");
+            for word in &line.words {
+                match word.text.split_once("://") {
+                    Some((scheme, name)) if explicit || scheme == kind => names.push(name),
+                    Some(_) => {}
+                    None => names.push(&word.text),
+                }
+            }
+        }
+    } else {
+        names.extend(site.names.split(", "));
+    }
+    names
+        .into_iter()
+        .filter(is_plain)
+        .flat_map(|name| match name.strip_prefix('.') {
+            Some(name) => vec![name.to_owned(), format!("*.{name}")],
+            None => vec![name.to_owned()],
+        })
+        .collect()
 }
 
 /// The file here that hands its sites on.
@@ -352,17 +368,23 @@ fn start_lines(unit: &str, service: &str, name: &str, file: &Path, copy: &Path) 
 fn hand_on(known: &Known, rest: &[&One], taken: &mut BTreeSet<String>) -> String {
     let mut text =
         format!("# {} keeps these sites, and jetgate hands them on by their names. To move them too: jetgate switch\n", known.name);
-    // The part of Caddy that only sends visitors on to https does not understand the PROXY protocol. It does not need to know them either.
-    let only_sends_on = |site: &One| known.name == "Caddy" && !answers_without_encryption(site);
-    let names = |kind: &str, is_wanted: &dyn Fn(&One) -> bool| -> BTreeSet<String> {
-        let all = rest.iter().filter(|site| is_wanted(site)).flat_map(|site| handed_on(site, kind));
+    let names = |kind: &str| -> BTreeSet<String> {
+        let all = rest.iter().flat_map(|site| handed_on(site, kind));
         all.filter(|name| !taken.contains(name)).collect()
+    };
+    let (mut http, https) = (names("http"), names("https"));
+    // Only Caddy's automatic HTTP redirects need the connection without a PROXY header.
+    let redirects = if known.name == "Caddy" {
+        https.difference(&http).cloned().collect()
+    } else {
+        http.extend(https.iter().cloned());
+        BTreeSet::new()
     };
     let more = "    rules off\n    compress off\n    upload unlimited\n";
     let parts = [
-        ("tcp://", ":443", known.https, "    app-proxy v2\n", "", names("https", &|_| true)),
-        ("http://", "", known.http, "    app-proxy v2\n", more, names("http", &|site| !only_sends_on(site))),
-        ("http://", "", known.http, "", more, names("http", &|site| only_sends_on(site))),
+        ("tcp://", ":443", known.https, "    app-proxy v2\n", "", https),
+        ("http://", "", known.http, "    app-proxy v2\n", more, http),
+        ("http://", "", known.http, "", more, redirects),
     ];
     for (start, end, port, proxy, more, names) in &parts {
         if !names.is_empty() {
@@ -736,10 +758,32 @@ mod tests {
     }
 
     #[test]
+    fn the_names_handed_on_follow_their_own_ports() {
+        let text = "events {}\nhttp {\nserver { listen 80; server_name shop.test plain.test; return 200 one; }\n\
+                    server { listen 443 ssl; server_name shop.test secure.test; ssl_certificate a.pem; ssl_certificate_key a.key; return 200 two; }\n}\n";
+        let folder = std::env::temp_dir().join(format!("jetgate-beside-names-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("nginx.conf");
+        fs::write(&file, text).unwrap();
+        let checked = config::report::check(&file);
+        let mut pieces = checked.pieces(&folder).map_err(|problems| problems[0].text.clone()).unwrap();
+        fs::remove_dir_all(folder).unwrap();
+        assert_eq!(pieces.sites.len(), 1);
+        let piece = pieces.sites.remove(0);
+        let site = One { names: piece.names.clone(), does: String::new(), piece: Some(piece), why: None };
+        let known = Known { file: PathBuf::new(), http: 1, https: 2, name: "nginx".to_owned() };
+        let text = hand_on(&known, &[&site], &mut BTreeSet::new());
+        assert!(text.contains("tcp://secure.test:443") && text.contains("tcp://shop.test:443"), "{text}");
+        assert!(!text.contains("tcp://plain.test"), "{text}");
+        assert!(text.contains("http://plain.test") && text.contains("http://secure.test"), "{text}");
+    }
+
+    #[test]
     fn only_caddys_own_sites_get_the_address_of_the_visitor_before_the_request() {
         let site = |name: &str, port: &str| {
             let parts = vec![(port.to_owned(), String::new())];
-            let piece = Piece { name: name.to_owned(), names: name.to_owned(), parts, at: String::new(), lines: Vec::new() };
+            let lines = vec![config::tree::Line::new(Default::default(), [name])];
+            let piece = Piece { name: name.to_owned(), names: name.to_owned(), parts, at: String::new(), lines };
             One { names: name.to_owned(), does: String::new(), piece: Some(piece), why: None }
         };
         let (safe, plain) = (site("safe.example.com", "https"), site("plain.example.com", "http"));

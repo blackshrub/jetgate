@@ -21,8 +21,8 @@ Not needed here, because the server does it by itself: events, http2, proxy_http
 Start it with: jetgate /etc/nginx/nginx.conf
 ```
 
-The command changes nothing. It lists every site that it finds and names each difference with file and line. A line that jetgate cannot
-follow is reported as a mistake and is never skipped, so a site cannot lose a rule without notice.
+The command changes nothing. Add `--all` to list every site and show long names in full. Each difference comes with its file and
+line. A line that jetgate cannot follow is reported as a mistake and is never skipped, so a site cannot lose a rule without notice.
 
 | Previous server | Command |
 | --- | --- |
@@ -83,6 +83,7 @@ Correct the file permissions or free the disk space indicated by the error, then
 If the saved list of moved sites is empty or ends in the middle of an entry, restore the file named in the message from
 the last successful move before trying again.
 
+You can select a site by any of its names, including an alias that appears only in the HTTPS block.
 For scripts, `jetgate switch --json` prints the list, `jetgate switch shop.example.com --yes` moves one site, and `jetgate switch --all --yes`
 moves all of them. A server that does not run at the moment is read from its file: `jetgate switch /etc/nginx/nginx.conf`.
 
