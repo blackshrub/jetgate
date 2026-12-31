@@ -37,7 +37,7 @@ pub fn mark(config: &mut Config) -> Vec<Problem> {
 }
 
 /// The steps that stand in one, or none.
-fn inside(step: &Step) -> impl Iterator<Item = &Step> {
+pub fn inside(step: &Step) -> impl Iterator<Item = &Step> {
     let branches = if let Step::If(branches) = step.inner() { &branches[..] } else { &[] };
     branches.iter().flat_map(|branch| &branch.steps)
 }

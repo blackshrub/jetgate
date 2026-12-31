@@ -5,12 +5,12 @@ use super::{
 };
 use crate::{
     clock,
-    drive::{Done, FILES, LONG, LONGEST, No, Place, QUICK, Said, Wishes, Work},
+    drive::{Done, FILES, Judged, LONG, LONGEST, No, Place, QUICK, Said, Wishes, Work, goal},
     http::{self, Body, write_field},
     known::{Known, clean, encode},
     list::Reach,
     part::Text,
-    route::Next,
+    route::{self, Next},
     spool::{LOOK, Spool},
     why,
 };
@@ -52,12 +52,12 @@ pub async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, drive: &'s
     let is_upload = method == Method::Put;
     let said = match serve(client, plan, drive, method).await? {
         Ok(said) => said,
-        Err(No(status, line)) => {
+        Err(No(status, line, condition)) => {
             if matches!(status, 403 | 413) {
                 let (kind, lines) = (if is_upload { why::Kind::Upload } else { why::Kind::File }, plan.known.area.settings.lines);
                 let (at, detail) = match &line {
-                    Some(line) => (None, line.clone()),
-                    None if status == 403 => (None, "The drive does not open what lies there, or what would be replaced.".to_owned()),
+                    Some(line) => (condition, line.clone()),
+                    None if status == 403 => (condition, "The drive does not open what lies there, or what would be replaced.".to_owned()),
                     None if is_upload => {
                         let most = plan.known.area.settings.upload;
                         (lines.upload, format!("The file is larger than the {most} bytes that \"upload\" allows here."))
@@ -85,11 +85,10 @@ pub async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, drive: &'s
 }
 
 async fn serve(client: &mut Client<'_>, plan: &mut Plan<'_>, drive: &Drive, method: Method) -> io::Result<Done> {
-    let known = &plan.known;
     if method == Method::Options {
         return Ok(Ok(options(drive)));
     }
-    let work = match work(known, drive, method) {
+    let work = match judge(&mut plan.known, method).and_then(|judged| work(&plan.known, drive, method, judged)) {
         Ok(work) => work,
         Err(no) => return Ok(Err(no)),
     };
@@ -137,13 +136,29 @@ async fn serve(client: &mut Client<'_>, plan: &mut Plan<'_>, drive: &Drive, meth
     Ok(done.unwrap_or(Err(503.into())))
 }
 
+/// If a condition judges the path here, looks at it for the other paths as well that a program means.
+fn judge(known: &mut Known, method: Method) -> Done<Option<Judged>> {
+    let Some(&(_, at)) = known.site.judging.iter().find(|(block, _)| *block == known.area.block) else { return Ok(None) };
+    if matches!(method, Method::Copy | Method::Move) {
+        // An address that means no path is refused later.
+        let host = known.header(b"host").next().unwrap_or_default();
+        let path = known.header(b"destination").next().and_then(|address| goal(address, host).ok());
+        if path.is_some_and(|path| !route::is_same_at(known, path)) {
+            return Err(No(403, None, Some(at)));
+        }
+    }
+    let below = [known.path(), b"/"].concat();
+    let is_same_below = known.path().ends_with(b"/") || route::is_same_at(known, below);
+    Ok(Some(Judged { at, is_same_below }))
+}
+
 /// What the disk has to know about a request.
-fn work(known: &Known, drive: &Drive, method: Method) -> Done<Work> {
+fn work(known: &Known, drive: &Drive, method: Method, judged: Option<Judged>) -> Done<Work> {
     let (area, first) = (known.area, |name: &'static [u8]| known.header(name).next());
     if known.is_rewritten && matches!(method, Method::Copy | Method::Move) {
         let line = "A program cannot move or copy files here, because a line \"rewrite\" has changed the path, and that says nothing about \
                     the path that the file goes to. Give the drive a block with the path that programs use";
-        return Err(No(403, Some(line.to_owned())));
+        return Err(No(403, Some(line.to_owned()), None));
     }
     let folder = area.settings.root.as_ref().ok_or(404)?;
     let top = Work::on_disk(&known.inside(area, b"").ok_or(404)?, 0, b"").ok_or(404)?;
@@ -175,6 +190,7 @@ fn work(known: &Known, drive: &Drive, method: Method) -> Done<Work> {
         tokens: dav::conditions(first(b"if"))?,
         wishes,
         depth,
+        judged,
     })
 }
 

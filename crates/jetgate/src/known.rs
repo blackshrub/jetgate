@@ -196,6 +196,8 @@ pub struct Known<'s> {
     pub query: Option<Vec<u8>>,
     /// A step has changed the path, so the application gets the new one.
     pub is_rewritten: bool,
+    /// The path is one that a program has named in a header. It is judged as if the visitor had asked for it.
+    is_goal: bool,
     /// The same, and nothing else may change it any more.
     pub is_final: bool,
     /// The method is GET, whatever the visitor has sent.
@@ -554,6 +556,7 @@ impl<'s> Known<'s> {
             path: None,
             query: None,
             is_rewritten: false,
+            is_goal: false,
             is_final: false,
             gets: false,
             turns: 0,
@@ -740,6 +743,14 @@ impl<'s> Known<'s> {
         let own = self.path.replace(path);
         let result = work(self);
         self.path = own;
+        result
+    }
+
+    /// Does something as if the visitor had asked for what a program has named in a header.
+    pub fn with_goal<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        self.is_goal = true;
+        let result = work(self);
+        self.is_goal = false;
         result
     }
 
@@ -1311,8 +1322,12 @@ impl<'s> Known<'s> {
                 };
             }
             Value::Path => self.path(),
-            Value::RawPath if self.is_rewritten => return encode(self.path(), out),
+            Value::RawPath if self.is_rewritten || self.is_goal => return encode(self.path(), out),
             Value::RawPath => self.asked_path(),
+            Value::Uri if self.is_goal => {
+                encode(self.path(), out);
+                return self.value(&Value::MarkedQuery, out);
+            }
             Value::Uri => self.target(),
             Value::Query => self.query().unwrap_or_default(),
             Value::MarkedQuery => {
@@ -1342,6 +1357,13 @@ impl<'s> Known<'s> {
             Value::TlsClientSerial => self.identity(|identity| &identity.serial),
             Value::TlsClientPrint => self.identity(|identity| &identity.fingerprint),
             Value::Protocol => self.protocol(),
+            Value::Request if self.is_goal => {
+                out.extend_from_slice(self.method());
+                out.push(b' ');
+                self.value(&Value::Uri, out);
+                out.push(b' ');
+                self.protocol()
+            }
             Value::Request => self.head[..self.places.first()].trim_ascii_end(),
             Value::Client => return write_ip(self.client.ip(), out),
             Value::ClientNetwork => return write_ip(network(self.client.ip()), out),

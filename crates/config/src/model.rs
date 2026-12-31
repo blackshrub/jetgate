@@ -304,6 +304,9 @@ pub struct Site {
     pub patterns: Vec<Pattern>,
     /// Some of its steps, or of those in its blocks, are late.
     pub asks_who: bool,
+    /// The blocks that open as a drive while a condition judges the path, and where it stands. It has to be looked at for each path that a program
+    /// means.
+    pub judging: Vec<(usize, At)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -763,13 +766,19 @@ pub struct CookieFlags {
 }
 
 /// What everything that fits a pattern begins with, if that can be seen at once.
-fn beginning(pattern: &str) -> &str {
+pub fn beginning(pattern: &str) -> &str {
     let pattern = pattern.strip_prefix("(?i)").unwrap_or(pattern);
     let Some(rest) = pattern.strip_prefix('^').filter(|rest| !rest.contains('|')) else { return "" };
     let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '/' | '-' | '_')).unwrap_or(rest.len());
     // The last sign may be one that does not have to be there.
     let is_free = rest[end..].starts_with(['?', '*', '{']);
     &rest[..end.saturating_sub(is_free.into())]
+}
+
+/// Whether one of two paths begins like the other one, as far as both go.
+pub fn is_near(own: impl AsRef<[u8]>, start: &[u8]) -> bool {
+    let (own, length) = (own.as_ref(), own.as_ref().len().min(start.len()));
+    own[..length].eq_ignore_ascii_case(&start[..length])
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -820,16 +829,12 @@ impl Test {
 
     /// Whether it judges the path of some requests that begin like this.
     pub fn judges_below(&self, start: &[u8]) -> bool {
-        let is_near = |own: &str| {
-            let length = own.len().min(start.len());
-            own.as_bytes()[..length].eq_ignore_ascii_case(&start[..length])
-        };
         match self {
             Self::Is(text, others) => {
-                let is_below = |own: &str| own.len() + 1 >= start.len() && is_near(own);
+                let is_below = |own: &str| own.len() + 1 >= start.len() && is_near(own, start);
                 text.reads_path() && others.iter().any(|other| other.as_fixed().is_none_or(is_below))
             }
-            Self::Matches(text, pattern) | Self::Fits(text, pattern) => text.reads_path() && is_near(beginning(pattern.text())),
+            Self::Matches(text, pattern) | Self::Fits(text, pattern) => text.reads_path() && is_near(beginning(pattern.text()), start),
             Self::All(tests) => self.reads_path() && tests.iter().filter(|test| test.reads_path()).all(|test| test.judges_below(start)),
             Self::Any(tests) => self.reads_path() && tests.iter().any(|test| !test.reads_path() || test.judges_below(start)),
             _ => self.reads_path(),
@@ -876,6 +881,16 @@ pub struct Map {
 }
 
 impl Map {
+    /// Whether it has different values for some of the paths that begin like this.
+    pub fn tells_apart(&self, start: &[u8]) -> bool {
+        let near = |own: &[u8]| is_near(own, start);
+        let others = !self.ends.is_empty() || !self.nets.is_empty() || !self.shares.is_empty();
+        others
+            || self.exact.keys().any(|own| near(own))
+            || self.starts.iter().any(|(own, _)| near(own))
+            || self.patterns.iter().any(|(pattern, _)| near(beginning(pattern.text()).as_bytes()))
+    }
+
     /// The value that belongs to this one, and the pattern that has found it.
     pub fn find(&self, value: &[u8]) -> (&Text, Option<&Pattern>) {
         if let Some(number) = self.listed(value) {

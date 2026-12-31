@@ -98,13 +98,36 @@ If `/var/www/share` has a folder for each department, the department folders sta
 - **No lost work:** a locked file can only be changed by the person who holds the lock. Locks last up to one hour, and programs renew them.
   They stay valid during an upgrade and a restart of jetgate.
 - **Protected names:** files that begin with `.ht` are neither shown nor changed. The file with the logins cannot be inside the drive.
-- **Other blocks:** a path under the drive with its own block and different access rules is inaccessible through the drive.
+- **Other blocks:** a path under the drive with its own block and different access rules is inaccessible through the drive. This includes
+  the folder itself when a program leaves out the slash at the end. If such a block is a drive too, nobody can lock a folder that contains it.
+- **Conditions about the path:** see the next section.
 - **Symbolic links:** the [`links`](access.md#symbolic-links) line applies. Deleting or moving a link never affects its target.
 - **Firewall:** addresses and headers are inspected. The content of the files is not, because a document may contain anything.
 - **Space:** 1 GB of the disk remains free, or a tenth of a smaller disk. An upload that does not fit is refused with status 507.
 
 If you use [`ask`](access.md#external-authentication) for access control, the external service must also check the `Destination`
 header. It specifies where to copy or move the file.
+
+### Closing one folder in a drive
+
+Give the folder a block of its own. The rules of the block then apply to every program:
+
+```jetgate
+files.example.com {
+  files /var/www/share
+  login /etc/jetgate/users
+  webdav on
+
+  /private/* {
+    login /etc/jetgate/users for alice
+  }
+}
+```
+
+A condition is the weaker choice. A program that uses a drive sends one request for a whole folder, and the condition can only judge the one
+path that the request contains. `jetgate check` therefore refuses `if {path} ~ ^/private/ { deny all }` in a drive. If a condition
+judges the path indirectly, for example through a [`map`](configuration.md#values) or a name from `set`, jetgate also evaluates it for the target of a
+copy or move. Whole folders can then not be copied, moved, deleted or locked, and `jetgate check` names the line.
 
 ## Limits
 

@@ -628,6 +628,111 @@ fn other_blocks_below_keep_their_own_rules() {
     assert_eq!(status(&server, "MKCOL /files/up/", &bob, ""), 201);
 }
 
+/// A program that leaves out the slash at the end of a folder gets no more of what is in it.
+#[test]
+fn a_folder_is_as_closed_without_its_slash() {
+    let config = "example.org {\nlisten 127.0.0.1:0\nrules off\nfiles www\nlogin ./users\nwebdav on\n/private/* login ./admins\n\
+                  /closed/* deny all\n/same/* header x-same 1\n/exact login ./users\n/exact/* login ./admins\n}\n";
+    let folders = ["private", "closed", "same", "exact"];
+    let names = folders.map(|folder| format!("www/{folder}/name.txt"));
+    let mut files = vec![("users", "bob:{PLAIN}bobs\n"), ("admins", "root:{PLAIN}roots\n")];
+    files.extend(names.iter().map(|name| (&**name, "text")));
+    let server = writable(config, &files);
+    let [bob, root] = ["bob:bobs", "root:roots"].map(|who| format!("Authorization: {}\r\nDepth: 1\r\n", basic(who)));
+    let seen = |folder: &str, who: &str| {
+        let answer = ask(&server, &format!("PROPFIND /{folder}"), who, "");
+        (answer.status, answer.text.contains("name.txt"))
+    };
+    assert_eq!(folders.map(|folder| seen(folder, &bob)), [(401, false), (403, false), (207, true), (403, false)]);
+    assert_eq!(seen("private", &root), (207, true));
+    for method in ["DELETE", "COPY", "MOVE", "LOCK", "PROPPATCH", "MKCOL"] {
+        let lines = format!("Authorization: {}\r\nDestination: /other\r\n", basic("bob:bobs"));
+        let answer = ask(&server, &format!("{method} /private"), &lines, if method == "LOCK" { WISH } else { "" });
+        assert_eq!((answer.status, answer.text.contains("name.txt")), (401, false), "{method}");
+    }
+    assert!(names.iter().all(|name| server.folder.join(name).exists()) && !server.folder.join("www/other").exists());
+}
+
+/// A condition that judges the path by a map or a name also holds for the goal of a file, and for what is in a folder.
+#[test]
+fn a_program_does_not_get_around_a_condition() {
+    let shut = "if {shut} is yes and {user} is not root { deny all }";
+    let ways = [
+        shut.to_owned(),
+        format!("set {{shut}} {{closed}}\n{shut}"),
+        format!("if {{path}} ~ ^/private/ {{ set {{shut}} yes }}\n{shut}"),
+        "if {path} ~ ^/([^/]+)/ { set {top} {1} }\nif {top} is private and {user} is not root { respond 403 }".to_owned(),
+        "if {method} is not OPTIONS {\nif {path} ~ ^/private/ and {user} is not root { deny all }\n}".to_owned(),
+        "if {path.raw} ~ ^/private/ and {user} is not root { deny all }".to_owned(),
+        "if {closed} is no { header x-open 1 } else if {user} is not root { deny all }".to_owned(),
+        format!("if {{asked}} is yes {{ set {{shut}} yes }}\n{shut}"),
+        format!("if {{line}} is yes {{ set {{shut}} yes }}\n{shut}"),
+        "~ ^/(?<top>[^/]+)/ {\nif {top} is private and {user} is not root { deny all }\n}".to_owned(),
+    ];
+    for way in ways {
+        // The name of the map is another one where a line fills it.
+        let name = if way.contains("set {shut}") || way.contains("{closed}") { "closed" } else { "shut" };
+        let config = format!(
+            "map {{{name}}} from {{path}} {{\n~^/private/ yes\nelse no\n}}\nmap {{asked}} from {{uri}} {{\n~^/private/ yes\n}}\n\
+             map {{line}} from {{request}} {{\n~^[A-Z]+\\s/private/ yes\n}}\nexample.org {{\nlisten 127.0.0.1:0\nrules off\nfiles www\n\
+             login ./users\nwebdav on\nif {{path}} ~ /in/ {{ header x-in 1 }}\n{way}\n}}\n"
+        );
+        let users = ("users", "bob:{PLAIN}bobs\nroot:{PLAIN}roots\n");
+        let server =
+            writable(&config, &[users, ("www/private/plan.txt", "secret"), ("www/public/own.txt", "own"), ("www/public/in/a.txt", "a")]);
+        let run = |who: &str, start: &str, to: &str| {
+            let to = if to.is_empty() { String::new() } else { format!("Destination: {to}\r\n") };
+            let answer =
+                ask(&server, start, &format!("Authorization: {}\r\n{to}", basic(who)), if start.starts_with("LOCK") { WISH } else { "" });
+            (answer.status, answer.text.contains("plan.txt"))
+        };
+        let place = |name: &str| server.folder.join("www").join(name);
+        for (start, to) in [
+            ("GET /private/plan.txt", ""),
+            ("COPY /private/plan.txt", "/public/got.txt"),
+            ("COPY /private", "/public/got"),
+            ("MOVE /private", "/public/got"),
+            ("MOVE /public/own.txt", "/private/plan.txt"),
+            ("MOVE /public/own.txt", "/%70rivate/plan.txt"),
+            ("MOVE /public/own.txt", "/private//plan.txt"),
+            ("MOVE /public/own.txt", "http://example.org/private/plan.txt"),
+            ("COPY /public/own.txt", "/private/new.txt"),
+            ("COPY /public/own.txt", "/private"),
+            ("DELETE /private", ""),
+            ("LOCK /private", ""),
+        ] {
+            assert_eq!(run("bob:bobs", start, to), (403, false), "{way}\n{start} {to}");
+        }
+        let list = |who: &str| ask(&server, "PROPFIND /private", &format!("Authorization: {}\r\nDepth: 1\r\n", basic(who)), "");
+        assert_eq!((list("bob:bobs").status, list("root:roots").text.contains("plan.txt")), (403, true), "{way}");
+        assert_eq!(fs::read_to_string(place("private/plan.txt")).unwrap(), "secret", "{way}");
+        // Single files go wherever the visitor may be.
+        assert_eq!(run("bob:bobs", "MOVE /public/own.txt", "/public/new.txt").0, 201, "{way}");
+        assert_eq!(run("bob:bobs", "COPY /public/new.txt", "/public/in/new.txt").0, 201, "{way}");
+        assert_eq!(run("bob:bobs", "DELETE /public/new.txt", "").0, 204, "{way}");
+        assert_eq!(run("root:roots", "COPY /private/plan.txt", "/private/copy.txt").0, 201, "{way}");
+        assert!(!place("public/got").exists() && !place("public/got.txt").exists() && !place("private/new.txt").exists(), "{way}");
+    }
+}
+
+/// Whoever may not change files in a block does not keep others from it either.
+#[test]
+fn a_lock_does_not_reach_into_a_block_of_others() {
+    let config = "example.org {\nlisten 127.0.0.1:0\nrules off\nfiles www\nlogin ./users\nwebdav on\n/a/private/* login ./admins\n\
+                  /b/shown/* webdav off\n}\n";
+    let users = [("users", "bob:{PLAIN}bobs\n"), ("admins", "root:{PLAIN}roots\n")];
+    let files = [("www/a/private/plan.txt", "secret"), ("www/b/shown/x.txt", "x"), ("www/b/own.txt", "own")];
+    let server = writable(config, &[&users[..], &files].concat());
+    let lines = |who: &str| format!("Authorization: {}\r\n", basic(who));
+    for folder in ["/", "/a/", "/a"] {
+        assert_eq!(status(&server, &format!("LOCK {folder}"), &lines("bob:bobs"), WISH), 403, "{folder}");
+    }
+    assert_eq!(status(&server, "PUT /a/private/plan.txt", &lines("root:roots"), "new"), 204);
+    // The folder itself, and one in which nobody else changes anything.
+    assert_eq!(status(&server, "LOCK /a/", &format!("{}Depth: 0\r\n", lines("bob:bobs")), WISH), 200);
+    assert_eq!(status(&server, "LOCK /b/", &lines("bob:bobs"), WISH), 200);
+}
+
 /// A name that begins like the block does not lead out of the drive, neither at the start nor at the end of a way.
 #[test]
 fn a_drive_for_a_part_of_a_name_stays_in_its_folder() {

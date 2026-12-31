@@ -239,6 +239,22 @@ fn front_tls(known: &Known) -> Option<bool> {
     if is(b"https") { Some(true) } else { is(b"http").then_some(false) }
 }
 
+/// What a program does to a folder in a drive, it does to all that is in it, also if it leaves out the slash at the end. So the block for what is in
+/// it answers. Returns the path with its slash then.
+fn as_folder(known: &Known) -> Option<Vec<u8>> {
+    let is_of_a_drive = |method| !matches!(method, dav::Method::Options | dav::Method::Put);
+    let (site, path) = (known.site, known.path());
+    if path.ends_with(b"/") || !dav::method(known.method()).is_some_and(is_of_a_drive) {
+        return None;
+    }
+    let below = [path, b"/"].concat();
+    let (here, there) = (site.find(path), site.find(&below));
+    let are_files = here.answer == Answer::Files && there.answer == Answer::Files;
+    // A block for just this path was meant for it.
+    let is_other = || here.number != there.number && !site.areas().iter().any(|area| area.exact.contains_key(path));
+    (are_files && !here.settings.like_nginx && is_other()).then_some(below)
+}
+
 /// Finds the block for the path.
 fn find<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
     loop {
@@ -251,6 +267,9 @@ fn find<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
             return refused.after_access(known);
         }
         let site = known.site;
+        if let Some(path) = as_folder(known) {
+            known.find_at(path);
+        }
         let mut patterns: Vec<&Pattern> = Vec::new();
         let block = site.find_by(known.path(), |pattern| patterns.push(pattern));
         if !patterns.is_empty() {
@@ -320,17 +339,8 @@ fn judge<'s>(known: &mut Known<'s>, block: &'s Area, steps: &'s [Step], look: Lo
 /// Has the rules for another path judge the request as well, because the file or the script that answers it lies there: it is as closed as at its
 /// own address. Returns the answer if they refuse the request without asking for anything.
 fn judge_at<'s>(known: &mut Known<'s>, path: Vec<u8>) -> Option<Next<'s>> {
-    let (site, area, case) = (known.site, known.area, known.case);
-    let mut patterns: Vec<&Pattern> = Vec::new();
-    let block = site.find_by(&path, |pattern| patterns.push(pattern));
-    let refused = known.with_path(path.clone(), |known| {
-        let case = case_here(known, Look::Refusals)?;
-        stand_in(known, block, case);
-        known.afresh(|known| {
-            patterns.into_iter().for_each(|pattern| _ = known.fits(pattern, &path, true));
-            judge(known, block, &block.steps, Look::Refusals)
-        })
-    });
+    let (area, case) = (known.area, known.case);
+    let refused = stand_at(known, path);
     let there = known.area;
     let refused = match (refused, &there.answer) {
         (Ok(()), Answer::Respond(respond)) if respond.status >= 400 => Err(Pending::Respond(respond)),
@@ -342,6 +352,30 @@ fn judge_at<'s>(known: &mut Known<'s>, path: Vec<u8>) -> Option<Next<'s>> {
     be_in(known, area, case);
     note_rules(known, there);
     None
+}
+
+/// Has the request stand in the block of another path, in the case that holds there. An answer comes back if a condition refuses the path.
+fn stand_at<'s>(known: &mut Known<'s>, path: Vec<u8>) -> Result<(), Pending<'s>> {
+    let mut patterns: Vec<&Pattern> = Vec::new();
+    let block = known.site.find_by(&path, |pattern| patterns.push(pattern));
+    known.with_path(path.clone(), |known| {
+        let case = case_here(known, Look::Refusals)?;
+        stand_in(known, block, case);
+        known.afresh(|known| {
+            patterns.into_iter().for_each(|pattern| _ = known.fits(pattern, &path, true));
+            judge(known, block, &block.steps, Look::Refusals)
+        })
+    })
+}
+
+/// Whether this visitor may do the same at another path as at the one where the request is, by what the conditions say about both.
+pub fn is_same_at(known: &mut Known, path: Vec<u8>) -> bool {
+    let (area, case) = (known.area, known.case);
+    let is_let_in = known.with_goal(|known| stand_at(known, path).is_ok());
+    let (here, there) = (&area.settings, &known.area.settings);
+    let is_same = is_let_in && there.asks_like(here) && there.drive == here.drive;
+    be_in(known, area, case);
+    is_same
 }
 
 /// Has the rules of another block judge the request as well, if they ask for anything else than those that do so already.

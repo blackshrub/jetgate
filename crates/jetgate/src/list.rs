@@ -8,7 +8,10 @@ use crate::{
     route,
     setup::Live,
 };
-use config::model::{Area, Links, List, Settings};
+use config::{
+    model::{self, Area, Links, List, Settings},
+    pattern::Pattern,
+};
 use std::{
     fmt::Write as _,
     fs,
@@ -85,6 +88,20 @@ impl Reach {
             !area.patterns.is_empty() || area.exact.keys().any(has) || area.starts.iter().any(|(own, ..)| has(own))
         };
         !self.settings.like_nginx && self.live.config.sites[self.site].areas().iter().any(is_below)
+    }
+
+    /// Whether a block that asks for something else opens as a drive below this folder, whose path ends with a slash. Then others change files there.
+    pub fn is_changed_by_others(&self, path: &[u8]) -> bool {
+        let is_drive = |area: &Area| area.settings.drive.is_some() || area.cases.iter().any(|case| case.settings.drive.is_some());
+        let is_theirs = |block: &Area| block.number != self.number && is_drive(block) && !block.is_open_like(&self.settings);
+        let is_near = |pattern: &Pattern| model::is_near(model::beginning(pattern.text()), path);
+        let has = |area: &Arc<Area>| {
+            let exact = area.exact.iter().filter(|(own, _)| own.starts_with(path)).map(|(_, &number)| number);
+            let starts = area.starts.iter().filter(|(own, ..)| own.starts_with(path)).map(|&(_, number, _)| number);
+            let patterns = area.patterns.iter().filter(|(pattern, _)| is_near(pattern)).map(|&(_, number)| number);
+            exact.chain(starts).chain(patterns).any(|number| is_theirs(&area.below[number]))
+        };
+        !self.settings.like_nginx && self.live.config.sites[self.site].areas().into_iter().any(has)
     }
 
     /// Whether whoever may see the folder may see that this is in it. The path of a folder ends with a slash.

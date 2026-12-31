@@ -11,7 +11,10 @@ use crate::{
     tags::{names, unmarked},
 };
 use cache::carry::{Fields, push, push_text};
-use config::model::{Drive, Links, Settings};
+use config::{
+    model::{Drive, Links, Settings},
+    tree::At,
+};
 use dav::{Asked, Blocked, Caller, Change, Depth, Entry, Held, Locks, Properties, Tokens, Wish, Wrong};
 use std::{
     ffi::{CStr, CString},
@@ -129,11 +132,11 @@ impl From<u16> for Said {
 
 /// Why something was not done: the status of the answer, and a line for the log if the people who run the server can do something.
 #[derive(Debug)]
-pub struct No(pub u16, pub Option<String>);
+pub struct No(pub u16, pub Option<String>, pub Option<At>);
 
 impl From<u16> for No {
     fn from(status: u16) -> Self {
-        Self(status, None)
+        Self(status, None, None)
     }
 }
 
@@ -157,7 +160,7 @@ fn no(place: &[u8], e: &io::Error) -> No {
         (ErrorKind::PermissionDenied, _) => (403, "The user of jetgate needs the right to read and write there"),
         _ => (500, "Nothing is known about the cause"),
     };
-    No(status, Some(format!("A program that uses a drive could not reach {} ({e}). {cure}", String::from_utf8_lossy(place))))
+    No(status, Some(format!("A program that uses a drive could not reach {} ({e}). {cure}", String::from_utf8_lossy(place))), None)
 }
 
 /// A file or a folder that a request names. It may not be there yet.
@@ -519,6 +522,21 @@ pub struct Work {
     pub tokens: Tokens,
     pub wishes: Wishes,
     pub depth: Depth,
+    pub judged: Option<Judged>,
+}
+
+/// The path that an address in a header means.
+pub fn goal(address: &[u8], host: &[u8]) -> Done<Vec<u8>> {
+    let path = dav::destination(address, host)?;
+    Ok(clean(path).ok_or(400)?.unwrap_or_else(|| path.to_vec()))
+}
+
+/// What a condition that judges the path says about others than the one of the request.
+#[derive(Clone, Copy)]
+pub struct Judged {
+    pub at: At,
+    /// It says the same about what is in the folder as about the folder itself.
+    pub is_same_below: bool,
 }
 
 impl Work {
@@ -539,8 +557,7 @@ impl Work {
 
     /// The file that an address in a header means.
     pub fn locate(&self, address: &[u8]) -> Done<Place> {
-        let path = dav::destination(address, &self.host)?;
-        let path = clean(path).ok_or(400)?.unwrap_or_else(|| path.to_vec());
+        let path = goal(address, &self.host)?;
         if !self.reach.is_own(&path) || route::is_kept_back(&path) {
             return Err(403.into());
         }
@@ -700,6 +717,7 @@ impl Work {
         if old.is_dir() && self.depth != Depth::All {
             return Err(400.into());
         }
+        self.whole(Some(&old))?;
         self.judge(Some(&old), &[(&self.here.on_disk, true), (split(&self.here.on_disk).0, false)])?;
         let mut left = Left::default();
         self.remove(&spot, old.is_dir(), Some(&self.here.path), 0, &mut left);
@@ -779,6 +797,14 @@ impl Work {
         if is_open.map_err(|e| no(&from.on_disk, &e))? { Ok(()) } else { Err(403.into()) }
     }
 
+    /// Nobody knows what a condition says about each path in a folder. So a whole one stays as it is.
+    fn whole(&self, about: Option<&Metadata>) -> Done<()> {
+        let Some(judged) = self.judged.filter(|_| about.is_some_and(Metadata::is_dir)) else { return Ok(()) };
+        let line = "A program cannot copy, move, delete or lock a whole folder here, because a condition judges the path, and a folder holds many of \
+                    them. Give the path a block of its own, such as /files/private/* { login ... }";
+        Err(No(403, Some(line.to_owned()), Some(judged.at)))
+    }
+
     /// What stands at the place that something goes to. With `replaces` it may be something.
     fn target(&self, there: &Place, replaces: bool) -> Done<(Spot, Option<Metadata>)> {
         let (here, there_too) = (&self.here.on_disk, &there.on_disk);
@@ -790,6 +816,7 @@ impl Work {
         if target.is_some() && !replaces {
             return Err(412.into());
         }
+        self.whole(target.as_ref())?;
         if target.as_ref().is_some_and(Metadata::is_dir) {
             if self.is_kept(there) {
                 return Err(403.into());
@@ -828,6 +855,7 @@ impl Work {
         if old.is_dir() && self.depth != Depth::All {
             return Err(400.into());
         }
+        self.whole(Some(&old))?;
         let (goal, target) = self.target(there, replaces)?;
         let [from, to] = [&self.here, there].map(|place| (&place.on_disk[..], split(&place.on_disk).0));
         let changing = [(from.0, true), (from.1, false), (to.0, true), (to.1, false)];
@@ -860,6 +888,7 @@ impl Work {
             return Err(400.into());
         }
         let old = self.source().map_err(|e| no(&self.here.on_disk, &e))?.0;
+        self.whole(Some(&old))?;
         let (goal, target) = self.target(there, replaces)?;
         let changing = [(&there.on_disk[..], true), (split(&there.on_disk).0, false)];
         self.judge(Some(&old), &changing[..if target.is_some() { 1 } else { 2 }])?;
@@ -971,7 +1000,13 @@ impl Work {
             return Err(403.into());
         }
         let mut found = Vec::new();
-        let inside = (about.is_dir() && self.depth == Depth::One).then(|| members(&folder)).transpose().map_err(failed)?;
+        let is_long = about.is_dir() && self.depth == Depth::One;
+        // Without its slash, the path of the folder does not say who may see what is in it.
+        let is_open = || self.reach.is_own(&self.here.member(b"", false)) && self.judged.is_none_or(|judged| judged.is_same_below);
+        if is_long && !self.here.is_named_as_folder() && !is_open() {
+            return Err(403.into());
+        }
+        let inside = is_long.then(|| members(&folder)).transpose().map_err(failed)?;
         for member in inside.into_iter().flatten() {
             let (name, entry) = member.map_err(failed)?;
             if route::is_kept_back(&name) {
@@ -980,7 +1015,7 @@ impl Work {
             if found.len() == MOST {
                 let place = String::from_utf8_lossy(&self.here.on_disk);
                 let line = format!("{place} holds more than {MOST} files, so a drive cannot list it. Divide them among several folders");
-                return Err(No(507, Some(line)));
+                return Err(No(507, Some(line), None));
             }
             let inner = [&self.here.on_disk[..], b"/", &name].concat();
             let about = entry.metadata().and_then(|about| match self.rule() {
@@ -1076,6 +1111,13 @@ impl Work {
             true => (None, Some(self.source().map_err(failed)?.0)),
             false => self.goal(&self.here).map(|(goal, old)| (Some(goal), old))?,
         };
+        if self.depth == Depth::All && old.as_ref().is_some_and(Metadata::is_dir) {
+            self.whole(old.as_ref())?;
+            // Those who may change files there would have to wait for somebody who may not even see them.
+            if self.reach.is_changed_by_others(&self.here.member(b"", false)) {
+                return Err(403.into());
+            }
+        }
         let folder = [(split(place).0, false)];
         let _one = one();
         self.judge(old.as_ref(), if old.is_some() { &[] } else { &folder })?;

@@ -47,6 +47,13 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   same applied to `{login.email}`, to claims of a token that only a path requires, to names that `ask` fills with `set`, and to `map`, `set`
   and `rewrite` lines with such a value. These conditions now [apply as soon as the visitor is known](docs/access.md#conditions-about-the-visitor).
   In files of nginx, `if ($remote_user = …)` uses the name that the request contains, as in nginx.
+- **Drives (WebDAV):** three ways led past the access rules of a folder in a [drive](docs/drive.md#security-properties). Each of them needed
+  an account for the drive.
+  - A condition that judges the path through a `map`, a name from `set`, a pattern or another condition did not apply to the target of a copy
+    or move, nor to the content of a folder that was copied, moved or deleted. It now applies to the target, and whole folders stay as they are.
+  - Without the slash at the end, as in `PROPFIND /private`, a program saw the names of the files in a folder with a login of its own. The
+    rules of the folder now apply with and without the slash.
+  - A lock on a folder also locked the drives of other people below it, so they could not save their files. Such a lock is refused.
 - **`try` with another name:** with `try {path} {path}.html`, `/secret` delivered the file `/secret.html` without the login, the refusal or
   the limit that the block for `/secret.html` contains. These rules now apply. Files of Caddy with `try_files` had the same gap.
 - **External authentication:** the service received the path as the client had written it, while jetgate selects the file by the resolved

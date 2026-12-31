@@ -453,6 +453,7 @@ impl Loader {
         if !self.problems.is_empty() {
             return Err(self.problems);
         }
+        self.notes.extend(crate::drives::mark(&mut self.config));
         self.notes.extend(crate::late::mark(&mut self.config));
         self.notes.extend(crate::visitor::mark(&mut self.config));
         Ok((self.config, self.notes))
@@ -1629,7 +1630,8 @@ impl Loader {
         let patterns = hosts.iter().filter_map(|host| host.pattern.clone());
         let patterns = patterns.filter(|pattern| area.keeps_parts || !pattern.names().is_empty()).collect();
         let area = Arc::new(area);
-        let site = Site { at: line.at(), names, tls: draft.tls, steps, area, named: draft.named, patterns, asks_who: false };
+        let site =
+            Site { at: line.at(), names, tls: draft.tls, steps, area, named: draft.named, patterns, asks_who: false, judging: Vec::new() };
         self.look_at_drives(&site);
         self.look_at_logins(&site);
         self.look_at_front(line.at(), &draft.listens, site.area.settings.trust_front.as_ref());
@@ -2965,7 +2967,7 @@ fn scripts_of(line: &Line, head: Option<&Head>) -> Option<(Head, Line, Vec<Line>
 
 /// All blocks that open as a drive, each with a path that leads there, and whether the line stands in this very block. Those that are
 /// read as nginx reads them are left out: there it is all right that nobody is asked.
-fn find_drives<'a>(area: &'a Area, path: &[u8], around: Option<Drive>, out: &mut Vec<(&'a Area, Vec<u8>, Drive, bool)>) {
+pub fn find_drives<'a>(area: &'a Area, path: &[u8], around: Option<Drive>, out: &mut Vec<(&'a Area, Vec<u8>, Drive, bool)>) {
     for case in std::iter::once(area).chain(area.cases.iter().map(|case| &**case)) {
         if let Some(drive) = case.settings.drive.filter(|_| !case.settings.like_nginx) {
             out.push((case, path.to_vec(), drive, around != Some(drive)));
