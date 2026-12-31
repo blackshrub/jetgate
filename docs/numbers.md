@@ -1,6 +1,6 @@
 # Test results and method
 
-We tested 15 web servers on 2 to 32 processor cores. The tables separate results with the firewall on from those with it off.
+We tested 15 web servers. The tables separate results with the firewall on from those with it off.
 You can inspect the [scripts, configurations and raw output](../bench) or [repeat the tests](#test-method).
 If you know a faster configuration or want us to include another server, [open an issue](https://github.com/blackshrub/jetgate/issues).
 We will test it and publish the result here.
@@ -11,7 +11,7 @@ in **334 of 334**. For each workload, metric and core count (2, 4, 8, 16, 32), w
 with the best result from any other server. For single runs, differences below 3% count as ties.
 <!-- end -->
 
-- Columns without units show requests per second. Higher is better.
+- Throughput is in requests per second. Higher is better.
 - "99% within" shows how long it took to answer 99 out of every 100 requests at full load. Lower is better.
 - The complete tables, one page for each number of cores, are in [`bench/results/field`](../bench/results/field).
 
@@ -36,10 +36,11 @@ The highest number of requests per second, and the smallest and the largest lead
 
 ## With a web application firewall
 
-Every server runs on 32 cores and inspects each request with the OWASP Core Rule Set 4.32.0. Before its test, every server had to block the
-same four attacks.
+Each server inspected every request with the OWASP Core Rule Set 4.32.0. Before the test, each had to block the same four attacks.
 
 <!-- with -->
+On 32 cores, the client used 1,015 of 1,024 requested connections, except for Traefik (116 of 128).
+
 |  | Every request different | Remaining throughput | Same request | 99% within | Processor time | Memory | Firewall |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | **jetgate** | **520,178** | **30.2%** | **1,157,129** | **2&nbsp;ms** | **63&nbsp;µs** | **64&nbsp;MB** | **built in** |
@@ -55,9 +56,9 @@ same four attacks.
 | Traefik | 3,687 | 1.3%* | 5,246 | 176&nbsp;ms | 8,110&nbsp;µs | 33,868&nbsp;MB* | Coraza, as WebAssembly |
 
 \* The memory of Traefik is no error. Its plugin loads one copy of the firewall, a WebAssembly module, for every request that is checked at
-the same time, and each copy takes about 0.3 GB. So the memory grows with the connections: 2.3 GB with 8, 4.1 GB with 16, 8.4 GB with 30,
-18.9 GB with 63, 33.9 GB with 116. Traefik was therefore tested with only 4 connections for each core, the others with 32, and the remaining
-throughput is relative to its own result with 4. [Users of the plugin report the
+the same time, and each copy takes about 0.3 GB. Memory use grew with the number of connections (2.3 GB with 8, 4.1 GB with 16, 8.4 GB with
+30, 18.9 GB with 63, 33.9 GB with 116). We requested 4 connections per core for Traefik and 32 for the other servers. For Traefik, remaining
+throughput uses the result with the same connection count and the firewall off. [Users of the plugin report the
 same](https://github.com/jcchavezs/coraza-http-wasm-traefik/issues/9), and its developer calls it an early version.
 <!-- end -->
 
@@ -74,7 +75,7 @@ same result run once, at the start. [How the firewall works](firewall.md)
 
 When the same request is repeated, jetgate reuses the result of the rules for the same values.
 
-Here is the same test on fewer cores. Every request is different.
+The table shows throughput at each core count. Every request used a different URL.
 
 <!-- sizes-with -->
 |  | 2 cores | 4 cores | 8 cores | 16 cores | 32 cores |
@@ -98,10 +99,12 @@ for building servers, and Zentinel is based on it.
 
 ## Without a web application firewall
 
-32 cores, with 32 connections for each of them that stay open. The application answers 1 KB at once.
+The client kept the connections open. The application returned 1 KB per request, except in the 64 KB test.
 
 <!-- without -->
-|  | Every request different | Same request | 128 connections | 64 KB answer | 99% within | Processor time | Memory |
+On 32 cores, the client used 1,015 of 1,024 requested connections. For the lighter load it used 116 of 128.
+
+|  | Every request different | Same request | 116 connections | 64 KB answer | 99% within | Processor time | Memory |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **1,720,114** | **1,737,396** | **1,233,606** | **731,471** | **0.9&nbsp;ms** | **18&nbsp;µs** | **11&nbsp;MB** |
 | Angie | 1,244,962 | 1,209,095 | 1,056,488 | 492,723 | 1.1&nbsp;ms | 26&nbsp;µs | 241&nbsp;MB |
@@ -123,9 +126,9 @@ for building servers, and Zentinel is based on it.
 Every server in this table asks the application for each request. Varnish is a cache, so here it is told to forward (`return (pass)`). What it
 does from memory stands in the table of the cache, next to the other servers with their caches on.
 
-## From 2 to 32 cores
+## Throughput by core count
 
-Requests per second without a firewall, every request different, with 32 connections for each core:
+With the firewall off, the client requested 32 connections per core and used a different URL for every request.
 
 <!-- sizes -->
 |  | 2 cores | 4 cores | 8 cores | 16 cores | 32 cores |
@@ -149,10 +152,10 @@ Requests per second without a firewall, every request different, with 32 connect
 
 ## Files, cache, HTTPS, HTTP/2 and HTTP/3
 
-Requests per second for 1 KB on 32 cores. An empty cell means that the server has no such function or no result.
+Each response contained 1 KB. An empty cell means the server lacks that feature or the test produced no result.
 
 <!-- scenes -->
-|  | File | Cache | HTTPS | HTTP/2 | HTTP/3 |
+| 32 cores | File | Cache | HTTPS | HTTP/2 | HTTP/3 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **3,973,632** | **4,050,979** | **1,479,119** | **1,758,323** | **1,431,439** |
 | lighttpd | 1,780,991 |  | 356,702 | 459,718 |  |
@@ -171,10 +174,8 @@ Requests per second for 1 KB on 32 cores. An empty cell means that the server ha
 | Zentinel |  |  | 18,945 | 43,334 |  |
 <!-- end -->
 
-On two cores, we also measured new HTTPS connections.
-
 <!-- scenes-small -->
-|  | File | Cache | HTTPS | New HTTPS connections | HTTP/2 | HTTP/3 |
+| 2 cores | File | Cache | HTTPS | New HTTPS connections | HTTP/2 | HTTP/3 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **221,779** | **224,367** | **78,838** | **9,064** | **120,502** | **112,086** |
 | lighttpd | 193,081 |  | 30,318 | 3,941 | 37,274 |  |
@@ -195,34 +196,34 @@ On two cores, we also measured new HTTPS connections.
 
 ## From 1 to 10,240 connections
 
-On 32 cores:
-
 <!-- connections -->
-With the firewall on, every request different:
+On 32 cores, the client split the connections evenly across its threads. The first two columns show how many connections it requested and used.
 
-| Connections | Requests per second | 99% within | Memory | Next best server |
-| ---: | ---: | ---: | ---: | ---: |
-| 1 | 10,317 | 0.10&nbsp;ms | 42.8&nbsp;MB | 1,464 (Zentinel) |
-| 4 | 36,590 | 0.12&nbsp;ms | 42.9&nbsp;MB | 4,994 (Zentinel) |
-| 16 | 144,490 | 0.12&nbsp;ms | 43.3&nbsp;MB | 17,218 (Zentinel) |
-| 64 | 405,324 | 0.20&nbsp;ms | 44.2&nbsp;MB | 12,995 (Zentinel) |
-| 256 | 520,685 | 0.59&nbsp;ms | 47.6&nbsp;MB | 13,746 (Zentinel) |
-| 1,024 | 512,077 | 2.40&nbsp;ms | 60.2&nbsp;MB | 12,535 (OpenResty) |
-| 4,096 | 520,203 | 8.45&nbsp;ms | 96.6&nbsp;MB | 12,039 (OpenResty) |
-| 10,240 | 461,291 | 23.31&nbsp;ms | 177.9&nbsp;MB | 12,202 (OpenResty) |
+With the firewall on, each request used a different URL.
 
-With the firewall off, the same request each time:
+| Requested | Used | Requests per second | 99% within | Memory | Next best server |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 10,317 | 0.10&nbsp;ms | 42.8&nbsp;MB | 1,464 (Zentinel) |
+| 4 | 4 | 36,590 | 0.12&nbsp;ms | 42.9&nbsp;MB | 4,994 (Zentinel) |
+| 16 | 16 | 144,490 | 0.12&nbsp;ms | 43.3&nbsp;MB | 17,218 (Zentinel) |
+| 64 | 58 | 405,324 | 0.20&nbsp;ms | 44.2&nbsp;MB | 12,995 (Zentinel) |
+| 256 | 232 | 520,685 | 0.59&nbsp;ms | 47.6&nbsp;MB | 13,746 (Zentinel) |
+| 1,024 | 1,015 | 512,077 | 2.40&nbsp;ms | 60.2&nbsp;MB | 12,535 (OpenResty) |
+| 4,096 | 4,089 | 520,203 | 8.45&nbsp;ms | 96.6&nbsp;MB | 12,039 (OpenResty) |
+| 10,240 | 10,237 | 461,291 | 23.31&nbsp;ms | 177.9&nbsp;MB | 12,202 (OpenResty) |
 
-| Connections | Requests per second | 99% within | Memory | Next best server |
-| ---: | ---: | ---: | ---: | ---: |
-| 1 | 17,796 | 0.06&nbsp;ms | 2.3&nbsp;MB | 16,554 (Angie) |
-| 4 | 60,251 | 0.08&nbsp;ms | 2.4&nbsp;MB | 56,125 (Angie) |
-| 16 | 233,269 | 0.08&nbsp;ms | 2.8&nbsp;MB | 223,052 (Angie) |
-| 64 | 854,170 | 0.09&nbsp;ms | 3.4&nbsp;MB | 726,513 (OpenResty) |
-| 256 | 1,761,307 | 0.21&nbsp;ms | 4.8&nbsp;MB | 1,218,216 (Angie) |
-| 1,024 | 1,745,506 | 0.78&nbsp;ms | 10.0&nbsp;MB | 1,214,733 (OpenResty) |
-| 4,096 | 1,753,848 | 2.71&nbsp;ms | 30.5&nbsp;MB | 1,261,657 (Angie) |
-| 10,240 | 1,341,254 | 8.11&nbsp;ms | 55.3&nbsp;MB | 1,028,124 (Angie) |
+With the firewall off, the client repeated the same request.
+
+| Requested | Used | Requests per second | 99% within | Memory | Next best server |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 17,796 | 0.06&nbsp;ms | 2.3&nbsp;MB | 16,554 (Angie) |
+| 4 | 4 | 60,251 | 0.08&nbsp;ms | 2.4&nbsp;MB | 56,125 (Angie) |
+| 16 | 16 | 233,269 | 0.08&nbsp;ms | 2.8&nbsp;MB | 223,052 (Angie) |
+| 64 | 58 | 854,170 | 0.09&nbsp;ms | 3.4&nbsp;MB | 726,513 (OpenResty) |
+| 256 | 232 | 1,761,307 | 0.21&nbsp;ms | 4.8&nbsp;MB | 1,218,216 (Angie) |
+| 1,024 | 1,015 | 1,745,506 | 0.78&nbsp;ms | 10.0&nbsp;MB | 1,214,733 (OpenResty) |
+| 4,096 | 4,089 | 1,753,848 | 2.71&nbsp;ms | 30.5&nbsp;MB | 1,261,657 (Angie) |
+| 10,240 | 10,237 | 1,341,254 | 8.11&nbsp;ms | 55.3&nbsp;MB | 1,028,124 (Angie) |
 <!-- end -->
 
 ## Where another server leads
@@ -305,8 +306,8 @@ version that is slower than the one before in any test does not go out.
   connections 9 times or more, as far as the machine has them. With files and the cache the application is idle, so most of these cores
   go to the client. The clock of all cores is fixed at four fifths of the highest, so that no server gets a faster one while others work less.
   Idle cores do not enter their deepest sleep (C6). With it, the same server gave 3,300 or 9,400 requests per second over one connection.
-- **Connections.** Every thread of the client opens the same number of connections. Where the number in the title of a table cannot be
-  divided that way, up to a tenth of them are left out, for all servers alike. The complete tables give the actual number.
+- **Connections.** Each client thread opens the same number of connections. To divide them evenly, the client may use up to 10% fewer
+  connections than requested. The charts group tests by the requested load. The complete tables give the actual count for each test.
 - **Samples.** Every server starts afresh for each pass and a sample takes between one and five seconds. It counts only if other programs
   used at most 1% of the cores meanwhile. Otherwise it is repeated up to four times. If all attempts of another server are
   disturbed, the complete table says that it has no result. With more than one pass, throughput, 99th percentile and processor time

@@ -16,8 +16,6 @@ from evidence import verdict
 
 ROOT = Path(__file__).resolve().parent.parent
 OURS = "jetgate"
-#: The numbers of the pictures are those of the largest server.
-CORES = max(int(one.name) for one in (ROOT / "bench/results/field").iterdir() if one.is_dir())
 WIDE, PHONE = 1000, 480
 YELLOW, PAPER, PANEL, LINE, QUIET, BAR, RED = "#ffc800", "#0b0c0e", "#16181c", "#33373e", "#a8afba", "#8f98a6", "#ff5a47"
 BASE = f"""text{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;fill:#f5f6f8}}
@@ -105,7 +103,7 @@ def plate(x, y, w, h, words, size):
     return f'<rect x="{x + 2:g}" y="{y + 2:g}" width="{w - 4:g}" height="{h - 4:g}" rx="5" fill="{YELLOW}" stroke="#17191c" stroke-width="1.5"/>' + middle_text(x + w / 2, y + h / 2 + size * 0.35, words, size, "b", ' style="fill:#17191c"')
 
 
-def hero(w, servers):
+def hero(w, servers, cores):
     ours = next(one for one in servers if one["name"] == OURS)
     others = [one for one in servers if one is not ours]
     rate, bare, second = ours["with"]["rate"], ours["without"]["rate"], max(one["with"]["rate"] for one in others if one["with"])
@@ -123,7 +121,7 @@ def hero(w, servers):
         scene, style = runway(w, left, wide, top, foot, end, 990)
         words = f'<svg x="40" y="36" width="36" height="36" viewBox="0 0 64 64">{LOGO}</svg>' + text(87, 63, "jetgate", 27, "b")
         words += text(40, 134, "The fastest web server,", 52, "b") + text(40, 192, "complete in one program", 52, "b")
-        words += text(142, sign + 77, f"{rate:,}", 80, "b y", more=' letter-spacing="-3"') + text(478, sign + 47, "requests per second, firewall on", 26, "b") + text(478, sign + 76, f"{times} times the second fastest server, on {CORES} cores", 17, "q")
+        words += text(142, sign + 77, f"{rate:,}", 80, "b y", more=' letter-spacing="-3"') + text(478, sign + 47, "requests per second, firewall on", 26, "b") + text(478, sign + 76, f"{times} times the second fastest server, on {cores} cores", 17, "q")
         rows, high, size = ((0, 1, 2, 3, 4),), 46, 20
     else:
         left, wide, sign, top, foot, end = 22, 436, 246, 446, 536, 616
@@ -131,7 +129,7 @@ def hero(w, servers):
         words = f'<svg x="22" y="26" width="38" height="38" viewBox="0 0 64 64">{LOGO}</svg>' + text(72, 54, "jetgate", 28, "b")
         for i, line in enumerate(("The fastest", "web server, complete", "in one program")):
             words += text(22, 118 + i * 47, line, 42, "b")
-        words += text(40, sign + 67, f"{rate:,}", 56, "b y", more=' letter-spacing="-2"') + text(262, sign + 38, "requests per second", 18, "b") + text(262, sign + 62, f"firewall on, {CORES} cores:", 17, "q") + text(262, sign + 84, f"{times}× the second fastest", 17, "q")
+        words += text(40, sign + 67, f"{rate:,}", 56, "b y", more=' letter-spacing="-2"') + text(262, sign + 38, "requests per second", 18, "b") + text(262, sign + 62, f"firewall on, {cores} cores:", 17, "q") + text(262, sign + 84, f"{times}× the second fastest", 17, "q")
         rows, high, size = ((0, 1, 2), (3, 4)), 48, 19
     under = top - high * len(rows)
     board = f'<rect x="{left + 1.5}" y="{sign}" width="{wide - 3}" height="{under - sign + 8}" rx="7" fill="#131519" stroke="{YELLOW}" stroke-width="3"/><rect x="{left}" y="{under}" width="{wide}" height="{top - under}" fill="{YELLOW}"/>'
@@ -144,7 +142,7 @@ def hero(w, servers):
         below += f'<path d="M{x + 1.5} {y}v96" stroke="{YELLOW}" stroke-width="3"/>' + text(x + 17, y + 33, figure, 42, "b y")
         below += "".join(text(x + 17, y + 64 + at * 25, line, 19, "") for at, line in enumerate(lines))
     title = (
-        f"The fastest web server, complete in one program: load balancer, cache, firewall, web server and certificates. {rate:,} requests per second on {CORES} processor cores with the firewall on, "
+        f"The fastest web server, complete in one program: load balancer, cache, firewall, web server and certificates. {rate:,} requests per second on {cores} processor cores with the firewall on, "
         f"{times} times the second fastest server. {bare:,} with the firewall off, the highest rate of {len(servers)} web servers. No request lost during upgrades. Free, with the functions that others sell."
     )
     return card(w, end + (140 if w == WIDE else 266), title, scene + board + words + below, style)
@@ -310,7 +308,7 @@ def inspection(w):
 # The throughput without and with inspection. The bars open at full length and then lose what the inspection costs.
 
 
-def speed(w, servers):
+def speed(w, servers, cores):
     # In the order of the numbers that the picture shows most of the time.
     servers = sorted((one for one in servers if one["with"]), key=lambda one: -one["with"]["rate"])
     most, wide = max(one["without"]["rate"] for one in servers), w == WIDE
@@ -337,7 +335,7 @@ def speed(w, servers):
         lines += text(end, base, f"{bare:,}", size, f"{tone} o", True) + text(end, base, f"{kept:,}", size, f"{tone} n", True)
         y += high + ((28 if own else 24) if wide else 50)
     defs = f'<defs><pattern id="h" width="9" height="9" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="9" height="9" fill="#111317"/><path d="M0 0V9" stroke="{LINE}" stroke-width="3"/></pattern></defs>'
-    head = text(24, 44, "Requests per second", 21, "b") + text(24, 68, f"Reverse proxy on {CORES} processor cores", 16, "q")
+    head = text(24, 44, "Requests per second", 21, "b") + text(24, 68, f"Reverse proxy on {cores} processor cores", 16, "q")
     at = (end, 44, True) if wide else (24, 98, False)
     for kind, words in (("o", "Without inspection"), ("n", "With the OWASP Core Rule Set")):
         head += text(at[0], at[1], words, 19, f"b y {kind}", at[2])
@@ -432,6 +430,10 @@ def factor(times):
     return f"{times:.0f}×" if times >= 9.95 else f"{times:.1f}×" if times >= 1.995 else f"{times:.2f}×"
 
 
+def core_range(sizes):
+    return str(sizes[0]) if len(sizes) == 1 else f"{sizes[0]} to {sizes[-1]}"
+
+
 def every(w, everything, measure):
     wide, sizes = w == WIDE, everything["sizes"]
     # A load without a comparison in this measure has no row: a steady load, for example, sets the rate itself.
@@ -469,7 +471,7 @@ def every(w, everything, measure):
     ahead, level, behind = (sum(one[-1] == how for one in said) for how in ("ahead", "level", "behind"))
     left = columns[0][0]
     out += text(left, 44, names[measure], 25 if wide else 24, "b")
-    what = f"How many times better jetgate is than the best of the other servers, for every load on {sizes[0]} to {sizes[-1]} processor cores"
+    what = f"How many times better jetgate is than the best of the other servers, for every load on {core_range(sizes)} processor cores"
     for i, line in enumerate(wrap(what, 200 if wide else 50)):
         out += text(left, 72 + i * 23, line, 17, "q")
     x, y = left, 98 if wide else 134
@@ -488,15 +490,20 @@ def every(w, everything, measure):
     return card(w, foot - gap + 24, title, out)
 
 
-def main():
+def headline_cores(sizes):
+    """Use the largest measured size up to 32 cores for the headline and its pictures."""
+    return max((n for n in sizes if n <= 32), default=max(sizes, default=2))
+
+
+def main(cores):
     servers = json.loads((ROOT / "site/src/numbers.json").read_text())
     run = json.loads((ROOT / "bench/results/changes.json").read_text())
     for w, end in ((WIDE, ""), (PHONE, "-phone")):
         pictures = {
-            "hero": hero(w, servers),
+            "hero": hero(w, servers, cores),
             "tier": tier(w),
             "inspection": inspection(w),
-            "speed": speed(w, servers),
+            "speed": speed(w, servers, cores),
             "upgrades": upgrades(w, run),
             "check": terminal(w),
         }
@@ -506,4 +513,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    samples = (ROOT / "bench/results/field").glob("*/with-*.jsonl")
+    main(headline_cores({int(p.parent.name) for p in samples if p.parent.name.isdecimal()}))

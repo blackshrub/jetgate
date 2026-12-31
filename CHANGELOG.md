@@ -7,6 +7,8 @@ within version 1.
 
 ### Measurements
 
+- The [benchmark tables](docs/numbers.md#throughput-by-core-count) and charts now use the core count from the current samples.
+  The [connection tests](docs/numbers.md#from-1-to-10240-connections) show how many connections the client requested and how many it used.
 - [Rebuilding the tables and charts](docs/numbers.md#rebuild-the-tables-and-charts) from `bench/results/field` now preserves the
   original samples. Previously, the command deleted its input and stopped.
 - All [benchmark results](docs/numbers.md) now come from the released version 1.0.0. They include the reverse proxy with 1 to 10,240 connections

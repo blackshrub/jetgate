@@ -122,21 +122,23 @@ def scenes(measured, cores):
         return "These tests are still running."
     shown = [(title, by_case(measured[cores, field][0])[case]) for field, case, title in SCENES if (cores, field) in measured]
     names = sorted({name for _, servers in shown for name in servers}, key=lambda name: (name != OURS, -max(middle(s[name], "requests_s") for _, s in shown if name in s)))
-    return table(["", *(title for title, _ in shown)], [(name, *(f"{middle(s[name], 'requests_s'):,.0f}" if name in s else "" for _, s in shown)) for name in names])
+    return table([f":{cores} cores", *(title for title, _ in shown)], [(name, *(f"{middle(s[name], 'requests_s'):,.0f}" if name in s else "" for _, s in shown)) for name in names])
 
 
 def few_to_many(measured, cores):
     """jetgate for each number of connections, with the best of the others beside it: with the firewall on and off."""
     parts = []
-    for field, words in (("guardedcurve", "With the firewall on, every request different:"), ("curve", "With the firewall off, the same request each time:")):
+    for field, words in (("guardedcurve", "With the firewall on, each request used a different URL."), ("curve", "With the firewall off, the client repeated the same request.")):
         if (cores, field) not in measured:
             continue
         lines = []
         for case, servers in by_case(measured[cores, field][0]).items():
             rival, rate = max(((name, middle(rows, "requests_s")) for name, rows in servers.items() if name != OURS), key=lambda pair: pair[1], default=("", 0))
             own = servers[OURS]
-            lines.append((f"{int(case.split()[0]):,}", f"{middle(own, 'requests_s'):,.0f}", f"{middle(own, 'p99_ms'):.2f}&nbsp;ms", f"{middle(own, 'pss_mb'):.1f}&nbsp;MB", f"{rate:,.0f} ({rival})"))
-        parts.append(words + "\n\n" + table(["Connections", "Requests per second", "99% within", "Memory", "Next best server"], lines))
+            lines.append((f"{int(case.split()[0]):,}", f"{own[0]['connections']:,}", f"{middle(own, 'requests_s'):,.0f}", f"{middle(own, 'p99_ms'):.2f}&nbsp;ms", f"{middle(own, 'pss_mb'):.1f}&nbsp;MB", f"{rate:,.0f} ({rival})"))
+        parts.append(words + "\n\n" + table(["Requested", "Used", "Requests per second", "99% within", "Memory", "Next best server"], lines))
+    if parts:
+        parts.insert(0, f"On {cores} cores, the client split the connections evenly across its threads. The first two columns show how many connections it requested and used.")
     return "\n\n".join(parts)
 
 
@@ -186,8 +188,8 @@ def plugin(measured, sizes):
     grown = ", ".join(f"{row['pss_mb'] / 1000:.1f} GB with {row['connections']}" for row in most.values())
     return "\n\n" + lines(
         "\\* The memory of Traefik is no error. Its plugin loads one copy of the firewall, a WebAssembly module, for every request that is checked at the same time, and each "
-        f"copy takes about 0.3 GB. So the memory grows with the connections: {grown}. Traefik was therefore tested with only 4 connections for each core, the others with 32, "
-        "and the remaining throughput is relative to its own result with 4. [Users of the plugin report the same](https://github.com/jcchavezs/coraza-http-wasm-traefik/issues/9), "
+        f"copy takes about 0.3 GB. Memory use grew with the number of connections ({grown}). We requested 4 connections per core for Traefik and 32 for the other servers. "
+        "For Traefik, remaining throughput uses the result with the same connection count and the firewall off. [Users of the plugin report the same](https://github.com/jcchavezs/coraza-http-wasm-traefik/issues/9), "
         "and its developer calls it an early version.")
 
 
@@ -229,6 +231,7 @@ def front(page, servers, everything, behind, running, cores, measured):
         hours.append((label, f"**{ours:,.2f}**", f"{theirs:,.2f} ({peer['name']})", f"{theirs - ours:,.2f}"))
     ahead, level, _ = tally(everything)
     total, sizes = sum(tally(everything)), everything["sizes"]
+    scope = f"on {cores}" if len(sizes) == 1 else f"across {pictures.core_range(sizes)}"
     losses = f"\n\n<details>\n<summary>The {len(behind)} comparisons in which another server leads</summary>\n\n" + table([":Load", ":Measured", "jetgate", "Best", "Difference", ":Server"], behind) + "\n\n</details>"
     filled(page, {
         "capacity": lines(f"Estimated CPU core-hours for the reverse proxy on {cores} cores, with a different URL for each request and a 1 KB response. "
@@ -240,7 +243,7 @@ def front(page, servers, everything, behind, running, cores, measured):
         + "\n\n" + lines("We compare servers with the firewall off in one test and with the same OWASP rules enabled in another. The runner-up can differ by metric.")
         + "\n\n**What explains the gap?** " + lines("." * 32 + why(servers, cores))[32:],
         "leads": leads(everything),
-        "every": f"jetgate leads in **{ahead:,} of {total:,}** comparisons across {sizes[0]} to {sizes[-1]} cores. "
+        "every": f"jetgate leads in **{ahead:,} of {total:,}** comparisons {scope} cores. "
                  + (f"We recorded {level} ties. " if level else "")
                  + ("With the firewall on, we tested" if running else "We tested") + " 1 to 10,240 connections."
                  + (f"\n{running}" if running else "") + (losses if behind else ""),
@@ -249,6 +252,7 @@ def front(page, servers, everything, behind, running, cores, measured):
     heard = {
         "hero": (r"[\d,]+ requests per second on \w+ processor cores with the firewall on, \d+ times the second fastest server\. [\d,]+ with", f"{own['with']['rate']:,} requests per second on {cores} processor cores with the firewall on, {times} times the second fastest server. {own['without']['rate']:,} with"),
         "speed": (r"in both: .*? with the firewall\.", f"in both: {own['without']['rate']:,} and {own['with']['rate']:,}. The second fastest are {bare['name']} with {bare['without']['rate']:,} without and {second['name']} with {second['with']['rate']:,} with the firewall."),
+        "the workload link": (r"bench/results/field/\d+-cores\.md", f"bench/results/field/{cores}-cores.md"),
         "the table of technologies": (r"at \d+ times the throughput of the second fastest server( on \d+ cores)?", f"at {times} times the throughput of the second fastest server on {cores} cores"),
     }
     for name, (old, new) in heard.items():
@@ -258,7 +262,8 @@ def front(page, servers, everything, behind, running, cores, measured):
     page.write_text(words)
     # The page of the firewall names the same lead.
     page = HERE.parent / "docs/firewall.md"
-    words, found = re.subn(r"\[\d+ times the throughput\]", f"[{times} times the throughput]", page.read_text())
+    words, found = re.subn(r"In tests on \d+ cores( with the same rules enabled, jetgate delivered\s+)\[\d+ times the throughput\]",
+                           rf"In tests on {cores} cores\g<1>[{times} times the throughput]", page.read_text())
     if found != 1:
         sys.exit("docs/firewall.md needs one place with the lead over the second fastest server")
     page.write_text(words)
@@ -273,7 +278,8 @@ def check():
         for name in ("README.md", "docs", "bench", "site/src/numbers.json"):
             (copy / name).parent.mkdir(parents=True, exist_ok=True)
             (shutil.copytree if (tree / name).is_dir() else shutil.copy2)(tree / name, copy / name)
-        # Publish new results, then repeat the repair command with the copy's own samples.
+        # Start without an old field, then repeat the repair command with the copy's own samples.
+        shutil.rmtree(copy / "bench/results/field")
         for source in (KEPT, copy / "bench/results/field"):
             run = subprocess.run([sys.executable, "-B", copy / "bench/publish.py", source], capture_output=True, text=True)
             if run.returncode:
@@ -302,15 +308,27 @@ def main():
     repeated = more_passes(measured, passes)
     machine = the_machine(root)
     sizes = sorted({cores for cores, _ in measured})
-    small, large = sizes[0], max((n for n in sizes if n <= 32), default=sizes[-1])
+    small, large = sizes[0], pictures.headline_cores(sizes)
     (without, memory), (guarded, more_memory) = pair(measured, large, "without"), pair(measured, large, "with")
-    plain, checked = tables(without, guarded, memory, more_memory, large)
+    samples = measured[large, "without"][0]
+    regular = samples[DIFFERENT, OURS][0]["connections"]
+    few = samples[f"same request, {4 * large} connections", OURS][0]["connections"]
+    plain, checked = tables(without, guarded, memory, more_memory, few)
+    plain = (f"On {large} cores, the client used {regular:,} of {32 * large:,} requested connections. "
+             f"For the lighter load it used {few:,} of {4 * large:,}.\n\n" + plain)
+    active = measured[large, "with"][0]
+    load = f"On {large} cores, the client used {active[DIFFERENT, OURS][0]['connections']:,} of {32 * large:,} requested connections"
+    if "Traefik" in guarded[DIFFERENT]:
+        load += f", except for Traefik ({active[DIFFERENT, 'Traefik'][0]['connections']:,} of {4 * large:,})"
+        amount = f"{more_memory['Traefik']:,.0f}&nbsp;MB"
+        checked = checked.replace(amount, amount + "*") + plugin(measured, sizes)
     everything = evidence(measured)
     ahead, level, behind = tally(everything)
     guarded_ahead, guarded_level, guarded_behind = tally(everything, True)
     marks = {
-        "without": plain, "with": checked.replace(f"{more_memory['Traefik']:,.0f}&nbsp;MB", f"{more_memory['Traefik']:,.0f}&nbsp;MB*") + plugin(measured, sizes) if "Traefik" in more_memory else checked, "sizes": growth(measured, "without"), "sizes-with": growth(measured, "with"),
-        "scenes": scenes(measured, large), "scenes-small": scenes(measured, small), "connections": few_to_many(measured, large),
+        "without": plain, "with": load + ".\n\n" + checked,
+        "sizes": growth(measured, "without"), "sizes-with": growth(measured, "with"),
+        "scenes": scenes(measured, large), "scenes-small": scenes(measured, small) if small != large else "", "connections": few_to_many(measured, large),
         "places": f"jetgate leads in **{ahead} of {ahead + level + behind}** comparisons. {f'We recorded {level} ties. ' if level else ''}{f'Other servers led in {behind} comparisons.' if behind else 'No other server took the lead.'} With the firewall on, jetgate leads\n"
                   f"in **{guarded_ahead} of {guarded_ahead + guarded_level + guarded_behind}**. For each workload, metric and core count ({', '.join(map(str, sizes))}), we compare jetgate\n"
                   f"with the best result from any other server. {'For single runs, differences below 3% count as ties' if passes == 1 else f'We report the median of {passes} runs and count overlapping ranges as ties'}."
@@ -352,7 +370,7 @@ def main():
     filled(HERE.parent / "docs/numbers.md", marks)
     front(HERE.parent / "README.md", json.loads(shown), everything, lost(everything), running, large, measured)
     (site / "src/numbers.json").write_text(shown)
-    pictures.main()
+    pictures.main(large)
     print("ahead {}, level {}, behind {}".format(*tally(everything)), "| firewall on: {}, {}, {}".format(*tally(everything, True)))
 
 

@@ -162,7 +162,7 @@ def table(head, rows):
     return "\n".join(lines)
 
 
-def tables(without, guarded, memory, more_memory, cores=2):
+def tables(without, guarded, memory, more_memory, few_connections=8):
     first, second = [], []
     for n in sorted(without[DIFFERENT], key=lambda n: -without[DIFFERENT][n][0]):
         rate, slowest, cost = without[DIFFERENT][n]
@@ -175,7 +175,7 @@ def tables(without, guarded, memory, more_memory, cores=2):
         second.append((n, *some, f"{cost:,.0f}&nbsp;µs", f"{more_memory[n]:,.0f}&nbsp;MB", firewall))
     end = ["99% within", "Processor time", "Memory"]
     return (
-        table(["", "Every request different", "Same request", f"{4 * cores} connections", "64 KB answer", *end], first),
+        table(["", "Every request different", "Same request", f"{few_connections:,} connections", "64 KB answer", *end], first),
         table(["", "Every request different", "Remaining throughput", "Same request", *end, ":Firewall"], second),
     )
 
@@ -473,14 +473,14 @@ def main():
     if check:
         expected = {page: words, site: data}
         for width, suffix in ((pictures.WIDE, ""), (pictures.PHONE, "-phone")):
-            expected[docs / f"pictures/speed{suffix}.svg"] = pictures.speed(width, json.loads(data))
+            expected[docs / f"pictures/speed{suffix}.svg"] = pictures.speed(width, json.loads(data), 2)
         for path, contents in expected.items():
             if not path.is_file() or path.read_text() != contents:
                 raise SystemExit(f"{path} differs from the raw results. Review the inputs and regenerate the comparison.")
         return
     page.write_text(words)
     site.write_text(data)
-    pictures.main()
+    pictures.main(2)
 
 
 if __name__ == "__main__":
