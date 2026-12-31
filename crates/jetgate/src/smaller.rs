@@ -143,9 +143,13 @@ impl Smaller {
         types::is_text(kind) || self.types.iter().any(|more| more.as_bytes().eq_ignore_ascii_case(types::bare(kind)))
     }
 
-    /// What this visitor likes best.
+    /// A visitor can accept compressed content but ask the proxy to leave the application's response alone.
     pub fn wanted(&self, known: &Known) -> Codings {
-        compress::wanted(known.header(b"accept-encoding"), self.offered)
+        let codings = compress::wanted(known.header(b"accept-encoding"), self.offered);
+        if !codings.is_empty() && known.header(b"cache-control").any(|how| http::has_word(how, "no-transform")) {
+            return Codings::NONE;
+        }
+        codings
     }
 }
 

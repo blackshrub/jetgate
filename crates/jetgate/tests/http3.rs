@@ -989,8 +989,8 @@ fn answers_get_smaller_over_http3_too() {
     let files = [("www/index.html", &*small), ("www/large.css", &*large)];
     let server = two_sites(&format!("compress types text/x-own\n{lines}"), "respond 200", &files, true);
     let mut client = Client::new(&server);
-    check_forms(&small, &large, &mut |method, path, coding| {
-        let stream = client.ask(method, path, &[("accept-encoding", coding)], true);
+    check_forms(&small, &large, |method, path, fields| {
+        let stream = client.ask(method, path, fields, true);
         client.answer(stream).clone()
     });
 }

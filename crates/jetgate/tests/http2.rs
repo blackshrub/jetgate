@@ -781,8 +781,8 @@ fn answers_get_smaller_over_http2_too() {
     let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\ncompress types text/x-own\n{lines}\n}}\n");
     let server = Server::with(&config, &[("www/index.html", &small), ("www/large.css", &large)]);
     let mut client = Client::new(&server);
-    check_forms(&small, &large, &mut |method, path, coding| {
-        let stream = client.ask(method, path, &[("accept-encoding", coding)], true);
+    check_forms(&small, &large, |method, path, fields| {
+        let stream = client.ask(method, path, fields, true);
         client.answer(stream).clone()
     });
 }

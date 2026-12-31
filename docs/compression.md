@@ -69,6 +69,9 @@ one. Current browsers support all three methods without a preference, so they re
 compressed version exists, jetgate chooses the fastest method. Once it knows the [common sections of the pages](#personalized-pages),
 it uses gzip. Until then, the order of preference is Zstandard, Brotli, then gzip.
 
+If a client sends `Cache-Control: no-transform`, jetgate skips automatic compression of the application's response, even on a cache hit.
+Other requests for the same URL can still receive a compressed version.
+
 ## Content types
 
 jetgate compresses responses of 1,000 bytes or more. This applies to all types that begin with `text/`, to JSON, XML, JavaScript, SVG,

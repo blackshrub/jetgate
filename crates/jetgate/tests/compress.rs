@@ -284,6 +284,28 @@ fn an_application_gets_the_names_back_that_it_has_given() {
 }
 
 #[test]
+fn a_request_can_keep_an_application_response_in_its_original_form() {
+    let text = page(5000);
+    let origin = application(text.clone());
+    let server = before(&origin, "/kept {\ncache 1m\nheader X-Cache {cache}\n}", true);
+    let preferences = "Accept-Encoding: br;q=0.4\r\nAccept-Encoding: zstd;q=0, gzip;q=0.9\r\n";
+    let plain = format!("{preferences}Cache-Control: max-age=300\r\nCache-Control: max-stale, No-Transform\r\n");
+    for path in ["/page", "/kept"] {
+        for (n, (lines, coding)) in [(&*plain, ""), (preferences, "gzip"), (&*plain, ""), (preferences, "gzip")].into_iter().enumerate() {
+            let seen = get(&server, path, lines);
+            assert_eq!((&*seen.coding, seen.status), (coding, 200), "{path} {n}\n{}", seen.head);
+            assert_eq!(seen.text, text.as_bytes());
+            assert_eq!(seen.field("etag"), if coding.is_empty() { "\"one\"" } else { "W/\"one~jet\"" });
+            if path == "/kept" {
+                assert_eq!(seen.field("x-cache"), if n == 0 { "MISS" } else { "HIT" });
+            }
+        }
+        let seen = head(&server, path, &plain);
+        assert_eq!((&*seen.coding, seen.field("etag"), seen.sent), ("", "\"one\"", 0));
+    }
+}
+
+#[test]
 fn a_page_is_made_smaller_once_for_all() {
     for has_ring in [true, false] {
         let text = page(150_000);

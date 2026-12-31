@@ -567,7 +567,7 @@ pub fn has(answer: &str, all: &[&str]) {
 }
 
 /// Asks for files and answers of an application in all their forms, over HTTP/2 or HTTP/3.
-pub fn check_forms(small: &str, large: &str, ask: &mut dyn FnMut(&str, &str, &str) -> Answer) {
+pub fn check_forms(small: &str, large: &str, mut ask: impl FnMut(&str, &str, &[(&str, &str)]) -> Answer) {
     let texts = [("/", small.as_bytes().to_vec()), ("/large.css", large.as_bytes().to_vec())];
     let lines = "?Content-Type:%20text/x-own";
     let kinds = ["bytes/5000", "chunks/200000", "until-close/90000", "pieces/200000", "bytes/0"];
@@ -577,7 +577,7 @@ pub fn check_forms(small: &str, large: &str, ask: &mut dyn FnMut(&str, &str, &st
     });
     for (path, text) in texts.iter().map(|(path, text)| ((*path).to_owned(), text.clone())).chain(answers) {
         for coding in ["zstd", "br", "gzip", "identity", "zstd", "br", "gzip"] {
-            let answer = ask("GET", &path, coding);
+            let answer = ask("GET", &path, &[("accept-encoding", coding)]);
             let wanted = if coding == "identity" || text.is_empty() { "" } else { coding };
             assert_eq!((answer.status(), answer.field("content-encoding")), ("200", wanted), "{path}");
             assert!(answer.is_over && answer.reset.is_none() && forms::open(wanted, &answer.body) == text, "{path} as {coding}");
@@ -585,7 +585,18 @@ pub fn check_forms(small: &str, large: &str, ask: &mut dyn FnMut(&str, &str, &st
             let length = answer.field("content-length");
             assert!(length.is_empty() || length == answer.body.len().to_string(), "{path} as {coding}");
         }
-        let answer = ask("HEAD", &path, "zstd");
+        if !text.is_empty() {
+            let preferences = [("accept-encoding", "br;q=0.4, zstd;q=0"), ("accept-encoding", "gzip;q=0.9")];
+            let answer = ask("GET", &path, &preferences);
+            assert_eq!(answer.field("content-encoding"), "gzip", "{path}");
+            assert!(forms::open("gzip", &answer.body) == text, "{path}");
+            if path.starts_with("/app/") || path.starts_with("/kept/") {
+                let answer = ask("GET", &path, &[("accept-encoding", "gzip"), ("cache-control", "no-transform")]);
+                assert_eq!(answer.field("content-encoding"), "", "{path}");
+                assert!(answer.body == text, "{path}");
+            }
+        }
+        let answer = ask("HEAD", &path, &[("accept-encoding", "zstd")]);
         assert!(answer.is_over && answer.body.is_empty(), "{path}");
     }
 }

@@ -196,6 +196,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Reliability and HTTP
 
+- jetgate now honors `Cache-Control: no-transform` in a request when it chooses whether to
+  [compress an application response](docs/compression.md#selection-of-the-method), including a response from the cache.
 - [`metrics short`](docs/metrics.md#short-form) now counts each busy HTTP/2 or HTTP/3 connection once. Several requests on one
   connection could make another, idle connection appear busy.
 - The [health check tests](docs/applications.md#self-healing-load-balancing) give gRPC and HTTPS servers time to respond on busy machines.
