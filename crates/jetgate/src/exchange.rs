@@ -38,7 +38,7 @@ use firewall::{
 use messages::Frames;
 use std::{
     borrow::Cow,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     future::{Future, poll_fn},
     io::{self, ErrorKind, Write},
     mem,
@@ -265,6 +265,13 @@ impl<'s> Plan<'s> {
         let mut plan = Self::new(setup, visitor, site, Next::Refuse(status));
         plan.counting = Counting::begin(setup, site);
         plan
+    }
+
+    /// Several requests can share one HTTP/2 or HTTP/3 connection.
+    pub fn share_connection(&mut self, streams: &'s Cell<u32>) {
+        if let Some(counting) = &mut self.counting {
+            counting.share(streams);
+        }
     }
 
     /// Whether others hold all places of a limit, so that nobody knows yet whether this request is over it.

@@ -190,6 +190,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Reliability and HTTP
 
+- [`metrics short`](docs/metrics.md#short-form) now counts each busy HTTP/2 or HTTP/3 connection once. Several requests on one
+  connection could make another, idle connection appear busy.
 - The [health check tests](docs/applications.md#self-healing-load-balancing) give gRPC and HTTPS servers time to respond on busy machines.
   The gRPC test also verifies that the expected server returns to service.
 - Conditional requests use entity tags before dates. A client that already has the file can receive a 304 even if its copy is newer than

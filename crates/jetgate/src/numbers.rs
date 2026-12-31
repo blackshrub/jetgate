@@ -16,7 +16,7 @@ use crate::{
 use ::rules::state::in_program;
 use config::model::{CacheStore, Site, Stream};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     fmt::{Display, Write},
     fs, mem,
@@ -145,9 +145,15 @@ impl OfSite {
     }
 }
 
+thread_local! {
+    /// Connections with at least one request in progress on this worker.
+    static WRITING: Cell<u64> = const { Cell::new(0) };
+}
+
 /// A request of a visitor, for the numbers of its site.
 pub struct Counting<'s> {
     site: &'s RefCell<OfSite>,
+    streams: Option<&'s Cell<u32>>,
     began: Instant,
 }
 
@@ -156,7 +162,17 @@ impl<'s> Counting<'s> {
     pub fn begin(setup: &'s Setup, site: &Site) -> Option<Self> {
         let site = setup.numbers(site)?;
         site.borrow_mut().busy += 1;
-        Some(Self { site, began: Instant::now() })
+        WRITING.set(WRITING.get() + 1);
+        Some(Self { site, streams: None, began: Instant::now() })
+    }
+
+    /// Only the first request on a shared connection adds a writing connection.
+    pub fn share(&mut self, streams: &'s Cell<u32>) {
+        if streams.get() != 0 {
+            WRITING.set(WRITING.get() - 1);
+        }
+        streams.set(streams.get() + 1);
+        self.streams = Some(streams);
     }
 
     pub fn time(&self) -> Duration {
@@ -193,6 +209,13 @@ impl<'s> Counting<'s> {
 impl Drop for Counting<'_> {
     fn drop(&mut self) {
         self.site.borrow_mut().busy -= 1;
+        if let Some(streams) = self.streams {
+            streams.set(streams.get() - 1);
+            if streams.get() != 0 {
+                return;
+            }
+        }
+        WRITING.set(WRITING.get() - 1);
     }
 }
 
@@ -453,6 +476,7 @@ struct Own {
     /// Each with the name of its group, its own, and whether the configuration has it.
     members: Vec<(String, String, bool, OfMember)>,
     connections: u64,
+    writing: u64,
     handshakes: Handshakes,
 }
 
@@ -462,7 +486,7 @@ impl Own {
         let sites = setup.counted.iter().map(|site| site.borrow().clone()).collect();
         let streams = setup.counted_streams.iter().map(|(name, own)| (name.clone(), own.borrow().clone())).collect();
         let members = setup.members().into_iter().map(|(group, member, is_known)| (group, member.name.clone(), is_known, member.numbers()));
-        Some(Self { live: setup.live.clone(), sites, streams, members: members.collect(), connections, handshakes })
+        Some(Self { live: setup.live.clone(), sites, streams, members: members.collect(), connections, writing: WRITING.get(), handshakes })
     }
 }
 
@@ -475,6 +499,7 @@ struct Sum {
     /// By the name of the group and that of the member.
     members: BTreeMap<(String, String), OfMember>,
     connections: u64,
+    writing: u64,
     handshakes: Handshakes,
     certificates: BTreeMap<String, (Option<u64>, bool)>,
     rules: Option<Told>,
@@ -494,7 +519,7 @@ impl Sum {
         let certificates = certificates::numbers(&live, clock::since_1970() / 1000);
         let rules = Told::now(&live).and_then(Result::ok);
         let (sites, streams, members, handshakes) = Default::default();
-        let mut sum = Self { shared, live, sites, streams, members, connections: 0, handshakes, certificates, rules };
+        let mut sum = Self { shared, live, sites, streams, members, connections: 0, writing: 0, handshakes, certificates, rules };
         all.iter().for_each(|own| sum.add(own));
         sum.sites.values_mut().for_each(|site| {
             site.answers.sort_unstable();
@@ -524,6 +549,7 @@ impl Sum {
             self.members.entry(name).or_default().join(numbers);
         }
         self.connections += own.connections;
+        self.writing += own.writing;
         join(&mut self.handshakes.done, &own.handshakes.done);
         self.handshakes.failed += own.handshakes.failed;
     }
@@ -567,7 +593,7 @@ impl Sum {
         let (active, came) = (self.shared.clients() as u64, self.connections);
         let busy: u64 = self.sites.values().map(|site| site.busy).sum();
         let requests = busy + self.sites.values().map(OfSite::answered).sum::<u64>();
-        let writing = busy.min(active);
+        let writing = self.writing.min(active);
         let waiting = active - writing;
         format!(
             "Active connections: {active} \nserver accepts handled requests\n {came} {came} {requests} \n\

@@ -193,7 +193,11 @@ server accepts handled requests
 Reading: 0 Writing: 4 Waiting: 287
 ```
 
-`Reading` is always 0, because a request whose header is incomplete counts as waiting.
+`Writing` counts each connection with at least one request in progress. If one HTTP/2 or HTTP/3 connection carries three requests at once,
+it adds one to `Writing` and three to `jetgate_requests_in_progress`. The request for the metrics also counts.
+
+`Waiting` counts the remaining open connections. `Reading` is always 0 because a connection still waiting for its first complete request
+header counts as waiting.
 
 ## Directives
 

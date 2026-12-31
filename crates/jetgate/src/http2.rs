@@ -68,7 +68,7 @@ pub async fn serve(socket: Socket, visitor: Visitor, came: Part, _counted: Count
     let shared = Rc::new(Shared::new());
     shared.unwatched.set(Some(socket.as_raw_fd()));
     here().limit(times.idle.max(times.head));
-    let result = shared.serve(&socket, &Rc::new(visitor), came, &times).await;
+    let result = shared.serve(&socket, &streams::Connection::new(visitor), came, &times).await;
     shared.unwatched.take();
     // The others end by themselves, and write down that nobody has waited for them.
     shared.streams.take().iter().for_each(|(_, stream)| stream.give_up());
@@ -94,13 +94,19 @@ impl Shared {
         }
     }
 
-    async fn serve(self: &Rc<Self>, socket: &Socket, visitor: &Rc<Visitor>, mut came: Part, times: &Times) -> io::Result<()> {
+    async fn serve(
+        self: &Rc<Self>,
+        socket: &Socket,
+        connection: &Rc<streams::Connection>,
+        mut came: Part,
+        times: &Times,
+    ) -> io::Result<()> {
         loop {
             if !came.is_empty() {
-                let result = self.http.borrow_mut().receive(&came, &mut News { shared: self, visitor });
+                let result = self.http.borrow_mut().receive(&came, &mut News { shared: self, connection });
                 result.map_err(|_| ErrorKind::InvalidData)?;
             }
-            came = poll_fn(|_| self.look(socket, visitor, times)).await?;
+            came = poll_fn(|_| self.look(socket, &connection.visitor, times)).await?;
             if came.is_empty() {
                 return Ok(());
             }
@@ -204,7 +210,7 @@ impl Shared {
 /// Gets what the client says.
 struct News<'a> {
     shared: &'a Rc<Shared>,
-    visitor: &'a Rc<Visitor>,
+    connection: &'a Rc<streams::Connection>,
 }
 
 impl Handler for News<'_> {
@@ -214,7 +220,7 @@ impl Handler for News<'_> {
         }
         let place = self.shared.place(number, fields.priority);
         let request = Incoming { fields, version: b"HTTP/2.0", length, is_whole: end };
-        let stream = streams::start(self.shared.clone(), self.visitor.clone(), number.into(), request);
+        let stream = streams::start(self.shared.clone(), self.connection.clone(), number.into(), request);
         stream.place.set(place);
         self.shared.streams.borrow_mut().push((number, stream));
     }

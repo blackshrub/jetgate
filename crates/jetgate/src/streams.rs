@@ -23,6 +23,18 @@ use std::{
     time::Duration,
 };
 
+/// Shared by all the streams of one HTTP/2 or HTTP/3 connection.
+pub struct Connection {
+    pub visitor: Visitor,
+    active: Cell<u32>,
+}
+
+impl Connection {
+    pub fn new(visitor: Visitor) -> Rc<Self> {
+        Rc::new(Self { visitor, active: Cell::new(0) })
+    }
+}
+
 /// One request, as its own task and that of its connection see it.
 #[derive(Default)]
 pub struct Stream {
@@ -134,24 +146,25 @@ pub struct Client {
 const MOST_RUNNING: usize = 256;
 
 /// Has a request answered.
-pub fn start(carrier: Rc<dyn Carrier>, visitor: Rc<Visitor>, number: u128, request: Incoming) -> Rc<Stream> {
+pub fn start(carrier: Rc<dyn Carrier>, connection: Rc<Connection>, number: u128, request: Incoming) -> Rc<Stream> {
     let stream = Rc::new(Stream::default());
     stream.is_whole.set(request.is_whole);
     stream.left.set(request.length.filter(|_| !request.is_whole));
     let client = Client::new(carrier, number, stream.clone());
-    stream.task.set(here().spawn(answer(client, visitor, request)));
+    stream.task.set(here().spawn(answer(client, connection, request)));
     stream
 }
 
 /// What it is given lies in it once. In an `async fn` there would be two places for each of these.
 #[expect(clippy::manual_async_fn, reason = "see above")]
-fn answer(client: Client, visitor: Rc<Visitor>, request: Incoming) -> impl Future<Output = ()> {
+fn answer(client: Client, connection: Rc<Connection>, request: Incoming) -> impl Future<Output = ()> {
     async move {
         Turn::to_begin().await;
         let Some(setup) = server::current() else { return };
         // Every request of a connection that is not done yet has the visitor.
-        client.may_stay.set(Rc::strong_count(&visitor) <= MOST_RUNNING);
-        let plan = {
+        client.may_stay.set(Rc::strong_count(&connection) <= MOST_RUNNING);
+        let visitor = &connection.visitor;
+        let mut plan = {
             visitor.requests.set(visitor.requests.get() + 1);
             let body = match request.length {
                 _ if request.is_whole => Body::NONE,
@@ -162,12 +175,13 @@ fn answer(client: Client, visitor: Rc<Visitor>, request: Incoming) -> impl Futur
             match http::request_of(request.fields.iter(), request.fields.has_odd, request.version, body, || &*key, &mut room) {
                 Ok(r) => {
                     client.expects.set(r.expects);
-                    exchange::prepare(&setup, &visitor, &r)
+                    exchange::prepare(&setup, visitor, &r)
                 }
-                Err(status) => Plan::refuse(&setup, &visitor, status),
+                Err(status) => Plan::refuse(&setup, visitor, status),
             }
         };
         drop(request);
+        plan.share_connection(&connection.active);
         client.patience.set(plan.settings().times.send);
         // After an error the client learns from the end of the stream that this was not the whole answer.
         let _ = exchange::run(&setup, &mut exchange::Client::Many(&client), plan).await;

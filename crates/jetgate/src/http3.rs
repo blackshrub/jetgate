@@ -5,7 +5,6 @@ use crate::{
     datagram::{self, Message},
     doors::Ways,
     faults, http,
-    known::Visitor,
     runtime::{Ask, Asked, Bell, Keep, here, received, sleep},
     say,
     server::{self, Guest},
@@ -107,7 +106,7 @@ pub fn start(
 /// What the endpoint has to tell while nobody else can use it.
 struct News {
     door: usize,
-    asked: Vec<(Stream, Rc<Visitor>, Incoming)>,
+    asked: Vec<(Stream, Rc<streams::Connection>, Incoming)>,
     rung: Vec<Stream>,
     gone: Vec<Stream>,
 }
@@ -126,7 +125,7 @@ impl Handler for News {
     }
 
     fn request(&mut self, guest: &Guest, stream: Stream, fields: Fields, length: Option<u64>, end: bool) {
-        self.asked.push((stream, guest.visitor.clone(), Incoming { fields, version: b"HTTP/3.0", length, is_whole: end }));
+        self.asked.push((stream, guest.connection.clone(), Incoming { fields, version: b"HTTP/3.0", length, is_whole: end }));
     }
 
     fn readable(&mut self, stream: Stream) {
@@ -378,8 +377,8 @@ impl Shared {
 
     /// Has the requests hear what is new.
     fn spread(self: &Rc<Self>, news: &mut News) {
-        for (stream, visitor, request) in news.asked.drain(..) {
-            let own = streams::start(self.clone(), visitor, stream.into(), request);
+        for (stream, connection, request) in news.asked.drain(..) {
+            let own = streams::start(self.clone(), connection, stream.into(), request);
             self.streams.borrow_mut().insert(stream, own);
         }
         let streams = self.streams.borrow();

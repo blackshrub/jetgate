@@ -15,7 +15,7 @@ use crate::{
     secure::{Port, Secure},
     setup::{Live, Setup},
     socket::Socket,
-    tcp, told, udp,
+    streams, tcp, told, udp,
 };
 use protocols::http3::{Arrival, Home};
 use std::{
@@ -549,7 +549,7 @@ impl Worker {
 
 /// Somebody who has come with datagrams, for as long as the connection lasts.
 pub struct Guest {
-    pub visitor: Rc<Visitor>,
+    pub connection: Rc<streams::Connection>,
     _counted: Counted,
 }
 
@@ -568,7 +568,7 @@ pub fn guest(door: usize, arrival: Arrival) -> Guest {
         let port = known.and_then(|door| live.ports.at(door.listener));
         let secure = port.map(|port| Box::new(Secure::with_quic(arrival.handshake, port)));
         secure.iter().for_each(|secure| worker.handshakes.borrow_mut().add(secure));
-        Guest { visitor: Rc::new(worker.visitor(door, arrival.from, server, secure)), _counted: worker.count() }
+        Guest { connection: streams::Connection::new(worker.visitor(door, arrival.from, server, secure)), _counted: worker.count() }
     });
     found.expect("only a worker has visitors")
 }

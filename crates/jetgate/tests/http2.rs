@@ -834,6 +834,33 @@ fn only_what_is_new_gets_compressed_over_http2_too() {
 }
 
 #[test]
+fn a_busy_http2_connection_counts_once_even_with_two_answers_in_progress() {
+    let server = Server::answering("respond 200 hello\n/short {\nmetrics short\n}\n/numbers {\nmetrics\n}", None);
+    let mut idle = Client::new(&server);
+    let done = idle.get("/");
+    assert_eq!(idle.answer(done).body, b"hello");
+
+    // Stop both answers after one byte, then finish them one at a time.
+    let mut busy = Client::with_window(&server, 1);
+    busy.reads = false;
+    let (first, second) = (busy.get("/a"), busy.get("/b"));
+    busy.until(|c| [first, second].iter().all(|id| c.answers[id].body.len() == 1));
+    let mut reader = Client::new(&server);
+    for (remaining, stream) in [(2, first), (1, second)] {
+        let metrics = reader.get("/numbers");
+        let page = std::str::from_utf8(&reader.answer(metrics).body).unwrap();
+        has(page, &[&format!("\njetgate_requests_in_progress{{site=\"example.org\"}} {}\n", remaining + 1)]);
+        let short = reader.get("/short");
+        let page = std::str::from_utf8(&reader.answer(short).body).unwrap();
+        has(page, &["Active connections: 3 ", "Reading: 0 Writing: 2 Waiting: 1 "]);
+        busy.allow(stream, 4);
+        assert_eq!(busy.answer(stream).body, b"hello");
+    }
+    let short = reader.get("/short");
+    has(std::str::from_utf8(&reader.answer(short).body).unwrap(), &["Reading: 0 Writing: 1 Waiting: 2 "]);
+}
+
+#[test]
 fn requests_are_counted_over_http2_too() {
     let server = Server::answering("respond 204\n/numbers {\nmetrics\n}", None);
     let mut client = Client::new(&server);

@@ -1038,6 +1038,26 @@ fn only_what_is_new_gets_compressed_over_http3_too() {
 }
 
 #[test]
+fn the_short_form_counts_http3_connections_even_when_the_reader_is_uploading() {
+    let app = Application::start();
+    let lines = format!("respond 204\n/echo app http://{}\n/short {{\nmetrics short\n}}", app.address);
+    for has_ring in [true, false] {
+        let server = two_sites(&lines, "respond 200", &[], has_ring);
+        let mut idle = Client::new(&server);
+        let done = idle.get("/");
+        assert_eq!(idle.answer(done).status(), "204");
+        let mut client = Client::new(&server);
+        let upload = client.ask("POST", "/echo", &[("content-length", "5"), ("expect", "100-continue")], false);
+        client.until(|c| c.answers[&upload].interim == ["100"]);
+        let short = client.get("/short");
+        let page = std::str::from_utf8(&client.answer(short).body).unwrap();
+        has(page, &["Active connections: 2 ", " 2 2 3 ", "Reading: 0 Writing: 1 Waiting: 1 "]);
+        client.data(upload, b"hello", true);
+        assert_eq!(client.answer(upload).body, b"hello");
+    }
+}
+
+#[test]
 fn requests_are_counted_over_http3_too() {
     for has_ring in [true, false] {
         let server = two_sites("respond 204\n/numbers {\nmetrics\n}", "respond 200", &[], has_ring);
