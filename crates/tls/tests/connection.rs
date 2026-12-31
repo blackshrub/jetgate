@@ -259,6 +259,19 @@ fn messages_may_arrive_in_any_pieces() {
 }
 
 #[test]
+fn what_is_no_record_is_refused_at_once() {
+    let tls = server(vec![site(&[], certificate("P-256"), Rules::default())]);
+    // The first has a version that does not exist, the second is longer than any record, the third is HTTP.
+    for bytes in [&b"\x16\0\x02\0\x1d\0\x0d\x01\0\x02"[..], b"\x16\x03\x01\xff\xff\x01\0", b"GET / HTTP/1.1\r\n\r\n"] {
+        for end in 5..=bytes.len() {
+            let (mut connection, mut output) = (tls.connection(None), Vec::new());
+            assert!(connection.receive(&mut bytes[..end].to_vec(), &mut Vec::new(), &mut output).is_err(), "{end} bytes of {bytes:?}");
+            assert_eq!(output, [21, 3, 3, 0, 2, 2, 10]);
+        }
+    }
+}
+
+#[test]
 fn a_name_chooses_certificate_and_rules() {
     let made: Vec<_> = (0..4).map(|_| made("P-256")).collect();
     let one = |index: usize| Certificate::from_pem(&made[index].0, &made[index].1).unwrap();

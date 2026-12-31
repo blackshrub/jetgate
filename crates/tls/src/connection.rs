@@ -5,7 +5,7 @@ use rustls::kernel::KernelConnection;
 use rustls::pki_types::CertificateDer;
 use rustls::server::{Acceptor, ServerConnectionData, UnbufferedServerConnection};
 use rustls::unbuffered::{ConnectionState, EncodeError, EncodeTlsData, EncryptError, UnbufferedStatus, WriteTraffic};
-use rustls::{CipherSuite, CommonState, ExtractedSecrets, HandshakeKind, NamedGroup, ProtocolVersion};
+use rustls::{CipherSuite, CommonState, ExtractedSecrets, HandshakeKind, InvalidMessage, NamedGroup, ProtocolVersion};
 use std::fmt;
 use std::net::IpAddr;
 use std::ops::Range;
@@ -156,6 +156,13 @@ impl Connection {
             State::Failed(error) => return Err(Error::Tls(error.clone())),
             State::Waiting(waiting) => waiting,
         };
+        if !is_record(record) {
+            // rustls would wait for the rest of some of them. But nobody can say where in these bytes the next record begins.
+            output.extend_from_slice(&UNEXPECTED);
+            let error = rustls::Error::InvalidMessage(InvalidMessage::UnknownProtocolVersion);
+            self.state = State::Failed(error.clone());
+            return Err(Error::Tls(error));
+        }
         let (current, acceptor) = &mut **waiting;
         let mut rest = record;
         while !rest.is_empty() && acceptor.read_tls(&mut rest).is_ok_and(|read| read > 0) {}
@@ -434,14 +441,23 @@ impl Writer<'_> {
     }
 }
 
-/// The length of the first record when all of it is there. rustls gets what cannot be a record at once, to refuse it.
+/// The length of the first record when all of it is there. What cannot be a record is taken at once, to refuse it.
 fn record_length(bytes: &[u8]) -> Option<usize> {
-    let &[kind, major, _, high, low] = bytes.first_chunk::<HEADER>()?;
-    let length = HEADER + u16::from_be_bytes([high, low]) as usize;
-    if !(20..=24).contains(&kind) || major != 3 || length > LONGEST {
+    let header = bytes.first_chunk()?;
+    if !is_record(header) {
         return Some(bytes.len());
     }
+    let length = length_of(header);
     (bytes.len() >= length).then_some(length)
+}
+
+/// Whether a record can begin like this.
+fn is_record(bytes: &[u8]) -> bool {
+    bytes.first_chunk().is_some_and(|header| (20..=24).contains(&header[0]) && header[1] == 3 && length_of(header) <= LONGEST)
+}
+
+fn length_of(header: &[u8; HEADER]) -> usize {
+    HEADER + u16::from_be_bytes([header[3], header[4]]) as usize
 }
 
 /// What lies between the header of a record and its text: AES in TLS 1.2 sends a part of the nonce along.

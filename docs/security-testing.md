@@ -104,6 +104,34 @@ Read the [custom rule limits](firewall.md#custom-rule-limits) before moving an e
 | A gRPC call went silent | The other call completed and the idle connection closed. |
 | A local certificate authority issued test certificates | All 14 Pebble tests passed, including renewal, adoption of existing certificates and restart. |
 
+## Fuzzing
+
+A fuzzer changes inputs at random and keeps those that reach new code. The folder [`fuzz/`](../fuzz) contains seven targets for
+[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz). They cover parts of the server that read data from clients, applications and other servers.
+Most of them also pass each input in several pieces and compare the results.
+
+On 31 December 2026, each target ran for about a minute with AddressSanitizer, the TLS target for two minutes.
+
+| Target | What it reads | Inputs tried |
+| --- | --- | ---: |
+| `http2_connection` | A connection with HTTP/2, with an application that answers, waits or cancels | 107,373 |
+| `hpack` | Compressed headers of HTTP/2 | 176,164 |
+| `qpack` | Compressed headers of HTTP/3 | 538,922 |
+| `client_hello` | The first message of a TLS handshake | 376,917 |
+| `grpcweb` | Requests of browsers with gRPC-Web, and the responses to them | 433,544 |
+| `fastcgi` | Responses from applications over FastCGI, SCGI and uwsgi | 1,450,091 |
+| `cluster_message` | Messages between the servers of a cluster | 195,562 |
+
+The runs found one mistake, which is corrected: a client that sent something other than TLS in pieces was not refused at once.
+The final runs ended without a crash or a difference. They are short and do not cover HTTP/3 frames yet.
+
+To repeat a run, install a nightly Rust and cargo-fuzz:
+
+```sh
+mkdir -p fuzz/corpus/hpack
+cargo +nightly fuzz run hpack fuzz/corpus/hpack fuzz/seeds/hpack -- -max_total_time=60
+```
+
 ## Repeat the checks
 
 ### Reproduce the reliability tests

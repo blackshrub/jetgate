@@ -75,6 +75,7 @@ target/quick/jetgate example.conf
 | `crates/history` | Saved configurations and backups for `jetgate changes` and `jetgate back` |
 | `crates/events` | Records of rejected requests, errors and changes, indexed by event number |
 | `docs` | The documentation, which [jetgate.io](https://jetgate.io/docs/) shows as well |
+| `fuzz` | [Fuzz targets](docs/security-testing.md#fuzzing) for everything that reads what strangers send |
 | `packaging` | Packages for the Linux distributions |
 | `bench` | The benchmarks |
 

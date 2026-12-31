@@ -1,12 +1,6 @@
 # The container image. packaging/container/build.sh builds it, and gives it the folder of the programs under the name "programs".
 # Below the program is nothing, because it is static and has the root certificates inside.
 
-FROM scratch AS program-amd64
-COPY --chmod=755 --from=programs x86_64-musl/jetgate /usr/bin/jetgate
-
-FROM scratch AS program-arm64
-COPY --chmod=755 --from=programs aarch64-musl/jetgate /usr/bin/jetgate
-
 FROM scratch AS files
 # The number stays the same in every version, because files in the volume belong to it.
 COPY <<END /etc/passwd
@@ -38,7 +32,12 @@ WORKDIR /var/log/jetgate
 USER 10001:10001
 WORKDIR /var/tmp
 
-FROM program-$TARGETARCH
+FROM scratch
+# The folders of the programs have the names that Linux gives the processors: x86_64 for amd64, aarch64 for arm64.
+ARG TARGETARCH
+ARG MACHINE=${TARGETARCH/amd64/x86_64}
+ARG MACHINE=${MACHINE/arm64/aarch64}
+COPY --chmod=755 --from=programs $MACHINE-musl/jetgate /usr/bin/jetgate
 COPY --from=files / /
 ARG VERSION LICENSE
 LABEL org.opencontainers.image.source=https://github.com/blackshrub/jetgate \

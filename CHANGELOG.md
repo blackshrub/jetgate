@@ -155,6 +155,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   missing visits. A failure in one worker could previously leave the build running with incomplete counts.
 - The [source archive](docs/install.md#build-from-source) now includes the exact dependencies of the client used to train the release build.
   Packaging from the extracted archive preserves the commit time without Git.
+- [Fuzz targets](docs/security-testing.md#fuzzing) for cargo-fuzz are in `fuzz/`: HTTP/2 connections, HPACK, QPACK, gRPC-Web, FastCGI
+  responses, cluster messages and the first message of a TLS handshake.
 
 ### Measurements
 
@@ -268,6 +270,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Reliability and HTTP
 
+- A client that connects to an HTTPS port and sends something other than TLS is refused at once, even if its bytes arrive in pieces. Before,
+  jetgate could wait for more until the time for the handshake was over.
 - **UDP services:** a [server](docs/udp.md) that does not answer in time now stops receiving questions at once. Before, some could still go
   there after the log had reported it.
 - The [compression exception for event streams](docs/compression.md#content-types) now matches the full media type.

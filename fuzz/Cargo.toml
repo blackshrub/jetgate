@@ -1,0 +1,71 @@
+# Inputs that a fuzzer makes up, for everything that reads what strangers send. From the folder above, with cargo-fuzz and a nightly Rust:
+#     mkdir -p fuzz/corpus/hpack && cargo +nightly fuzz run hpack fuzz/corpus/hpack fuzz/seeds/hpack -- -max_total_time=60
+[package]
+name = "jetgate-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "LGPL-3.0-only"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+cluster = { path = "../crates/cluster" }
+fastcgi = { path = "../crates/fastcgi" }
+grpcweb = { path = "../crates/grpcweb" }
+http = { path = "../crates/http" }
+libfuzzer-sys = "0.4"
+tls = { path = "../crates/tls" }
+
+# A workspace of its own, so that the lock file and the checks of the server do not change.
+[workspace]
+
+[[bin]]
+name = "http2_connection"
+path = "fuzz_targets/http2_connection.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hpack"
+path = "fuzz_targets/hpack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "qpack"
+path = "fuzz_targets/qpack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grpcweb"
+path = "fuzz_targets/grpcweb.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fastcgi"
+path = "fuzz_targets/fastcgi.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cluster_message"
+path = "fuzz_targets/cluster_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_hello"
+path = "fuzz_targets/client_hello.rs"
+test = false
+doc = false
+bench = false
