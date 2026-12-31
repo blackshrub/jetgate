@@ -30,9 +30,12 @@ replacement.
 
 - **Defaults for encryption.** Protocol versions, key exchanges and ciphers follow the state of the art. A configuration that names them
   explicitly is not affected.
-- **Firewall rules.** New versions of the OWASP Core Rule Set recognise new attacks, so a request that was let through before can be
-  blocked. They are [installed automatically](firewall.md#self-updating-protection) after a trial of at least one day.
-  `rules update off` keeps the present version.
+- **What the firewall refuses.** New versions of the engine and of the OWASP Core Rule Set know more attacks, so a request that was let through
+  before can be blocked. They are [installed automatically](firewall.md#self-updating-protection) after a trial. `rules update off` keeps the
+  present versions.
+- **The default of the firewall.** Since version 1.1, `rules on` is the [engine of jetgate](firewall.md#how-the-engine-decides). In version 1.0, it
+  was the OWASP Core Rule Set, which `rules owasp` keeps in use. A site whose rule files contain only exceptions for OWASP rules keeps them
+  without a change.
 - **Resource use and speed.** The amount of memory, the number of threads and the order of internal steps are not part of the promise.
 - **Building from source.** A minor version may require a newer compiler. The packages are not affected.
 

@@ -1,0 +1,706 @@
+//! Finds the attacks in what visitors send.
+//!
+//! An attack has to be understood: by a shell, a database, a browser. So these readers know the languages of those, and say whether anything in a
+//! text would run in any place where a program may put it. A model that has read many attacks and many ordinary texts says which texts they read.
+mod code;
+mod condition;
+pub(crate) mod effort;
+mod file;
+mod names;
+mod nested;
+mod object;
+mod page;
+mod path;
+mod query;
+mod reach;
+mod shell;
+mod sql;
+mod words;
+
+use crate::{
+    bytes::ByteSet,
+    model::{self, Model},
+    pattern::{self, Need},
+};
+use memchr::memmem;
+use std::{
+    cell::RefCell,
+    hash::{BuildHasher, RandomState},
+};
+
+/// JSON in a text in JSON is usual, and nobody goes much further.
+const DEEPEST: u8 = 4;
+/// So short a text says little to a model, but a shell knows what to do with it: `a;id`
+const SHORT: usize = 24;
+
+/// What a database of documents reads as a condition and not as the name of a field: `password[$ne]=`. It takes them only in this case.
+const OPERATORS: [&[u8]; 20] = [
+    b"accumulator",
+    b"and",
+    b"elemMatch",
+    b"eq",
+    b"exists",
+    b"expr",
+    b"function",
+    b"gt",
+    b"gte",
+    b"in",
+    b"jsonSchema",
+    b"lt",
+    b"lte",
+    b"ne",
+    b"nin",
+    b"nor",
+    b"not",
+    b"or",
+    b"regex",
+    b"where",
+];
+
+/// Whether a path leads out of its folder, in one of the ways of writing that checks do not know.
+pub use path::climbs;
+
+/// What such a path must hold.
+pub(crate) fn need_of_climbing() -> Need {
+    pattern::need_of(path::needed())
+}
+
+/// What an attack is after. Each kind has a rule of its own, so an exception for one of them leaves the others.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum Kind {
+    /// A file of the system.
+    File,
+    Command,
+    /// A command of Windows.
+    Windows,
+    Sql,
+    /// A condition of a database of documents.
+    Condition,
+    /// A script in a page.
+    Page,
+    Php,
+    Template,
+    /// An address that only the server itself reaches.
+    Address,
+    /// A class or an object of a program.
+    Object,
+    /// A question to a directory or a document.
+    Question,
+    /// A line of a head.
+    Header,
+    /// Nobody who knows a language finds something, and yet the model is certain.
+    Unknown,
+}
+
+impl Kind {
+    pub const ALL: [(&str, Self); 13] = [
+        ("file", Self::File),
+        ("command", Self::Command),
+        ("windows", Self::Windows),
+        ("sql", Self::Sql),
+        ("condition", Self::Condition),
+        ("page", Self::Page),
+        ("php", Self::Php),
+        ("template", Self::Template),
+        ("address", Self::Address),
+        ("object", Self::Object),
+        ("question", Self::Question),
+        ("header", Self::Header),
+        ("unknown", Self::Unknown),
+    ];
+
+    /// The kind that a rule file calls so.
+    pub fn of(word: &str) -> Option<Self> {
+        Self::ALL.iter().find(|(name, _)| *name == word).map(|(_, kind)| *kind)
+    }
+
+    pub fn word(self) -> &'static str {
+        Self::ALL[self as usize].0
+    }
+}
+
+/// Some kinds of attacks.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Kinds(u16);
+
+impl Kinds {
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn has(self, kind: Kind) -> bool {
+        self.0 >> kind as u8 & 1 == 1
+    }
+
+    fn with(self, kind: Kind) -> Self {
+        Self(self.0 | 1 << kind as u8)
+    }
+
+    fn without(self, kind: Kind) -> Self {
+        Self(self.0 & !(1 << kind as u8))
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = Kind> {
+        Kind::ALL.into_iter().map(|(_, kind)| kind).filter(move |kind| self.has(*kind))
+    }
+}
+
+/// Somebody who knows a language and says whether a text does something in it that is not for visitors.
+struct Reader {
+    finds: Kind,
+    /// It is asked only when the model has seen more than a little. A command is so short that the model sees no more of it, but other languages need
+    /// more words.
+    is_late: bool,
+    /// A text without any of these signs cannot do anything in that language.
+    needs: ByteSet,
+    runs: fn(&[u8]) -> bool,
+}
+
+const ANY: ByteSet = ByteSet::EMPTY.invert();
+/// Signs that are no letters of English. Some programs make others of them.
+const FOREIGN: ByteSet = ByteSet::EMPTY.with(0x80, 0xff);
+
+const READERS: [Reader; 12] = [
+    Reader { finds: Kind::File, is_late: false, needs: ByteSet::of(b"/\\"), runs: file::names_system },
+    Reader { finds: Kind::Command, is_late: false, needs: ANY, runs: shell::runs },
+    Reader { finds: Kind::Windows, is_late: false, needs: ANY, runs: shell::orders_windows },
+    Reader { finds: Kind::Php, is_late: false, needs: ByteSet::of(b"9/8"), runs: code::hides_php },
+    Reader { finds: Kind::Sql, is_late: true, needs: ANY, runs: sql::runs },
+    Reader { finds: Kind::Page, is_late: true, needs: ByteSet::of(b"<=:(`%+&[").union(FOREIGN), runs: page::runs },
+    Reader { finds: Kind::Php, is_late: true, needs: ByteSet::of(b"<[{(=`$"), runs: code::in_php },
+    Reader { finds: Kind::Template, is_late: true, needs: ByteSet::of(b"{<["), runs: code::in_template },
+    Reader { finds: Kind::Address, is_late: true, needs: ByteSet::of(b":./-@\\"), runs: reach::leads_inside },
+    Reader { finds: Kind::Object, is_late: true, needs: ANY, runs: object::takes_hold },
+    Reader { finds: Kind::Question, is_late: true, needs: ByteSet::of(b")(]'\":/|.;&="), runs: query::runs },
+    Reader { finds: Kind::Header, is_late: true, needs: ByteSet::of(b"\r\n/\xe5"), runs: file::adds_line },
+];
+
+/// What somebody can find without the model, and how.
+type Plain = (Kind, fn(&[u8]) -> bool);
+
+/// What needs no model, because nobody writes it for anything else: a command in a few signs, the condition of a database, the function of a shell,
+/// the name of a class, an object of a program, a path to a file of the server, a link that lies over a page.
+const PLAIN: [Plain; 7] = [
+    (Kind::Command, is_short_line),
+    (Kind::Condition, has_operator),
+    (Kind::Command, begins_function),
+    (Kind::Object, object::is_class),
+    (Kind::Object, object::is_packed),
+    (Kind::File, file::is_way_out),
+    (Kind::Page, page::covers),
+];
+
+/// The attacks in a text. The model has read many of them. Where it is in doubt, those decide who know the languages.
+pub fn kinds(model: &Model, text: &[u8]) -> Kinds {
+    search(model, text).0
+}
+
+/// The attacks in a text, and how much work it was to find them. All texts of a request may take `effort::MOST` together.
+pub fn search(model: &Model, text: &[u8]) -> (Kinds, usize) {
+    let found = Found::search(model, text);
+    let result = (found.kinds, found.work);
+    if !found.kinds.is_empty() {
+        LAST.with_borrow_mut(|last| last.keep(model, text, found));
+    }
+    result
+}
+
+/// The signs around the place where an attack of this kind stands, decoded as an application would. Nothing: there is none.
+pub fn place(model: &Model, text: &[u8], kind: Kind) -> Option<Vec<u8>> {
+    // Whoever asks has asked for the kinds just before.
+    let is_known = LAST.with_borrow(|last| last.find(model, text).map(|found| found.place(kind)));
+    is_known.unwrap_or_else(|| Found::search(model, text).place(kind))
+}
+
+/// What is in a text, and for each kind the signs around the first place where it stands.
+#[derive(Default)]
+struct Found {
+    kinds: Kinds,
+    places: Vec<(Kind, Vec<u8>)>,
+    work: usize,
+}
+
+impl Found {
+    fn search(model: &Model, text: &[u8]) -> Self {
+        let mut all = Self::default();
+        let (_, work) = effort::limited(text.len(), || {
+            any_text(text, 0, &mut |text| {
+                let (score, kinds) = alone(model, text);
+                all.work += if score < model.doubtful { 0 } else { effort::ASKING };
+                all.places.extend(kinds.iter().filter(|kind| !all.kinds.has(*kind)).map(|kind| (kind, model.place(text).to_vec())));
+                all.kinds.0 |= kinds.0;
+                false
+            })
+        });
+        all.work += work;
+        all
+    }
+
+    fn place(&self, kind: Kind) -> Option<Vec<u8>> {
+        self.places.iter().find(|(of, _)| *of == kind).map(|(_, place)| place.clone())
+    }
+}
+
+/// The attacks that a thread has found last, up to 64. The rules ask about each of them once more, one for each kind.
+#[derive(Default)]
+struct Last {
+    /// Nobody outside can know which texts have the same number.
+    numbers: RandomState,
+    found: Vec<(u64, Found)>,
+    next: usize,
+}
+
+thread_local! {
+    static LAST: RefCell<Last> = RefCell::default();
+}
+
+impl Last {
+    fn number(&self, model: &Model, text: &[u8]) -> u64 {
+        self.numbers.hash_one((std::ptr::from_ref(model), text))
+    }
+
+    fn keep(&mut self, model: &Model, text: &[u8], found: Found) {
+        let number = self.number(model, text);
+        // Another model can lie where the one before it has been.
+        if let Some(same) = self.found.iter_mut().find(|(of, _)| *of == number) {
+            same.1 = found;
+        } else if self.found.len() < 64 {
+            self.found.push((number, found));
+        } else {
+            self.found[self.next] = (number, found);
+            self.next = (self.next + 1) % self.found.len();
+        }
+    }
+
+    fn find(&self, model: &Model, text: &[u8]) -> Option<&Found> {
+        let number = self.number(model, text);
+        self.found.iter().find(|(of, _)| *of == number).map(|(_, found)| found)
+    }
+}
+
+/// The first part of a text that is an attack, with its score, and what was found there.
+pub fn explain(model: &Model, text: &[u8]) -> Option<(i32, Kinds, Vec<u8>)> {
+    let mut why = None;
+    effort::limited(text.len(), || {
+        any_text(text, 0, &mut |text| {
+            let (score, kinds) = alone(model, text);
+            why = (!kinds.is_empty()).then(|| (score, kinds, text.to_vec()));
+            why.is_some()
+        })
+    });
+    why
+}
+
+/// All readers: what each one finds, and the reader itself.
+pub fn readers() -> impl Iterator<Item = (Kind, fn(&[u8]) -> bool)> {
+    READERS.iter().map(|reader| (reader.finds, reader.runs)).chain(PLAIN)
+}
+
+/// The readers that find something in a text without the signs that they need. There must be none.
+pub fn overlooked(text: &[u8]) -> impl Iterator<Item = Kind> {
+    let present = ByteSet::present(text);
+    READERS.iter().filter(move |reader| !reader.needs.meets(&present) && says(reader.runs, text)).map(|reader| reader.finds)
+}
+
+/// What one of them says about a text, with no more work than the text may cause.
+pub fn says(reader: fn(&[u8]) -> bool, text: &[u8]) -> bool {
+    effort::limited(text.len(), || reader(text) || effort::is_over()).0
+}
+
+/// The work that a text of this length may cause.
+pub fn effort_of(length: usize) -> f64 {
+    effort::limit(length) as f64
+}
+
+/// How much of the work that a text may cause one of them needs for it.
+pub fn work(reader: fn(&[u8]) -> bool, text: &[u8]) -> f64 {
+    effort::of(|| reader(text)) as f64 / effort::limit(text.len()) as f64
+}
+
+/// How much of that work all of them need for a text and what is in it, if the model finds everything likely. For ordinary texts it has to stay
+/// far below 1.
+pub fn work_of_all(text: &[u8]) -> f64 {
+    let job = || any_text(text, 0, &mut |text| readers().filter(|(_, reader)| reader(text)).count() == usize::MAX);
+    effort::of(job) as f64 / effort::limit(text.len()) as f64
+}
+
+/// Asks readers about a text. One that needs more work than the text may cause has found something, and nobody is asked after it.
+fn ask(readers: impl Iterator<Item = (Kind, fn(&[u8]) -> bool)>, text: &[u8]) -> Kinds {
+    let mut found = Kinds::default();
+    for (kind, reader) in readers {
+        if effort::is_over() {
+            break;
+        }
+        if reader(text) || effort::is_over() {
+            found = found.with(kind);
+        }
+    }
+    found
+}
+
+/// How much a text resembles an attack, and the attacks in it. It is read as it is, and stands alone.
+fn alone(model: &Model, text: &[u8]) -> (i32, Kinds) {
+    let score = model.read(text);
+    let is_likely = score >= model.doubtful / 5 * 7;
+    let is_asked = score >= model.doubtful && has_sign(text);
+    let present = if is_asked { ByteSet::present(text) } else { ByteSet::EMPTY };
+    let asked = READERS.iter().filter(|reader| (is_likely || !reader.is_late) && reader.needs.meets(&present));
+    let mut found = ask(asked.map(|reader| (reader.finds, reader.runs)), text);
+    let plain = ask(PLAIN.into_iter(), text);
+    if found.has(Kind::File) && text.iter().all(|c| c.is_ascii_alphanumeric() || b"/\\.-_~%:+".contains(c)) {
+        // A path alone is a file, also if a shell could run it.
+        found = found.without(Kind::Command);
+    }
+    let mut found = Kinds(found.0 | plain.0);
+    if found.is_empty() && score >= model.certain {
+        found = found.with(Kind::Unknown);
+    }
+    (score, found)
+}
+
+/// Whether `is_one` says so about a text that is judged by itself: all the ways in which it can be written, or what stands in GraphQL and JSON. An
+/// application takes these apart before it does something with what is in them, and the signs around the texts mean nothing to anybody else.
+///
+/// `depth`: so many texts are around this one. What has been taken apart is not read in another way as a whole, so the time stays linear.
+fn any_text(text: &[u8], depth: u8, is_one: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+    for (n, text) in model::views(text).enumerate() {
+        if depth < DEEPEST
+            && let Some(texts) = nested::of_graphql(&text).or_else(|| nested::of_json(&text)).or_else(|| nested::of_form(&text))
+        {
+            return texts.iter().any(|text| any_text(text, depth + 1, is_one));
+        }
+        if is_one(&text) {
+            return true;
+        }
+        // What is no JSON for one program is some for the next one, which takes it less strictly. These texts are not taken apart any further.
+        if n == 0 && depth == 0 && nested::of_loose(&text).iter().any(|text| any_text(text, DEEPEST, is_one)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Each text in a value that the model judges by itself.
+pub fn each_text(text: &[u8]) -> Vec<Vec<u8>> {
+    let mut all = Vec::new();
+    any_text(text, 0, &mut |text| {
+        all.push(text.to_vec());
+        false
+    });
+    all
+}
+
+/// Whether the text begins as a function of a shell does, which old ones ran when they found it in a variable: `() { :; }; id`
+fn begins_function(text: &[u8]) -> bool {
+    // Programs in C lose the bytes with 0 on the way.
+    let mut signs = text.trim_ascii_start().iter().filter(|c| **c != 0);
+    signs.next() == Some(&b'(') && signs.next() == Some(&b')') && signs.take(8).find(|c| !matches!(c, b' ' | b'\t' | b'.')) == Some(&b'{')
+}
+
+/// Whether a short text has a command behind something else: `a;id`
+fn is_short_line(text: &[u8]) -> bool {
+    // "Fast & free" is a phrase.
+    let is_phrase = || {
+        text.iter().all(|c| c.is_ascii_alphabetic() || matches!(c, b' ' | b'&'))
+            && memmem::rfind(text, b" & ").is_some_and(|at| names::is_everyday(&text[at + 3..]))
+    };
+    text.len() <= SHORT
+        && !is_phrase()
+        && (text.iter().any(|b| b";|&`\n".contains(b)) || memmem::find(text, b"$(").is_some())
+        && (shell::runs_behind(text) || shell::orders_windows(text))
+}
+
+/// Whether a database of documents would find a condition in the name of a field: `$ne`, `user[$ne]`, `{$where: …}`. The rules say where an application
+/// may have some on purpose: `filters[title][$eq]`
+fn has_operator(text: &[u8]) -> bool {
+    memchr::memchr_iter(b'$', text).any(|at| {
+        let name = &text[at + 1..];
+        let end = name.iter().position(|b| !b.is_ascii_alphabetic()).unwrap_or(name.len());
+        let after = name[end..].trim_ascii_start().first();
+        let is_name = match text[..at].trim_ascii_end().last() {
+            None | Some(b'.') => matches!(after, None | Some(b']' | b':')),
+            Some(b'[') => after == Some(&b']'),
+            Some(b'{' | b',') => after == Some(&b':'),
+            // In {"$ne": 1} it is the name of a value, and "$ne" may be all there is.
+            Some(quote @ (b'"' | b'\'')) => {
+                after == Some(quote) && {
+                    let front = text[..at].trim_ascii_end();
+                    let front = front[..front.len() - 1].trim_ascii_end().last();
+                    let behind = &name[end..];
+                    let behind = behind[memchr::memchr(*quote, behind).map_or(behind.len(), |n| n + 1)..].trim_ascii_start().first();
+                    matches!(front, None | Some(b'{' | b',' | b'[')) && matches!(behind, None | Some(b':' | b']'))
+                }
+            }
+            _ => false,
+        };
+        is_name && OPERATORS.iter().any(|operator| name[..end] == **operator)
+    })
+}
+
+/// A word alone does nothing, also not with blanks around it. Behind the end of a line it may be a command.
+fn has_sign(text: &[u8]) -> bool {
+    text.trim_ascii_end().iter().skip_while(|b| matches!(b, b' ' | b'\t')).any(|b| is_sign(*b))
+}
+
+/// Every attack has at least one of these: letters, digits, `-` and `_` alone do nothing.
+pub fn signs() -> ByteSet {
+    (0..=255).filter(|b| is_sign(*b)).fold(ByteSet::EMPTY, |set, b| set.with(b, b))
+}
+
+fn is_sign(b: u8) -> bool {
+    !b.is_ascii_alphanumeric() && !b"-_".contains(&b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Found, Kind, Kinds, Last, each_text, effort, kinds, place, search};
+    use crate::model::{ENTRIES, Model};
+
+    fn is_attack(model: &Model, text: &[u8]) -> bool {
+        !kinds(model, text).is_empty()
+    }
+
+    /// Models that have learned nothing: one is never in doubt, for the other everything is doubtful.
+    fn models() -> (Model, Model) {
+        let of = |doubtful| Model::new(doubtful, 100, vec![0; ENTRIES]).unwrap();
+        (of(50), of(0))
+    }
+
+    #[test]
+    fn knows_a_command_in_a_short_text_without_the_model() {
+        let (sure, _) = models();
+        for text in ["a;id", "\nid", "x|id", "x&&id", "a`id`", "$(id)", "a%3Bid", "1\nls\n"] {
+            assert!(is_attack(&sure, text.as_bytes()), "{text}");
+        }
+        for text in [
+            "w>bg|best_seller",
+            "hp|gen|top|women",
+            "type|init|fh|",
+            "id",
+            "a;b",
+            "cats & dogs",
+            "Q&A",
+            "1;2",
+            "\nLearn more\n",
+            "\nto\n",
+            "a|b|c",
+            "a;id and a sentence that is longer than that",
+        ] {
+            assert!(!is_attack(&sure, text.as_bytes()), "{text}");
+        }
+    }
+
+    #[test]
+    fn says_what_it_has_found_and_where() {
+        let (_, doubtful) = models();
+        let found = |text: &str| kinds(&doubtful, text.as_bytes()).iter().collect::<Vec<_>>();
+        assert_eq!(found("../../etc/passwd"), [Kind::File]);
+        assert_eq!(found("1' OR '1'='1"), [Kind::Sql]);
+        assert_eq!(found("user[$ne]"), [Kind::Condition]);
+        // Everything that stands in it, also in parts that stand beside each other.
+        assert_eq!(found("{\"a\":\"<script>alert(1)</script>\",\"b\":\"; cat /etc/passwd\"}"), [Kind::File, Kind::Command, Kind::Page]);
+        let text = b"{\"a\":[\"b\",\"%3Bid -u\"]}";
+        assert_eq!((place(&doubtful, text, Kind::Command), place(&doubtful, text, Kind::Sql)), (Some(b";id -u".to_vec()), None));
+    }
+
+    #[test]
+    fn remembers_where_the_last_attacks_were() {
+        let (_, doubtful) = models();
+        let texts: Vec<_> = (0..100).map(|n| format!("{n}; cat /etc/passwd; <script>alert({n})</script>")).collect();
+        texts.iter().for_each(|text| assert!(is_attack(&doubtful, text.as_bytes())));
+        for text in texts.iter().map(String::as_bytes) {
+            let found = Found::search(&doubtful, text);
+            for (_, kind) in Kind::ALL {
+                assert_eq!(place(&doubtful, text, kind), found.place(kind));
+            }
+        }
+        // What is found last counts.
+        let mut last = Last::default();
+        for kind in [Kind::Sql, Kind::Page] {
+            last.keep(&doubtful, b"a", Found { kinds: Kinds::default().with(kind), ..Found::default() });
+        }
+        assert!(last.find(&doubtful, b"a").is_some_and(|found| found.kinds.has(Kind::Page)));
+    }
+
+    /// Nobody can keep the server busy with a text that takes the readers a long time.
+    #[test]
+    fn a_text_that_takes_too_much_work_counts_as_an_attack() {
+        let (_, doubtful) = models();
+        let too_much = ["%{id", "onload=", "eval(", "${", "a;", "/**/", "{{echo", "<![CDATA[cookie"].into_iter().filter(|shape| {
+            let text = shape.repeat((64 << 10) / shape.len());
+            let limit = effort::limit(text.len());
+            let (kinds, work) = search(&doubtful, text.as_bytes());
+            assert!(work <= limit + 64 * effort::ASKING && (work < limit || !kinds.is_empty()), "{shape}: {work} of {limit}");
+            work >= limit
+        });
+        assert!(too_much.count() > 1);
+    }
+
+    #[test]
+    fn a_lot_in_front_or_inside_hides_nothing() {
+        let (_, doubtful) = models();
+        // What stands 300 times in front of an attack, the attack, and what fills 5000 signs at its #.
+        let attacks = [
+            ("a; ", "1; drop table users", ""),
+            ("(a) ", "' union select password from users-- ", ""),
+            ("", "1 or /*#*/ 1=1", "x"),
+            ("", "1 or if(#1=1,'a','b')", " "),
+            ("a;b;", ";cat /etc/passwd", ""),
+            ("", "#\\n/bin/cat /etc/passwd", "a "),
+            ("$(a) ", "$(cat /etc/passwd)", ""),
+            ("<b> ", "<img src=x onerror=alert(1)>", ""),
+            ("", "<img # onerror=alert(1)>", "a "),
+            ("", "<iframe # srcdoc=x>", "a "),
+            ("", "<img src=x onerror=/*#*/alert(1)>", "x"),
+            ("on=a ", "<img src=x onerror=alert(1)>", ""),
+            ("a:b ", "javascript:alert(1)", ""),
+            ("", "javascript:/*#*/alert(1)", "x"),
+            ("", "java#script:alert(1)", "\n"),
+            ("", "data:text/html;#,<script>alert(1)</script>", "x"),
+            ("", "<a style=\"position:fixed;top:0;left:0;width:100%;height:100%;#\" href=//x.example>x</a>", " "),
+            ("<? a ?>", "<?php system('id');", ""),
+            ("", "<? # system('id'); ?>", " "),
+            ("${a} ", "${system('id')}", ""),
+            ("(`a`) ", "(`id`)", ""),
+            ("{{a}} ", "{{7*7}}", ""),
+            ("", "{{#7*7}}", " "),
+            ("http://example.com/ ", "http://169.254.169.254/latest/", ""),
+            ("", "http://#@169.254.169.254/latest/", "a"),
+            ("", "http://#127.1/", "0"),
+            ("", "doc('http://#/a.xml')", "a"),
+            ("", "#' || this.password.match(/^a/)//", "a"),
+            ("O:8:\"stdClass\":0:{} ", "O:4:\"Evil\":1:{s:1:\"a\";i:1;}", ""),
+            ("\n", "cos\nsystem\n(S'id'\ntR.", ""),
+            ("%x(a) ", "%x(cat /etc/passwd)", ""),
+            ("(a)", "*)(uid=*))(|(uid=*", ""),
+            ("a ", "' or count(//user)=1 or ''='", ""),
+            ("", "a\r\nGET /# HTTP/1.1\r\nHost: b", "a"),
+            ("/etc/a,", "/etc/b/c.conf", ""),
+        ];
+        let passed = attacks.iter().filter(|(before, attack, inside)| {
+            let text = [before.repeat(300), attack.replace('#', &inside.repeat(5000 / inside.len().max(1)))].concat();
+            let (found, work) = search(&doubtful, text.as_bytes());
+            let whole = search(&doubtful, attack.replace('#', "").as_bytes()).0;
+            assert!(!whole.is_empty(), "{attack}");
+            found.is_empty() || work > effort::limit(text.len())
+        });
+        assert_eq!(passed.collect::<Vec<_>>(), [&("", "", ""); 0]);
+    }
+
+    #[test]
+    fn ordinary_texts_take_little_work() {
+        let (_, doubtful) = models();
+        let shapes = [
+            "It's a \"nice\" day (really), isn't it? We'll be there at 10:30 & bring 2-3 chairs; they cost $12.50 each. ",
+            ".sale > a:hover, #top .menu li { color: #fff; margin: 0 auto; background: url(\"/images/top.png\") no-repeat } ",
+            "{\"id\":12,\"name\":\"Oak table\",\"sizes\":[1.5,2,null],\"is_new\":true,\"link\":\"https://shop.example/oak?a=1&b=2\"},",
+            "&image=http://pictures.example/oak-table.png",
+            "2025-03-04T10:11:12Z INFO [worker-3] order 1234 saved in 12 ms (user=ann, items=3)\n",
+            "TWFueSBwZW9wbGUgc2VuZCBwaWN0dXJlcyBsaWtlIHRoaXM+/",
+        ];
+        for shape in shapes {
+            let text = shape.repeat((64 << 10) / shape.len());
+            let (kinds, work) = search(&doubtful, text.as_bytes());
+            assert!(kinds.is_empty() && work < effort::limit(text.len()) / 2, "{kinds:?} {work} of {}: {shape}", effort::limit(text.len()));
+        }
+    }
+
+    /// A model that is certain says so only where nobody who knows a language has found something.
+    #[test]
+    fn what_nobody_knows_is_a_kind_of_its_own() {
+        let certain = Model::new(0, 0, vec![0; ENTRIES]).unwrap();
+        for (text, kind) in [("some text", Kind::Unknown), ("; cat a.txt", Kind::Command), ("{\"a\":\"some text\"}", Kind::Unknown)] {
+            assert_eq!(kinds(&certain, text.as_bytes()).iter().collect::<Vec<_>>(), [kind], "{text}");
+        }
+    }
+
+    #[test]
+    fn every_kind_has_a_word() {
+        assert!(Kind::ALL.iter().all(|(word, kind)| Kind::of(word) == Some(*kind) && kind.word() == *word));
+        assert_eq!(Kind::of("else"), None);
+    }
+
+    #[test]
+    fn knows_the_conditions_of_a_database_of_documents() {
+        let (sure, _) = models();
+        for text in [
+            "$ne",
+            "user[$ne]",
+            "user[$nin][]",
+            "json.user.$gt",
+            "{\"$gt\":\"\"}",
+            "{\"a\":{\"$where\":\"1\"}}",
+            "[{\"$or\":[]}]",
+            "{$where: '1 == 1'}",
+            "{'$ne': 1}",
+            "%7B%22%24gt%22%3A%22%22%7D",
+            "filters[$where]",
+            "json.filter.$expr",
+            "user.filter.$ne",
+            "filters[title][$eq]",
+        ] {
+            assert!(is_attack(&sure, text.as_bytes()), "{text}");
+        }
+        for text in [
+            "",
+            "$",
+            "US$",
+            "costs $in total",
+            "{$and}",
+            "$order",
+            "item.$index",
+            "{\"$type\":\"a\"}",
+            "{\"$id\":\"1\"}",
+            "$gte5",
+            "a$ne",
+            "${in}",
+            "$in.a",
+            "Z\"X,$ne]q",
+            "x'$gt\"",
+            "x,\"$ne\"y",
+            "{\"$NE\":1}",
+        ] {
+            assert!(!is_attack(&sure, text.as_bytes()), "{text}");
+        }
+    }
+
+    #[test]
+    fn judges_what_is_in_json_and_not_the_signs_around_it() {
+        let (_, doubtful) = models();
+        for text in [
+            "{\"a\":\"; id\"}",
+            "{\"a\":\"{\\\"b\\\":\\\"; id\\\"}\"}",
+            "{\"a\":\"%3B%20id\"}",
+            "{\"; id\":1}",
+            "\"; id\"",
+            "{\"a\":\"\\u003b id\"}",
+            "{\"a\":\"/etc/passwd\"}",
+            "a=1\nid",
+        ] {
+            assert!(is_attack(&doubtful, text.as_bytes()), "{text}");
+        }
+        // Some programs take names without quotes, and texts in others.
+        for text in ["{id:'x\\'; id'}", "{a: 'b', c: '; id',}", "[\"\\x3b id\"; 1]"] {
+            assert!(is_attack(&doubtful, text.as_bytes()), "{text}");
+        }
+        // Each text is one of its own, so the first one does not end where the second one begins.
+        for text in ["{\"a\":\"x;\",\"b\":\"id\"}", "[\"x\",\"|\",\"id\"]", "{\"a\":[1,2,null,true]}", "{\"html\":\"<p>Hello</p>\"}"] {
+            assert!(!is_attack(&doubtful, text.as_bytes()), "{text}");
+        }
+    }
+
+    #[test]
+    fn reads_what_is_written_into_each_other_once() {
+        let mut text = "% & \\ \"a\" ".repeat(50);
+        for _ in 0..8 {
+            let quoted = text.replace('\\', "\\\\").replace('"', "\\\"");
+            text = format!("{{\"a\":\"{quoted}\",\"b\":\"{quoted}\"}}");
+            let read: usize = each_text(text.as_bytes()).iter().map(Vec::len).sum();
+            assert!(read <= 6 * text.len(), "{read} of {}", text.len());
+            if text.len() > 1 << 20 {
+                break;
+            }
+        }
+    }
+}

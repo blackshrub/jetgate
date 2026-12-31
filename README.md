@@ -379,6 +379,9 @@ requires, including your changes to jetgate.
 Building and running jetgate requires no subscription, private repository or license key.
 [Separate commercial agreements](COMM-LICENSE.txt) leave your rights under the public license intact.
 
+The [model of the firewall](licenses/firewall-model.txt) is free to use as part of jetgate, also in a business, but not in other firewalls
+or to train them.
+
 The [OWASP Core Rule Set](crates/firewall/crs/LICENSE), [libinjection tables](crates/firewall/src/injection/LICENSE) and
 [dependencies](packaging/files/LICENSE.dependencies) retain their own licenses. Copies previously distributed under
 [Apache 2.0](https://github.com/blackshrub/jetgate/blob/a9409697ec9a6ef6d98573a1d9952d723bb6c9cb/LICENSE) or the

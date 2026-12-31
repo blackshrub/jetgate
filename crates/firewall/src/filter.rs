@@ -6,8 +6,10 @@ use crate::{
     bytes::ByteSet,
     engine::{Firewall, Hits, Inspection, Span},
     fold::Fold,
+    judge::{self, Kind, Kinds, effort},
     literals::Literals,
     memo::Memo,
+    model::Model,
     operator::{Operator, Order, Param},
     pattern::Need,
     program::{Link, Name, Outcome, Pick, Program, Rule, Target},
@@ -18,7 +20,10 @@ use std::{
     collections::HashMap,
     hash::BuildHasherDefault,
     ops::Range,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
 };
 
 /// Texts by the bytes they are made of. Most rules look for something that a plain word or a path does not have.
@@ -254,6 +259,9 @@ pub(crate) struct Scratch {
     rules: Vec<u32>,
 }
 
+/// The rules that ask the same model, each with what it looks for. The model reads a text once for all of them.
+type Asked = (Arc<Model>, Bits, Vec<(usize, Kind)>);
+
 #[derive(Clone)]
 pub(crate) struct Filter {
     /// Rules that run whatever the request looks like. Guards are not among them.
@@ -280,6 +288,7 @@ pub(crate) struct Filter {
     /// Rules whose first test depends on nothing but the value, and those whose second test does as well.
     decided: Bits,
     chains: Bits,
+    models: Vec<Asked>,
     /// Rules that need a literal, or a byte in its place.
     literal: Bits,
     or_byte: Bits,
@@ -318,6 +327,7 @@ impl Filter {
         let mut needs = Vec::new();
         let [mut literal, mut or_byte, mut every_step, mut decided, mut chains] = std::array::from_fn(|_| empty.clone());
         let mut possible = ALPHABETS.map(|_| empty.clone());
+        let mut models: Vec<(Arc<Model>, Bits, Vec<_>)> = Vec::new();
         let mut owners: HashMap<Vec<u8>, Vec<u32>> = HashMap::new();
         for (i, (rule, link)) in rules.iter().enumerate() {
             let link = &p.rules[*rule].links[*link];
@@ -333,7 +343,16 @@ impl Filter {
             }
             path.iter().for_each(|n| nodes[*n].below.set(i));
 
-            if operator(*rule).is_fixed() {
+            if let Operator::Attack(model, kind) = operator(*rule)
+                && !link.negated
+            {
+                let at = models.iter().position(|(known, ..)| Arc::ptr_eq(known, model)).unwrap_or_else(|| {
+                    models.push((model.clone(), empty.clone(), Vec::new()));
+                    models.len() - 1
+                });
+                models[at].1.set(i);
+                models[at].2.push((i, *kind));
+            } else if operator(*rule).is_fixed() {
                 decided.set(i);
                 if fold.chains[*rule].is_some() {
                     chains.set(i);
@@ -427,6 +446,7 @@ impl Filter {
             every_step,
             decided,
             chains,
+            models,
             literal,
             or_byte,
             literals: Literals::new(&owners),
@@ -530,7 +550,8 @@ impl Filter {
             return;
         }
         t.arena.truncate(before);
-        if let Some(key) = key {
+        // What nobody has read is not known the next time.
+        if let Some(key) = key.filter(|_| t.work <= effort::MOST) {
             s.rules.clear();
             s.rules.extend(s.matched.iter().map(|m| m.0));
             memo.insert(key, &s.rules);
@@ -558,6 +579,18 @@ impl Filter {
                 words.for_each(|(((w, literal), found), or_byte)| *w &= !literal | found | or_byte);
                 found = Some(&*literals);
             }
+        }
+        for (model, asking, wanted) in &self.models {
+            if !rules.meets(asking) {
+                continue;
+            }
+            // They all need the same signs.
+            let is_worth_it = asking.iter().next().is_some_and(|r| self.needs[r].fits(length, present));
+            // A request that needs more than this is refused, so nobody has to read the rest of it.
+            let (kinds, work) =
+                if is_worth_it && t.work <= effort::MOST { judge::search(model, t.bytes_of(text)) } else { (Kinds::default(), 0) };
+            t.work += work;
+            wanted.iter().filter(|(_, kind)| !kinds.has(*kind)).for_each(|(r, _)| rules.unset(*r));
         }
         for r in rules.iter() {
             let needs = &self.needs[r];

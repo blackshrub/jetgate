@@ -115,7 +115,7 @@ impl Words {
 
     /// The word as it is on the list, and its kind.
     fn get(&self, word: &[u8]) -> Option<(&[u8], u8)> {
-        if !self.is_likely(word, word.len()) {
+        if word.len() > LONGEST || !self.is_likely(word, word.len()) {
             return None;
         }
         let key = Self::key(word);
@@ -124,7 +124,8 @@ impl Words {
     }
 }
 
-fn kind(word: &[u8]) -> Option<u8> {
+/// What a word is to a database: a function, an operator, and so on.
+pub fn kind(word: &[u8]) -> Option<u8> {
     WORDS.get(word).map(|(_, kind)| kind)
 }
 

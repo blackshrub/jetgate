@@ -223,8 +223,9 @@ lines! {
     (
         "rules",
         Anywhere,
-        "rules on\nrules on /etc/jetgate/own.conf\nrules watch\nrules off\nrules log /var/log/jetgate/firewall.log\nrules responses on\nrules websocket on\nrules websocket on binary\nrules update off",
-        "The rules that every request has to pass: on, watch, off, or files. With log, a file gets a record of what they find, with \
+        "rules on\nrules owasp\nrules on /etc/jetgate/own.conf\nrules watch\nrules off\nrules log /var/log/jetgate/firewall.log\nrules responses on\nrules websocket on\nrules websocket on binary\nrules update off",
+        "The rules that every request has to pass: on for the engine of jetgate, owasp for the OWASP rules in its place, off, or \
+         files. With watch, they only write into the log. With log, a file gets a record of what they find, with \
          responses on they read the answers too, and with websocket on the messages of WebSocket connections. With update off, above the \
          sites, the OWASP rules stay as they are.",
     ),
@@ -232,7 +233,7 @@ lines! {
         "profile",
         Anywhere,
         "profile wordpress\nprofile off",
-        "Exceptions to the OWASP rules for common actions in an application. Write one line for each application.",
+        "Exceptions of the firewall for common actions in an application. Write one line for each application.",
     ),
     (
         "trust",

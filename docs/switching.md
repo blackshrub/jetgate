@@ -181,8 +181,8 @@ the container. With Podman, jetgate uses the socket `/run/podman/podman.sock`.
 
 ## Switch the firewall on
 
-When you use an nginx configuration, the firewall starts in detection mode. It checks every request against the OWASP Core Rule Set
-and logs requests it would block. All requests pass through, so a rule cannot interrupt service during the switch.
+When you use an nginx configuration, the firewall starts in detection mode. It checks every request
+and logs those that it would block. All requests pass through, so a rule cannot interrupt service during the switch.
 
 Once the log shows only genuine attacks, add the following line to the `http` block to start blocking them.
 

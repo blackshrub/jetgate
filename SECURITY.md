@@ -25,8 +25,8 @@ Everyone gets the fix at the same time. See [Versions and compatibility](docs/co
 
 - The program itself: parsing of requests, the firewall, TLS, the cache, access control, and the translation of the configurations of other
   servers.
-- Requests that bypass the firewall, if the OWASP Core Rule Set would block them in ModSecurity. General gaps in the rules are maintained
-  by the [OWASP Core Rule Set](https://coreruleset.org/) project.
+- Attacks that bypass the engine of the firewall. With `rules owasp`, requests that the OWASP Core Rule Set would block in ModSecurity. General
+  gaps in these rules are maintained by the [OWASP Core Rule Set](https://coreruleset.org/) project.
 
 jetgate has not yet had an independent audit. The [firewall documentation](docs/firewall.md) describes how the firewall is
 tested and what it does not cover.

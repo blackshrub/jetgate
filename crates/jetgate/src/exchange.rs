@@ -17,6 +17,7 @@ use crate::{
     records,
     reuse::Reused,
     route::{self, Next},
+    rules,
     runtime::{all_heard, give_way, here, sleep},
     say::{self, Level},
     setup::Setup,
@@ -677,7 +678,7 @@ impl<'s> Plan<'s> {
     fn begin_second(&mut self, verdict: &Verdict) -> Option<(usize, Verdict, Box<Inspection>)> {
         let (known, setup) = (&self.known, self.known.setup);
         let (number, _) = self.inspection.as_ref().filter(|_| *verdict != Verdict::Pass)?;
-        let (_, before) = setup.trial(*number)?;
+        let before = setup.trial(*number)?.before;
         let mut fields = http::Fields::aside();
         let r = http::request_again(&known.head, &mut fields)?;
         let both = with_both_names(known, r.headers);
@@ -707,9 +708,10 @@ impl<'s> Plan<'s> {
             mem::swap(first, &mut t);
             // What comes now counts for the one that goes on.
             (first.is_counted, t.is_counted) = (false, true);
-            conclude(setup, *number, &mut t, known, false, setup.trial(*number).map_or("", |(note, _)| note));
+            let trial = setup.trial(*number);
+            conclude(setup, *number, &mut t, known, false, trial.map_or("", |trial| &trial.note));
+            trial.into_iter().for_each(|trial| rules::disagree(trial.set));
             *number = before;
-            DISAGREED.fetch_add(1, Ordering::Relaxed);
         }
         setup.inspections.borrow_mut().push(t);
         if passes { second } else { verdict }
@@ -1549,9 +1551,6 @@ fn offer_quic(known: &Known, head: &mut Vec<u8>) {
     }
 }
 
-/// How many requests new rules on trial have refused that the rules before let pass, since the thread for the rules last looked.
-pub static DISAGREED: AtomicU64 = AtomicU64::new(0);
-
 /// Lets the rules judge the request as a whole, and writes down what they found, with a note at the end of each line.
 fn conclude(setup: &Setup, number: usize, t: &mut Inspection, known: &Known, is_judged: bool, note: &str) -> numbers::Verdict {
     let (firewall, watch) = setup.firewall(number);
@@ -1566,7 +1565,7 @@ fn conclude(setup: &Setup, number: usize, t: &mut Inspection, known: &Known, is_
     if let Some(reason) = t.refused() {
         say_found(known, is_judged, format!(" {reason}{note}").as_bytes());
     }
-    if !is_judged && note.is_empty() && t.would_refuse(&firewall.program) {
+    if !is_judged && note.is_empty() && t.would_refuse() {
         let mut why = found(&firewall.program, t);
         why.line = known.area.settings.lines.rules.and_then(|at| setup.live.quotes.of(at));
         why::watched(known, why);

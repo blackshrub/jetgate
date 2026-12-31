@@ -106,6 +106,10 @@ Content-Type: application/json
 
 {"price":21}
 
+### A client that names its method behind GET
+GET /api/items/7
+X-HTTP-Method-Override: POST
+
 ### OpenTelemetry, packed
 POST /v1/traces
 Content-Type: application/x-protobuf

@@ -150,7 +150,7 @@ The [metrics for Prometheus](metrics.md) count the same reasons.
 
 ## Limits of the firewall
 
-The firewall inspects HTTP and cannot read the contents of these connections. OWASP rules, limits, logins and caching do not apply.
+The firewall inspects HTTP and cannot read the contents of these connections. Firewall rules, limits, logins and caching do not apply.
 If you configure any of them here, jetgate reports an error and explains why. `allow` and `deny` check only the client address.
 The application must provide any additional protection.
 

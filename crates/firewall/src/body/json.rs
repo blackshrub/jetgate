@@ -1,22 +1,30 @@
 //! JSON bodies. `{"a":[{"b":1}]}` becomes the argument `json.a.array_0.b`, the name ModSecurity 3 gives it.
 use super::Result;
 use std::{
+    borrow::Cow,
     collections::HashSet,
     hash::{BuildHasher, Hash, Hasher, RandomState},
 };
 
 /// Every value repeats the keys around it, so a small body could turn into gigabytes. All names and values together may
-/// take this many times the size of the body, or `LEAST` bytes.
+/// take this many times the size of the body, or `LEAST` bytes. Behind that a long name is told by its last part alone.
 const GROWTH: usize = 8;
 const LEAST: usize = 1 << 16;
 
 pub const TOO_DEEP: &str = "JSON: nested too deep";
 pub const TOO_LONG: &str = "JSON: the names are too long for a body of this size";
 
+/// Whether this says that the rest was not read because it was too much, and not because of a mistake in it.
+pub fn is_too_much(why: &str) -> bool {
+    [super::TOO_MANY, super::TOO_BIG, TOO_DEEP, TOO_LONG].contains(&why)
+}
+
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
     path: Vec<u8>,
+    /// Where the last part of it begins.
+    last: usize,
     text: Vec<u8>,
     /// What values and their names may still take, and the names of objects and arrays.
     left: [usize; 2],
@@ -69,13 +77,21 @@ pub fn parse_all<'a>(s: &'a [u8], depth: usize, is_whole: bool, each: &'a mut Ea
             Some(_) => {}
         }
         p.path.truncate(ROOT.len());
+        p.last = 0;
     }
 }
 
-/// Takes `size` from what is left.
-fn charge(left: &mut usize, size: usize) -> Result {
-    *left = left.checked_sub(size).ok_or(TOO_LONG)?;
-    Ok(())
+/// Takes a name and its value from what is left, and returns the name to tell: `json.a.array_0.b`, or `json.b` once nothing is left. The last
+/// part stands in the body itself, so all of them together are never longer than a few times the body. `is_whole`: somebody has written rules
+/// for these names, so they stay as they are.
+fn charge<'p>(left: &mut usize, path: &'p [u8], last: usize, value: usize, is_whole: bool) -> Result<Cow<'p, [u8]>> {
+    match left.checked_sub(path.len() + value) {
+        Some(rest) => *left = rest,
+        None if is_whole => return Err(TOO_LONG),
+        None if last > 0 => return Ok([ROOT, b".", &path[last..]].concat().into()),
+        None => {}
+    }
+    Ok(path.into())
 }
 
 const ROOT: &[u8] = b"json";
@@ -91,6 +107,7 @@ impl<'a> Parser<'a> {
             s,
             i: 0,
             path: ROOT.to_vec(),
+            last: 0,
             text: Vec::new(),
             left,
             is_plain: false,
@@ -128,8 +145,8 @@ impl Parser<'_> {
         if is_plain && !self.is_whole || self.is_repeated(None) {
             return Ok(());
         }
-        charge(&mut self.left[0], self.path.len() + value.len())?;
-        (self.each)(&self.path, Some(&self.s[value]))
+        let name = charge(&mut self.left[0], &self.path, self.last, value.len(), self.is_whole)?;
+        (self.each)(&name, Some(&self.s[value]))
     }
 
     /// Whether a value of no interest may be left out: many were told, and one with this name was among them, or this word under this name.
@@ -169,8 +186,8 @@ impl Parser<'_> {
                         return Ok(());
                     }
                 }
-                charge(&mut self.left[0], self.path.len() + self.text.len())?;
-                (self.each)(&self.path, Some(&self.text))
+                let name = charge(&mut self.left[0], &self.path, self.last, self.text.len(), self.is_whole)?;
+                (self.each)(&name, Some(&self.text))
             }
             Some(b'-' | b'0'..=b'9') => {
                 self.number()?;
@@ -198,6 +215,7 @@ impl Parser<'_> {
             let start = self.i;
             self.string()?;
             self.path.push(b'.');
+            self.last = self.path.len();
             self.path.extend_from_slice(&self.text);
             if !self.eat(b':') {
                 self.i = start;
@@ -206,8 +224,8 @@ impl Parser<'_> {
             self.space();
             let is_told = matches!(self.s.get(self.i), Some(b'{' | b'['));
             if is_told {
-                charge(&mut self.left[1], self.path.len())?;
-                (self.each)(&self.path, None)?;
+                let name = charge(&mut self.left[1], &self.path, self.last, 0, self.is_whole)?;
+                (self.each)(&name, None)?;
             }
             // Without a value nobody has heard of the name.
             self.value(depth).inspect_err(|_| self.i = if is_told { self.i } else { start })?;
@@ -224,6 +242,7 @@ impl Parser<'_> {
         }
         let base = self.path.len();
         for index in 0usize.. {
+            self.last = self.path.len() + 1;
             self.path.extend_from_slice(b".array_");
             self.path.extend_from_slice(index.to_string().as_bytes());
             self.is_plain = index >= NUMBERS;
@@ -350,12 +369,16 @@ mod tests {
     }
 
     #[test]
-    fn refuses_names_that_grow_out_of_proportion() {
+    fn names_that_grow_out_of_proportion_are_told_by_their_end() {
         // Every value takes a few bytes of the body, and a thousand of memory.
         let body = |leaf: &str, n: usize| format!("{{\"{}\":[{}{leaf}]}}", "k".repeat(1000), format!("{leaf},").repeat(n - 1));
         for leaf in ["\"1\"", "{\"a\":[]}"] {
-            assert!(run(&body(leaf, 60)).is_ok(), "{leaf}");
-            assert!(run(&body(leaf, 600)).is_err(), "{leaf}");
+            let (few, many) = (run(&body(leaf, 60)).unwrap(), run(&body(leaf, 600)).unwrap());
+            assert!(few.last().unwrap().len() > 1000 && many.len() >= 600, "{leaf}");
+            assert!(many.iter().map(String::len).sum::<usize>() < 3 * LEAST, "{leaf}");
+            assert!(many.last().unwrap().starts_with(if leaf.len() > 3 { "json.a" } else { "json.array_599" }), "{leaf}");
+            // Whoever has written a rule for a name must not miss it.
+            assert_eq!(parse(body(leaf, 600).as_bytes(), 8, true, &mut |_, _| Ok(())), Err(TOO_LONG));
         }
         // Only the first of many numbers are told, so they cost nothing.
         assert_eq!(run(&body("1", 600)).unwrap().len(), 1 + NUMBERS);

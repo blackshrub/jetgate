@@ -539,7 +539,7 @@ pub(crate) fn is_alone(text: &str) -> bool {
 
 /// Whether this is a value that would be a word of the language, or a pattern, without its quotes.
 pub(crate) fn is_told_apart(word: &Word) -> bool {
-    let words = ["and", "default", "else", "none", "not", "off", "ok", "on", "or", "renew", "update", "watch", "with"];
+    let words = ["and", "default", "else", "none", "not", "off", "ok", "on", "or", "owasp", "renew", "update", "watch", "with"];
     word.quoted && (words.contains(&&*word.text) || word.text.starts_with(['~', '=']))
 }
 

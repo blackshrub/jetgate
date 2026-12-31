@@ -45,6 +45,9 @@ impl Processor {
 
 pub struct Settings {
     pub mode: Mode,
+    /// A body that is not what its type says is one text, and no mistake. Of a file the rules see the beginning, and the texts in a call of GWT count
+    /// one by one.
+    pub reads_loosely: bool,
     pub request_body: bool,
     pub response_body: bool,
     /// How much of a body the rules see. 0 is no limit.
@@ -86,6 +89,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             mode: Mode::Off,
+            reads_loosely: false,
             // Like ModSecurity 3: a rule file that says nothing about bodies must not leave them unread.
             request_body: true,
             response_body: false,
@@ -259,12 +263,16 @@ pub struct Program {
     pub reads_all: bool,
     /// What was accepted and has no effect here, with the reason.
     pub notes: Vec<String>,
+    /// The numbers in exceptions of the administrator that no rule here has.
+    pub strays: Vec<u32>,
 }
 
 impl Rule {
-    /// Whether it comes with the program or from OWASP, whatever file it stands in.
+    /// Whether it comes from us or from OWASP, and not from the administrator.
     fn is_of_owasp(&self) -> bool {
-        self.version.starts_with("OWASP_CRS/") || source::is_built_in(&self.place.file)
+        self.version.starts_with("OWASP_CRS/")
+            || source::is_built_in(&self.place.file)
+            || source::is_ours(&self.place.file) && (200_000..300_000).contains(&self.id)
     }
 
     /// Whether it sets a limit for the length or the number of values, which a rule of OWASP then looks after.
@@ -386,6 +394,7 @@ struct Reader {
     defaults: [Arc<Vec<Action>>; PHASES],
     settings: Settings,
     notes: Vec<String>,
+    strays: Vec<u32>,
     /// The last rule ends with `chain` and waits for its next link.
     open: bool,
     warn_remote: bool,
@@ -556,6 +565,7 @@ impl Reader {
                 let s = &mut self.settings;
                 match name {
                     "secruleengine" => s.mode = mode(arg(0)?)?,
+                    "secreadbodyloosely" => s.reads_loosely = on_off(arg(0)?)?,
                     "secrequestbodyaccess" => s.request_body = on_off(arg(0)?)?,
                     "secresponsebodyaccess" => s.response_body = on_off(arg(0)?)?,
                     "secrequestbodylimit" => s.request_limit = size(arg(0)?)?,
@@ -712,10 +722,13 @@ impl Reader {
         self.items.iter_mut().filter_map(|i| if let Item::Rule(r) = i { Some(r) } else { None })
     }
 
-    fn update(&mut self, update: Update) -> Result<(), String> {
+    fn update(&mut self, place: &Place, update: Update) -> Result<(), String> {
         let (Update::Remove(which) | Update::Targets(which, ..) | Update::Actions(which, _)) = &update;
         let mut hit = Vec::new();
         which.select(self.rules().map(|r| &*r), |i| hit.push(i))?;
+        if let (true, Which::Ids(ranges)) = (hit.is_empty() && source::is_of_administrator(&place.file), which) {
+            self.strays.extend(ranges.iter().map(|range| range.0));
+        }
         let mut index = 0..;
         if let Update::Remove(_) = update {
             self.items.retain(|i| matches!(i, Item::Marker(_)) || !index.next().is_some_and(|i| hit.binary_search(&i).is_ok()));
@@ -756,11 +769,11 @@ pub fn compile(directives: Vec<Directive>, errors: &mut Vec<Error>) -> Program {
         errors.push(Error { place, message: "the rule ends with chain, and no rule follows".into() });
     }
     for (place, update) in std::mem::take(&mut reader.updates) {
-        if let Err(message) = reader.update(update) {
+        if let Err(message) = reader.update(&place, update) {
             errors.push(Error { place, message });
         }
     }
-    let Reader { items, mut settings, mut notes, .. } = reader;
+    let Reader { items, mut settings, mut notes, mut strays, .. } = reader;
     if settings.mode == Mode::Off {
         notes.push("SecRuleEngine is Off or missing, so no rule runs. Write \"SecRuleEngine On\" into the file".into());
     }
@@ -797,6 +810,16 @@ pub fn compile(directives: Vec<Directive>, errors: &mut Vec<Error>) -> Program {
         *start = order.len();
     }
     let raw: Vec<&RawRule> = order.iter().map(|o| o.1).collect();
+    let own = raw.iter().filter(|r| source::is_of_administrator(&r.links[0].place.file));
+    for action in own.flat_map(|r| &r.links).flat_map(|link| &link.actions) {
+        let control = action.value.split_once('=').filter(|_| action.name == "ctl");
+        let is_exception = |name: &str| ["ruleRemoveById", "ruleRemoveTargetById"].iter().any(|own| own.eq_ignore_ascii_case(name.trim()));
+        let Some((_, value)) = control.filter(|(name, _)| is_exception(name)) else { continue };
+        if let Ok(Which::Ids(ranges)) = Which::ids(value.split(';').next().unwrap_or_default()) {
+            let is_stray = |range: &(u32, u32)| !raw.iter().any(|r| (range.0..=range.1).contains(&r.id));
+            strays.extend(ranges.iter().filter(|range| is_stray(range)).map(|range| range.0));
+        }
+    }
     let mut seen = HashMap::new();
     let arguments = VarSet::of(&[Var::Args, Var::ArgsNames, Var::ArgsPost, Var::ArgsPostNames, Var::ArgsCombinedSize]);
     let mut reads_all = false;
@@ -834,7 +857,7 @@ pub fn compile(directives: Vec<Directive>, errors: &mut Vec<Error>) -> Program {
     notes.sort();
     notes.dedup();
     let used = b.used.union(b.names.used);
-    Program { rules, starts, sets: b.sets, names: b.names, settings, used, reads_all, notes }
+    Program { rules, starts, sets: b.sets, names: b.names, settings, used, reads_all, notes, strays }
 }
 
 struct Builder {
@@ -1242,7 +1265,7 @@ mod tests {
 
     #[test]
     fn default_rules_use_only_the_linear_engine() {
-        let p = super::load(&source::built_in()).unwrap();
+        let p = super::load(&source::owasp()).unwrap();
         assert!(!p.rules.is_empty());
         for rule in &p.rules {
             for link in &rule.links {

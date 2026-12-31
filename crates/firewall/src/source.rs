@@ -1,4 +1,4 @@
-//! Where rule files come from: the disk, or this program itself, which has the OWASP Core Rule Set in it.
+//! Where rule files come from: the disk, or this program itself, which has its own engine and the OWASP Core Rule Set in it.
 use std::{
     cell::RefCell,
     fs,
@@ -63,13 +63,34 @@ pub(crate) fn mirror(file: &Path, url: &str) -> Result<PathBuf, String> {
     Ok(dir.join(path))
 }
 
-/// The rules that come with the program.
-pub fn built_in() -> PathBuf {
-    Path::new(FOLDER).join("jetgate.conf")
+/// The file that leads to the OWASP rules, in the program and in each version that is fetched.
+pub const OWASP: &str = "jetgate.conf";
+
+/// The OWASP rules that come with the program.
+pub fn owasp() -> PathBuf {
+    Path::new(FOLDER).join(OWASP)
+}
+
+/// The file that leads to the engine of the server.
+pub const ENGINE: &str = "engine.conf";
+
+/// The engine that comes with the program.
+pub fn engine() -> PathBuf {
+    Path::new(FOLDER).join(ENGINE)
+}
+
+/// Whether a file with rules comes from us, with the program or fetched later.
+pub(crate) fn is_ours(file: &Path) -> bool {
+    is_built_in(file) || [OWASP, ENGINE].iter().any(|name| file.ends_with(name))
 }
 
 pub fn is_built_in(file: &Path) -> bool {
     file.starts_with(FOLDER)
+}
+
+/// Whether somebody has written this file for this server. What the server adds by itself has no name.
+pub(crate) fn is_of_administrator(file: &Path) -> bool {
+    !file.as_os_str().is_empty() && !is_built_in(file)
 }
 
 /// A file as it was written. The rules that come with the program cannot be replaced by a folder of the same name.
@@ -116,7 +137,7 @@ mod tests {
         let rule = folder.join("one.conf");
         fs::create_dir_all(&folder).unwrap();
         fs::write(&rule, "SecRuleEngine On").unwrap();
-        let (_, seen) = Seen::during(|| (list(&folder).unwrap(), read(&rule).unwrap(), read(&built_in()).unwrap()));
+        let (_, seen) = Seen::during(|| (list(&folder).unwrap(), read(&rule).unwrap(), read(&owasp()).unwrap()));
         assert_eq!(seen.0.len(), 2);
         assert!(seen.is_same());
         fs::write(folder.join("two.conf"), "").unwrap();

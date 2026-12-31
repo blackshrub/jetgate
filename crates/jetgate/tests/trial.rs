@@ -1,4 +1,4 @@
-//! New OWASP rules only watch at first. Until their trial is over, the rules before have the last word.
+//! New rules only watch at first. Until their trial is over, the rules before have the last word.
 mod common;
 
 use common::*;
@@ -6,6 +6,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     net::TcpListener,
+    path::Path,
     thread,
 };
 
@@ -151,7 +152,10 @@ fn commands_show_the_rules_and_go_back() {
     );
     has(&said, &["Newer ones: asked for once a day\n", "Last asked: not yet\n"]);
     let trial = "\"from\":\"program\",\"trial\":{\"version\":\"4.99.0\",\"until\":";
-    has(&server.say("rules --json").1, &["{\"used\":\"", trial, "\"refused\":[],\"asked\":null,\"failed\":false,\"asks\":true}\n"]);
+    has(
+        &server.say("rules --json").1,
+        &["{\"set\":\"owasp\",\"used\":\"", trial, "\"refused\":[],\"asked\":null,\"failed\":false,\"asks\":true}\n"],
+    );
     // Nobody is asked now, because of the trial.
     let (is_well, said) = server.say("rules now");
     assert!(!is_well && said.contains("The OWASP rules 4.99.0 are on trial"), "{said}");
@@ -188,17 +192,71 @@ fn the_configuration_turns_the_updates_off() {
         let (is_well, said) = server.say(word);
         assert!(!is_well && said.contains("The configuration says \"rules update off\". Remove this line first"), "{word}: {said}");
     }
-    has(&server.say("rules").1, &["In use:     4.99.0, from github.com\n", "because of \"rules update off\" in the configuration\n"]);
+    has(
+        &server.say("rules").1,
+        &["In use:     OWASP rules 4.99.0, from github.com\n", "because of \"rules update off\" in the configuration\n"],
+    );
     // Going back is still possible.
     assert!(server.say("rules back").0);
     check(&server, [200, 200, 500]);
     // Without these rules there is nothing to do.
-    assert!(server.change(&guarded(application.address).replace("rules on own.conf", "rules off")).0);
+    assert!(server.change(&guarded(application.address).replace("rules owasp own.conf", "rules off")).0);
     for word in ["rules", "rules now", "rules off"] {
         let (is_well, said) = server.say(word);
-        assert!(!is_well && said.contains("No site of this server uses the OWASP rules"), "{word}: {said}");
+        assert!(!is_well && said.contains("there is nothing to renew"), "{word}: {said}");
     }
     assert_eq!(server.say("rules --json"), (true, "null\n".to_owned()));
+}
+
+/// The engine renews itself as the OWASP rules do, and each site only has its own rules on trial.
+#[test]
+fn a_new_engine_is_on_trial_beside_the_owasp_rules() {
+    let application = Application::start();
+    let site = |name: &str, lines: &str| format!("{name} {{\nlisten 127.0.0.1:0\n{lines}\napp http://{}\n}}\n", application.address);
+    let both = site("example.org", "/numbers {\nmetrics\n}") + &site("old.example", "rules owasp");
+    let server = Server::with(&both, &[]);
+    let says = |more: &str| {
+        let own = Path::new(env!("CARGO_MANIFEST_DIR")).join("../firewall/crs");
+        let new = server.folder.join("state/engine/1.99.0");
+        fs::create_dir_all(&new).unwrap();
+        fs::copy(own.join("engine.model"), new.join("engine.model")).unwrap();
+        let rule = "SecRule ARGS \"@contains new-attack\" \"id:202999,phase:1,deny,status:403,log,msg:'A new attack'\"\n";
+        fs::write(new.join("engine.conf"), fs::read_to_string(own.join("engine.conf")).unwrap() + rule).unwrap();
+        fs::write(server.folder.join("state/engine/state"), format!("used 1.99.0\n{more}")).unwrap();
+        let (is_taken, said) = server.change(&both);
+        assert!(is_taken, "{said}");
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    says(&format!("trial {now}\n"));
+    assert_eq!([server.get("/bytes/10?a=new-attack").0, server.get("/bytes/10?file=../../etc/passwd").0], [200, 403]);
+    assert!(server.logged("not refused: the rules 1.99.0 are on trial until "));
+    let said = server.say("rules").1;
+    has(&said, &["In use:     OWASP rules 4.", "\n\nIn use:     engine rules 1.", "On trial:   1.99.0, from jetgate.io, until "]);
+    has(&said, &["It alone would have refused 1 request.", "asked for once a day\n", "asked for every 15 minutes\n"]);
+    has(&server.say("rules --json").1, &["{\"set\":\"owasp\"", ",\"engine\":{\"set\":\"engine\"", "\"disagreements\":1}"]);
+    let numbers = String::from_utf8(server.get("/numbers").1).unwrap();
+    has(
+        &numbers,
+        &["jetgate_rules_info{set=\"engine\",version=\"1.99.0\",state=\"trial\"} 1", "jetgate_rules_info{set=\"owasp\",version=\"4."],
+    );
+    has(&numbers, &["jetgate_rules_trial_refusals{set=\"engine\"} 1", "jetgate_rules_trial_refusals{set=\"owasp\"} 0"]);
+
+    says("");
+    assert_eq!([server.get("/bytes/10?a=new-attack").0, server.get("/bytes/10?file=../../etc/passwd").0], [403, 403]);
+    let (is_well, said) = server.say("rules back");
+    assert!(is_well, "{said}");
+    has(
+        &said,
+        &["The OWASP rules in the program are in use already", "The engine rules in the program are in use again, and the version 1.99.0"],
+    );
+    assert_eq!(server.get("/bytes/10?a=new-attack").0, 200);
+    // The program takes an engine only if it understands it.
+    fs::remove_file(server.folder.join("state/engine/state")).unwrap();
+    says("");
+    fs::write(server.folder.join("state/engine/1.99.0/engine.conf"), "SecRule ARGS \"@later\" \"id:1\"\n").unwrap();
+    assert!(server.change(&both).0);
+    assert!(server.logged("The engine rules 1.99.0 cannot be loaded, so the rules before them are used: "));
+    assert_eq!([server.get("/bytes/10?a=new-attack").0, server.get("/bytes/10?file=../../etc/passwd").0], [200, 403]);
 }
 
 #[test]
@@ -210,7 +268,7 @@ fn a_failed_rollback_does_not_report_success() {
     fs::remove_file(&file).unwrap();
     let (ok, said) = server.say("rules back");
     assert!(!ok && said.contains("own.conf") && said.contains("jetgate reload"), "{said}");
-    has(&server.say("rules").1, &["In use:     4.99.0, from github.com\n"]);
+    has(&server.say("rules").1, &["In use:     OWASP rules 4.99.0, from github.com\n"]);
     has(&server.say("rules --json").1, &[r#""used":"4.99.0""#]);
     check(&server, [403, 403, 503]);
 

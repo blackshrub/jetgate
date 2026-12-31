@@ -2,13 +2,13 @@
 use aws_lc_rs::{
     rand::SystemRandom,
     rsa::KeySize,
-    signature::{KeyPair, RSA_PKCS1_SHA512, RsaKeyPair},
+    signature::{Ed25519KeyPair, KeyPair, ML_DSA_87_SIGNING, PqdsaKeyPair, RSA_PKCS1_SHA512, RsaKeyPair},
 };
 use certificates::Client;
 use compress::{Coding, Encoder, Then};
-use firewall::source::{self, built_in};
+use firewall::source::{self, owasp};
 use rules::{
-    Key, Source, Version,
+    Key, Set, Source, Version, own,
     state::State,
     update::{Loaded, Now, Updates, Wish},
 };
@@ -78,14 +78,14 @@ fn release(version: &str, rule: &str, more: (&str, u8, &[u8])) -> Vec<u8> {
         ("rules/words.data", b'0', b"attack\n"),
         more,
     ];
-    pack(version, &files)
+    pack(&format!("coreruleset-{version}"), &files)
 }
 
-/// The files with their kinds as a release.
-fn pack(version: &str, files: &[(&str, u8, &[u8])]) -> Vec<u8> {
+/// The files with their kinds as a release in this folder.
+fn pack(folder: &str, files: &[(&str, u8, &[u8])]) -> Vec<u8> {
     let mut tar = Vec::new();
     for &(name, kind, text) in files {
-        let (mut head, name) = ([0; 512], format!("coreruleset-{version}/{name}"));
+        let (mut head, name) = ([0; 512], format!("{folder}/{name}"));
         head[..name.len()].copy_from_slice(name.as_bytes());
         head[124..135].copy_from_slice(format!("{:011o}", text.len()).as_bytes());
         head[156] = kind;
@@ -146,7 +146,7 @@ fn version(text: &str) -> Version {
 fn only_a_newer_version_of_the_same_kind_is_taken() {
     let (address, client) = serve(HashMap::new());
     let newest = |there: &str, used: &str| {
-        let source = Source { releases: format!("{address}/{there}"), key: Key::of_the_project() };
+        let source = Source::Owasp { releases: format!("{address}/{there}"), key: Key::of_the_project() };
         source.newest(&client, version(used))
     };
     assert_eq!(newest("4.99.1", "4.32.0"), Ok(Some(version("4.99.1"))));
@@ -186,7 +186,10 @@ fn a_release_is_taken_only_as_the_project_has_signed_it() {
         add(case, file, signature);
     }
     let (address, client) = serve(files);
-    let fetch = |case: &str| Source { releases: format!("{address}/{case}"), key: signer.key() }.fetch(&client, version("4.99.1"));
+    let fetch = |case: &str| {
+        let source = Source::Owasp { releases: format!("{address}/{case}"), key: signer.key() };
+        source.fetch(&client, version("4.99.1"))
+    };
     for (case, message) in [
         ("changed", "was changed"),
         ("other", "another key"),
@@ -233,20 +236,109 @@ fn a_signature_can_expire_or_be_withdrawn() {
 fn the_key_is_the_one_that_the_project_publishes() {
     let fingerprint: String = Key::of_the_project().fingerprint().iter().map(|byte| format!("{byte:02X}")).collect();
     assert_eq!(fingerprint, "36006F0E0BA167832158821138EEACA1AB8A6E72");
-    let used = Version::of(&built_in()).unwrap();
+    let used = Version::of(&owasp()).unwrap();
     assert!(include_str!("../../firewall/crs/README.md").contains(&format!("Core Rule Set {used},")));
 }
 
 /// The rules in the program as a newer release, with a change to each file.
 fn next(change: impl Fn(&str, &mut Vec<u8>)) -> Vec<u8> {
-    let (start, setup) = (built_in(), "crs-setup.conf.example");
+    let (start, setup) = (owasp(), "crs-setup.conf.example");
     let mut files = vec![(setup.to_owned(), source::read(&start.with_file_name(setup)).unwrap())];
     for path in source::list(&start.with_file_name("rules")).unwrap() {
         let (name, mut text) = (path.file_name().unwrap().to_str().unwrap(), source::read(&path).unwrap());
         change(name, &mut text);
         files.push((format!("rules/{name}"), text));
     }
-    pack("4.99.1", &files.iter().map(|(name, text)| (&name[..], b'0', &text[..])).collect::<Vec<_>>())
+    pack("coreruleset-4.99.1", &files.iter().map(|(name, text)| (&name[..], b'0', &text[..])).collect::<Vec<_>>())
+}
+
+/// The keys that sign releases of the engine: both methods.
+struct Both(Ed25519KeyPair, PqdsaKeyPair);
+
+impl Both {
+    fn new() -> Self {
+        Self(Ed25519KeyPair::generate().unwrap(), PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).unwrap())
+    }
+
+    fn keys(&self) -> own::Keys {
+        own::Keys::new([self.0.public_key().as_ref(), self.1.public_key().as_ref()].concat())
+    }
+
+    fn sign(&self, file: &[u8]) -> [Vec<u8>; 2] {
+        let mut second = vec![0; ML_DSA_87_SIGNING.signature_len()];
+        let length = self.1.sign(file, &mut second).unwrap();
+        second.truncate(length);
+        [self.0.sign(file).as_ref().to_vec(), second]
+    }
+}
+
+/// The engine in the program as a release with this version, with more rules at its end.
+fn engine(version: &str, more: &str) -> Vec<u8> {
+    let start = Set::Engine.built_in();
+    let [rules, model] = own::FILES.map(|name| source::read(&start.with_file_name(name)).unwrap());
+    let (word, rules) = ("# jetgate engine ver.", String::from_utf8(rules).unwrap());
+    let used = Set::Engine.in_program().unwrap();
+    let rules = rules.replacen(&format!("{word}{used}\n"), &format!("{word}{version}\n"), 1) + more;
+    let folder = format!("jetgate-engine-{}", version.trim_end_matches(" urgent"));
+    pack(&folder, &[("engine.conf", b'0', rules.as_bytes()), ("engine.model", b'0', &model)])
+}
+
+/// What our own server has for this case.
+fn publish(files: &mut HashMap<String, Vec<u8>>, case: &str, version: &str, packed: Vec<u8>, signatures: &[u8]) {
+    let file = format!("/{case}/1/jetgate-engine-{version}.tar.gz");
+    files.insert(format!("/{case}/1/newest-3"), format!("{version}\n").into_bytes());
+    files.insert(format!("{file}.sig"), signatures.to_vec());
+    files.insert(file, packed);
+}
+
+#[test]
+fn the_engine_is_taken_only_with_both_signatures() {
+    let (ours, other) = (Both::new(), Both::new());
+    let right = engine("1.0.1", "");
+    let [first, second] = ours.sign(&right);
+    let [other_first, other_second] = other.sign(&right);
+    let older = engine("1.0.0", "");
+    let mut changed = right.clone();
+    changed[60] ^= 1;
+    let mut files = HashMap::new();
+    for (case, packed, signatures) in [
+        ("right", right.clone(), [&first[..], &second].concat()),
+        ("first", right.clone(), [&first[..], &other_second].concat()),
+        ("second", right.clone(), [&other_first[..], &second].concat()),
+        ("alone", right.clone(), first.clone()),
+        ("short", right.clone(), first[..40].to_vec()),
+        ("empty", right.clone(), Vec::new()),
+        ("swapped", right, [&second[..], &first].concat()),
+        ("changed", changed, [&first[..], &second].concat()),
+        ("older", older.clone(), ours.sign(&older).concat()),
+    ] {
+        publish(&mut files, case, "1.0.1", packed, &signatures);
+    }
+    for (case, there) in [("same", "1.0.0"), ("next", "2.0.0"), ("strange", "<html>")] {
+        files.insert(format!("/{case}/1/newest-3"), there.into());
+    }
+    let (address, client) = serve(files);
+    let source = |case: &str| Source::Engine { folder: format!("{address}/{case}"), keys: ours.keys(), group: 3 };
+    let (used, new) = (version("1.0.0"), version("1.0.1"));
+    let newest = |case: &str| source(case).newest(&client, used);
+    assert_eq!([newest("right"), newest("same"), newest("next")], [Ok(Some(new)), Ok(None), Ok(None)]);
+    assert!(newest("strange").is_err() && newest("missing").is_err());
+
+    for case in ["first", "second", "alone", "short", "empty", "swapped", "changed"] {
+        let error = source(case).fetch(&client, new).err().unwrap_or_default();
+        assert!(error.contains("not from the project"), "{case}: {error:?}");
+    }
+    let error = source("older").fetch(&client, new).err().unwrap_or_default();
+    assert!(error.contains("jetgate-engine-1.0.0/"), "{error:?}");
+    // Without the private halves nobody can sign for the keys in the program.
+    let theirs = Source::Engine { folder: format!("{address}/right"), keys: own::Keys::of_the_project(), group: 3 };
+    assert!(theirs.fetch(&client, new).is_err());
+
+    let folder = folder("engine");
+    let start = source("right").fetch(&client, new).unwrap().store(&folder).unwrap();
+    assert_eq!((Version::of(&start), &start), (Some(new), &folder.join("engine.conf")));
+    assert!(own::FILES.iter().all(|name| folder.join(name).is_file()));
+    fs::remove_dir_all(&folder).unwrap();
 }
 
 /// A server that looks after its rules. It starts at this second.
@@ -269,19 +361,33 @@ impl Server {
                 (format!("{address}/4.99.1"), client)
             }
         };
-        let source = Source { releases, key: signer.key() };
+        let source = Source::Owasp { releases, key: signer.key() };
         let updates = Updates { loaded: Loaded::default(), folder: folder(name), source, client, wait: 3600, quiet: 0 };
         Self { updates, said: Vec::new() }
     }
 
+    /// The same for the engine, whose newest release is this one.
+    fn with_engine(name: &str, version: &str, more: &str) -> Self {
+        let (keys, packed, mut files) = (Both::new(), engine(version, more), HashMap::new());
+        let signatures = keys.sign(&packed).concat();
+        publish(&mut files, "new", version.trim_end_matches(" urgent"), packed, &signatures);
+        let (address, client) = serve(files);
+        let source = Source::Engine { folder: format!("{address}/new"), keys: keys.keys(), group: 3 };
+        let loaded = Loaded { set: Set::Engine, ..Loaded::default() };
+        Self { updates: Updates { loaded, folder: folder(name), source, client, wait: 60, quiet: 0 }, said: Vec::new() }
+    }
+
     /// Looks so many hours after the start.
     fn look(&mut self, hours: u64, refused: u64) -> bool {
-        let since_start = hours * 3600;
+        self.look_after(hours * 3600, refused)
+    }
+
+    fn look_after(&mut self, since_start: u64, refused: u64) -> bool {
         self.updates.look(Now { since_1970: START + since_start, since_start }, refused, &mut |text| self.said.push(text))
     }
 
     fn state(&self) -> State {
-        State::read(&self.updates.folder, &mut Vec::new())
+        State::read(self.updates.loaded.set, &self.updates.folder, &mut Vec::new())
     }
 
     fn set(&mut self, state: &State) {
@@ -328,6 +434,43 @@ fn new_rules_are_on_trial_until_both_agree_for_a_day() {
         assert_eq!(server.state().asked, Some(START + asked * 3600));
     }
     assert!(server.said.len() == 2 && server.has("4.99.1"), "{:?}", server.said);
+}
+
+#[test]
+fn an_urgent_engine_decides_after_minutes() {
+    const MINUTE: u64 = 60;
+    let (mut server, new) = (Server::with_engine("urgent", "1.0.1 urgent", ""), Some(version("1.0.1")));
+    assert!(server.look_after(MINUTE, 0), "{:?}", server.said);
+    let state = server.state();
+    assert_eq!((state.used, state.trial, state.is_urgent), (new, Some(START + MINUTE), true));
+    assert!(server.said[0].contains("The engine rules 1.0.1 are on trial") && server.said[0].contains("10 minutes"), "{:?}", server.said);
+    server.set(&state);
+    assert!(!server.look_after(6 * MINUTE, 1) && !server.look_after(15 * MINUTE, 0));
+    assert!(server.look_after(16 * MINUTE, 0));
+    let state = server.state();
+    assert_eq!((state.used, state.trial, state.is_urgent), (new, None, false));
+    server.set(&state);
+    // Our own server is asked every 15 minutes.
+    for (minute, asked) in [(17, 17), (31, 17), (32, 32)] {
+        assert!(!server.look_after(minute * MINUTE, 0));
+        assert_eq!(server.state().asked, Some(START + asked * MINUTE));
+    }
+}
+
+#[test]
+fn a_usual_engine_is_on_trial_for_a_day_and_a_wrong_one_never() {
+    let mut server = Server::with_engine("usual", "1.0.1", "");
+    assert!(server.look(1, 0), "{:?}", server.said);
+    let state = server.state();
+    assert!(!state.is_urgent && server.said[0].contains("a day and at most a week"), "{:?}", server.said);
+    server.set(&state);
+    assert!(!server.look(24, 0) && server.look(25, 0));
+
+    let more = "SecRule ARGS \"@contains O'Brien\" \"id:202999,phase:2,deny,status:403\"\n";
+    let mut server = Server::with_engine("wrong", "1.0.1", more);
+    assert!(!server.look(1, 0));
+    assert!(server.said[0].contains("refuse a harmless request: GET /search"), "{:?}", server.said);
+    assert_eq!(server.state().refused, [version("1.0.1")]);
 }
 
 #[test]
@@ -378,7 +521,7 @@ fn rules_that_are_wrong_about_a_request_are_not_used() {
 fn rules_that_the_server_cannot_load_are_not_used_again() {
     let (mut server, new) = (Server::new("failed", None), version("4.99.1"));
     server.set(&State { used: Some(new), trial: Some(START), ..State::default() });
-    server.updates.loaded = Loaded { state: State::default(), failed: Some(new) };
+    server.updates.loaded = Loaded { failed: Some(new), ..Loaded::default() };
     assert!(!server.look(0, 0));
     assert_eq!(server.state(), State { refused: vec![new], ..State::default() });
 }
@@ -397,7 +540,7 @@ fn it_is_said_once_a_week_that_nobody_answers() {
 #[test]
 #[ignore = "needs the current signed release in CRS_RELEASE or access to github.com"]
 fn the_newest_release_is_as_the_project_has_signed_it() {
-    let mut project = Source::default();
+    let mut project = Source::of(Set::Owasp);
     let client = if let Some(folder) = std::env::var_os("CRS_RELEASE") {
         // Keep the test offline. Only the source of the bytes changes, never the project's key.
         let folder = PathBuf::from(folder);
@@ -407,7 +550,7 @@ fn the_newest_release_is_as_the_project_has_signed_it() {
             (format!("/{newest}/download/v{newest}/{name}"), fs::read(folder.join(name)).unwrap())
         });
         let (address, client) = serve(files.into());
-        project.releases = format!("{address}/{newest}");
+        project = Source::Owasp { releases: format!("{address}/{newest}"), key: Key::of_the_project() };
         client
     } else {
         Client::new(&[], Arc::default()).unwrap()
@@ -419,9 +562,9 @@ fn the_newest_release_is_as_the_project_has_signed_it() {
         let files = source::list(&start.with_file_name("rules")).unwrap();
         files.iter().map(|file| (file.file_name().unwrap().to_owned(), source::read(file).unwrap())).collect()
     };
-    let (new, ours) = (files(&start), files(&built_in()));
+    let (new, ours) = (files(&start), files(&owasp()));
     println!("{newest}: {} files of rules, as those in the program: {}", new.len(), new == ours);
-    assert!(Version::of(&built_in()) != Some(newest) || new == ours);
+    assert!(Version::of(&owasp()) != Some(newest) || new == ours);
     fs::remove_dir_all(start.parent().unwrap()).unwrap();
 }
 

@@ -161,9 +161,8 @@ fn answers_are_checked_where_a_line_says_so() {
     assert_eq!([status("/shop"), status("/open/shop")], [403, 200]);
     let (status, body) = server.get("/long");
     assert_eq!((status, body.len()), (200, 2_000_007));
-    // The rule that found it, and that which added up.
     let record = lines(&server.folder.join("firewall.log"), 1).remove(0);
-    has(&record, &["\"uri\":\"/shop\"", "\"http_code\":403", "\"ruleId\":\"951230\""]);
+    has(&record, &["\"uri\":\"/shop\"", "\"http_code\":403", "\"ruleId\":\"202050\""]);
 }
 
 /// Browsers show what came before a mistake, so the rules have to see that too.

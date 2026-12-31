@@ -96,7 +96,7 @@ serving requests without issuing reference numbers. The warning names the folder
 A refusal by the firewall is also one line in the journal, with the number of the rule in `id`, and what it found in `data`:
 
 ```text
-firewall: client 203.0.113.9 refused at shop.example.com GET /search: ... [id "942100"] [msg "SQL Injection Attack Detected via libinjection"] [data "Matched Data: s&1c found within ARGS:id: 1' OR 1=1--"] ...
+firewall: client 203.0.113.9 refused at shop.example.com GET /search: ... [id "202024"] [msg "A command for a database."] [data "ARGS:id: 1' or 1=1-- "] ...
 ```
 
 ### The firewall was wrong
@@ -114,7 +114,7 @@ $ sudo jetgate allow 4 821 093
   Refused   This looks like a command for a database.
     in      the field "text"
     found   1' or '1'='1 is what the book explains
-    rule    942100 SQL Injection Attack Detected via libinjection
+    rule    202024 A command for a database.
 
   ? Where should this be let through from now on?
   › At /comment/*, where * is any number or name   the field "text"
@@ -136,9 +136,9 @@ hand. Each line has the site and the address, the number of the rule, and the pa
 without a part switches the rule off for that address:
 
 ```text
-shop.example.com/comment/*  942100  ARGS:text
-shop.example.com/files/*    920440
-*/search                    942100  ARGS:q
+shop.example.com/comment/*  202024  ARGS:text
+shop.example.com/files/*    202009
+*/search                    202024  ARGS:q
 ```
 
 - `ARGS:NAME` is a field of a form, of the address or of JSON, `REQUEST_COOKIES:NAME` a cookie, and `REQUEST_HEADERS:NAME` a header.
@@ -242,7 +242,7 @@ shop.example.com {
 If a new version fails in the first ten seconds, the previous version [takes over automatically](running.md#zero-loss-upgrades).
 To switch back later, reinstall the previous package. It replaces the running version without interrupting requests.
 
-If a new OWASP rule set blocks legitimate requests, run `jetgate rules back` to restore the previous rule set.
+If a new version of the firewall rules blocks legitimate requests, run `jetgate rules back` to restore the previous one.
 
 ## Report a problem
 

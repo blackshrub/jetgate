@@ -1,0 +1,40 @@
+jetgate Model License, version 1.0
+
+Copyright (c) 2026 blackshrub
+
+This license covers "the model": the file engine.model of the firewall of
+jetgate in every version, also where it is part of a program, a package or
+an update. Everything else in jetgate keeps its own license, and this text
+takes away no right that you have under the GNU Lesser General Public
+License.
+
+"jetgate" is the web server published at https://github.com/blackshrub/jetgate.
+
+You may, free of charge and also in a business:
+
+1. use the model as part of jetgate, for any purpose and on any number of
+   servers, also for sites and services of your customers;
+2. use it with a version of jetgate that you have changed, on servers that
+   you or your customers operate;
+3. copy it and pass it on unchanged as part of jetgate, for example in
+   packages, container images, mirrors and devices, together with this text;
+4. examine and test it, compare it with other products and publish the
+   results.
+
+Without a written agreement with the copyright holder, you may not:
+
+1. use the model in, with or for a firewall or another product or service
+   that is not jetgate;
+2. use the model, its numbers or what it says about texts to make, train,
+   tune or correct another model, rule set or firewall;
+3. pass it on by itself, changed, or as part of a product that offers the
+   firewall of jetgate under another name.
+
+Rights that the law gives you and that a license cannot restrict stay as
+they are. Your rights under this text end if you break it. They return if
+you stop doing so within 30 days after you have heard about it.
+
+The model comes as it is, without any warranty. As far as the law allows,
+the copyright holder is not liable for any damage that arises from its use.
+
+For other uses, write to partners@jetgate.io.

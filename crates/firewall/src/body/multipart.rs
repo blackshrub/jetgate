@@ -97,7 +97,7 @@ fn read(content_type: &[u8], body: &[u8], limit: usize, mut remaining: usize, cr
             if let Some(p) = part.take() {
                 // Only count the break before the boundary, never line breaks inside uploaded bytes.
                 *crlf |= body[..start].ends_with(b"\r\n");
-                finish(p, &body[..start], limit, &mut remaining, r, emit)?;
+                finish(p, &body[..start], last && at == body.len(), limit, &mut remaining, r, emit)?;
             }
             if r.unmatched_boundary == 1 && !early {
                 r.unmatched_boundary = 2;
@@ -144,7 +144,7 @@ fn read(content_type: &[u8], body: &[u8], limit: usize, mut remaining: usize, cr
         }
     }
     if let Some(p) = part {
-        finish(p, body, limit, &mut remaining, r, emit)?;
+        finish(p, body, false, limit, &mut remaining, r, emit)?;
     }
     Err("Multipart: Final boundary missing.")
 }
@@ -458,8 +458,8 @@ fn has_encoded_word(s: &[u8]) -> bool {
     })
 }
 
-/// Reports a part whose content ends where `before` does.
-fn finish(p: Part, before: &[u8], limit: usize, remaining: &mut usize, r: &mut Report, emit: &mut Emit) -> Result {
+/// Reports a part whose content ends where `before` does. `is_last`: the whole body ends there too.
+fn finish(p: Part, before: &[u8], is_last: bool, limit: usize, remaining: &mut usize, r: &mut Report, emit: &mut Emit) -> Result {
     let Some(start) = p.content else {
         r.flag(Var::MultipartInvalidPart);
         return Err("Multipart: Part headers are not complete");
@@ -472,8 +472,8 @@ fn finish(p: Part, before: &[u8], limit: usize, remaining: &mut usize, r: &mut R
                 c
             })
         }
-        // The boundary follows the headers at once. Some backends take it for content.
-        None if content.is_empty() => r.flag(Var::MultipartInvalidPart),
+        // The boundary follows the headers at once. Some backends take it for content, and what comes behind it too.
+        None if content.is_empty() && !is_last => r.flag(Var::MultipartInvalidPart),
         None => {}
     }
     let name = p.names.name.as_deref().unwrap_or_default();

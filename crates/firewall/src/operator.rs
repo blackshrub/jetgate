@@ -2,12 +2,14 @@
 use crate::{
     bytes::ByteSet,
     injection::{sqli, xss},
+    judge::{self, Kind},
+    model::Model,
     pattern::{self, Need, Pattern},
     seclang, source,
     template::{Names, Template, number},
 };
 use aho_corasick::{AhoCorasick, AhoCorasickKind};
-use std::{net::IpAddr, path::Path};
+use std::{net::IpAddr, path::Path, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Text {
@@ -159,6 +161,10 @@ pub enum Operator {
     Utf8Encoding,
     SqlInjection,
     Xss,
+    /// Whether the value is a path that leads out of its folder, in one of the ways of writing that checks do not know.
+    Traversal,
+    /// Whether the value holds an attack of this kind, by what was learned from others.
+    Attack(Arc<Model>, Kind),
     CardNumber(Pattern),
     Identifier(Pattern, fn(&[u8]) -> bool),
 }
@@ -181,7 +187,20 @@ impl Operator {
     /// rules log what `@contains` found, and would show what an earlier rule kept.
     pub fn captures(&self) -> bool {
         use Operator::*;
-        matches!(self, Dynamic(..) | Bounded(..) | Rx { .. } | Pm { .. } | Text(..) | SqlInjection | Xss | CardNumber(_) | Identifier(..))
+        matches!(
+            self,
+            Dynamic(..)
+                | Bounded(..)
+                | Rx { .. }
+                | Pm { .. }
+                | Text(..)
+                | SqlInjection
+                | Xss
+                | Traversal
+                | Attack(..)
+                | CardNumber(_)
+                | Identifier(..)
+        )
     }
 
     /// `name` comes without `@`. Files are looked up next to the rule file `place`.
@@ -279,6 +298,17 @@ impl Operator {
             "validateutf8encoding" => Ok(Self::Utf8Encoding),
             "detectsqli" => Ok(Self::SqlInjection),
             "detectxss" => Ok(Self::Xss),
+            "detecttraversal" => Ok(Self::Traversal),
+            "detectattack" => {
+                let (file, word) = param.trim().rsplit_once(' ').unwrap_or((param.trim(), ""));
+                let kind = Kind::of(word).ok_or_else(|| {
+                    let words = Kind::ALL.map(|(word, _)| word).join(", ");
+                    format!("write the file of the model and then what to look for, which is one of {words}")
+                })?;
+                let path = seclang::resolve(place, file.trim_end());
+                let model = source::read(&path).map_err(|e| e.to_string()).and_then(|bytes| Model::shared(&bytes));
+                model.map(|model| Self::Attack(model, kind)).map_err(|e| format!("{}: {e}", path.display()))
+            }
             "unconditionalmatch" => Ok(Self::Always),
             "nomatch" => Ok(Self::Never),
             _ => Err(format!("the operator @{name} is not supported")),
@@ -300,6 +330,8 @@ impl Operator {
             Self::UrlEncoding => sets(&[ByteSet::of(b"%")]),
             Self::Utf8Encoding => sets(&[ByteSet::EMPTY.with(0x80, 0xff)]),
             Self::Xss => sets(&[ByteSet::of(b"<=")]),
+            Self::Traversal => judge::need_of_climbing(),
+            Self::Attack(..) => Need { least: 3, ..sets(&[judge::signs()]) },
             Self::CardNumber(_) | Self::Identifier(..) => sets(&[ByteSet::EMPTY.with(b'0', b'9')]),
             _ => Need::default(),
         }
@@ -389,6 +421,20 @@ impl Operator {
             }
             Self::Xss => {
                 let found = xss::detect(value);
+                if let (true, Some(capture)) = (found, capture) {
+                    capture(0, value);
+                }
+                found
+            }
+            Self::Attack(model, kind) => {
+                let place = judge::place(model, value, *kind);
+                if let (Some(place), Some(capture)) = (&place, capture) {
+                    capture(0, place);
+                }
+                place.is_some()
+            }
+            Self::Traversal => {
+                let found = judge::climbs(value);
                 if let (true, Some(capture)) = (found, capture) {
                     capture(0, value);
                 }

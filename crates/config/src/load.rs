@@ -409,7 +409,7 @@ impl Loader {
             loader.known_text("{client} - {user} [{time}] \"{request}\" {status} {sent.body} \"{header.referer}\" \"{header.user-agent}\""),
         )];
         loader.sets.push(RuleSet {
-            built_in: true,
+            built_in: Some(BuiltIn::Engine),
             files: Vec::new(),
             allowed: Vec::new(),
             profiles: Vec::new(),
@@ -3459,12 +3459,21 @@ impl Loader {
                 self.about_rules(line, settings);
             }
             "rules" if is_off => settings.rules = None,
-            "rules" if words.is_empty() => self.needs(line, None, "on, watch, off, or files").unwrap_or_default(),
+            "rules" if words.is_empty() => self.needs(line, None, "on, owasp, watch, off, or files").unwrap_or_default(),
             "rules" => {
-                settings.watch = words.iter().any(|word| word.text == "watch" && !word.quoted);
-                let is_file = |word: &&Word| word.quoted || !matches!(&*word.text, "on" | "watch");
+                let says = |text: &str| words.iter().any(|word| word.text == text && !word.quoted);
+                settings.watch = says("watch");
+                let is_file = |word: &&Word| word.quoted || !matches!(&*word.text, "on" | "owasp" | "watch");
                 let files: Vec<_> = words.iter().filter(is_file).map(|word| self.file_no_word(line, word)).collect();
-                let built_in = files.is_empty() || words.iter().any(|word| word.text == "on");
+                let built_in = match (says("on"), says("owasp")) {
+                    (true, true) => {
+                        let text = "\"on\" is the engine of jetgate and \"owasp\" the OWASP rules, and a request passes only one of them";
+                        self.wrong(line.at(), text, Fix::Do("Take one of the two words out.".to_owned()));
+                        return true;
+                    }
+                    (_, true) => Some(BuiltIn::Owasp),
+                    (is_on, _) => (is_on || files.is_empty()).then_some(BuiltIn::Engine),
+                };
                 let set = RuleSet {
                     built_in,
                     files,
@@ -5696,7 +5705,7 @@ mod tests {
 
     #[test]
     fn rules_that_nobody_uses_are_not_loaded() {
-        let sets = |text: &str| good(text).rules.iter().map(|set| (set.built_in, set.files.len())).collect::<Vec<_>>();
+        let sets = |text: &str| good(text).rules.iter().map(|set| (set.built_in.is_some(), set.files.len())).collect::<Vec<_>>();
         assert_eq!(sets("rules off\na.test {\nfiles /a\n}\n"), []);
         assert_eq!(sets("a.test {\nfiles /a\n/b {\nrules off\n}\n}\n"), [(true, 0)]);
         assert_eq!(sets("a.test {\nrules on own.conf\nfiles /a\n/b {\nrules own.conf\n}\n}\n"), [(true, 1), (false, 1)]);
@@ -5708,6 +5717,25 @@ mod tests {
         assert_eq!(config.rule_logs, [PathBuf::from("a.log"), PathBuf::from("b.log")]);
         let logs: Vec<_> = config.sites.iter().map(|site| site.area.settings.rule_log).collect();
         assert_eq!(logs, [Some(0), Some(1), Some(1)]);
+    }
+
+    #[test]
+    fn one_word_says_who_checks() {
+        for (line, built_in, files, watch) in [
+            ("rules on", Some(BuiltIn::Engine), 0, false),
+            ("rules watch", Some(BuiltIn::Engine), 0, true),
+            ("rules owasp", Some(BuiltIn::Owasp), 0, false),
+            ("rules watch owasp", Some(BuiltIn::Owasp), 0, true),
+            ("rules owasp own.conf", Some(BuiltIn::Owasp), 1, false),
+            ("rules on own.conf", Some(BuiltIn::Engine), 1, false),
+            ("rules own.conf", None, 1, false),
+            ("rules \"owasp\"", None, 1, false),
+        ] {
+            let config = good(&format!("a.test {{\n{line}\nfiles /a\n}}\n"));
+            let set = &config.rules[0];
+            let is_watching = config.sites[0].area.settings.watch;
+            assert_eq!((set.built_in, set.files.len(), is_watching), (built_in, files, watch), "{line}");
+        }
     }
 
     #[test]

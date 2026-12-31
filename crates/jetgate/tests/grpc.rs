@@ -179,8 +179,15 @@ fn limits_that_somebody_has_chosen_hold() {
 /// else in the head is looked at as always.
 #[test]
 fn the_built_in_rules_let_calls_pass_and_refuse_attacks() {
+    // The engine reads what is no JSON as a text.
+    for (rules, unreadable) in [("on", 200), ("owasp", 400)] {
+        check_calls(rules, unreadable);
+    }
+}
+
+fn check_calls(rules: &str, unreadable: u16) {
     let (calls, application) = (Calls::start(), Application::start());
-    let site = "http://example.org {\nlisten 127.0.0.1:0\nrules on\n";
+    let site = format!("http://example.org {{\nlisten 127.0.0.1:0\nrules {rules}\n");
     let server = Server::with(&format!("{site}app http://{}\n/shop.Cart/* app grpc://{}\n}}\n", application.address, calls.address), &[]);
     let mut caller = Caller::new(&server);
     let web = ["application/grpc-web", "application/grpc-web+proto", "Application/GRPC-web-text"];
@@ -218,14 +225,14 @@ fn the_built_in_rules_let_calls_pass_and_refuse_attacks() {
     // What is no call is read like the body of any other request.
     for (kind, body, wanted) in [
         ("application/json", &br#"{"q":"<script>alert(1)</script>"}"#[..], 403),
-        ("application/json", b"{", 400),
+        ("application/json", b"{", unreadable),
         ("application/x-www-form-urlencoded", b"q=<script>alert(1)</script>", 403),
     ] {
         let call = caller.call_of("/shop.Cart/Get", kind, &[("user-agent", "test"), ("accept", "*/*")]);
         caller.send(call, body, true);
-        assert_eq!(caller.end(call).status, wanted, "{kind}");
+        assert_eq!(caller.end(call).status, wanted, "rules {rules} {kind}");
     }
-    assert_eq!(calls.count(":path: "), 10);
+    assert_eq!(calls.count(":path: "), 10 + usize::from(unreadable == 200));
 }
 
 /// What a browser gets of a call: the head of the answer, the messages, and the fields that a call has at its end.

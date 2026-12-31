@@ -75,11 +75,7 @@ fn an_exception_is_as_narrow_as_the_mistake() {
     assert!(is_done);
     has(
         &page,
-        &[
-            "942100 SQL Injection Attack Detected via libinjection\n",
-            "  in ARGS:text: 1' or '1'='1",
-            &format!("jetgate allow {}", number.replace(' ', "")),
-        ],
+        &["202024 A command for a database.\n", "  in ARGS:text: 1' or '1'='1", &format!("jetgate allow {}", number.replace(' ', ""))],
     );
 
     // Nobody is there to answer, so nothing happens without a word for it.
@@ -88,14 +84,14 @@ fn an_exception_is_as_narrow_as_the_mistake() {
     has(&wrong, &["--try", "--yes"]);
     let (is_done, lines, _) = say(&server, &["allow", &number, "--try"]);
     assert!(is_done && !file.exists());
-    has(&lines, &["shop.test/comment/* 942100 ARGS:text\n"]);
+    has(&lines, &["shop.test/comment/* 202024 ARGS:text\n"]);
 
     let (is_done, said, wrong) = say(&server, &["allow", &number, "--yes"]);
     assert!(is_done, "{said}{wrong}");
     let undo = format!("Take it back with: jetgate back 1 {}", server.number);
     has(&said, &["the field \"text\"", "This looks like a command for a database.", "Allowed", &undo]);
     let text = fs::read_to_string(&file).unwrap();
-    has(&text, &["# What the firewall lets through", "\n# Refusal ", ", allowed on 20", "\nshop.test/comment/* 942100 ARGS:text\n"]);
+    has(&text, &["# What the firewall lets through", "\n# Refusal ", ", allowed on 20", "\nshop.test/comment/* 202024 ARGS:text\n"]);
 
     // The same form for the next article, and at the other name of the site.
     assert!(is_let_in(&send(&server, "shop.test", "/comment/17", "text", HONEST)));
@@ -111,7 +107,7 @@ fn an_exception_is_as_narrow_as_the_mistake() {
     assert!(is_done);
     has(&said, &["This exception is there already."]);
     assert_eq!(fs::read_to_string(&file).unwrap(), text);
-    has(&say(&server, &["allow"]).1, &["  shop.test/comment/* 942100 ARGS:text\n", "allowed.rules"]);
+    has(&say(&server, &["allow"]).1, &["  shop.test/comment/* 202024 ARGS:text\n", "allowed.rules"]);
 }
 
 #[test]
@@ -146,7 +142,7 @@ fn back_takes_the_exception_away_again() {
     let number = refused(|| send(&server, "shop.test", "/search", "q", HONEST));
     let (is_done, said, wrong) = say(&server, &["allow", &number, "--yes", "--json"]);
     assert!(is_done, "{said}{wrong}");
-    has(&said, &["\"lines\":[\"shop.test/search 942100 ARGS:q\"", "\"written\":true,\"back\":"]);
+    has(&said, &["\"lines\":[\"shop.test/search 202024 ARGS:q\"", "\"written\":true,\"back\":"]);
     assert!(is_let_in(&send(&server, "shop.test", "/search", "q", HONEST)));
     let back = said.split_once("\"back\":").unwrap().1.trim_end().trim_end_matches('}');
     let (is_done, said, wrong) = say(&server, &["back", back]);

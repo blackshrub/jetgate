@@ -136,6 +136,51 @@ fn said(folder: &Path, name: &str, text: &str) -> String {
 }
 
 #[test]
+fn a_check_tells_about_exceptions_for_rules_that_are_not_in_use() {
+    let folder = tempfile("idle");
+    let rule = "SecRule REQUEST_URI \"@beginsWith /a\" \"id:7,phase:1,pass,nolog,ctl:ruleRemoveTargetById=941110;ARGS:text,ctl:ruleRemoveById=202026\"\n";
+    fs::write(folder.join("own.conf"), format!("SecRuleRemoveById 942100 942200-942299 202022\n{rule}")).unwrap();
+    for (rules, there, not_there) in [
+        // Somebody who writes exceptions for the engine wants the engine.
+        ("on own.conf", "own.conf: exceptions for 941110 have no effect. These are OWASP rules", "202026"),
+        ("owasp own.conf", "own.conf: exceptions for 202026 have no effect. These are rules of the engine", "941110"),
+        ("own.conf", "is valid", "have no effect"),
+    ] {
+        let text = said(&folder, "site.conf", &format!("example.com {{\nrules {rules}\napp 127.0.0.1:3000\n}}"));
+        assert!(text.contains("is valid") && text.contains(there) && !text.contains(not_there), "{text}");
+    }
+    fs::write(folder.join("allowed.rules"), "example.com/a 942100 ARGS:text\n").unwrap();
+    let text = said(&folder, "site.conf", "example.com {\napp 127.0.0.1:3000\n}");
+    assert!(text.contains("allowed.rules: exceptions for 942100 are for the OWASP rules, so these rules stay"), "{text}");
+    fs::write(folder.join("allowed.rules"), "example.com/a 942100 ARGS:text\nexample.com/a 202024 ARGS:text\n").unwrap();
+    for (rules, number) in [("on", "942100"), ("owasp", "202024")] {
+        let text = said(&folder, "site.conf", &format!("example.com {{\nrules {rules}\napp 127.0.0.1:3000\n}}"));
+        assert!(text.contains(&format!("allowed.rules: exceptions for {number} have no effect.")), "{text}");
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// In version 1.0 the OWASP rules stood behind "rules on", so a stricter level for them must not get lost with a new version.
+#[test]
+fn a_site_with_lines_for_the_owasp_rules_keeps_these_rules() {
+    let application = Application::start();
+    let site = |name: &str, rules: &str| format!("{name} {{\nlisten 127.0.0.1:0\nrules {rules}\napp http://{}\n}}\n", application.address);
+    let own = "SecRuleUpdateActionById 901120 \"setvar:'tx.blocking_paranoia_level=2'\"\n";
+    let server = Server::with(&(site("old.test", "on own.conf") + &site("new.test", "on")), &[("own.conf", own)]);
+    let send = |host: &str, body: &str| {
+        let head = format!("POST / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: a\r\nAccept: */*\r\nContent-Type: application/json\r\n");
+        parts(&server.send(&format!("{head}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()))).0
+    };
+    // Only the OWASP rules refuse JSON without its end.
+    assert_eq!(["old.test", "new.test"].map(|host| send(host, "{\"a\":")), [400, 200]);
+    assert_eq!(["old.test", "new.test"].map(|host| send(host, "{\"a\":\"1\"}")), [200, 200]);
+    for (rules, note) in [("on", "exceptions for 901120 are for the OWASP rules, so these rules stay in use here"), ("owasp", "")] {
+        let text = said(&server.folder, "again.conf", &format!("example.com {{\nrules {rules} own.conf\napp 127.0.0.1:3000\n}}"));
+        assert!(text.contains("is valid") && text.contains(note) && text.contains("901120") != note.is_empty(), "{text}");
+    }
+}
+
+#[test]
 fn a_check_tells_about_habits_that_open_a_door() {
     let folder = tempfile("habits");
     let files = folder.join("www");

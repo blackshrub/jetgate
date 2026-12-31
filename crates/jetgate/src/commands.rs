@@ -251,9 +251,9 @@ Each server needs the same file, and nobody else should be able to read it. The 
     (
         "rules",
         "[now | back | off | on] [PATH] [--json]",
-        "Shows which version of the OWASP rules is in use, which one is on trial, and whether newer ones are asked for.
+        "Shows which version of the engine rules or the OWASP rules is in use, which one is on trial, and whether newer ones are asked for.
 now asks for newer ones at once. back uses the version before again, and the present one is not taken a second time.
-off ends the daily asking, and on begins it again. --json is for scripts.",
+off ends the asking, and on begins it again. --json is for scripts.",
         rules,
     ),
     (

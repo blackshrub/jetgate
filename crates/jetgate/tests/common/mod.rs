@@ -401,10 +401,21 @@ impl Server {
             .process_group(0);
         let mut process = command.spawn().unwrap();
         let mut stderr = BufReader::new(process.stderr.take().unwrap());
-        let mut said = String::new();
+        let (mut said, begin) = (String::new(), Instant::now());
         let address = loop {
             let start = said.len();
-            assert!(stderr.read_line(&mut said).unwrap() > 0, "the server ended before it listened:\n{said}");
+            if stderr.read_line(&mut said).unwrap() == 0 {
+                // The kernel closes the port of a server that was killed a moment later, on a busy machine after more than the server waits.
+                assert!(
+                    said.contains("Address already in use") && begin.elapsed().as_secs() < 20,
+                    "the server ended before it listened:\n{said}"
+                );
+                process.wait().unwrap();
+                process = command.spawn().unwrap();
+                stderr = BufReader::new(process.stderr.take().unwrap());
+                said.clear();
+                continue;
+            }
             // With `messages json`, the text stands in the middle of the line.
             if let Some((_, address)) = said[start..].split_once("listening on ") {
                 break address.split([',', '"']).next().unwrap().trim().parse().unwrap_or(SocketAddr::from(([0; 4], 0)));
@@ -663,7 +674,7 @@ SecRule RESPONSE_BODY "@contains new-leak" "id:999004,phase:4,deny,status:403,lo
 
 /// The configuration for `newer_rules`.
 pub fn guarded(address: impl std::fmt::Display) -> String {
-    format!("example.org {{\nlisten 127.0.0.1:0\nrules on own.conf\napp http://{address}\n}}\n")
+    format!("example.org {{\nlisten 127.0.0.1:0\nrules owasp own.conf\napp http://{address}\n}}\n")
 }
 
 /// Starts a server that finds this state of the OWASP rules, and the newer ones with the version 4.99.0.

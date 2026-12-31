@@ -2,7 +2,7 @@
 use crate::{
     allowed::{self, Allowed},
     apache, caddy, containers, haproxy, load,
-    model::{Answer, App, Area, Config, Dialect, Messages, Site, Speaks, Step, To},
+    model::{Answer, App, Area, BuiltIn, Config, Dialect, Messages, Site, Speaks, Step, To},
     nginx, secret,
     tree::{self, At, Fix, Line, Problem, Sources},
     value::{self, NAMED_VALUES},
@@ -717,7 +717,8 @@ pub fn explain(checked: &Checked, url: &str) -> Result<String, String> {
     let rules = match set {
         None => "off".to_owned(),
         Some(set) => {
-            let mut text: Vec<String> = set.built_in.then(|| "built in".to_owned()).into_iter().collect();
+            let built_in = set.built_in.map(|which| if which == BuiltIn::Engine { "built in" } else { "OWASP" }.to_owned());
+            let mut text: Vec<String> = built_in.into_iter().collect();
             text.extend(set.files.iter().map(|file| file.display().to_string()));
             text.extend(set.profiles.iter().map(|profile| format!("with the profile {}", profile.name)));
             if settings.watch {

@@ -1,10 +1,10 @@
 //! The messages that a visitor sends over WebSocket. The rules read each of them before the application gets it.
-use super::{DISAGREED, Known, conclude, say_found};
+use super::{Known, conclude, say_found};
 use crate::{
     http::{self, Body},
     numbers,
     part::{Part, Text},
-    records,
+    records, rules,
     runtime::here,
     socket::{End, Socket, pump_both},
     spool::Weight,
@@ -20,7 +20,6 @@ use std::{
     hash::{BuildHasher, RandomState},
     io::{self, ErrorKind},
     mem,
-    sync::atomic::Ordering,
     time::Duration,
 };
 
@@ -269,14 +268,14 @@ impl<'a, 's, E: End> Guarded<'a, 's, E> {
         }
         let number = self.rules.get();
         let (mut is_fine, mut t) = self.ask(number, message.content);
-        if !is_fine && let Some((note, before)) = self.known.setup.trial(number) {
+        if !is_fine && let Some(trial) = self.known.setup.trial(number) {
             // New rules are on trial: what the ones before let pass goes on, and they read the rest of the connection.
-            let (was_fine, mut other) = self.ask(before, message.content);
+            let (was_fine, mut other) = self.ask(trial.before, message.content);
             if was_fine {
                 mem::swap(&mut t, &mut other);
-                self.write_down(number, other, false, &format!("{NOTE}{note}"));
-                DISAGREED.fetch_add(1, Ordering::Relaxed);
-                self.rules.set(before);
+                self.write_down(number, other, false, &format!("{NOTE}{}", trial.note));
+                rules::disagree(trial.set);
+                self.rules.set(trial.before);
                 is_fine = true;
             } else {
                 self.known.setup.inspections.borrow_mut().push(other);

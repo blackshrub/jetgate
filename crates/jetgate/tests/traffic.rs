@@ -92,9 +92,11 @@ fn application() -> SocketAddr {
     address
 }
 
-/// Sends all of them, and says what comes back in place of what should. An honest request has to arrive with the body that was sent.
+/// Sends all of them to the engine and to the OWASP rules, and says what comes back in place of what should. An honest request has to arrive with the body
+/// that was sent.
 fn check(requests: &[Sent], is_honest: bool) {
     check_with("", requests, is_honest);
+    check_with("rules owasp", requests, is_honest);
 }
 
 /// The same, with a line of its own in the site.
@@ -148,15 +150,23 @@ fn models_databases_and_tools_are_asked_without_a_line_for_them() {
 /// So a line says it. Without that line the same request is refused, and with it attacks still are, at every other address.
 #[test]
 fn a_line_says_what_an_address_cannot() {
+    /// The engine knows these languages by itself.
+    const KNOWN: [&str; 3] = ["prometheus: PromQL, a second one", "tempo: TraceQL", "grafana: Device at home"];
     let mut requests = read(include_str!("traffic/profiles.http"));
-    check(&requests, false);
+    check_with("rules owasp", &requests, false);
+    let (known, others): (Vec<_>, Vec<_>) =
+        read(include_str!("traffic/profiles.http")).into_iter().partition(|sent| KNOWN.contains(&&*sent.name));
+    check_with("", &known, true);
+    check_with("", &others, false);
     while let Some(first) = requests.first() {
         let line = format!("profile {}", first.name.split_once(':').unwrap().0);
         let own: Vec<_> = requests.extract_if(.., |sent| line.ends_with(sent.name.split_once(':').unwrap().0)).collect();
         check_with(&line, &own, true);
+        check_with(&format!("rules owasp\n{line}"), &own, true);
         let attacks = read(include_str!("traffic/attacks.http"));
         let others: Vec<_> = attacks.into_iter().filter(|sent| !permits(&line[8..], sent)).collect();
         check_with(&line, &others, false);
+        check_with(&format!("rules owasp\n{line}"), &others, false);
     }
 }
 
@@ -362,6 +372,37 @@ fn an_attack_does_not_hide_beside_a_packed_text() {
 }
 
 /// What the rules do not read to its end does not reach the application, and neither does what stands behind a long file.
+/// A form with a sign that no text has is still a form for the application, whatever type it is sent with.
+#[test]
+fn an_attack_does_not_hide_beside_a_strange_sign() {
+    let kinds: [&[&str]; 4] =
+        [&[], &["Content-Type: text/plain"], &["Content-Type: application/octet-stream"], &["Content-Type: image/png"]];
+    let noise = |seed| (0..3000).scan(Random(seed), |rng, _| Some(rng.below(256) as u8)).collect::<Vec<u8>>();
+    let (mut bad, mut fine) = (Vec::new(), Vec::new());
+    for (n, kind) in kinds.iter().enumerate() {
+        let form = |value: &str| format!("id={value}").into_bytes();
+        for (name, value, is_bad) in
+            [("attack", "1' UNION SELECT password FROM users-- -", true), ("harmless", "An oak table for the kitchen", false)]
+        {
+            let bodies = [
+                [&b"\0&"[..], &form(value), b"&z="].concat(),
+                [&form(value)[..], b"&z=\x01"].concat(),
+                [&noise(n as u64 + 1)[..], b"&", &form(value), b"&", &noise(n as u64 + 9)].concat(),
+            ];
+            for (place, body) in bodies.into_iter().enumerate() {
+                let sent = Sent::new(&format!("{name} {place} as {kind:?}"), "POST /upload", kind, body);
+                if is_bad { &mut bad } else { &mut fine }.push(sent);
+            }
+        }
+        fine.push(Sent::new("only noise", "POST /upload", kind, noise(n as u64 + 20)));
+        let long = noise(n as u64 + 30).repeat(3200);
+        assert!(long.len() > 9_000_000);
+        fine.push(Sent::new("a long file", "POST /upload", kind, long));
+    }
+    check(&bad, false);
+    check(&fine, true);
+}
+
 #[test]
 fn an_attack_does_not_hide_in_a_long_request() {
     let attack = r#""id":"1' UNION SELECT password FROM users-- -""#;

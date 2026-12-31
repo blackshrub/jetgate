@@ -130,6 +130,7 @@ case ${1:-} in
         cp "$out/programs/$cpu-${one%:*}/jetgate" LICENSE licenses/GPL-3.0.txt README.md CHANGELOG.md packaging/files/jetgate.service "$out/$name/"
         cp crates/firewall/src/injection/LICENSE "$out/$name/LICENSE.libinjection"
         cp crates/firewall/crs/LICENSE "$out/$name/LICENSE.coreruleset"
+        cp licenses/firewall-model.txt "$out/$name/LICENSE.model"
         cp packaging/files/LICENSE.dependencies "$out/$name/"
         tar -C "$out" --owner=0 --group=0 --sort=name --mtime="@$stamp" -czf "$out/files/$name.tar.gz" "$name"
         rm -rf "${out:?}/$name"

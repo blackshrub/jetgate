@@ -351,28 +351,30 @@ fn without_the_word_nobody_reads_messages() {
 }
 
 #[test]
-fn the_owasp_rules_know_attacks_in_messages() {
-    let (_origin, notes, server) = start("rules on\nrules websocket on", true);
-    let mut visitor = Visitor::new(&server, "/chat");
-    for text in [
-        "Selamat pagi, apakah barangnya masih ada? Saya mau ambil 2.",
-        "{\"type\":\"message\",\"id\":17,\"text\":\"It's fine, see you at 5 (or later)!\"}",
-        "42[\"typing\",{\"room\":\"general\",\"on\":true}]",
-        "SEND\ndestination:/app/chat\ncontent-type:application/json\n\n{\"text\":\"hello\"}\0",
-    ] {
-        visitor.say(TEXT, text);
-        assert_eq!(visitor.next(), format!("81 {}", text.as_bytes().escape_ascii()));
-    }
-    for (path, text) in [
-        ("/sql", "{\"type\":\"search\",\"q\":\"1' OR '1'='1' UNION SELECT password FROM users -- \"}"),
-        ("/script", "42[\"say\",{\"text\":\"<script>alert(document.cookie)</script>\"}]"),
-        ("/file", "../../../../etc/passwd"),
-        ("/shell", "{\"host\":\"8.8.8.8; cat /etc/passwd\"}"),
-    ] {
-        let mut visitor = Visitor::new(&server, path);
-        visitor.say(TEXT, text);
-        visitor.ends("1008 message refused");
-        notes.wait(&format!("{path} is over"));
+fn the_built_in_rules_know_attacks_in_messages() {
+    for rules in ["on", "owasp"] {
+        let (_origin, notes, server) = start(&format!("rules {rules}\nrules websocket on"), true);
+        let mut visitor = Visitor::new(&server, "/chat");
+        for text in [
+            "Selamat pagi, apakah barangnya masih ada? Saya mau ambil 2.",
+            "{\"type\":\"message\",\"id\":17,\"text\":\"It's fine, see you at 5 (or later)!\"}",
+            "42[\"typing\",{\"room\":\"general\",\"on\":true}]",
+            "SEND\ndestination:/app/chat\ncontent-type:application/json\n\n{\"text\":\"hello\"}\0",
+        ] {
+            visitor.say(TEXT, text);
+            assert_eq!(visitor.next(), format!("81 {}", text.as_bytes().escape_ascii()));
+        }
+        for (path, text) in [
+            ("/sql", "{\"type\":\"search\",\"q\":\"1' OR '1'='1' UNION SELECT password FROM users -- \"}"),
+            ("/script", "42[\"say\",{\"text\":\"<script>alert(document.cookie)</script>\"}]"),
+            ("/file", "../../../../etc/passwd"),
+            ("/shell", "{\"host\":\"8.8.8.8; cat /etc/passwd\"}"),
+        ] {
+            let mut visitor = Visitor::new(&server, path);
+            visitor.say(TEXT, text);
+            visitor.ends("1008 message refused");
+            notes.wait(&format!("{path} is over"));
+        }
     }
 }
 
@@ -381,7 +383,7 @@ fn new_rules_on_trial_refuse_no_message() {
     let (origin, _notes) = talker();
     let server = newer_rules(origin.address, &on_trial());
     let config = std::fs::read_to_string(server.folder.join("jetgate.conf")).unwrap();
-    let (is_done, said) = server.change(&config.replace("rules on own.conf", "rules on own.conf\nrules websocket on"));
+    let (is_done, said) = server.change(&config.replace("rules owasp own.conf", "rules owasp own.conf\nrules websocket on"));
     assert!(is_done, "{said}");
     let mut visitor = Visitor::new(&server, "/chat");
     // The newer ones would refuse it. From then on the ones before read the rest of the connection.

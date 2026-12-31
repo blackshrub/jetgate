@@ -234,6 +234,22 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Firewall
 
+- **An engine of its own:** `rules on`, which is also the default, now checks requests with [the engine of jetgate](docs/firewall.md#how-the-engine-decides).
+  A statistical model finds the values that are in doubt. Readers for shell, SQL, HTML, PHP, templates and further languages then examine whether
+  such a value would run. The model is free to use with jetgate and has [a license of its own](licenses/firewall-model.txt). Speed and accuracy
+  will be published with the method and every single result once they are measured.
+- **Updates of the engine:** servers [install new versions of its rules and its model](docs/firewall.md#self-updating-protection) by themselves,
+  after a trial next to the version in use. Each version has two signatures, Ed25519 and ML-DSA-87, and both have to be valid. `jetgate rules`
+  shows and controls the updates of the engine and of the OWASP rules, and the metrics `jetgate_rules_*` have a new label `set`.
+- **`rules owasp`** keeps the OWASP Core Rule Set in use, alone and with its automatic updates, as `rules on` did in version 1.0.0. If you have
+  written exceptions, check them before you update: the engine has [numbers of its own](docs/firewall.md#custom-rules-and-exceptions). A site
+  whose exceptions are only for OWASP rules keeps these rules, and `jetgate check` lists every exception without effect.
+- **Log:** a refusal by the engine names the kind of attack, the field and the part of the value that is the attack.
+- **Answers of applications:** `rules responses on` works with the engine too. It holds back error messages of databases, source code and other
+  [texts that are not for visitors](docs/firewall.md#what-is-checked).
+- **Limit of work:** the engine spends a [limited number of steps](docs/firewall.md#how-the-engine-decides) on each value and each request.
+- **Large and binary bodies:** the limit of 8 MB no longer applies to a raw upload that is no text, with `rules owasp` either. Calls of Google Web
+  Toolkit are checked text by text.
 - The [firewall](docs/firewall.md#what-is-checked) now accepts common application traffic without extra rules. Previously, you had to
   allow methods such as `PUT`, `PATCH` and `DELETE`, most content types, compressed request bodies and many header fields explicitly.
 - Of a compressed request body, jetgate checks both the text and the compressed bytes, because many applications read a body without
@@ -251,7 +267,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   so other clients can continue to make requests.
 - People can now mention system files in prose and paste HTML from editors and email. The firewall continues to reject scripts and
   commands.
-- The [test suite](crates/jetgate/tests/traffic) now includes 291 requests from browsers, applications and devices, along with 159 attack cases.
+- The [test suite](crates/jetgate/tests/traffic) now includes 292 requests from browsers, applications and devices, along with 158 attack cases.
 - Application profiles such as [`profile immich`](docs/firewall.md#application-profiles) let users submit code, queries and templates
   that might otherwise trigger the firewall. We tested each of the 35 profiles with its application, including n8n, Grafana, Gitea,
   Forgejo, Vaultwarden, Jellyfin, Home Assistant and Ghost. The firewall still checks login requests.

@@ -1,22 +1,32 @@
 # Always-On Firewall
 
-By default, jetgate checks every request on every site against the [OWASP Core Rule Set](https://coreruleset.org).
-In tests on 32 cores with the same rules enabled, jetgate delivered
-[40 times the throughput](numbers.md#with-a-web-application-firewall) of the second fastest server.
-The web application firewall reads SecRule, the language of the rule set.
+By default, jetgate checks every request on every site with a firewall engine of its own. Its rules, its statistical model and the
+readers behind it are part of the program and cost nothing.
+
+One line puts the complete [OWASP Core Rule Set](https://coreruleset.org) in its place. In tests on 32 cores with the same rules enabled, jetgate delivered
+[40 times the throughput](numbers.md#with-a-web-application-firewall) of the second fastest server. The engine of jetgate is newer than these
+tests, which used version 1.0.0. Its speed and its accuracy will be published with the method and every single result once they are measured
+in the same way.
+
+Custom rules are written in SecRule, the language of the Core Rule Set, and work with both.
 
 ## Configuration
 
 Use `rules` to change firewall settings for all sites, one site or a specific path.
 
 ```jetgate
-rules on exceptions.conf   # the OWASP rules, followed by the file
+rules on                   # the engine of jetgate, also without this line
+rules on exceptions.conf   # the same, followed by the rules of the file
+rules owasp                # the OWASP Core Rule Set in place of the engine, also with a file behind it
 rules watch                # detection mode: logs requests that would be refused, and permits them
+rules watch owasp          # detection mode with the OWASP rules
 rules own.conf             # only the rules of the file
 rules off
 ```
 
-If you use a rules file on its own, as in the third line, start the file with `SecRuleEngine On`. Without that setting, none of the
+A request is checked by the engine or by the OWASP rules, never by both. `rules on owasp` is therefore an error.
+
+If you use a rules file on its own, as in the line with `own.conf`, start the file with `SecRuleEngine On`. Without that setting, none of the
 rules in the file run. `jetgate check` reports the missing setting.
 
 If a request continues in another block, the rules of that block check it as well before an application receives it. This applies to `try`,
@@ -25,7 +35,51 @@ an [authentication service](access.md#external-authentication). A block with `ru
 another block. What the firewall has refused is passed to no application, also not for
 [the page about the error](errors.md#error-pages-from-an-application).
 
+## How the engine decides
+
+Most requests contain nothing that resembles an attack, so the engine spends its time on the few values that do.
+
+1. **Model:** a statistical model reads each value once and says how much it resembles an attack. Most values end here.
+2. **Readers:** for a value that is in doubt, readers for shell, SQL, HTML, PHP, templates, addresses and further languages examine whether it would
+   run as code or reach something that is not public. `drop table` in a sentence is harmless, `1; drop table users` is not.
+3. **Decision:** the request receives status 403 if a reader finds something that would run. If no reader does, the value passes, unless the
+   model is certain.
+
+The readers also examine what is packed inside a value: JSON, forms, GraphQL, Base64 and several layers of URL encoding.
+
+The source code of the readers and the rules is available under the license of jetgate. The model is a file with
+[a license of its own](../licenses/firewall-model.txt): it is free on any number of servers, also in a business and with a jetgate that you
+have changed, and you may test it and publish the results. It may not be used in other firewalls or to train them. The texts that the
+model was trained with are not public.
+
+| Rule | What was found | Tag |
+| --- | --- | --- |
+| 202020, 202021 | A path that leads out of its folder, a file of the system | `attack-lfi` |
+| 202022, 202023 | A command for Unix, for Windows | `attack-rce` |
+| 202024, 202025 | SQL, a condition for MongoDB and similar databases | `attack-sqli` |
+| 202026 | A script in a page | `attack-xss` |
+| 202027 | PHP | `attack-injection-php` |
+| 202028 | Code for a template | `attack-ssti` |
+| 202029 | An address inside your network | `attack-ssrf`, `attack-rfi` |
+| 202030 | A class or a serialized object, for example of Java | `attack-injection-java`, `attack-injection-generic` |
+| 202031 | LDAP, XPath | `attack-injection-generic` |
+| 202032 | A line for the head of a request or a response | `attack-protocol`, `attack-generic` |
+| 202033 | The model is certain, and no reader has a name for it | `attack-generic` |
+
+[Exceptions](#custom-rules-and-exceptions) use these numbers or tags. Further rules check methods, forms, file names and the other points
+of the next section.
+
+The model does not learn on your server, and no data of your visitors leave it. Every installation has the same model, and it
+[renews itself](#self-updating-protection).
+
+**Limit of work:** the engine spends a limited number of steps on each value and on each request, so that a request made for this purpose
+cannot keep a processor busy. A value that reaches the limit counts as an attack. If all values of a request together reach it, the request
+receives status 403, and the log says that too much of it resembles an attack. If an address has to accept such requests, write
+`rules off` into the block of its path.
+
 ## What is checked
+
+The points in this section apply to the engine and to `rules owasp`, unless one of them is named.
 
 The address, the header fields and the body of every request. In a body, the rules look into the values of a form, the fields of an upload,
 and the values of a JSON or XML document.
@@ -36,14 +90,17 @@ and the values of a JSON or XML document.
 - **Types of content:** a body of any type passes. If it could be read as JSON, XML or a form, the rules read it that way, whatever its
   `Content-Type` says. If a JSON document that no `Content-Type` announces contains a mistake, the rest of it, beginning with the name or
   value that has the mistake, is one value with the name `json`. Any other text, such as CSV or YAML, is one value with the name
-  `request_body`. A body with bytes that no text has, such as a picture or a binary message, is a file: it passes, and the rules do not search
-  it. A `PUT` or `PATCH` to the name of a file, such as `/files/build.sh`, also stores a file.
+  `request_body`. A `PUT` or `PATCH` to the name of a file, such as `/files/build.sh`, stores a file and passes.
+- **Binary bodies:** a body with many bytes that no text has, such as a picture or a binary message, is a file. The rules do not search it,
+  with one exception: some applications read any body as a form, so parts such as `&name=value` are checked if somebody could have written
+  the value. A few such bytes in a text do not make it a file.
 - **Programs for the server:** a `PUT` that would store a program where the server runs it, such as `/shell.jsp`, receives status 403. So does
   an object of Java or .NET in a body, which runs when an application opens it.
 - **Files left behind:** addresses under which people look for dumps, databases, logs, settings and keys receive status 403, for example
   `/backup/shop.sql`, `/storage/logs/app.log`, `/nginx.conf` and `/ssl/server.key`. Downloads such as `/install.sh`, and the files of a
   repository such as `/raw/main/db/schema.sql`, pass.
-- **Unreadable bodies:** a body that is not what its `Content-Type` says, such as a broken JSON document, receives status 400.
+- **Unreadable bodies:** the engine reads a body that is not what its `Content-Type` says, such as a broken JSON document, as a text and
+  checks this text. With `rules owasp`, such a body receives status 400.
 - **Ambiguous forms:** applications read some forms with uploads in different ways, for example one with two names for the same field. Such a
   form receives status 400. Browsers and common libraries do not send any.
 - **gRPC calls:** the address and the header fields are inspected. The [messages](applications.md#grpc) are binary and are not. A form or a
@@ -131,6 +188,8 @@ Messages from the application to the client are not checked. The only extension 
 
 ## Rule set and paranoia level
 
+This section applies to `rules owasp`. The engine of jetgate has no paranoia levels.
+
 - **Version:** the complete Core Rule Set 4.32.0, with the rules of all four paranoia levels, is a part of the program. [Newer versions](#self-updating-protection) are installed automatically.
 - **Paranoia level:** the rule set runs at its default level, 1. The levels range from 1 to 4, and each level adds stricter rules. All of them
   are included, and a line switches them on.
@@ -142,7 +201,7 @@ To raise the paranoia level, create a rule file such as `/etc/jetgate/own.conf`.
 SecRuleUpdateActionById 901120 "setvar:'tx.blocking_paranoia_level=2'"
 ```
 
-Add the file to a site or a path with `rules on /etc/jetgate/own.conf`. Rule 901120 of the Core Rule Set sets the default level, and this
+Add the file to a site or a path with `rules owasp /etc/jetgate/own.conf`. Rule 901120 of the Core Rule Set sets the default level, and this
 line changes its value. A `SecAction` in the same file is not sufficient: the file is read after the Core Rule Set, so its actions run after
 the rules that evaluate the request headers.
 
@@ -150,31 +209,43 @@ A higher level also refuses more legitimate requests. Test the application at th
 
 ## Self-Updating Protection
 
-jetgate checks for new releases of the OWASP Core Rule Set once a day. It tests new rules before they can affect a request.
-Automatic updates require no manual intervention, server upgrade or restart.
+jetgate renews its firewall by itself: the rules and the model of its engine, and the OWASP Core Rule Set. It asks only for what a site uses,
+and it tests new rules before they can affect a request. No manual intervention, server upgrade or restart is necessary.
 
-| Step | What happens |
-| --- | --- |
-| Query | Once a day, the server asks `github.com` for the latest release. The query contains no information about the server or its clients. |
-| Signature | The release is accepted only with a valid signature of the OWASP project. A new major version is never installed automatically, because it can require other settings. |
-| Test | The new rules must refuse 58 known attacks, accept 71 harmless requests, and use at most 1.5 times as much CPU time as the current rules. |
-| Trial | For at least one day and at most one week, a request is refused only if both the new and the current rules refuse it. The log marks every difference with "on trial". |
-| Activation | The new rules decide alone. Connections, cache and limits are retained. |
+| Step | Engine of jetgate | OWASP Core Rule Set |
+| --- | --- | --- |
+| Query | Every 15 minutes at `jetgate.io` | Once a day at `github.com` |
+| Signature | Two signatures of the jetgate project, Ed25519 and ML-DSA-87. Both have to be valid, so a [quantum computer](certificates.md#quantum-safe-encryption) cannot forge them either. | A valid signature of the OWASP project |
+| Distribution | Each server chooses one of ten groups at random when it starts. The groups receive a new version one after the other. | All servers can receive a new version on the same day |
+| Test | The new rules must refuse 58 known attacks, accept 71 harmless requests, and use at most 1.5 times as much CPU time as the current rules. | The same |
+| Trial | For at least one day and at most one week, a request is refused only if both the new and the current rules refuse it. The log marks every difference with "on trial". | The same |
+| Activation | The new rules decide alone. Connections, cache and limits are retained. | The same |
+
+If attackers already use a hole that a new version of the engine closes, the version is marked as urgent. Its trial ends as soon as 10 minutes
+pass without a difference, and after an hour at the latest.
+
+A version that needs other settings or a newer program is never installed automatically. For the engine, it is part of a new version of
+jetgate.
+
+The queries contain nothing about your sites or their clients. The query to `jetgate.io` names the group, and like any other request, both
+show the address of the server. No request that the firewall has checked is sent anywhere.
 
 These commands show and control the updates:
 
 ```sh
-jetgate rules         # shows the version in use, the one on trial and the last query
+jetgate rules         # shows the versions in use, those on trial and the last query
 jetgate rules now     # looks for a new version immediately
 jetgate rules back    # returns to the previous version and never installs the current one again
-jetgate rules off     # ends the daily query, "jetgate rules on" resumes it
+jetgate rules off     # ends the queries, "jetgate rules on" resumes them
 ```
+
+If your sites use both the engine and the OWASP rules, a command applies to both.
 
 `jetgate rules back` waits for the workers to confirm the change. If a required file is missing, the command reports
 the error and the server keeps its active rules. Restore the file, run `jetgate reload` and check the version with
 `jetgate rules`.
 
-The configuration can also end the query. The line belongs above the sites:
+The configuration can also end the queries. The line belongs above the sites:
 
 ```jetgate
 rules update off
@@ -184,19 +255,27 @@ example.com {
 }
 ```
 
-A server that cannot reach `github.com` keeps its rules and reports this in the log once a week. The [metric](metrics.md)
-`jetgate_rules_trouble` is 1 in this case. New versions are stored in `/var/lib/jetgate/rules`.
+A server that cannot reach `jetgate.io` or `github.com` keeps its rules and reports this in the log once a week. The [metric](metrics.md)
+`jetgate_rules_trouble` is 1 in this case. New versions are stored in `/var/lib/jetgate/engine` and `/var/lib/jetgate/rules`.
 
 ## Custom rules and exceptions
 
-Rule files are written in SecRule, the language of the Core Rule Set. This example excludes one form field from a rule and removes another rule completely:
+Rule files are written in SecRule, the language of the Core Rule Set. This example lets the form field `comment` contain SQL, lets the field
+`body` contain anything that a tag names, and removes one rule completely:
 
 ```modsecurity
-SecRuleUpdateTargetById 942100 "!ARGS:comment"
-SecRuleRemoveById 920350
+SecRuleUpdateTargetById 202024 "!ARGS:comment"
+SecRuleUpdateTargetByTag "attack-xss" "!ARGS:body"
+SecRuleRemoveById 202011
 ```
 
 An error in a rule file prevents the start of the server, and the message names the line.
+
+The engine and the OWASP rules have different numbers. An exception for the OWASP rule 942100 has no effect on the engine, and the reverse
+applies as well. `jetgate check` lists such exceptions. Exceptions by tag, such as `attack-sqli`, work with both.
+
+In version 1.0, `rules on` was the OWASP Core Rule Set. If the exceptions of a site are only for OWASP rules, for example a file that sets the
+paranoia level, these rules stay in use after an update, and `jetgate check` says so. To use the engine, take these exceptions out.
 
 After a refusal by mistake, [`jetgate allow`](help.md#the-firewall-was-wrong) with the reference number of the visitor writes the exception
 for you, and no rule file is necessary.
@@ -210,8 +289,8 @@ shell. A profile tells the firewall where the users of an application do that. W
 profile immich
 ```
 
-The firewall still checks everything else on this site, and other sites keep all their rules. Your own rules and the exceptions of
-`jetgate allow` apply in addition. Several applications need one line each. The lines of a path replace those of its site, and
+The firewall still checks everything else on this site, and other sites keep all their rules. Profiles work with the engine and with
+`rules owasp`. Your own rules and the exceptions of `jetgate allow` apply in addition. Several applications need one line each. The lines of a path replace those of its site, and
 `profile off` removes them there.
 
 | Line | Application | What the rules refuse without it |
@@ -351,8 +430,10 @@ Without rules, [`limit`](access.md#rate-limits) restricts the number of requests
 Each finding is one line on standard error, and under systemd the journal keeps it:
 
 ```text
-firewall: client 203.0.113.9 refused at example.com GET /index.html: [file "built-in/rules/REQUEST-949-BLOCKING-EVALUATION.conf"] [line "225"] [id "949110"] [msg "Inbound Anomaly Score Exceeded (Total Score: 25)"] [ver "OWASP_CRS/4.32.0"] [tag "anomaly-evaluation"] [tag "OWASP_CRS"]
+firewall: client 203.0.113.9 refused at example.com GET /index.html: [file "built-in/engine.conf"] [line "194"] [id "202024"] [msg "A command for a database."] [data "ARGS:id: 1' or 1=1-- "] [severity "CRITICAL"] [tag "attack-sqli"]
 ```
+
+The field `data` shows where the attack was and which part of the value is the attack, here in the parameter `id`.
 
 - `refused` means the firewall blocked the request. `noticed` means a rule flagged the request but the firewall let it through,
   for example with `rules watch`. Programs that block addresses, such as CrowdSec, must read only entries marked `refused`.
@@ -393,8 +474,10 @@ the case. A `rules log` line takes precedence over `SecAuditLog`.
 
 The firewall reduces the cost of each request as follows:
 
+- **One reading:** the model of the engine reads a value once for all kinds of attacks. Only a value in doubt reaches the readers, and each
+  reader starts only if the value contains a character that its language needs.
 - **Evaluation at startup:** rules that always have the same result run once, at the start. Most settings of the Core Rule Set are such
-  rules. Of 679 rules, 395 are completed before the first request.
+  rules. Of its 679 rules, 395 are completed before the first request.
 - **Preselection:** one pass over a value finds the rules that could match it. The others are skipped. A regular expression runs only if the
   value contains a text that every match requires.
 - **Result cache:** browsers send the same headers repeatedly. The firewall stores a keyed 128-bit hash of a value together with the rules
@@ -425,11 +508,16 @@ identical.
 - **SQL and script injection:** the detectors use the method and the tables of [libinjection](https://github.com/libinjection/libinjection),
   which ModSecurity also uses, in an implementation of our own. The results for 167,656 sample texts from version 4.0.3 fall within
   the [error limits for each category](../crates/firewall/tests/injection.rs).
-- **Processing time.** The built-in rules use the linear expression engine. Run
-  `cargo run --release -p firewall --example hostile crates/firewall/crs/jetgate.conf` to compare inspection times at 32 and 128 KiB.
+- **Processing time.** The built-in rules use the linear expression engine, and the readers of the engine have a limit of work. Run
+  `cargo run --release -p firewall --example hostile crates/firewall/crs/engine.conf` to compare inspection times at 32 and 128 KiB with 45
+  shapes of text that are made to take long. With `jetgate.conf` in its place, the OWASP rules are measured.
+- **Engine.** Its readers have [tests of their own](../crates/firewall/src/judge) with attacks and with harmless texts for each language, and
+  [whole requests](../crates/firewall/tests/engine.rs). `cargo run --profile quick -p firewall --example readers
+  crates/firewall/crs/engine.model` searches with random texts for one that takes too long or stops the program.
 
 ## Limitations
 
+- **Unknown attacks:** no firewall finds every attack. Keep your applications up to date, and use the firewall as an additional layer.
 - **Size of a request:** 128 MB is the maximum with rules, also if `upload` permits more. `SecRequestBodyLimit` raises it.
 - **Other protocols:** after an upgrade to a protocol other than WebSocket, nothing is inspected any more.
 - **Rewritten addresses:** the rules see the address that the visitor sent. If a `rewrite` line turns a part of the path into a parameter, the

@@ -1339,11 +1339,18 @@ impl Lines {
     }
 }
 
+/// Which of the two firewalls that come with the server checks a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltIn {
+    Engine,
+    Owasp,
+}
+
 /// Rules that a request has to pass.
 #[derive(Debug, Clone, Eq)]
 pub struct RuleSet {
-    /// Those that the server brings with it.
-    pub built_in: bool,
+    /// Those that the server brings with it. Nothing: only the files count.
+    pub built_in: Option<BuiltIn>,
     pub files: Vec<PathBuf>,
     /// What they let through although they find something in it.
     pub allowed: Vec<Allowed>,

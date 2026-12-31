@@ -5,8 +5,8 @@ use compress::Unzip;
 const MOST: usize = 50 << 20;
 const BLOCK: usize = 512;
 
-/// The files that the firewall needs and the licence, by their names in the folder of the release.
-pub fn unpack(packed: &[u8], folder: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+/// The files that the firewall needs and the licence, by their names in the folder of the release: those in `rules/`, and `others`.
+pub fn unpack(packed: &[u8], folder: &str, others: &[&str]) -> Result<Vec<(String, Vec<u8>)>, String> {
     let broken = || "The archive of the rules is cut off or damaged.".to_owned();
     let mut plain = Vec::new();
     Unzip::default().read(packed, |text| {
@@ -37,7 +37,7 @@ pub fn unpack(packed: &[u8], folder: &str) -> Result<Vec<(String, Vec<u8>)>, Str
             return Err(format!("{name:?} in the archive of the rules is not in the folder {folder:?}."));
         };
         let is_rule = name.strip_prefix("rules/").is_some_and(|name| !name.contains('/'));
-        if is_file && (is_rule || ["crs-setup.conf.example", "LICENSE"].contains(&name)) {
+        if is_file && (is_rule || others.contains(&name)) {
             files.push((name.to_owned(), text.to_vec()));
         }
     }

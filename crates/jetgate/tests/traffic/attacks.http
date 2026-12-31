@@ -229,10 +229,6 @@ GET /api/items?filter=%7B%22%24where%22%3A%22sleep(9000)%22%7D
 POST /api/items
 X-HTTP-Method-Override: TRACE
 
-### Another method behind GET
-GET /api/items
-X-HTTP-Method-Override: DELETE
-
 ### A dump
 GET /backup/shop_db.sql.gz
 

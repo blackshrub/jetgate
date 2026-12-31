@@ -620,17 +620,17 @@ impl Keeper {
         call.into_iter().for_each(|call| call.answer(&result));
     }
 
-    /// Hands a command over to the thread that looks after the OWASP rules. Without that thread, the reason is the answer.
+    /// Hands a command over to the thread that looks after the rules. Without that thread, the reason is the answer.
     fn wish(&self, wish: Wish, call: Option<Call>) {
         let Some(call) = call else { return };
         let why = match &self.rules {
             _ if self.ending.is_some() || self.heir.is_some() => "The server ends or starts anew right now. Try it again in a moment.",
-            _ if self.live.owasp.is_none() => rules::UNUSED,
+            _ if self.live.renewed.is_empty() => rules::UNUSED,
             _ if self.live.config.keeps_rules && matches!(wish, Wish::Now | Wish::On) => {
                 "The configuration says \"rules update off\". Remove this line first, and take that over with: jetgate reload"
             }
             Some(running) => return rules::wish(running, wish, call),
-            None => "This server cannot fetch OWASP rules. Its messages say why, at the last start or reload.",
+            None => "This server cannot fetch rules. Its messages say why, at the last start or reload.",
         };
         call.answer(&Err(format!("{why}\n")));
     }
@@ -699,13 +699,13 @@ impl Keeper {
         Ok(said)
     }
 
-    /// Other OWASP rules are to be used.
+    /// Other versions of the rules are to be used.
     fn change_rules(&mut self) -> Result<(), String> {
         let text = match self.take_again() {
             Some(Ok(true)) => return Ok(()),
-            Some(Ok(false)) => "Some workers have not confirmed the new OWASP rules. Check the server with: jetgate status".to_owned(),
+            Some(Ok(false)) => "Some workers have not confirmed the new rules. Check the server with: jetgate status".to_owned(),
             Some(Err(why)) => format!(
-                "The server cannot change to other OWASP rules, and goes on with those it has: {}\nAfter correcting this, run: jetgate reload",
+                "The server cannot change to other rules, and goes on with those it has: {}\nAfter correcting this, run: jetgate reload",
                 why.trim_end()
             ),
             None => "The server is ending or changing over. Check the rules on the running server with: jetgate rules".to_owned(),

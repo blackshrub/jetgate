@@ -6,6 +6,10 @@ use std::{
     io::{Read, Write},
     net::TcpStream,
     os::fd::AsRawFd,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -94,34 +98,36 @@ fn parts_of(answer: &[u8]) -> Option<(u16, Vec<u8>)> {
 fn whoever_takes_nothing_has_to_go_when_memory_runs_short() {
     let (_origin, server) = start("memory 96M", "timeout send 10m");
     until(|| has_answer(&server));
-    let mut slow = ["", "Accept-Encoding: gzip\r\n"].map(|more| visitor(&server, "/", &format!("{more}Connection: close\r\n")));
-    let all: Vec<_> = (0..5).flat_map(|_| stalled(&server)).collect();
-    let mut answers = [const { Vec::new() }; 2];
-    let mut read = |time: Duration| {
-        let start = Instant::now();
-        while start.elapsed() < time {
-            for (stream, answer) in slow.iter_mut().zip(&mut answers) {
+    let is_fast = Arc::<AtomicBool>::default();
+    // They read all the time, also while others fill the memory.
+    let slow = ["", "Accept-Encoding: gzip\r\n"].map(|more| {
+        let (mut stream, is_fast) = (visitor(&server, "/", &format!("{more}Connection: close\r\n")), is_fast.clone());
+        thread::spawn(move || {
+            let mut answer = Vec::new();
+            while !is_fast.load(Ordering::Relaxed) {
                 let mut piece = [0; 16384];
                 let length = stream.read(&mut piece).unwrap();
                 assert!(length > 0, "after {} bytes", answer.len());
                 answer.extend_from_slice(&piece[..length]);
+                thread::sleep(Duration::from_millis(200));
             }
-            thread::sleep(Duration::from_millis(200));
-        }
-    };
-    read(Duration::from_secs(1));
+            assert!(answer.len() < 2 << 20, "it was not slow");
+            stream.read_to_end(&mut answer).unwrap();
+            answer
+        })
+    });
+    let all: Vec<_> = (0..5).flat_map(|_| stalled(&server)).collect();
+    thread::sleep(Duration::from_secs(1));
     assert!(!all.iter().any(is_over));
     let uploads = fill(&server);
-    read(Duration::from_secs(10));
+    thread::sleep(Duration::from_secs(10));
     until(|| all.iter().all(is_over));
     assert!(server.logged("Memory runs short: this server uses "));
     drop(uploads);
     until(|| has_answer(&server));
     assert!(server.logged("There is enough memory again: "));
-    for (stream, answer) in slow.iter_mut().zip(&mut answers) {
-        assert!(answer.len() < 2 << 20, "it was not slow");
-        stream.read_to_end(answer).unwrap();
-    }
+    is_fast.store(true, Ordering::Relaxed);
+    let answers = slow.map(|reader| reader.join().unwrap());
     assert_eq!(parts(&answers[0]).1.len(), LONG);
     assert!(answers[1].ends_with(b"\r\n0\r\n\r\n"));
 }

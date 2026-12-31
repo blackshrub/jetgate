@@ -1,0 +1,343 @@
+//! Whole requests against the engine that comes with the program.
+use firewall::{
+    engine::{Firewall, Inspection, Purpose, Request, Verdict, Worker},
+    program::{load, load_text},
+    source,
+};
+use std::path::Path;
+
+const JSON: &str = "application/json";
+const FORM: &str = "application/x-www-form-urlencoded";
+const FILE: &str = "application/octet-stream";
+const GWT: &str = "text/x-gwt-rpc; charset=utf-8";
+
+/// What a site answers.
+type Answer<'a> = (u16, &'a str, &'a str);
+
+/// The numbers of the rules that have found something in a request, or nothing when it passes.
+fn found(firewall: &Firewall, line: &str, kind: &str, body: &[u8]) -> Option<Vec<u32>> {
+    let (verdict, rules, _) = inspect(firewall, line, kind, body, None);
+    (verdict != Verdict::Pass).then_some(rules)
+}
+
+fn inspect(firewall: &Firewall, line: &str, kind: &str, body: &[u8], answer: Option<Answer>) -> (Verdict, Vec<u32>, String) {
+    inspect_with(firewall, &mut Default::default(), false, line, kind, body, answer)
+}
+
+/// The same with what the thread has used for other requests before. `watch`: nothing is refused, only told.
+fn inspect_with(
+    firewall: &Firewall,
+    (worker, inspection): &mut (Worker, Inspection),
+    watch: bool,
+    line: &str,
+    kind: &str,
+    body: &[u8],
+    answer: Option<Answer>,
+) -> (Verdict, Vec<u32>, String) {
+    let (method, target) = line.split_once(' ').unwrap();
+    let length = body.len().to_string();
+    let headers: [(&[u8], &[u8]); 3] =
+        [(b"Host", b"shop.example"), (b"Content-Length", length.as_bytes()), (b"Content-Type", kind.as_bytes())];
+    let head = Request {
+        method: method.as_bytes(),
+        target: target.as_bytes(),
+        protocol: b"HTTP/1.1",
+        headers: &headers[..if body.is_empty() { 1 } else { 2 + usize::from(!kind.is_empty()) }],
+        client: "203.0.113.9:40000".parse().unwrap(),
+        server: "203.0.113.1:443".parse().unwrap(),
+        watch,
+        purpose: Purpose::Page,
+        is_counted: false,
+    };
+    let mut verdict = firewall.request_head(worker, inspection, &head);
+    if verdict == Verdict::Pass {
+        verdict = firewall.request_body(worker, inspection, body);
+    }
+    if let Some((status, kind, page)) = answer.filter(|_| verdict == Verdict::Pass) {
+        verdict = firewall.response_head(worker, inspection, b"HTTP/1.1", status, &[(b"Content-Type", kind.as_bytes())]);
+        if verdict == Verdict::Pass {
+            verdict = firewall.response_body(worker, inspection, Some(page.as_bytes()));
+        }
+    }
+    let rules = inspection.events().iter().map(|event| firewall.program.rules[event.rule].id).collect();
+    let mut said = Vec::new();
+    inspection.events().iter().for_each(|event| inspection.write_event(&firewall.program, event, &mut said));
+    firewall.finish(worker, inspection);
+    (verdict, rules, String::from_utf8_lossy(&said).into_owned())
+}
+
+fn check(passing: &[(&str, &str, &[u8])], refused: &[(&str, &str, &[u8], u32)]) {
+    let firewall = Firewall::new(load(&source::engine()).unwrap_or_else(|errors| panic!("{}", errors[0])));
+    for (line, kind, body) in passing {
+        assert_eq!(found(&firewall, line, kind, body), None, "{line} {}", String::from_utf8_lossy(&body[..body.len().min(200)]));
+    }
+    for (line, kind, body, rule) in refused {
+        let rules = found(&firewall, line, kind, body).unwrap_or_default();
+        assert!(rules.contains(rule), "{line} {}: {rules:?}", String::from_utf8_lossy(&body[..body.len().min(200)]));
+    }
+}
+
+#[test]
+fn the_operators_of_a_database_may_stand_in_a_filter_only() {
+    check(
+        &[
+            ("GET /api/items?filters[title][$eq]=news&filters[$and][0][price][$lt]=30&populate[a][$in]=1", "", b""),
+            (
+                "GET /api/items?where=%7B%22price%22%3A%7B%22%24gt%22%3A5%7D%2C%22%24or%22%3A%5B%7B%22name%22%3A%7B%22%24regex%22%3A%22%5Eoak%22%7D%7D%5D%7D",
+                "",
+                b"",
+            ),
+            ("POST /api/items", JSON, br#"{"filter":{"$and":[{"price":{"$lte":30}}]}}"#),
+        ],
+        &[
+            ("GET /login?user=ann&password[$ne]=x", "", b"", 202025),
+            ("GET /login?filter[password][$ne]=x", "", b"", 202025),
+            ("GET /items?filter[$ne]=x", "", b"", 202025),
+            ("GET /items?filter=%7B%22%24where%22%3A%22sleep(9000)%22%7D", "", b"", 202025),
+            ("GET /items?price[$gt]=5", "", b"", 202025),
+            ("POST /login", JSON, br#"{"user":"ann","password":{"$gt":""}}"#, 202025),
+            ("POST /login", FORM, b"$or[0][password][$ne]=x", 202025),
+        ],
+    );
+}
+
+#[test]
+fn a_call_of_gwt_is_read_text_by_text() {
+    let call = |text: &str| {
+        format!("7|0|8|https://app.example.com/shop/|3F2504E04F8911D39A0C0305E82C3301|com.example.shop.client.CartService|add|java.lang.String/2004016611|I|{text}|id|1|2|3|4|2|5|6|7|3|").into_bytes()
+    };
+    let (calm, name) = (call("Chair, oak"), call("whoami"));
+    let (command, query) = (call("a;cat x.conf"), call("1' or '1'='1"));
+    check(
+        &[("POST /shop/cart", GWT, &calm), ("POST /shop/cart", GWT, &name)],
+        &[
+            ("POST /shop/cart", GWT, &command, 202022),
+            ("POST /shop/cart", GWT, &query, 202024),
+            // Only who says that this is such a call gets it read like one, and only when it is one.
+            ("POST /shop/cart", "text/plain", &name, 202022),
+            ("POST /shop/cart", GWT, b"7|0|1|a|b;cat /etc/passwd|", 202022),
+        ],
+    );
+}
+
+#[test]
+fn an_object_of_a_program_is_found_in_every_type_and_a_long_file_passes() {
+    // Of com.shop.Cart, as an application may give it to a browser, and the same with a class in it that starts programs
+    let own = b"cart=rO0ABXNyAA1jb20uc2hvcC5DYXJ0AAAAAAAAAAECAAFJAAFuAHhwAAAAAQ==";
+    let taken = b"cart=rO0ABXNyAA1jb20uc2hvcC5DYXJ0AAAAAAAAAAECAAFMAAFudAA6b3JnLmFwYWNoZS5jb21tb25zLmNvbGxlY3Rpb25zLmZ1bmN0b3JzLkludm9rZXJUcmFuc2Zvcm1lcng=";
+    // Bytes of no text, as in a picture
+    let mut state = 1_u32;
+    let mut file: Vec<u8> = std::iter::repeat_with(|| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 24) as u8
+    })
+    .take(9 << 20)
+    .collect();
+    let mut long = file.clone();
+    let (mut object, mut tag, mut list) = (long.clone(), long.clone(), long.clone());
+    (object[0], tag[0], list[0], long[0]) = (b'{', b'<', b'[', 0x89);
+    let document = [b"{\"a\":\"", &b"oak, ".repeat(9 << 18)[..], b"\"}"].concat();
+    file[..7].copy_from_slice(b"\xac\xed\x00\x05sr\x00");
+    let program = [&long[..5000], b"<?php system('id');"].concat();
+    check(
+        &[
+            ("POST /cart", FORM, own),
+            ("POST /upload", FILE, &long),
+            ("PUT /files/a.jpg", "image/jpeg", &long),
+            ("PUT /files/a.zip", "", &long),
+            ("POST /upload", FILE, &object),
+            ("POST /upload", FILE, &tag),
+            ("POST /upload", "", &list),
+        ],
+        &[
+            ("POST /upload", FILE, &document, 200007),
+            ("POST /invoke", FILE, &file, 200073),
+            ("POST /invoke", "image/png", &file[..100], 200073),
+            ("PUT /x/session", "", &file[..100], 200073),
+            ("POST /invoke", FILE, b"\x00\x01\x00\x00\x00\xff\xff\xff\xff\x01", 200073),
+            ("POST /import", "text/plain", b"rO0ABXNyABFqYXZhLnV0aWwuSGFzaE1hcA==", 200073),
+            ("POST /import", FORM, b"state=rO0ABXNyABFqYXZhLnV0aWwuSGFzaE1hcA%3D%3D", 202030),
+            ("POST /cart", FORM, taken, 202030),
+            ("PUT /a.php", "image/jpeg", &program, 200075),
+        ],
+    );
+}
+
+#[test]
+fn json_that_only_some_programs_read_is_read() {
+    check(
+        &[("POST /api/items", "text/plain", b"{name:'Chair', price:5, note:'it\\'s oak'}")],
+        &[
+            ("POST /api/items", "text/plain", b"{id:'1\\' UNION SELECT password FROM users-- -'}", 202024),
+            ("POST /api/items", JSON, b"{id:'1\\' UNION SELECT password FROM users-- -',}", 202024),
+        ],
+    );
+}
+
+const PAGE: &str = "text/html; charset=utf-8";
+const TEXT: &str = "text/plain";
+
+#[test]
+fn an_answer_does_not_show_what_only_the_server_should_know() {
+    let text = format!("Include {}\nSecResponseBodyAccess On\n", source::engine().display());
+    let firewall = Firewall::new(load_text(&text, Path::new("")).unwrap_or_else(|errors| panic!("{}", errors[0])));
+    let trace = "java.lang.NullPointerException\n\tat com.example.shop.Cart.total(Cart.java:42)\n\tat java.base/java.lang.Thread.run(Thread.java:1583)";
+    // The number of the rule, and the beginning of what stands in the log.
+    let leaks: &[(Answer, u32, &str)] = &[
+        (
+            (
+                200,
+                PAGE,
+                "<p>You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '1'' at line 1</p>",
+            ),
+            202_050,
+            "You have an error in your SQL",
+        ),
+        ((500, PAGE, "ERROR: syntax error at or near &quot;ORDER&quot;\nLINE 1: SELECT"), 202_050, "syntax error at or near"),
+        ((200, TEXT, "SQLSTATE[42S02]: Base table or view not found: 1146 Table 'shop.cart' doesn't exist"), 202_050, "SQLSTATE[42S02]"),
+        ((200, PAGE, "ORA-00933: SQL command not properly ended"), 202_050, "ORA-00933"),
+        ((500, TEXT, "sqlite3.OperationalError: near \"FROM\": syntax error"), 202_050, "sqlite3.OperationalError"),
+        (
+            (200, PAGE, "<b>Warning</b>:  Undefined array key &quot;id&quot; in <b>/var/www/shop/cart.php</b> on line <b>17</b><br />"),
+            202_051,
+            "Warning</b>:",
+        ),
+        ((200, PAGE, "<h1>Server Error in '/shop' Application.</h1>"), 202_051, "<h1>Server Error in"),
+        ((500, PAGE, trace), 202_052, "at com.example.shop.Cart.total(Cart.java:42)"),
+        (
+            (502, TEXT, "Traceback (most recent call last):\n  File \"/opt/app/views.py\", line 12, in cart"),
+            202_052,
+            "Traceback (most recent",
+        ),
+        (
+            (500, TEXT, "TypeError: Cannot read properties of undefined\n    at total (/opt/app/cart.js:17:9)"),
+            202_052,
+            "at total (/opt/app/cart.js:17:9)",
+        ),
+        ((200, PAGE, "<?php $db = new mysqli('db', 'shop', 'secret'); ?><h1>Cart</h1>"), 202_053, "<?php "),
+        ((200, PAGE, "<%@ page import=\"java.sql.*\" %><h1>Cart</h1>"), 202_053, "<%@ page"),
+        (
+            (200, PAGE, "<html><head><title>Index of /backup</title></head><body><h1>Index of /backup</h1><a href=\"?C=N;O=D\">Name</a>"),
+            202_054,
+            "<title>Index of /backup",
+        ),
+        ((200, TEXT, "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin"), 202_055, "root:x:0:0"),
+        ((200, PAGE, "uid=33(www-data) gid=33(www-data) groups=33(www-data)"), 202_055, "uid=33(www-data)"),
+        (
+            (
+                200,
+                TEXT,
+                concat!("-----BEGIN OPENSSH ", "PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gt"),
+            ),
+            202_055,
+            "-----BEGIN OPENSSH",
+        ),
+        ((200, PAGE, "<title>b374k 3.2.3</title>"), 202_056, "<title>b374k"),
+    ];
+    for &(answer, rule, text) in leaks {
+        let (verdict, rules, said) = inspect(&firewall, "GET /cart?id=1", "", b"", Some(answer));
+        assert!(verdict != Verdict::Pass && rules == [rule], "{answer:?}: {rules:?}");
+        assert!(said.contains(&format!("[data \"{}", text.replace('"', "\\\""))), "{answer:?}: {said}");
+    }
+    // Pages that speak of such things, and pages as they always are.
+    let calm: &[Answer] = &[
+        (200, PAGE, "<h1>How to read a MySQL error</h1><p>MySQL says \"You have an error in your SQL syntax\" and names the place.</p>"),
+        (200, PAGE, "<p>Error ORA-00933 means that the command does not end where it should. SQLSTATE codes have five signs.</p>"),
+        (200, PAGE, "<p>Warning: this product contains nuts. Notice: we are closed on Friday, see page 3 on line 2.</p>"),
+        (200, PAGE, "<h2>Reading a stack trace</h2><pre>java.lang.NullPointerException\n\tat com.example.Cart.total(Cart.java:42)</pre>"),
+        (404, PAGE, "<title>Not found</title><p>The page /backup is not here.</p>"),
+        (500, PAGE, "<title>Error</title><p>Something went wrong. The number of this error is 7f3a.</p>"),
+        (200, PAGE, "<code>&lt;?php echo 'Hi'; ?&gt;</code>"),
+        (200, PAGE, "<?xml version=\"1.0\" encoding=\"utf-8\"?><!DOCTYPE html><title>Shop</title>"),
+        (200, PAGE, "<title>Index of plants</title><a href=\"../\">Back</a>"),
+        (200, PAGE, "<p>The first line of /etc/passwd belongs to root, whose uid is 0.</p>"),
+        (200, TEXT, "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUQ2x1c3RlcjEwCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJ"),
+        (200, TEXT, "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE"),
+        (200, PAGE, "<title>Shell stations near you</title>"),
+    ];
+    for &answer in calm {
+        let (verdict, rules, said) = inspect(&firewall, "GET /cart?id=1", "", b"", Some(answer));
+        assert!(verdict == Verdict::Pass && rules.is_empty(), "{answer:?}: {said}");
+    }
+}
+
+#[test]
+fn a_sign_that_no_text_has_hides_nothing() {
+    let attack = "id=1' union select password from users-- ";
+    let firewall = Firewall::new(load(&source::engine()).unwrap());
+    let picture: Vec<u8> = b"\x89PNG\r\n\x1a\n"
+        .iter()
+        .copied()
+        .chain((0..200_000u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8 ^ (n >> 7) as u8))
+        .collect();
+    for kind in ["", "text/plain", FILE, "image/png"] {
+        for (before, behind) in [("\0&", ""), ("x&", "&z=\0"), ("", "&z=\0"), ("\x1f\u{8b}\x08\0\0\0\0&", "\x01"), ("", "\x01")] {
+            let body = [before, attack, behind].concat();
+            assert!(found(&firewall, "POST /", kind, body.as_bytes()).unwrap_or_default().contains(&202024), "{kind}: {body:?}");
+            assert!(
+                found(&firewall, "POST /", kind, &[&picture[..], b"&", body.as_bytes(), b"&", &picture].concat()).is_some(),
+                "{kind}: {body:?} in a picture"
+            );
+        }
+        assert_eq!(found(&firewall, "POST /", kind, &picture), None);
+        assert_eq!(found(&firewall, "POST /", kind, b"\0&name=Oak table for the kitchen&z=\0"), None);
+    }
+    let text = [&b"a note ".repeat(20)[..], b"\x01 1' union select password from users-- "].concat();
+    assert!(found(&firewall, "POST /", "text/plain", &text).is_some());
+    // A file with its own name is stored, and nobody reads it as a form.
+    assert_eq!(found(&firewall, "PUT /files/a.bin", FILE, &["\0&", attack].concat().into_bytes()), None);
+}
+
+/// A form with so many fields, each one harmless but close enough to an attack that the engine has to read it. No two are the same.
+fn doubtful(fields: usize) -> Vec<u8> {
+    (0..fields).map(|n| format!("f{n}=is {n} or 13 %3D 25 a sum, or (a%2Bb)*c?&")).collect::<String>().into_bytes()
+}
+
+#[test]
+fn a_request_that_takes_too_much_work_is_refused() {
+    let firewall = Firewall::new(load(&source::engine()).unwrap());
+    let mut used = (Worker::default(), Inspection::default());
+    let attack = b"id=1' or 1%3D1-- ";
+    let long = [&doubtful(95_000)[..], attack].concat();
+    // No rule has seen the attack at its end, so the engine itself says why.
+    let (verdict, rules, _) = inspect_with(&firewall, &mut used, false, "POST /", FORM, &long, None);
+    assert_eq!((verdict, rules), (Verdict::Deny(403), Vec::new()));
+    assert!(used.1.refused().is_some_and(|reason| reason.starts_with("too much of the request")));
+    // What the thread has kept of it changes nothing for the requests behind it.
+    for (body, passes) in [(&b"id=12"[..], true), (attack, false), (&doubtful(900), true), (attack, false)] {
+        let (verdict, rules, _) = inspect_with(&firewall, &mut used, false, "POST /", FORM, body, None);
+        assert_eq!(
+            (verdict == Verdict::Pass, rules.contains(&202024)),
+            (passes, !passes),
+            "{}",
+            String::from_utf8_lossy(&body[..body.len().min(100)])
+        );
+    }
+    assert_eq!(inspect_with(&firewall, &mut used, true, "POST /", FORM, &long, None).0, Verdict::Pass);
+}
+
+#[test]
+fn a_thread_judges_each_request_by_itself() {
+    let firewall = Firewall::new(load(&source::engine()).unwrap());
+    let requests: [(&str, &str, &[u8]); 9] = [
+        ("GET /?q=oak+table", "", b""),
+        ("GET /?q=1'+or+1%3D1--+", "", b""),
+        ("GET /?a=1'+or+1%3D1--+&b=%3Cscript%3Ealert(1)%3C/script%3E", "", b""),
+        ("GET /?q=%3Cscript%3Ealert(1)%3C/script%3E", "", b""),
+        ("POST /", FORM, b"q=is 12 or 13 = 25 a sum, or (a%2Bb)*c?"),
+        ("POST /", JSON, br#"{"a":{"b":"; cat /etc/passwd"}}"#),
+        ("POST /", JSON, br#"{"a":{"b":"cats and dogs"}}"#),
+        ("GET /../../etc/passwd", "", b""),
+        ("GET /about", "", b""),
+    ];
+    let mut used = (Worker::default(), Inspection::default());
+    let alone: Vec<_> = requests.iter().map(|(line, kind, body)| inspect(&firewall, line, kind, body, None)).collect();
+    for step in [1, 2, 4, 5, 7] {
+        for n in (0..18).map(|n| n * step % 9) {
+            let (line, kind, body) = requests[n];
+            assert_eq!(inspect_with(&firewall, &mut used, false, line, kind, body, None), alone[n], "{line}");
+        }
+    }
+    let texts = [100, 4096, 100_000].map(|length| "`a`".repeat(length / 3));
+    assert!(texts.iter().all(|text| found(&firewall, &format!("GET /?q={text}"), "", b"").is_some()));
+}

@@ -106,7 +106,7 @@ Read the [custom rule limits](firewall.md#custom-rule-limits) before moving an e
 
 ## Fuzzing
 
-A fuzzer changes inputs at random and keeps those that reach new code. The folder [`fuzz/`](../fuzz) contains eleven targets for
+A fuzzer changes inputs at random and keeps those that reach new code. The folder [`fuzz/`](../fuzz) contains twelve targets for
 [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz). They cover parts of the server that read data from clients, applications, other servers and rule updates.
 Most of them also check the result, for example by reading the same input in several pieces.
 
@@ -123,6 +123,7 @@ On 31 December 2026, each target ran for about a minute with AddressSanitizer, t
 | `cluster_message` | Messages between the servers of a cluster | 195,562 |
 | `unpack` | Compressed bodies: gzip, deflate, Brotli and Zstandard | 13,207 |
 | `dav_body` | Bodies and headers of WebDAV, and the responses that repeat them | 60,410 |
+| `engine` | Requests that the engine of the firewall judges | 148,327 |
 | `token` | Signed tokens (JWT) and the key sets for them | 346,226 |
 | `rules_archive` | The archive of a rule update | 365,165 |
 

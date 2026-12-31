@@ -28,9 +28,78 @@ pub fn guess(body: &[u8], is_named: bool) -> Guess<'_> {
     }
 }
 
+/// Whether JSON or XML could go on like this, for a program that takes it as loosely as any does. One long file in a hundred begins with such a sign by
+/// chance.
+pub fn begins_well(body: &[u8]) -> bool {
+    let is_name = |byte: &u8| byte.is_ascii_alphanumeric() || *byte >= 0x80 || b"_$.:+-".contains(byte);
+    let text = in_utf8(&body[..body.len().min(4096)]);
+    let mut rest = text.trim_ascii_start();
+    if let [b'<', next, ..] = rest {
+        let name = &rest[1..];
+        let end = name.iter().position(|byte| !is_name(byte)).unwrap_or(name.len());
+        return matches!(next, b'!' | b'?') || end > 0 && matches!(name.get(end), None | Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'));
+    }
+    while let [bracket @ (b'{' | b'['), inside @ ..] = rest {
+        rest = inside.trim_ascii_start();
+        // A name with its value, or the first value of several.
+        let ends: &[u8] = if *bracket == b'{' { b":=" } else { b",;]" };
+        let behind = match rest {
+            [] | [b'}' | b']' | b'/' | b'#', ..] => return true,
+            [quote @ (b'"' | b'\''), name @ ..] => match memchr::memchr(*quote, name) {
+                Some(end) => &name[end + 1..],
+                None => return true,
+            },
+            [b'{' | b'[', ..] if *bracket == b'[' => continue,
+            _ => match rest.iter().position(|byte| !is_name(byte) || *byte == b':') {
+                Some(0) => return false,
+                Some(end) => &rest[end..],
+                None => return true,
+            },
+        };
+        return behind.trim_ascii_start().first().is_none_or(|byte| ends.contains(byte));
+    }
+    false
+}
+
 /// Whether this is a text, in the letters of whatever language. Pictures, programs and messages in Protobuf have bytes that no text has.
 pub fn is_text(body: &[u8]) -> bool {
-    in_utf8(body).iter().all(|byte| (*byte >= b' ' && *byte != 0x7f) || matches!(byte, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b))
+    !in_utf8(body).iter().any(is_odd)
+}
+
+fn is_odd(byte: &u8) -> bool {
+    *byte < b' ' && !matches!(byte, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b) || *byte == 0x7f
+}
+
+/// The texts in a body. One sign that no text has must not hide all the others from the rules, so it only ends a text here.
+pub fn texts(body: &[u8]) -> Vec<&[u8]> {
+    if is_text(body) {
+        return vec![body];
+    }
+    body.utf8_chunks().flat_map(|part| part.valid().as_bytes().split(is_odd)).filter(|text| !text.is_empty()).collect()
+}
+
+/// Whether this is a text but for a few signs that no text has, or that are no letters of Unicode.
+pub fn is_nearly_text(body: &[u8]) -> bool {
+    let mut left = body.len() / 64 + 1;
+    body.utf8_chunks().all(|part| {
+        let odd = part.valid().bytes().filter(is_odd).count() + usize::from(!part.invalid().is_empty());
+        let is_within = odd <= left;
+        left = left.saturating_sub(odd);
+        is_within
+    })
+}
+
+/// The parts `name=value` of a body that is no text, between two `&`. Some applications read whatever comes as a form: PHP with `parse_str` and
+/// `php://input`, Ruby when no type is named. In a packed file such a part stands by chance ten times in a megabyte, so a value counts only if
+/// somebody could have written it: it has 16 readable signs one after the other, or is readable for the most part.
+pub fn form_in_noise(body: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let is_readable = |byte: &u8| matches!(byte, b' '..=b'~' | b'\t' | b'\n' | b'\r');
+    body.split(|byte| *byte == b'&').filter(move |part| {
+        value_of(part.trim_ascii_start()).is_some_and(|value| {
+            value.split(|byte| !is_readable(byte)).any(|run| run.len() >= 16)
+                || value.iter().filter(|byte| is_readable(byte)).count() * 4 >= value.len() * 3
+        })
+    })
 }
 
 /// Whether a PUT to this address stores a file, as in /files/build.sh. If the name of a program stands in it, the program gets the body. Only
@@ -52,6 +121,46 @@ pub fn names_a_file(path: &[u8]) -> bool {
     // Behind a semicolon stand values of the name in front of it, and not its ending.
     let last = names().next_back().unwrap_or_default();
     !last.contains(&b';') && ending(last).is_some() && !names().any(is_program)
+}
+
+/// The texts in a call of GWT, `7|0|2|https://example.com/|add|1|2|`. The third number says how many there are, and only numbers and short signs may
+/// follow. Nothing: it is none.
+pub fn texts_of_gwt(body: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut parts = body.trim_ascii().strip_suffix(b"|")?.split(|byte| *byte == b'|');
+    let mut number = || {
+        std::str::from_utf8(parts.next()?)
+            .ok()
+            .filter(|text| text.len() < 7 && text.bytes().all(|byte| byte.is_ascii_digit()))?
+            .parse::<usize>()
+            .ok()
+    };
+    let (version, _, count) = (number()?, number()?, number()?);
+    let texts: Vec<Vec<u8>> = parts.by_ref().take(count).map(<[u8]>::to_vec).collect();
+    // \! is a line in a text, and a backslash before it is one of its own.
+    let plain = |text: Vec<u8>| {
+        let mut plain = Vec::with_capacity(text.len());
+        let mut rest = &text[..];
+        while let Some((byte, more)) = rest.split_first() {
+            let taken = match (byte, more.first()) {
+                (b'\\', Some(b'!')) => {
+                    plain.push(b'|');
+                    1
+                }
+                (b'\\', Some(next)) => {
+                    plain.extend([b'\\', *next]);
+                    1
+                }
+                _ => {
+                    plain.push(*byte);
+                    0
+                }
+            };
+            rest = &more[taken..];
+        }
+        plain
+    };
+    let is_sign = |part: &[u8]| part.len() <= 24 && part.iter().all(|byte| byte.is_ascii_alphanumeric() || b"$_.+-".contains(byte));
+    ((5..10).contains(&version) && texts.len() == count && parts.all(is_sign)).then(|| texts.into_iter().map(plain).collect())
 }
 
 /// The sign between the documents of a sequence (RFC 7464) counts as well.
@@ -97,10 +206,14 @@ fn lossy(body: &[u8]) -> Cow<'_, [u8]> {
 /// Whether this is `name=value&…`. Some frameworks take a body without a type for a form. If there is a type, the text has to be written
 /// like a form to its end, or every file with settings would be one.
 fn is_form(body: &[u8], is_named: bool) -> bool {
+    value_of(body).is_some() && (!is_named || !body.iter().any(|byte| *byte <= b' ' || *byte >= 0x7f))
+}
+
+/// What stands behind `name=`.
+fn value_of(part: &[u8]) -> Option<&[u8]> {
     let is_name = |byte: &u8| byte.is_ascii_alphanumeric() || b"_-.[]%+$".contains(byte);
-    let end = body.iter().take(256).position(|byte| !is_name(byte));
-    let starts = end.is_some_and(|end| end > 0 && body[end] == b'=');
-    starts && (!is_named || !body.iter().any(|byte| *byte <= b' ' || *byte >= 0x7f))
+    let end = part.iter().take(256).position(|byte| !is_name(byte)).filter(|end| *end > 0)?;
+    part[end..].strip_prefix(b"=")
 }
 
 /// From this length on, letters and digits without a break are a file in base64.
@@ -242,6 +355,48 @@ mod tests {
         }
         for path in "/ /notes /v1.2/notes /notes/ /import.php /import.PHP7/x.txt /note;x.txt /a.jsp;v=1/x.txt /x.".split(' ') {
             assert!(!names_a_file(path.as_bytes()), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_call_of_gwt_says_how_many_texts_it_has() {
+        let texts = |body: &str| {
+            texts_of_gwt(body.as_bytes())
+                .map(|texts| texts.iter().map(|text| String::from_utf8_lossy(text).into_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            texts("7|0|2|https://example.com/|a\\!b \\\\\\u0041|1|-2.5|Abc$_|\n").unwrap(),
+            ["https://example.com/", "a|b \\\\\\u0041"]
+        );
+        for none in ["", "7|0|1|id|;id|", "7|0|3|a|b|", "7|0|1|id", "id|0|1|a|1|", "7|0|1|a|1|2 3|", "70|0|1|a|1|", "7|0|99999999|a|"] {
+            assert_eq!(texts(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn a_long_file_is_no_document_because_of_its_first_byte() {
+        for text in [
+            "{\"a\": 1",
+            "{ }",
+            "{'a\u{1}b':1}",
+            "{a=1}",
+            "{ // a",
+            "[1, 2]",
+            "[{\"a\":[\"b\"]}]",
+            "[[[true]",
+            "[\"a\"]",
+            "<a>",
+            "<?xml version",
+            "<!--",
+            "<a:b c",
+            "{\"a",
+            "[ ",
+            " <a/>",
+        ] {
+            assert!(begins_well(text.as_bytes()), "{text}");
+        }
+        for body in [&b"{\x01\x02"[..], b"<\x80^", b"<<", b"[\x02", b"{\"a\"\x02", b"[ab\x03", b"{a b", b"<a\x01", b"{{"] {
+            assert!(!begins_well(body), "{body:?}");
         }
     }
 

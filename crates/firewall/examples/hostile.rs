@@ -172,6 +172,13 @@ fn main() {
     measure("many different fields".into(), &|n| {
         plain("application/x-www-form-urlencoded", (0..n / 10).flat_map(|i| format!("a{i}={i}&").into_bytes()).collect())
     });
+    for text in ["a;id", "$(\\u0", "' or 1=1", "&Tab;%0d", "`,<\\.e"] {
+        measure(format!("many fields of {text}"), &|n| {
+            let text = encode(text.as_bytes());
+            let fields = (0..n / (text.len() + 8)).flat_map(|i| [b"a=", &text[..], format!("{i}&").as_bytes()].concat());
+            plain("application/x-www-form-urlencoded", fields.collect())
+        });
+    }
     measure("many fields without a value".into(), &|n| plain("application/x-www-form-urlencoded", fill(b"&", n)));
     measure("deep JSON".into(), &|n| plain("application/json", fill(b"[", n)));
     measure("deep JSON objects".into(), &|n| plain("application/json", fill(b"{\"a\":", n)));

@@ -17,6 +17,7 @@ cluster = { path = "../crates/cluster" }
 compress = { path = "../crates/compress" }
 dav = { path = "../crates/dav" }
 fastcgi = { path = "../crates/fastcgi" }
+firewall = { path = "../crates/firewall" }
 grpcweb = { path = "../crates/grpcweb" }
 http = { path = "../crates/http" }
 libfuzzer-sys = "0.4"
@@ -100,6 +101,13 @@ bench = false
 [[bin]]
 name = "rules_archive"
 path = "fuzz_targets/rules_archive.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "engine"
+path = "fuzz_targets/engine.rs"
 test = false
 doc = false
 bench = false

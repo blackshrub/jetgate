@@ -25,6 +25,7 @@ COPY packaging/welcome/index.html /usr/share/jetgate/welcome/
 COPY LICENSE licenses/GPL-3.0.txt /usr/share/doc/jetgate/
 COPY crates/firewall/src/injection/LICENSE /usr/share/doc/jetgate/LICENSE.libinjection
 COPY crates/firewall/crs/LICENSE /usr/share/doc/jetgate/LICENSE.coreruleset
+COPY licenses/firewall-model.txt /usr/share/doc/jetgate/LICENSE.model
 COPY packaging/files/LICENSE.dependencies /usr/share/doc/jetgate/
 # These lines only create the folders. The workers write large bodies to /var/tmp, so it belongs to their user.
 WORKDIR /var/lib/jetgate

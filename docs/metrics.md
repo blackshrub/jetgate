@@ -45,8 +45,8 @@ scrape_configs:
     scheme: https
 ```
 
-Use the name of the site as the target. The OWASP rules report requests that address the server by its IP address. If this cannot be
-avoided, write `rules off` in the block with the metrics.
+Use the name of the site as the target. With `rules owasp`, the firewall reports requests that address the server by its IP address. If
+this cannot be avoided, write `rules off` in the block with the metrics.
 
 ## Recommended alerts
 
@@ -111,10 +111,10 @@ groups:
 | `jetgate_cache_disk_hits_total` | counter | `cache` | Responses that came back from the disk. |
 | `jetgate_firewall_requests_total` | counter | `site`, `verdict` | Requests inspected by the firewall, by verdict. |
 | `jetgate_firewall_messages_total` | counter | `site`, `verdict` | WebSocket messages inspected by the firewall, by verdict. |
-| `jetgate_rules_info` | gauge | `version`, `state` | Versions of the OWASP rules: the one in use and, during a trial, the new one. |
-| `jetgate_rules_trial_refusals` | gauge | | Requests that only the rules on trial would have refused, since the trial began. |
-| `jetgate_rules_asked_timestamp_seconds` | gauge | | Time of the last query for newer OWASP rules, in seconds since 1970. |
-| `jetgate_rules_trouble` | gauge | | 1 if the last query for newer OWASP rules failed. The log states the reason. |
+| `jetgate_rules_info` | gauge | `set`, `version`, `state` | Versions of the rules of the firewall: the one in use and, during a trial, the new one. |
+| `jetgate_rules_trial_refusals` | gauge | `set` | Requests that only the rules on trial would have refused, since the trial began. |
+| `jetgate_rules_asked_timestamp_seconds` | gauge | `set` | Time of the last query for newer rules, in seconds since 1970. |
+| `jetgate_rules_trouble` | gauge | `set` | 1 if the last query for newer rules failed. The log states the reason. |
 | `jetgate_cluster_member_up` | gauge | `member` | 1 if another server of the cluster was heard within the last 5 seconds, otherwise 0. |
 | `jetgate_cluster_messages_refused_total` | counter | | Messages that were not accepted, because the sender has another key, another time or no place in the cluster. |
 | `jetgate_cluster_purges_lost_total` | counter | | Messages about purges that did not reach every server of the cluster, because more than 10,000 were waiting or a server that is there did not confirm them. One purge has up to three. |
@@ -152,7 +152,8 @@ groups:
 - **`result`:** the work of the cache. With `hit`, `stale`, `updating` and `revalidated`, the application did not have to produce the
   response again. With `miss`, `expired` and `bypass`, it did.
 - **`verdict`:** `passed`, `noticed` if a rule has written to the log, or `refused`.
-- **`state`:** `used` for the OWASP rules that decide, `trial` for [new ones that are being tested](firewall.md#self-updating-protection).
+- **`set`:** `engine` for the rules of the engine of jetgate, `owasp` for the OWASP rules. Only the sets that a site uses are listed.
+- **`state`:** `used` for the rules that decide, `trial` for [new ones that are being tested](firewall.md#self-updating-protection).
 
 The label `end` states how the connection of a TCP or TLS service ended, or the session of a UDP service. The access log uses the same
 words. Bytes are counted while the connection is open:

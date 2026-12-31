@@ -20,9 +20,36 @@ use tokens::json::quote;
 /// So many refusals of one visitor in the list look like somebody who tries doors.
 const MANY: usize = 5;
 
-/// What the rules of OWASP look for, by the first digits of their numbers, in the words of everyday. Whether a mistake is likely there:
-/// people do write about databases and HTML, but hardly a path to the passwords of the server.
+/// What the rules look for, by the first digits of their numbers, in the words of everyday. Whether a mistake is likely there: people do write
+/// about databases and HTML, but hardly a path to the passwords of the server. First the engine, then the rules of OWASP.
 const KINDS: &[(&str, &str, bool)] = &[
+    ("202000", "This way of asking (the method) is not usual for a page.", true),
+    ("202001", "Only attacks have a header field with this name.", false),
+    ("202002", "The end of a line or a zero stands in the address, where some programs stop reading.", false),
+    ("202003", "A zero stands in the text, where some programs stop reading.", false),
+    ("202004", "The parts of an upload are written in another way than browsers write them.", true),
+    ("202005", "The request is written in letters that hide what it says.", false),
+    ("202006", "This asks for an answer in letters that hide what it says.", false),
+    ("202007", "This looks like a file that somebody has left behind, and that no visitor should read.", false),
+    ("202008", "This looks like a path to files that no visitor should read.", false),
+    ("202009", "This looks like a path to files that no visitor should read.", false),
+    ("202010", "This would put a program on the server.", false),
+    ("202011", "This is what a program sends that searches servers for weak points.", false),
+    ("202020", "This looks like a path to files that no visitor should read.", false),
+    ("202021", "This looks like a path to files that no visitor should read.", false),
+    ("202022", "This looks like a command for the operating system.", false),
+    ("202023", "This looks like a command for the operating system.", false),
+    ("202024", "This looks like a command for a database.", true),
+    ("202025", "This looks like a condition for a database.", true),
+    ("202026", "This looks like HTML or a script that would run in the browser of others.", true),
+    ("202027", "This looks like program code in PHP.", false),
+    ("202028", "This looks like code for a template of the application.", false),
+    ("202029", "Here stands the address of another server, or one that only the server itself reaches.", true),
+    ("202030", "This looks like program code, or an object that runs when somebody opens it.", false),
+    ("202031", "This looks like a question to a directory or a document of the application.", false),
+    ("202032", "This could hide a second request inside the first one.", false),
+    ("202033", "This looks like an attack, though not like one of a known kind.", true),
+    ("20205", "The answer of the application shows visitors something that is only for you.", true),
     ("911", "This way of asking (the method) is not usual for a page.", true),
     ("913", "This is what a program sends that searches servers for weak points.", false),
     ("920", "The request is written in another way than browsers write it.", true),

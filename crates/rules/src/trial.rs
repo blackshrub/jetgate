@@ -125,7 +125,7 @@ pub fn check(new: &Path, used: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use firewall::source::built_in;
+    use firewall::source::owasp;
     use std::{env, fs, process};
 
     #[test]
@@ -133,16 +133,18 @@ mod tests {
         let samples = Sample::all();
         let harmless = samples.iter().filter(|sample| sample.is_harmless).count();
         assert!(harmless >= 60 && samples.len() - harmless >= 40, "{harmless} of {}", samples.len());
-        let mut judge = Judge::load(&built_in()).unwrap();
-        let wrong: Vec<_> = samples.iter().filter(|sample| !judge.is_right(sample)).map(|sample| sample.line).collect();
-        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        for set in crate::Set::ALL {
+            let mut judge = Judge::load(&set.built_in()).unwrap();
+            let wrong: Vec<_> = samples.iter().filter(|sample| !judge.is_right(sample)).map(|sample| sample.line).collect();
+            assert!(wrong.is_empty(), "{set:?}\n{}", wrong.join("\n"));
+        }
     }
 
     #[test]
     fn slow_rules_are_not_taken() {
         let fast = env::temp_dir().join(format!("jetgate-fast-rules-{}.conf", process::id()));
         fs::write(&fast, "SecRuleEngine On\n").unwrap();
-        let result = check(&built_in(), &fast);
+        let result = check(&owasp(), &fast);
         fs::remove_file(&fast).unwrap();
         assert!(result.is_err_and(|why| why.contains("times as long")));
     }

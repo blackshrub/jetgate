@@ -5,6 +5,7 @@ use crate::{
     body::{self, guess, guess::Guess, json, message, multipart, xml},
     filter::{Filter, Known, Quick, Scratch, Views, What},
     fold::{Fold, looks_at_last_match},
+    judge::effort,
     memo::Memo,
     memory::{Facts, Kept, Memory, Opened},
     operator::Operator,
@@ -66,7 +67,8 @@ pub enum Purpose {
 const ABOUT_KINDS: &[u32] = &[920420];
 /// and those that know no other methods, headers and names of files than those of pages.
 const ABOUT_FILES: &[u32] = &[
-    200_027, 200_074, 200_075, 200_076, 200_077, 200_078, 911_100, 920_340, 920_420, 920_440, 920_450, 920_451, 920_500, 920_640, 930_130,
+    200_027, 200_074, 200_075, 200_076, 200_077, 200_078, 202_000, 202_007, 202_008, 202_009, 911_100, 920_340, 920_420, 920_440, 920_450,
+    920_451, 920_500, 920_640, 930_130,
 ];
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -96,6 +98,36 @@ impl Value {
     /// The name and the data together.
     pub fn whole(&self) -> Span {
         Span { start: self.name.start, end: self.data.end }
+    }
+}
+
+/// Where a text stood in a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Place {
+    Address,
+    Value,
+    Name,
+    Cookie,
+    Header,
+    File,
+    Document,
+}
+
+impl Place {
+    fn of(source: Source) -> Option<Self> {
+        let is = |vars: &[Var]| vars.iter().any(|v| source.is(*v));
+        use Var::*;
+        Some(match () {
+            () if is(&[Args]) => Self::Value,
+            () if is(&[RequestHeaders]) => Self::Header,
+            () if is(&[RequestCookies]) => Self::Cookie,
+            () if is(&[ArgsNames, RequestCookiesNames]) => Self::Name,
+            () if is(&[RequestFilename]) => Self::Address,
+            () if is(&[Files, FilesNames]) => Self::File,
+            () if is(&[XmlText, XmlAttributes]) => Self::Document,
+            () => return None,
+        })
     }
 }
 
@@ -252,10 +284,14 @@ pub struct Inspection {
     force_body: bool,
     /// The body is stored as a file, as a PUT to /files/build.sh does.
     is_stored: bool,
+    /// Its address is the name of a program, as in `PUT /a.php`.
+    is_program: bool,
     request_body: bool,
     response_body: bool,
     /// The rules want to see a response of this type.
     response_fits: bool,
+    /// How much work it was to read what resembles an attack.
+    pub(crate) work: usize,
     /// Why the request was refused without a rule.
     refused: Option<&'static str>,
     body_length: usize,
@@ -275,6 +311,8 @@ pub struct Inspection {
     events: Vec<Event>,
     /// What only the audit log shows, each with the number of `events` before it.
     quiet: Vec<(usize, Event)>,
+    /// A rule that refuses has matched, whether the rules watch or not.
+    would_deny: bool,
     /// A rule ended the request.
     is_denied: bool,
     /// The first phase that runs again after an `allow`.
@@ -332,9 +370,11 @@ impl Default for Inspection {
             xml_arguments: xml::Mode::Off,
             force_body: false,
             is_stored: false,
+            is_program: false,
             request_body: false,
             response_body: false,
             response_fits: false,
+            work: 0,
             refused: None,
             body_length: 0,
             uploads: Vec::new(),
@@ -352,6 +392,7 @@ impl Default for Inspection {
             matches: Vec::new(),
             events: Vec::new(),
             quiet: Vec::new(),
+            would_deny: false,
             is_denied: false,
             resume: 0,
             started: Instant::now(),
@@ -592,6 +633,7 @@ impl Firewall {
         }
         t.events.clear();
         t.quiet.clear();
+        t.would_deny = false;
         t.add(&self.program, Var::InboundDataError, b"", b"0");
         t.text_left = self.program.settings.request_limit_without_files;
         t.read_message(&self.program, content);
@@ -684,6 +726,16 @@ impl Firewall {
             } else {
                 (at..end).find(|i| !t.removed.has(*i) && !(t.folded && self.fold.fixed.has(*i)))
             };
+            if t.work > effort::MOST {
+                let verdict = t.refuse(
+                    403,
+                    "too much of the request resembles an attack to read all of it. An address that has to take it needs \"rules off\"",
+                );
+                if t.mode == Mode::On {
+                    return verdict;
+                }
+                t.would_deny = true;
+            }
             let Some(i) = next else { return Verdict::Pass };
             let rule = &self.program.rules[i];
             t.rule = i;
@@ -868,7 +920,9 @@ impl Firewall {
             t.highest_severity = t.highest_severity.min(severity);
         }
         if let Some(mut e) = event {
-            e.denies = t.mode == Mode::On && matches!(rule.outcome, Outcome::Deny(_) | Outcome::Drop | Outcome::Redirect(..));
+            let refuses = matches!(rule.outcome, Outcome::Deny(_) | Outcome::Drop | Outcome::Redirect(..));
+            t.would_deny |= refuses;
+            e.denies = t.mode == Mode::On && refuses;
             t.is_denied |= e.denies;
             if rule.log {
                 e.fields = store(&mut t.arena, &fields);
@@ -1110,6 +1164,7 @@ impl Inspection {
         self.response_fits = false;
         self.opened.clear();
         self.loose = false;
+        self.work = 0;
         self.refused = None;
         self.body_length = 0;
         self.uploads.clear();
@@ -1126,7 +1181,7 @@ impl Inspection {
         self.matches.clear();
         self.events.clear();
         self.quiet.clear();
-        self.is_denied = false;
+        (self.would_deny, self.is_denied) = (false, false);
         self.resume = 0;
         self.started = Instant::now();
     }
@@ -1271,6 +1326,9 @@ impl Inspection {
         percent_decode(path, &mut decoded);
         let path = &decoded[..];
         self.is_stored = matches!(r.method, b"PUT" | b"PATCH") && guess::names_a_file(path);
+        self.is_program = p.settings.reads_loosely
+            && matches!(r.method, b"PUT" | b"PATCH")
+            && path.to_ascii_lowercase().windows(4).any(|part| part == b".php" || part == b".inc");
         self.add(p, RequestFilename, b"", path);
         self.add(p, PathInfo, b"", path);
         let base = path.iter().rposition(|b| matches!(b, b'/' | b'\\')).map_or(0, |n| n + 1);
@@ -1364,7 +1422,7 @@ impl Inspection {
 
     /// Whether somebody sends this text to an application that reads it as it is, and not as a file to keep.
     fn is_one_value(&self, body: &[u8]) -> bool {
-        !self.is_stored && guess::is_text(body)
+        !self.is_stored && (guess::is_text(body) || guess::is_nearly_text(body))
     }
 
     fn read_body(&mut self, p: &Program, body: &[u8]) {
@@ -1377,12 +1435,13 @@ impl Inspection {
         self.text_left = limit;
         let whole = body;
         let body = &body[..body.len().min(limit)];
-        // Of JSON and of forms with files only the texts count, and a file may be a part of them.
+        // Of JSON and of forms with files only the texts count, and a file may be a part of them. What comes without a name for its form is
+        // measured where it is read, because it may be a file as well.
         let is_whole = match self.processor {
             Some(Processor::Multipart) => true,
             Some(Processor::Json) if !p.settings.has_own_limit => true,
             Some(_) => whole.len() <= limit,
-            None => whole.len() <= limit || !self.force_body,
+            None => true,
         };
         if !is_whole {
             self.complain(body::TOO_BIG);
@@ -1408,7 +1467,23 @@ impl Inspection {
             Some(Processor::Json) => {
                 let text = guess::in_utf8(whole);
                 let each = &mut |name: &[u8], value: Option<&[u8]>| self.add_argument(p, Source::BODY, name, value);
-                json::parse_all(&text, p.settings.json_depth, p.reads_all, each).err().map(|(why, _)| why)
+                match json::parse_all(&text, p.settings.json_depth, p.reads_all, each) {
+                    // Some send a message or a packed document as JSON, and some applications read JSON in a looser way. So what is left is
+                    // one value.
+                    Err((why, at)) if p.settings.reads_loosely && !json::is_too_much(why) => {
+                        let first = text.iter().find(|byte| !guess::is_blank(**byte));
+                        let rest = &text[if matches!(first, Some(b'{' | b'[' | b'"')) { at } else { 0 }..];
+                        let is_inside = first == Some(&b'{') && !rest.starts_with(b"{");
+                        self.add_argument(
+                            p,
+                            Source::BODY,
+                            b"json",
+                            Some(&if is_inside { Cow::Owned([b"{", rest].concat()) } else { Cow::Borrowed(rest) }),
+                        )
+                        .err()
+                    }
+                    result => result.err().map(|(why, _)| why),
+                }
             }
             Some(Processor::Xml) => {
                 let mut text = Vec::new();
@@ -1436,6 +1511,13 @@ impl Inspection {
             Some(Processor::Multipart) => {
                 let kind = self.arena[self.content_type.range()].to_vec();
                 let s = &p.settings;
+                // Without a line that parts it nobody can read a form in it.
+                if s.reads_loosely
+                    && !kind.to_ascii_lowercase().windows(8).any(|w| w == b"boundary")
+                    && !whole.trim_ascii_start().starts_with(b"--")
+                {
+                    return self.read_unnamed(p, b"text/plain", whole, true);
+                }
                 self.multipart = multipart::parse_with(&kind, whole, limit, s.upload_limit, &mut |var, name, value| {
                     if var == FilesTmpContent {
                         if !s.save_uploads && !s.keep_uploads {
@@ -1471,8 +1553,11 @@ impl Inspection {
                 self.multipart.error
             }
             None => {
-                if self.force_body {
+                if self.force_body || self.is_program {
                     self.add(p, RequestBody, b"", body);
+                } else if p.settings.reads_loosely {
+                    // What a file is stands at its beginning, and an upload may be long.
+                    self.add(p, RequestBody, b"", &body[..body.len().min(64)]);
                 }
                 let kind = self.arena[self.content_type.range()].to_vec();
                 if media_type(&kind).eq_ignore_ascii_case(b"application/graphql") {
@@ -1533,7 +1618,24 @@ impl Inspection {
             return;
         }
         let limit = p.settings.request_limit_without_files;
+        if p.settings.reads_loosely
+            && media_type(kind).eq_ignore_ascii_case(b"text/x-gwt-rpc")
+            && body.len() <= limit
+            && let Some(texts) = guess::texts_of_gwt(body)
+        {
+            for (n, text) in texts.iter().enumerate() {
+                if let Err(e) = self.add_argument(p, Source::BODY, format!("gwt.{n}").as_bytes(), Some(text)) {
+                    return self.complain(e);
+                }
+            }
+            return;
+        }
         match guess::guess(body, !kind.is_empty()) {
+            Guess::Json(_) | Guess::Xml if p.settings.reads_loosely && body.len() > limit && !guess::begins_well(body) => {
+                if is_outside {
+                    self.read_text(p, body);
+                }
+            }
             Guess::Json(text) => self.read_loose_json(p, &text, is_outside),
             Guess::Xml if body.len() > limit => self.complain(body::TOO_BIG),
             Guess::Xml => {
@@ -1563,13 +1665,18 @@ impl Inspection {
     /// A text in no form that is known here. An application that reads it reads it as it is, so it is one value.
     fn read_text(&mut self, p: &Program, body: &[u8]) {
         if !self.is_one_value(body) {
+            if !self.is_stored {
+                guess::form_in_noise(body).for_each(|part| self.read_arguments(p, part, Source::BODY));
+            }
             return;
         }
         if body.len() > p.settings.request_limit_without_files {
             return self.complain(body::TOO_BIG);
         }
-        if let Err(e) = self.add_argument(p, Source::BODY, b"request_body", Some(&guess::in_utf8(body))) {
-            self.complain(e);
+        for text in guess::texts(&guess::in_utf8(body)) {
+            if let Err(e) = self.add_argument(p, Source::BODY, b"request_body", Some(text)) {
+                return self.complain(e);
+            }
         }
     }
 
@@ -1591,11 +1698,15 @@ impl Inspection {
     fn read_loose_json(&mut self, p: &Program, text: &[u8], is_outside: bool) {
         let each = &mut |name: &[u8], value: Option<&[u8]>| self.add_argument(p, Source::BODY, name, value);
         let Err((why, at)) = json::parse_all(text, p.settings.json_depth, p.reads_all, each) else { return };
-        if [body::TOO_MANY, body::TOO_BIG, json::TOO_DEEP, json::TOO_LONG].contains(&why) {
+        if json::is_too_much(why) {
             return self.complain(why);
         }
         if text.starts_with(b"{") && !text.starts_with(b"{{") && !text.starts_with(b"{\\") {
-            if let Err(e) = self.add_argument(p, Source::BODY, b"json", Some(&text[at..])) {
+            let rest = &text[at..];
+            // With its bracket the engine sees that programs could read what is left as an object.
+            let rest: Cow<[u8]> =
+                if p.settings.reads_loosely && !rest.starts_with(b"{") { [b"{", rest].concat().into() } else { rest.into() };
+            if let Err(e) = self.add_argument(p, Source::BODY, b"json", Some(&rest)) {
                 self.complain(e);
             }
         } else if is_outside {
@@ -2322,9 +2433,16 @@ impl Inspection {
     }
 
     /// Whether a rule has only noticed what it would have refused, because the rules watch.
-    pub fn would_refuse(&self, p: &Program) -> bool {
-        let refuses = |e: &Event| matches!(p.rules[e.rule].outcome, Outcome::Deny(_) | Outcome::Drop | Outcome::Redirect(..));
-        !self.is_denied && self.events.iter().any(refuses)
+    pub fn would_refuse(&self) -> bool {
+        self.would_deny && !self.is_denied
+    }
+
+    /// Every text that the visitor has sent: where it stood, its name and the text.
+    pub fn sent(&self) -> impl Iterator<Item = (Place, &[u8], &[u8])> {
+        self.values.iter().filter_map(|v| {
+            let place = Place::of(v.source)?;
+            Some((place, &self.arena[v.name.range()], &self.arena[v.data.range()]))
+        })
     }
 
     /// The parts of the request in which a rule has found something, for example `ARGS:comment`.
@@ -2371,6 +2489,11 @@ impl Inspection {
     /// The firewall ended the request.
     pub(crate) fn is_interrupted(&self) -> bool {
         self.is_denied || self.refused.is_some()
+    }
+
+    /// How much of the work that a request may cause the readers of the languages had with this one. At more than 1 it is refused.
+    pub fn work(&self) -> f64 {
+        self.work as f64 / effort::MOST as f64
     }
 
     /// Why the request was refused, when it was not a rule that did it.
@@ -2781,6 +2904,22 @@ mod tests {
         for broken in values.into_iter().chain(names) {
             let body = [b"{\"a\":\"1\",", broken].concat();
             check("", &[("Content-Type", "text/plain")], &body, &[(2, "ARGS:json.a", "1"), (2, "ARGS:json", ".*<b>.+")]);
+        }
+    }
+
+    /// A body that says it is JSON and is not: what cannot be read stands as one value.
+    #[test]
+    fn what_nobody_can_read_as_json_is_one_value() {
+        let broken = b"{\"a\":\"1\",\"b\":\"<b>\x01\"}";
+        let looser = format!("{JSON}\nSecReadBodyLoosely On");
+        for (body, left) in [
+            (&broken[..], ".+<b>.{3}"),
+            (b"[\"<b>\\x\"]", ".<b>.{4}"),
+            (b"{'a':'<b>'}", ".'a':'<b>'."),
+            (b"5 or 1=1", "5 or 1=1"),
+            (b"\xff<b>", ".+<b>"),
+        ] {
+            check(&looser, &[("Content-Type", "application/json")], body, &[(2, "ARGS:json", left), (2, "REQBODY_ERROR", "0")]);
         }
     }
 

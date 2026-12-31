@@ -407,11 +407,18 @@ fn the_firewall_reads_bodies() {
     assert!(!application.saw("attack"));
 }
 
-/// The rules that are a part of the program, with nothing said about them.
+/// The rules that are a part of the program: the engine, with nothing said about them, and those of OWASP.
 #[test]
 fn the_firewall_reads_json_and_xml() {
+    // The engine reads what is no JSON as a text.
+    for (rules, unreadable) in [("", 200), ("rules owasp\n", 400)] {
+        check_bodies(rules, unreadable);
+    }
+}
+
+fn check_bodies(rules: &str, unreadable: u16) {
     let application = Application::start();
-    let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\napp {}\n}}\n", application.address), &[]);
+    let server = Server::with(&format!("{rules}example.org {{\nlisten 127.0.0.1:0\napp {}\n}}\n", application.address), &[]);
     let ask = |kind: &str, body: &str| {
         let head = format!("Connection: close\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n", body.len());
         send_in_halves(&server, &post("/echo", &head, body.as_bytes()), 160).0
@@ -434,8 +441,9 @@ fn the_firewall_reads_json_and_xml() {
         ("text/xml", "<order><item number=\"2\">Bottle</item></order>", 200),
         ("text/xml", &format!("<order><item>{SQL}</item></order>"), 403),
         ("application/soap+xml", "<order item=\"&lt;script&gt;alert(1)&lt;/script&gt;\"/>", 403),
-        // Nobody knows what is in a body that cannot be read, and in the part that is not read.
-        ("application/json", r#"{"name":"#, 400),
+        ("application/json", &format!("{{\"id\":\"{SQL}\""), if unreadable == 200 { 403 } else { 400 }),
+        ("application/json", r#"{"name":"#, unreadable),
+        // Nobody knows what is in the part that is not read.
         ("application/json", &many(200_000), 200),
         ("application/json", &words(90_000), 200),
         ("application/json", &words(110_000), 413),
@@ -443,7 +451,7 @@ fn the_firewall_reads_json_and_xml() {
         ("application/json", &long(8_600_000), 413),
         ("application/x-www-form-urlencoded", &format!("text={}", "word+".repeat(1_720_000)), 413),
     ] {
-        assert_eq!(ask(kind, body), status, "{kind}: {}", &body[..body.len().min(120)]);
+        assert_eq!(ask(kind, body), status, "{rules}{kind}: {}", &body[..body.len().min(120)]);
     }
     assert!(server.logged("The request body is longer than what the rules read."));
 }

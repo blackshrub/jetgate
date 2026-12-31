@@ -340,8 +340,10 @@ pub(super) fn rules(name: &str) -> String {
         );
     }
     for address in application.names {
-        let without: String =
-            [200_027, 200_074, 200_076, 200_077, 200_078, 920_440, 930_130].map(|rule| format!(",ctl:ruleRemoveById={rule}")).concat();
+        let without: String = [200_027, 200_074, 200_076, 200_077, 200_078, 202_007, 202_008, 202_009, 920_440, 930_130]
+            .map(|rule| format!(",ctl:ruleRemoveById={rule}"))
+            .concat()
+            + ",ctl:ruleRemoveTargetById=202021;REQUEST_FILENAME";
         rules += &format!("SecRule REQUEST_FILENAME \"@rx {BELOW}{address}\" \"id:{},phase:1,t:none,pass,nolog{without}\"\n", next());
     }
     for address in application.stores {

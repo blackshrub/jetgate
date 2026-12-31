@@ -35,6 +35,9 @@ fn the_editor_of_one_site_works_and_attacks_are_refused() {
     let server = Server::with(&config, &[]);
     assert_eq!(save(&server, "blog.test", POST), 200);
     assert_eq!(save(&server, "blog.test", "/index.php?rest_route=%2Fwp%2Fv2%2Fposts%2F12&_locale=user"), 200);
+    let widget = r#"{"requests":[{"path":"/wp/v2/widgets/block-7","method":"PUT","body":{"id":"block-7","instance":{"raw":{"content":"<script>document.title = 'Hi';</script>"}}}}]}"#;
+    assert_eq!(send(&server, "blog.test", "/wp-json/batch/v1?_locale=user", JSON, widget), 200);
+    assert_eq!(send(&server, "blog.test", "/wp-json/batch/v1?_locale=user", JSON, &widget.replace("\"raw\"", "\"form\"")), 403);
     // Neither another site nor a path without the profile becomes weaker.
     assert_eq!(save(&server, "shop.test", POST), 403);
     assert_eq!(save(&server, "blog.test", &format!("/raw{POST}")), 403);
@@ -61,15 +64,19 @@ fn the_editor_of_one_site_works_and_attacks_are_refused() {
 #[test]
 fn own_rules_and_exceptions_count_beside_it() {
     let application = Application::start();
-    let config = format!("blog.test {{\nlisten 127.0.0.1:0\nrules on own.conf\nprofile wordpress\napp {}\n}}\n", application.address);
-    let own = "SecRule REQUEST_HEADERS:X-Own \"@streq no\" \"id:1,phase:1,deny,status:403\"\n";
-    let server = Server::with(&config, &[("own.conf", own), ("allowed.rules", "blog.test/comment/* 942100 ARGS:text\n")]);
-    let honest = "text=1%27+or+%271%27%3D%271+is+what+the+book+explains";
-    assert_eq!(save(&server, "blog.test", POST), 200);
-    assert_eq!(send(&server, "blog.test", "/comment/17", FORM, honest), 200);
-    assert_eq!(send(&server, "blog.test", "/other/17", FORM, honest), 403);
-    assert_eq!(send(&server, "blog.test", "/", "", ""), 200);
-    assert_eq!(send(&server, "blog.test", "/", "X-Own: no\r\n", ""), 403);
+    for (rules, number) in [("on", "202024"), ("owasp", "942100")] {
+        let config =
+            format!("blog.test {{\nlisten 127.0.0.1:0\nrules {rules} own.conf\nprofile wordpress\napp {}\n}}\n", application.address);
+        let own = "SecRule REQUEST_HEADERS:X-Own \"@streq no\" \"id:1,phase:1,deny,status:403\"\n";
+        let allowed = format!("blog.test/comment/* {number} ARGS:text\n");
+        let server = Server::with(&config, &[("own.conf", own), ("allowed.rules", &allowed)]);
+        let honest = "text=1%27+or+%271%27%3D%271+is+what+the+book+explains";
+        assert_eq!(save(&server, "blog.test", POST), 200);
+        assert_eq!(send(&server, "blog.test", "/comment/17", FORM, honest), 200);
+        assert_eq!(send(&server, "blog.test", "/other/17", FORM, honest), 403);
+        assert_eq!(send(&server, "blog.test", "/", "", ""), 200);
+        assert_eq!(send(&server, "blog.test", "/", "X-Own: no\r\n", ""), 403);
+    }
 }
 
 const JSON: &str = "Content-Type: application/json\r\n";
@@ -77,7 +84,7 @@ const JSON: &str = "Content-Type: application/json\r\n";
 const WIKI: &str = "Content-Type: application/x-www-form-urlencoded\r\nCookie: DW4f2a=YW5u\r\n";
 const UPLOAD: &str = "Content-Type: application/octet-stream\r\nCookie: DW4f2a=YW5u\r\n";
 
-/// What the users of each application do, and the OWASP rules alone refuse.
+/// What the users of each application do, and the OWASP rules alone refuse. Some of it the engine knows by itself.
 const HONEST: &[(&str, &str, &str, &str)] = &[
     (
         "nextcloud",
@@ -297,11 +304,15 @@ fn a_site_can_change_its_profile_on_reload() {
 
 #[test]
 fn each_application_works_and_its_open_forms_are_checked() {
+    ["on", "owasp"].into_iter().for_each(check_applications);
+}
+
+fn check_applications(rules: &str) {
     let application = Application::start();
     let mut sites: Vec<&str> = HONEST.iter().chain(TODAY).map(|row| row.0).chain(["off"]).collect();
     sites.dedup();
     let site = |name: &str| format!("{name}.test {{\nlisten 127.0.0.1:0\nprofile {name}\napp {}\n}}\n", application.address);
-    let server = Server::with(&sites.into_iter().map(site).collect::<String>(), &[]);
+    let server = Server::with(&sites.into_iter().map(site).fold(format!("rules {rules}\n"), |all, one| all + &one), &[]);
     let mut wrong = String::new();
     let mut expect = |host: &str, (target, more, body): (&str, &str, &str), status: u16| {
         let found = send(&server, &format!("{host}.test"), target, more, body);
@@ -311,7 +322,9 @@ fn each_application_works_and_its_open_forms_are_checked() {
     };
     for &(name, target, more, body) in HONEST.iter().chain(TODAY) {
         expect(name, (target, more, body), 200);
-        expect("off", (target, more, body), if FILES.contains(&target) { 200 } else { 403 });
+        if rules == "owasp" {
+            expect("off", (target, more, body), if FILES.contains(&target) { 200 } else { 403 });
+        }
         expect(name, ("/index.php?id=1%27%20UNION%20SELECT%20pass%20FROM%20users--%20-", "", ""), 403);
     }
     for &(name, target, more, body) in OPEN {
@@ -332,7 +345,7 @@ fn each_application_works_and_its_open_forms_are_checked() {
     expect("mattermost", ("/hooks/x7k2", JSON, ALERT), 403);
     // The other requests of the page that uploads files.
     expect("dokuwiki", ("/lib/exe/ajax.php", WIKI, "call=lock&id=start"), 200);
-    assert!(wrong.is_empty(), "{wrong}");
+    assert!(wrong.is_empty(), "rules {rules}\n{wrong}");
 }
 
 #[test]

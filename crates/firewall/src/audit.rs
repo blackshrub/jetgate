@@ -280,7 +280,11 @@ fn native(p: &Program, t: &Inspection, about: &About, body: &[u8], out: &mut Vec
                 }
                 if let Some(reason) = t.refused() {
                     out.extend_from_slice(prefix);
-                    _ = writeln!(out, "ModSecurity: Access denied with code {}. {reason}", about.status);
+                    _ = if t.would_refuse() {
+                        writeln!(out, "ModSecurity: Warning. {reason}")
+                    } else {
+                        writeln!(out, "ModSecurity: Access denied with code {}. {reason}", about.status)
+                    };
                 }
             }
             // ModSecurity 3 has nothing to say in the others either.

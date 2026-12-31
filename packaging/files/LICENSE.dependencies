@@ -5,6 +5,9 @@ Copyright (c) 2026 blackshrub and jetgate contributors.
 GNU Lesser General Public License version 3 only (LGPL-3.0-only).
 See LICENSE and GPL-3.0.txt. This software comes without warranty.
 
+The statistical model of the firewall (engine.model) has a license of its
+own, the jetgate Model License 1.0. See LICENSE.model.
+
 For the corresponding source, download jetgate-VERSION-source.tar.zst
 for your version from https://github.com/blackshrub/jetgate/releases
 or https://jetgate.io/packages/source/ using the same file name.

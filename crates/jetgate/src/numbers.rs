@@ -13,7 +13,6 @@ use crate::{
     server::{self, Shared},
     setup::{Live, Setup},
 };
-use ::rules::state::in_program;
 use config::model::{CacheStore, Site, Stream};
 use std::{
     cell::{Cell, RefCell},
@@ -502,7 +501,7 @@ struct Sum {
     writing: u64,
     handshakes: Handshakes,
     certificates: BTreeMap<String, (Option<u64>, bool)>,
-    rules: Option<Told>,
+    rules: Vec<Told>,
 }
 
 impl Sum {
@@ -517,7 +516,7 @@ impl Sum {
         let all = given.try_iter().collect::<Option<Vec<Own>>>().filter(|_| are_all_here)?;
         let live = all.first()?.live.clone();
         let certificates = certificates::numbers(&live, clock::since_1970() / 1000);
-        let rules = Told::now(&live).and_then(Result::ok);
+        let rules = Told::last(&live);
         let (sites, streams, members, handshakes) = Default::default();
         let mut sum = Self { shared, live, sites, streams, members, connections: 0, writing: 0, handshakes, certificates, rules };
         all.iter().for_each(|own| sum.add(own));
@@ -782,31 +781,33 @@ const NUMBERS: [Number; 53] = [
             all.for_each(|(verdict, number)| page.line(&[("site", site), ("verdict", verdict)], number));
         }
     }),
-    ("jetgate_rules_info", GAUGE, "Versions of the OWASP rules: the one in use and, during a trial, the new one.", |page, sum| {
-        let Some(rules) = &sum.rules else { return };
-        let versions = [("used", rules.used.or_else(in_program)), ("trial", rules.trial.map(|(version, _)| version))];
-        for (state, version) in versions {
-            version.iter().for_each(|version| page.line(&[("version", &version.to_string()), ("state", state)], 1));
-        }
-    }),
+    (
+        "jetgate_rules_info",
+        GAUGE,
+        "Versions of the rules of the firewall: the one in use and, during a trial, the new one.",
+        |page, sum| {
+            for rules in &sum.rules {
+                let used = rules.used.or_else(|| rules.set.in_program());
+                for (state, version) in [("used", used), ("trial", rules.trial.map(|(version, _)| version))] {
+                    let Some(version) = version.map(|version| version.to_string()) else { continue };
+                    page.line(&[("set", rules.set.word()), ("version", &version), ("state", state)], 1);
+                }
+            }
+        },
+    ),
     (
         "jetgate_rules_trial_refusals",
         GAUGE,
         "Requests that only the rules on trial would have refused, since the trial began.",
-        |page, sum| {
-            sum.rules.iter().for_each(|rules| page.line(&[], rules.alone));
-        },
+        |page, sum| sum.rules.iter().for_each(|rules| page.line(&[("set", rules.set.word())], rules.alone)),
     ),
-    (
-        "jetgate_rules_asked_timestamp_seconds",
-        GAUGE,
-        "Time of the last query for newer OWASP rules, in seconds since 1970.",
-        |page, sum| {
-            sum.rules.iter().filter_map(|rules| rules.state.asked).for_each(|asked| page.line(&[], asked));
-        },
-    ),
-    ("jetgate_rules_trouble", GAUGE, "1 if the last query for newer OWASP rules failed. The log states the reason.", |page, sum| {
-        sum.rules.iter().for_each(|rules| page.line(&[], u8::from(rules.state.said.is_some())));
+    ("jetgate_rules_asked_timestamp_seconds", GAUGE, "Time of the last query for newer rules, in seconds since 1970.", |page, sum| {
+        for rules in &sum.rules {
+            rules.state.asked.into_iter().for_each(|asked| page.line(&[("set", rules.set.word())], asked));
+        }
+    }),
+    ("jetgate_rules_trouble", GAUGE, "1 if the last query for newer rules failed. The log states the reason.", |page, sum| {
+        sum.rules.iter().for_each(|rules| page.line(&[("set", rules.set.word())], u8::from(rules.state.said.is_some())));
     }),
     (
         "jetgate_cluster_member_up",

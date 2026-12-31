@@ -9,7 +9,7 @@ priority: optional
 maintainer: blackshrub <12421725+blackshrub@users.noreply.github.com>
 vendor: jetgate
 homepage: https://jetgate.io
-license: LGPL-3.0-only
+license: LGPL-3.0-only AND LicenseRef-jetgate-model
 description: |
   Web server, load balancer, cache, firewall and TLS certificates in one program.
   jetgate serves files and forwards requests to applications over HTTP/1.1,
@@ -38,6 +38,8 @@ contents:
     dst: /usr/share/doc/jetgate/LICENSE
   - src: licenses/GPL-3.0.txt
     dst: /usr/share/doc/jetgate/GPL-3.0.txt
+  - src: licenses/firewall-model.txt
+    dst: /usr/share/doc/jetgate/LICENSE.model
   - src: crates/firewall/src/injection/LICENSE
     dst: /usr/share/doc/jetgate/LICENSE.libinjection
   - src: crates/firewall/crs/LICENSE
