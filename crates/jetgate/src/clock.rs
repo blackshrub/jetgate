@@ -137,6 +137,12 @@ pub fn written(format: &str, second: u64, is_local: bool) -> Vec<u8> {
     out
 }
 
+/// How many seconds it takes until this second of the day comes next. At the second itself, that is tomorrow.
+pub fn until(second: u32, now: u64) -> u64 {
+    let left = (u64::from(second) + 86_400 - now % 86_400) % 86_400;
+    if left == 0 { 86_400 } else { left }
+}
+
 /// The seconds that local time is ahead of UTC, which change with summer time.
 pub fn local_offset(second: u64) -> i64 {
     local_time(second).tm_gmtoff
@@ -175,6 +181,13 @@ pub fn is_first_in_minute(mark: &AtomicU64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_time_of_day_comes_today_or_tomorrow() {
+        let day = 20_000 * 86_400_u64;
+        let left = |second: u32, now: u64| until(second, day + now);
+        assert_eq!([left(10_800, 0), left(10_800, 10_799), left(10_800, 10_800), left(0, 1)], [10_800, 1, 86_400, 86_399]);
+    }
 
     #[test]
     fn dates_are_written_as_a_page_wants_them() {

@@ -242,6 +242,18 @@ pub(crate) fn servers(lines: &[Line]) -> impl Iterator<Item = &Line> {
     lines.iter().chain(inside).filter(|line| line.name() == "server" && line.block.is_some())
 }
 
+/// Of several tables for one value, nginx takes the last. Programs that write a file for each site repeat theirs in every one.
+fn keep_last_tables(lines: &mut Vec<Line>) {
+    let mut known = HashSet::new();
+    let mut kept: Vec<Line> = std::mem::take(lines).into_iter().rev().collect();
+    kept.retain(|line| {
+        let is_table = matches!(line.name(), "map" | "geo" | "split_clients") && line.block.is_some();
+        !is_table || line.words.last().is_none_or(|name| known.insert(name.text.clone()))
+    });
+    kept.reverse();
+    *lines = kept;
+}
+
 /// The names of a site as they stand there, or its port if it has none.
 pub(crate) fn names(server: &Line) -> String {
     let all = |name: &str| -> Vec<&str> {
@@ -843,10 +855,11 @@ pub fn translate(lines: &[Line]) -> Translated {
         lines.iter().filter(|line| line.name() == name).flat_map(|line| line.block.clone().unwrap_or_default()).collect()
     };
     let has = |name: &str| lines.iter().any(|line| line.name() == name);
-    let (websites, streams) = (inside("http"), inside("stream"));
     // A single file of `conf.d` or `sites-enabled` is the inside of `http`.
     let is_piece = !has("http") && !has("stream");
-    let http: &[Line] = if is_piece { lines } else { &websites };
+    let (mut http, mut streams) = (if is_piece { lines.to_vec() } else { inside("http") }, inside("stream"));
+    [&mut http, &mut streams].into_iter().for_each(keep_last_tables);
+    let http = &http[..];
     let mut out = Vec::new();
     if !is_piece {
         for line in lines.iter().filter(|line| !matches!(line.name(), "http" | "stream")) {
@@ -1743,8 +1756,15 @@ impl Translator<'_> {
                 let text = match &*first.text {
                     "max" => "never",
                     "epoch" => "always",
+                    text if text.starts_with('@')
+                        && let Some(time) = crate::load::time(&text[1..]).filter(|time| time.as_secs() < 86_400) =>
+                    {
+                        let (hour, minute, second) = (time.as_secs() / 3600, time.as_secs() / 60 % 60, time.as_secs() % 60);
+                        let second = if second == 0 { String::new() } else { format!(":{second:02}") };
+                        return out.push(make(line, "expires", vec![own("at"), own(&format!("{hour:02}:{minute:02}{second}"))]));
+                    }
                     text if text == "modified" || text.contains(['@', '$']) => {
-                        let text = "jetgate only takes a fixed time after \"expires\" for now";
+                        let text = "jetgate only takes a fixed time or a time of day after \"expires\" for now";
                         return self.wrong(line.at(), text, Fix::Line("expires 30d;".to_owned()));
                     }
                     text => text,
@@ -3099,7 +3119,9 @@ impl Translator<'_> {
             let is_empty = !lines.iter().any(|line| matches!(line.name(), "location" | "root" | "if" | "rewrite"));
             let refuses =
                 lines.iter().any(|line| line.name() == "ssl_reject_handshake" && line.words.get(1).is_some_and(|word| word.text == "on"));
-            let needless = if names.is_empty() && is_empty && (refuses || answers.is_some_and(|word| word.text == "444")) {
+            // A certificate for such a name would be of no use to anybody.
+            let is_unnamed = names.is_empty() || (refuses && names.iter().all(|name| !name.text.contains(['.', '*'])));
+            let needless = if is_unnamed && is_empty && (refuses || answers.is_some_and(|word| word.text == "444")) {
                 Some("names that no site has are refused without it")
             } else {
                 None
@@ -4075,6 +4097,29 @@ mod tests {
         let group = &config.groups[0];
         assert_eq!(group.pick, crate::model::Pick::Fastest);
         assert_eq!([0, 1].map(|n| group.members[n].slow_start.as_secs()), [30, 0]);
+    }
+
+    /// The files of Nginx Proxy Manager: each site brings the same tables along, and a site for nobody has a name of its own.
+    #[test]
+    fn what_programs_write_that_keep_a_file_for_each_site() {
+        let site = |name: &str, age: u32| {
+            format!(
+                "map $scheme $hsts {{ https \"max-age={age}\"; }}
+                server {{ listen 80; server_name {name}; add_header Strict-Transport-Security $hsts;
+                    location / {{ proxy_pass http://127.0.0.1:3000; }} location /a/ {{ expires @30m; root /var/www; }} }}"
+            )
+        };
+        let local = "server { listen 443 ssl default_server; server_name localhost; ssl_reject_handshake on; return 444; }";
+        let (new, _) = good(&format!("http {{ {} {} {local} }}", site("a.example.com", 1), site("b.example.com", 2)));
+        assert_eq!((new.matches("map {hsts}").count(), new.contains("max-age=2"), new.contains("max-age=1")), (1, true, false), "{new}");
+        assert!(new.contains("expires at 00:30") && !new.contains("localhost"), "{new}");
+        for (theirs, ours) in [("@3h", "at 03:00"), ("@23h59m30s", "at 23:59:30"), ("@0", "at 00:00")] {
+            let (new, _) = good(&format!("server {{ listen 80; server_name a.test; root /var/www; expires {theirs}; }}"));
+            assert!(new.contains(&format!("expires {ours}\n")), "{new}");
+        }
+        assert_eq!(say("server { listen 80; root /var/www; expires @24h; }").1.len(), 1);
+        // One that others can ask for stays, whatever it does with them.
+        assert!(say("server { listen 443 ssl; server_name a.example.com; return 444; }").0.contains("a.example.com"));
     }
 
     #[test]

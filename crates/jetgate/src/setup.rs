@@ -1154,6 +1154,10 @@ impl Setup {
         let (until, how) = match expires {
             Expires::In(seconds) if seconds >= 0 => (clock::date(now + seconds as u64), format!("max-age={seconds}")),
             Expires::In(seconds) => (clock::date(now.saturating_sub(seconds.unsigned_abs())), "no-cache".to_owned()),
+            Expires::At(second) => {
+                let left = clock::until(second, now.saturating_add_signed(clock::local_offset(now)));
+                (clock::date(now + left), format!("max-age={left}"))
+            }
             Expires::Never => (clock::date(now + 315_360_000), "max-age=315360000".to_owned()),
             Expires::Always => (clock::date(1), "no-cache".to_owned()),
         };

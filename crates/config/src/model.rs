@@ -1253,6 +1253,8 @@ pub struct Compress {
 pub enum Expires {
     /// Seconds from now. Negative: do not keep it.
     In(i64),
+    /// Until this second of the day comes next.
+    At(u32),
     Never,
     Always,
 }

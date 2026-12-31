@@ -60,6 +60,18 @@ pub fn time(text: &str) -> Option<Duration> {
     (!text.is_empty()).then_some(sum)
 }
 
+/// Reads a time of day, `03:00` or `23:59:30`, as seconds since midnight.
+fn time_of_day(text: &str) -> Option<u32> {
+    let mut parts = text.split(':');
+    let mut part = |most: u32| {
+        let part = parts.next()?;
+        part.parse().ok().filter(|&number| number < most && part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    let (hour, minute) = (part(24)?, part(60)?);
+    let second = if text.len() > 5 { part(60)? } else { 0 };
+    parts.next().is_none().then_some(hour * 3600 + minute * 60 + second)
+}
+
 /// Reads how often something may happen, in thousandths for a second: `20/s`, `5/m`. Also how many that are in its own time.
 pub fn rate(text: &str) -> Option<(u64, u32)> {
     let (number, unit) = text.split_once('/')?;
@@ -3265,6 +3277,10 @@ impl Loader {
                     Some("off") => None,
                     Some("never") => Some(Expires::Never),
                     Some("always") => Some(Expires::Always),
+                    Some("at") => match words.get(1).and_then(|word| time_of_day(&word.text)) {
+                        Some(second) => Some(Expires::At(second)),
+                        None => self.needs(line, words.get(1), "a time of day, for example 03:00"),
+                    },
                     Some(text) => {
                         let (sign, text) = text.strip_prefix('-').map_or((1, text), |text| (-1, text));
                         match time(text) {
@@ -5604,6 +5620,8 @@ mod tests {
         }
         assert_eq!((find("/login").settings.limits.len(), find("/login/x").settings.limits.len()), (1, 0));
         assert_eq!(find("/a/b.JPG").settings.expires, Some(Expires::In(30 * 86400)));
+        let times = ["03:00", "23:59:30", "00:00", "24:00", "3:00", "03:60", "03:00:00:00", "03", "+3:00", ""];
+        assert_eq!(times.map(time_of_day), [Some(10800), Some(86370), Some(0), None, None, None, None, None, None, None]);
         // The longest beginning is taken before a pattern.
         assert_eq!(find("/api/a.png").settings.expires, None);
     }

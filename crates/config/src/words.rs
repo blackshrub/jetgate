@@ -141,7 +141,7 @@ lines! {
         "Shows a page for these numbers.",
     ),
     ("errors-from-app", Anywhere, "errors-from-app on", "Uses these pages for errors of the application too."),
-    ("expires", Anywhere, "expires 30d\nexpires never\nexpires always\nexpires off", "How long browsers keep it."),
+    ("expires", Anywhere, "expires 30d\nexpires at 03:00\nexpires never\nexpires always\nexpires off", "How long browsers keep it."),
     ("compress", Anywhere, "compress gzip brotli zstd over 1KB\ncompress on\ncompress off", "How texts are made smaller."),
     (
         "compress-learn",
@@ -521,6 +521,7 @@ pub fn most(name: &str, first: &str) -> usize {
         "links" => 3,
         "app-redirect" if matches!(first, "~" | "~*") => 3,
         _ if matches!(first, "off" | "none" | "unlimited") => 1,
+        "expires" if first == "at" => 2,
         "files" | "file" | "metrics" | "list" | "guard-files" | "default-type" | "errors-from-app" | "app-underscore" | "expires"
         | "ready-made" | "compress-learn" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "cache-parts"
         | "workers" | "http3" | "pid-file" | "temporary-files" | "finish-within" | "messages" | "app-finishes" | "early-hints"
