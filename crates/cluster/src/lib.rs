@@ -5,13 +5,15 @@
 
 mod message;
 mod pending;
+mod received;
 mod window;
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, MAX_TAG_LEN, Nonce, UnboundKey};
 use aws_lc_rs::hkdf::{HKDF_SHA256, Prk, Salt};
-use message::take;
 pub use message::{EVERY_STORE, LONGEST_KEY, Message};
+use message::{PLACES, take};
 pub use pending::{Due, Pending};
+pub use received::Received;
 use std::hash::Hasher;
 use window::Window;
 
@@ -47,6 +49,10 @@ pub struct Cluster {
     serial: u64,
     /// The last number that [`Cluster::number`] gave out.
     number: u64,
+    /// So many numbers [`Cluster::purge`] has given out.
+    purges: u64,
+    /// The random part of these numbers.
+    above: u64,
     secret: Secret,
     /// The key of every sender comes out of this.
     root: Prk,
@@ -84,11 +90,15 @@ impl Cluster {
         let own = Sender { number: own, start: random };
         let secret = derive(&root, &[b"hash"]);
         let (parts, _) = secret.as_chunks::<8>();
+        let first = u64::from_be_bytes(random.as_chunks::<8>().0[0]);
         Ok(Self {
             own,
             key: key_of(&root, &own),
             serial: 0,
-            number: u64::from_be_bytes(random.as_chunks::<8>().0[0]),
+            // Higher than the number of any purge: the lowest ones make room when too many wait, and a proof must not be among them.
+            number: (1 << 63) | (first >> 2),
+            purges: 0,
+            above: (first >> 1) & !PLACES,
             secret: Secret([parts[0], parts[1]].map(u64::from_be_bytes)),
             root,
             senders: Vec::new(),
@@ -107,11 +117,23 @@ impl Cluster {
         StickyKey(derive(&self.root, &[b"sticky"]))
     }
 
-    /// A number for a [`Message::Proof`] or a [`Message::Purge`]. Each start of a server counts from another random number, so that no answer
-    /// is taken for the answer to someone else.
+    /// A number for a [`Message::Proof`]. Each start of a server counts from another random number, so that no answer is taken for the answer
+    /// to someone else.
     pub fn number(&mut self) -> u64 {
         self.number = self.number.wrapping_add(1);
         self.number
+    }
+
+    /// A number for a [`Message::Purge`]. Its lower bits count the purges of this start one by one, so that the others notice which one is
+    /// missing. The upper ones are random for the same reason as above.
+    pub fn purge(&mut self) -> u64 {
+        self.purges += 1;
+        self.above | self.purges
+    }
+
+    /// So many purges have got a number.
+    pub fn purges(&self) -> u64 {
+        self.purges
     }
 
     /// The datagrams for the other servers, the same for each of them: one, several for a long list of keys, none for an empty one.
@@ -432,5 +454,13 @@ mod tests {
         assert_ne!(sticky, *other.sticky().bytes());
         let hash = one.secret().0.map(u64::to_be_bytes).concat();
         assert_ne!(sticky[..16], hash[..]);
+    }
+
+    #[test]
+    fn purges_are_counted_one_by_one() {
+        let mut cluster = Cluster::new(&[b'k'; 32], 1, [0xff; 16], 0).unwrap();
+        let (first, second) = (cluster.purge(), cluster.purge());
+        assert_eq!(([first, second].map(message::place_of), cluster.purges()), ([1, 2], 2));
+        assert!(second > 1 << 60 && second < cluster.number() && cluster.number() < cluster.number());
     }
 }

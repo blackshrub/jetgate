@@ -1,7 +1,7 @@
 //! The servers of a cluster: what one of them counts for a limit or takes out of its cache, the others know about a tenth of a second later.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     fs::File,
     io::{self, ErrorKind, Read},
     mem,
@@ -21,7 +21,7 @@ use std::{
 use aws_lc_rs::{hmac, rand};
 use cache::Store;
 use certificates::Answers;
-use cluster::{Cluster, Due, EVERY_STORE, LONGEST, LONGEST_KEY, Message, Pending, Secret};
+use cluster::{Cluster, Due, EVERY_STORE, LONGEST, LONGEST_KEY, Message, Pending, Received, Secret};
 use config::{
     model::{self, Address},
     tree::At,
@@ -33,7 +33,7 @@ use crate::{clock, exchange::purge, faults, limits::Counter, say, setup::Live};
 const TICK: Duration = Duration::from_millis(100);
 /// Once in so many ticks they hear that this server is there.
 const ALIVE: u64 = 10;
-/// No more datagrams than this are read between two ticks, so that somebody who floods the port does not get a whole processor.
+/// No more datagrams than this are opened between two ticks, so that nobody who has the address of a server gets a whole processor.
 const MOST_HEARD: usize = 2_000;
 /// For so many ticks the process before may keep the port without a word about it.
 const PATIENCE: u64 = 100;
@@ -44,6 +44,10 @@ const MOST_WAITING: usize = 10_000;
 pub const LONGEST_SILENCE: u64 = 60_000;
 /// So long a purge is repeated. It is a little more, so that everybody hears it who is back before that.
 const REPEATED: u64 = LONGEST_SILENCE + 2_000;
+/// The longest datagram with the heads of UDP and IPv6.
+const PACKET: usize = LONGEST + 48;
+/// The log says the same thing only after this time again.
+const QUIET: u64 = 60_000;
 /// An issuer of certificates is asked to look for a proof after this time, whether the others have it or not.
 const LONGEST_WAIT: Duration = Duration::from_secs(2);
 /// So many ticks a server that ends waits for the others to hear its last purges.
@@ -78,7 +82,8 @@ pub struct Mates {
     heard: Mutex<Heard>,
     /// So many datagrams nobody of the cluster has sent, or not with this key, at this time and for the first time.
     pub refused: AtomicU64,
-    /// So many purges had to make room for newer ones before every server had them.
+    /// So many messages about purges had to make room for newer ones before every server had them, or a server that is there did not confirm
+    /// them. One purge has up to three.
     pub lost: AtomicU64,
 }
 
@@ -255,14 +260,26 @@ impl Shared {
         meant.for_each(|(_, store)| _ = purge::take(store, key, is_beginning));
     }
 
-    /// Somebody is heard again who was silent for a while. After a longer one everything goes out of the caches.
-    fn welcome(&self, ip: IpAddr, silence: u64) {
-        let seconds = silence / 1000;
-        if silence > LONGEST_SILENCE && !self.stores.is_empty() {
+    /// Somebody is heard again who was silent for a while. After a longer one, `true`, everything goes out of the caches.
+    fn welcome(&self, ip: IpAddr, silence: u64) -> bool {
+        let (seconds, is_long) = (silence / 1000, silence > LONGEST_SILENCE);
+        if is_long && !self.stores.is_empty() {
             self.take_out(EVERY_STORE, b"", true);
             say::warning!("{ip} was not heard for {seconds} seconds. A purge can have been lost, so this server has emptied its caches.");
         } else {
             say::info!("{ip} is heard again after {seconds} seconds");
+        }
+        is_long
+    }
+
+    /// A purge of this server is lost, and nobody knows which pages it was about.
+    fn miss(&self, ip: IpAddr) {
+        if !self.stores.is_empty() {
+            self.take_out(EVERY_STORE, b"", true);
+            say::warning!(
+                "A purge from {ip} has not arrived, so this server has emptied its caches. If that happens again, check that UDP packets of \
+                 {PACKET} bytes get from {ip} to this server."
+            );
         }
     }
 }
@@ -381,6 +398,11 @@ fn run(mates: &Mates, own: usize, shared: &Mutex<Shared>, is_over: &AtomicBool) 
     let mut cluster = Cluster::new(&mates.key, number, random, start).expect("the key was good when it was read");
     let others: Vec<(u32, SocketAddr)> = mates.members.iter().filter(|(other, _)| *other != number).copied().collect();
     let (mut pending, mut lost, mut quiet_until) = (Pending::default(), 0, 0);
+    let mut received = Received::default();
+    // So many purges these servers have not confirmed, although they are there.
+    let (mut given_up, mut lacking, mut given_up_quiet) = (0, BTreeSet::new(), 0);
+    // When the log has named a server that has handed on a proof.
+    let mut lenders: HashMap<u32, u64> = HashMap::new();
     let (mut proofs, mut last_tick): (Vec<(u64, mpsc::Sender<()>)>, Option<u64>) = Default::default();
     // Those that this server asks what it has missed, since this tick.
     let mut asked: Vec<(u32, u64)> = Vec::new();
@@ -397,23 +419,37 @@ fn run(mates: &Mates, own: usize, shared: &Mutex<Shared>, is_over: &AtomicBool) 
             }
         }
         match &socket {
-            Some(socket) => hear(socket, next, |datagram| {
+            Some(socket) => hear(socket, next, &others, &mates.refused, |datagram| {
                 let now_ms = clock::since_1970();
                 let opened = cluster.open(datagram, now_ms);
                 // Somebody can have the key and still not stand in the line.
-                let known = opened.and_then(|(from, message)| Some((others.iter().find(|(other, _)| *other == from.number)?, message)));
-                let Some((from, message)) = known else {
+                let place = |number| others.iter().find(|(other, _)| *other == number);
+                let known = opened.and_then(|(sender, message)| Some((sender, place(sender.number)?, message)));
+                let Some((sender, from, message)) = known else {
                     mates.refused.fetch_add(1, Ordering::Relaxed);
                     return;
                 };
-                let mut heard = lock(&mates.heard);
-                if heard.has_missed(from.0, now_ms) {
-                    asked.retain(|(other, _)| *other != from.0);
-                    asked.push((from.0, tick));
+                let now = clock::now();
+                let is_lost = received.hear(&sender, &message, now, REPEATED);
+                // Only this word shows that a server is there. If the others did as well, somebody on the way could hold back just the one
+                // that says how many purges there are.
+                if matches!(message, Message::Alive { .. } | Message::Told { .. }) {
+                    let mut heard = lock(&mates.heard);
+                    if heard.has_missed(from.0, now_ms) {
+                        asked.retain(|(other, _)| *other != from.0);
+                        asked.push((from.0, tick));
+                    }
+                    let silence = heard.note(from.0, now_ms);
+                    drop(heard);
+                    let shared = lock(shared);
+                    let is_empty = silence.is_some_and(|silence| shared.welcome(from.1.ip(), silence));
+                    if is_lost && !is_empty {
+                        shared.miss(from.1.ip());
+                    }
+                    if is_lost || is_empty {
+                        received.emptied();
+                    }
                 }
-                let silence = heard.note(from.0, now_ms);
-                drop(heard);
-                silence.iter().for_each(|silence| lock(shared).welcome(from.1.ip(), *silence));
                 match message {
                     Message::Used { counter, keys } => {
                         let Some(counter) = lock(shared).counters.get(&counter).cloned() else { return };
@@ -426,10 +462,19 @@ fn run(mates: &Mates, own: usize, shared: &Mutex<Shared>, is_over: &AtomicBool) 
                     }
                     Message::Proof { number, answer } => {
                         lock(shared).answers.lend(&answer);
+                        // Whoever has the key could fill the log with it.
+                        if lenders.get(&from.0).is_none_or(|said| now >= said + QUIET) {
+                            lenders.insert(from.0, now);
+                            say::info!(
+                                "{} orders a certificate and has handed on the proof for it. This server shows it to the issuer as well.",
+                                from.1.ip()
+                            );
+                        }
                         send(socket, &mut cluster, &Message::Heard { number }, slice::from_ref(from));
                     }
                     Message::Heard { number } => _ = pending.heard(from.0, number),
-                    Message::Bye => _ = lock(&mates.heard).left.insert(from.0),
+                    Message::Told { ends: true, .. } => _ = lock(&mates.heard).left.insert(from.0),
+                    Message::Bye if received.takes_bye(from.0) => _ = lock(&mates.heard).left.insert(from.0),
                     Message::Ask => {
                         let counters: Vec<_> = lock(shared).counters.iter().map(|(number, counter)| (*number, counter.clone())).collect();
                         let all = counters.iter().map(|(number, counter)| (*number, counter.as_ref()));
@@ -442,7 +487,7 @@ fn run(mates: &Mates, own: usize, shared: &Mutex<Shared>, is_over: &AtomicBool) 
                         let now = clock::now();
                         keys.iter().for_each(|(key, left)| counter.learn(*key, *left, now));
                     }
-                    Message::Alive { .. } => {}
+                    Message::Alive { .. } | Message::Told { .. } | Message::Bye => {}
                 }
             }),
             None => thread::sleep(TICK),
@@ -450,13 +495,16 @@ fn run(mates: &Mates, own: usize, shared: &Mutex<Shared>, is_over: &AtomicBool) 
         // The counters are emptied without a socket too, because they keep every key until then.
         let mut messages: Vec<Message> = lock(shared).counters.iter().filter_map(|(number, counter)| told(*number, counter)).collect();
         if tick % ALIVE == 0 {
-            messages.push(Message::Alive { since_ms: start });
+            // It goes out before the purges of this tick, so that nobody misses one that is still on its way.
+            let purges = cluster.purges();
+            messages.push(Message::Told { purges, open: pending.open(purges), ends: false });
             let now_ms = clock::since_1970();
             for (number, silent) in others.iter().filter(|_| socket.is_some()) {
                 if lock(&mates.heard).is_newly_gone(*number, now_ms) {
                     say::warning!(
                         "{} has not been heard for {} seconds, so it shares neither limits nor purges. Check that it runs, that both \
-                         servers have the same key and the same time, and that nothing blocks UDP port {} between them.",
+                         servers have the same key and the same time, that nothing blocks UDP port {} between them, and that its messages \
+                         come from this address.",
                         silent.ip(),
                         GONE / 1000,
                         silent.port()
@@ -465,12 +513,14 @@ fn run(mates: &Mates, own: usize, shared: &Mutex<Shared>, is_over: &AtomicBool) 
             }
         }
         let (now, queue) = (clock::now(), mem::take(&mut *lock(&mates.queue)));
+        // Those that had to make room are counted too, so that the others notice that they do not come.
+        (0..queue.lost).for_each(|_| _ = cluster.purge());
         let mut tell_all = |message: Message| {
             pending.add(message.clone(), others.iter().map(|(other, _)| *other).collect(), now, REPEATED);
             messages.push(message);
         };
         for Purge { store, key, is_beginning } in queue.purges {
-            tell_all(Message::Purge { number: cluster.number(), store, key, is_beginning });
+            tell_all(Message::Purge { number: cluster.purge(), store, key, is_beginning });
         }
         for (answer, open) in queue.proofs {
             let number = cluster.number();
@@ -486,11 +536,37 @@ fn run(mates: &Mates, own: usize, shared: &Mutex<Shared>, is_over: &AtomicBool) 
             }
             asked.retain(|(_, since)| tick - since < (ASKED - 1) * ALIVE);
             for due in pending.due(now) {
-                // Who has not answered until the end takes out everything when it is back.
-                let Due::Again { message, to } = due else { continue };
-                let silent: Vec<_> = others.iter().filter(|(other, _)| to.contains(other)).copied().collect();
-                send(socket, &mut cluster, &message, &silent);
+                match due {
+                    Due::Again { message, to } => {
+                        let silent: Vec<_> = others.iter().filter(|(other, _)| to.contains(other)).copied().collect();
+                        send(socket, &mut cluster, &message, &silent);
+                    }
+                    // Who is not there empties its caches when it is back, and the log has named it already.
+                    Due::GivenUp { message: Message::Purge { .. }, silent } => {
+                        let (heard, now_ms) = (lock(&mates.heard), clock::since_1970());
+                        let there = others.iter().filter(|(other, _)| silent.contains(other) && heard.is_here(*other, now_ms));
+                        let there: Vec<_> = there.map(|(_, address)| address.ip()).collect();
+                        if !there.is_empty() {
+                            given_up += 1;
+                            lacking.extend(there);
+                            mates.lost.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Due::GivenUp { .. } => {}
+                }
             }
+        }
+        if given_up > 0 && now >= given_up_quiet {
+            let servers = lacking.iter().map(IpAddr::to_string).collect::<Vec<_>>().join(", ");
+            say::warning!(
+                "Messages about purges that {servers} did not confirm within {} seconds: {given_up}. The server is heard, so the network may lose large \
+                 packets. Check that UDP packets of {PACKET} bytes reach its port {}. It empties its caches by itself, but not with version \
+                 1.0.0: then run \"jetgate purge '*'\".",
+                REPEATED / 1000,
+                address.port()
+            );
+            (given_up, given_up_quiet) = (0, now + QUIET);
+            lacking.clear();
         }
         // Nobody waits for a server that is not there.
         let (heard, now_ms) = (lock(&mates.heard), clock::since_1970());
@@ -501,17 +577,23 @@ fn run(mates: &Mates, own: usize, shared: &Mutex<Shared>, is_over: &AtomicBool) 
         lost += newly_lost;
         if lost > 0 && now >= quiet_until {
             say::warning!(
-                "{lost} purges have not reached every server of the cluster, because more than {MOST_WAITING} were waiting. \
+                "{lost} messages about purges have not reached every server of the cluster, because more than {MOST_WAITING} were waiting. \
                  \"jetgate purge '*'\" empties the caches of all servers."
             );
-            (lost, quiet_until) = (0, now + 60_000);
+            (lost, quiet_until) = (0, now + QUIET);
         }
         if is_over.load(Ordering::Relaxed) {
             let (has_all, last_tick) =
                 (others.iter().filter(|(other, _)| !pending.waits_for(*other)), last_tick.get_or_insert(tick + FAREWELL));
             let has_all: Vec<_> = has_all.copied().collect();
             if has_all.len() == others.len() || tick >= *last_tick || socket.is_none() {
-                return socket.iter().for_each(|socket| send(socket, &mut cluster, &Message::Bye, &has_all));
+                let purges = cluster.purges();
+                let told = Message::Told { purges, open: pending.open(purges), ends: true };
+                // Version 1.0.0 understands only the second one.
+                return socket.iter().for_each(|socket| {
+                    send(socket, &mut cluster, &told, &others);
+                    send(socket, &mut cluster, &Message::Bye, &has_all);
+                });
             }
         }
     }
@@ -529,18 +611,24 @@ fn told(number: u64, counter: &Counter) -> Option<Message> {
     (!keys.is_empty()).then_some(Message::Used { counter: number, keys })
 }
 
-/// Takes what comes until the next tick.
-fn hear(socket: &UdpSocket, next: Instant, mut take: impl FnMut(&[u8])) {
+/// Takes what these servers send until the next tick. What comes from another address is thrown away before anybody looks into it, and it does
+/// not use up what may be read, so that a stranger cannot silence the servers.
+fn hear(socket: &UdpSocket, next: Instant, others: &[(u32, SocketAddr)], refused: &AtomicU64, mut take: impl FnMut(&[u8])) {
     let left = || next.saturating_duration_since(Instant::now());
     // One byte more than the longest good one has, so that a longer one is not cut down to it.
     let mut datagram = [0; LONGEST + 1];
-    for _ in 0..MOST_HEARD {
+    let mut count = 0;
+    while count < MOST_HEARD {
         let left = left();
         if left.is_zero() || socket.set_read_timeout(Some(left)).is_err() {
             break;
         }
-        match socket.recv(&mut datagram) {
-            Ok(length) => take(&datagram[..length]),
+        match socket.recv_from(&mut datagram) {
+            Ok((length, from)) if others.iter().any(|(_, address)| address.ip() == from.ip().to_canonical()) => {
+                count += 1;
+                take(&datagram[..length]);
+            }
+            Ok(_) => _ = refused.fetch_add(1, Ordering::Relaxed),
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(_) => break,
         }

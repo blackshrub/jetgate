@@ -1,6 +1,6 @@
 //! What still waits for an answer.
 
-use crate::Message;
+use crate::{Message, message::place_of};
 use std::collections::BTreeMap;
 
 /// So long after the first time a message goes out again. Each further pause is twice as long.
@@ -59,6 +59,13 @@ impl Pending {
     /// Whether this server has not answered something yet.
     pub fn waits_for(&self, server: u32) -> bool {
         self.0.values().any(|waiting| waiting.silent.contains(&server))
+    }
+
+    /// How many of the last ones of so many purges somebody may still lack: all from the oldest one on that waits for an answer.
+    pub fn open(&self, purges: u64) -> u64 {
+        // The numbers of purges are lower than those of proofs.
+        let oldest = self.0.first_key_value().filter(|(_, waiting)| matches!(waiting.message, Message::Purge { .. }));
+        oldest.map_or(0, |(number, _)| (purges + 1).saturating_sub(place_of(*number)))
     }
 
     /// When there is something to do next.
@@ -152,5 +159,17 @@ mod tests {
         pending.add(Message::Heard { number: 7 }, vec![1], 1_000, 20_000);
         pending.add(proof(8), vec![], 1_000, 20_000);
         assert_eq!(pending.next_ms(), None);
+    }
+
+    #[test]
+    fn counts_from_the_oldest_purge_that_waits() {
+        let purge = |number| Message::Purge { number, store: 0, key: Vec::new(), is_beginning: true };
+        let mut pending = Pending::default();
+        pending.add(proof(1 << 63), vec![1], 1_000, 20_000);
+        assert_eq!(pending.open(9), 0);
+        [5, 7, 9].into_iter().for_each(|number| pending.add(purge(number), vec![1], 1_000, 20_000));
+        assert_eq!(pending.open(9), 5);
+        pending.heard(1, 5);
+        assert_eq!(pending.open(9), 3);
     }
 }

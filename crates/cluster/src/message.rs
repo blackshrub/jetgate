@@ -22,6 +22,15 @@ const LONGEST_ANSWER: usize = ROOM - 1 - 8;
 /// Stands for all caches in a [`Message::Purge`].
 pub const EVERY_STORE: u64 = 0;
 
+/// The purges of one start are counted in so many of the lower bits of their numbers.
+const PLACE: u32 = 39;
+pub(crate) const PLACES: u64 = (1 << PLACE) - 1;
+/// This bit makes a [`Message::Told`] out of an `Alive`. Version 1.0.0 has a time there, which never sets it, and does not look at the time of
+/// others. A longer message or another kind it would refuse, and servers are updated one after the other.
+const TOLD: u64 = 1 << 63;
+const ENDS: u64 = 1 << 62;
+const MOST_OPEN: u64 = (1 << (62 - PLACE)) - 1;
+
 /// What one server tells the others.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -34,9 +43,13 @@ pub enum Message {
     Purge { number: u64, store: u64, key: Vec<u8>, is_beginning: bool },
     /// The answer to the `Proof` or the `Purge` with this number.
     Heard { number: u64 },
-    /// The sender has been running since this time.
+    /// The sender has been running since this time. Only version 1.0.0 says that, once a second.
     Alive { since_ms: u64 },
-    /// The sender ends, and whoever hears this has everything that it had to say.
+    /// The sender is there. It has sent so many purges since its start, and somebody may still lack one of the last `open` ones. With `ends`
+    /// it says so for the last time and repeats none of them any more.
+    Told { purges: u64, open: u64, ends: bool },
+    /// The sender ends, and whoever hears this has everything that it had to say. It is only for version 1.0.0, because it does not say whom
+    /// it is for, see [`crate::Received::takes_bye`].
     Bye,
     /// The sender has not heard this server for a while, or never, and wants to know what it has missed.
     Ask,
@@ -49,7 +62,9 @@ impl Message {
     pub(crate) fn number(&self) -> Option<u64> {
         match self {
             Self::Proof { number, .. } | Self::Purge { number, .. } => Some(*number),
-            Self::Used { .. } | Self::Heard { .. } | Self::Alive { .. } | Self::Bye | Self::Ask | Self::Left { .. } => None,
+            Self::Used { .. } | Self::Heard { .. } | Self::Alive { .. } | Self::Told { .. } | Self::Bye | Self::Ask | Self::Left { .. } => {
+                None
+            }
         }
     }
 
@@ -89,6 +104,10 @@ impl Message {
             }
             Self::Heard { number } => begin(HEARD, &[*number]),
             Self::Alive { since_ms } => begin(ALIVE, &[*since_ms]),
+            Self::Told { purges, open, ends } => {
+                let ends = if *ends { ENDS } else { 0 };
+                begin(ALIVE, &[TOLD | ends | ((*open).min(MOST_OPEN) << PLACE) | (*purges & PLACES)])
+            }
             Self::Bye => begin(BYE, &[]),
             Self::Ask => begin(ASK, &[]),
         };
@@ -124,13 +143,21 @@ impl Message {
                 Self::Purge { number, store, key: std::mem::take(text).to_vec(), is_beginning }
             }
             HEARD => Self::Heard { number: number(text)? },
-            ALIVE => Self::Alive { since_ms: number(text)? },
+            ALIVE => match number(text)? {
+                told if told & TOLD != 0 => Self::Told { purges: told & PLACES, open: (told >> PLACE) & MOST_OPEN, ends: told & ENDS != 0 },
+                since_ms => Self::Alive { since_ms },
+            },
             BYE => Self::Bye,
             ASK => Self::Ask,
             _ => return None,
         };
         text.is_empty().then_some(message)
     }
+}
+
+/// Which purge of its start the one with this number is.
+pub(crate) fn place_of(number: u64) -> u64 {
+    number & PLACES
 }
 
 fn begin(kind: u8, numbers: &[u64]) -> Vec<u8> {
@@ -199,5 +226,15 @@ mod tests {
         }
         assert!(read[1..9].iter().all(|&times| times > 500), "{read:?}");
         assert_eq!((read[0], read[9], Message::read(&[])), (0, 0, None));
+    }
+
+    #[test]
+    fn version_1_0_0_takes_the_count_of_purges_for_a_sign_of_life() {
+        let told = Message::Told { purges: 70_000, open: 3, ends: true };
+        let text = told.write().unwrap().remove(0);
+        assert_eq!((text[0], text.len()), (5, 9), "it refuses every other length and does not look at the last eight bytes");
+        assert_eq!(Message::read(&text), Some(told));
+        let since_ms = 1_798_000_000_000_u64;
+        assert_eq!(Message::read(&[&[5][..], &since_ms.to_be_bytes()].concat()), Some(Message::Alive { since_ms }));
     }
 }

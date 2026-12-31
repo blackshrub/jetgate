@@ -826,7 +826,7 @@ const NUMBERS: [Number; 53] = [
     (
         "jetgate_cluster_purges_lost_total",
         COUNTER,
-        "Purges that did not reach every server of the cluster, because more than 10,000 were waiting.",
+        "Messages about purges that did not reach every server of the cluster, because more than 10,000 were waiting or a server that is there did not confirm them. One purge has up to three.",
         |page, sum| sum.live.mates.iter().for_each(|mates| page.line(&[], mates.lost.load(Relaxed))),
     ),
     (

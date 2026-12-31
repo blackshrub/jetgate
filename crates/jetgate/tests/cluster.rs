@@ -283,6 +283,12 @@ impl Played {
         Self { cluster: Cluster::new("key".repeat(20).as_bytes(), ip.into(), [3; 16], since_1970()).unwrap(), socket, port }
     }
 
+    /// The same server with a new process.
+    fn start_again(&mut self) {
+        let ip = Ipv4Addr::new(127, 0, 0, 3);
+        self.cluster = Cluster::new("key".repeat(20).as_bytes(), ip.into(), [4; 16], since_1970()).unwrap();
+    }
+
     fn say(&mut self, message: &Message) {
         let datagrams = self.cluster.seal(message, since_1970()).unwrap();
         self.socket.send_to(&datagrams[0], ("127.0.0.1", self.port)).unwrap();
@@ -302,7 +308,7 @@ impl Played {
             if wanted(&message) {
                 return;
             }
-            assert!(matches!(message, Message::Alive { .. } | Message::Ask), "unexpected message: {message:?}");
+            assert!(is_usual(&message), "unexpected message: {message:?}");
         }
         panic!("no reply from the other server");
     }
@@ -311,10 +317,20 @@ impl Played {
     fn hear(&mut self, time: Duration) -> Vec<Message> {
         let (begin, mut said) = (Instant::now(), Vec::new());
         while begin.elapsed() < time {
-            said.extend(self.receive().filter(|message| !matches!(message, Message::Alive { .. } | Message::Ask)));
+            said.extend(self.receive().filter(|message| !is_usual(message)));
         }
         said
     }
+}
+
+/// That a server is there, and that it asks what it has missed.
+fn is_usual(message: &Message) -> bool {
+    matches!(message, Message::Told { .. } | Message::Ask)
+}
+
+/// What a server says every second, as it stands in the message: so many purges it has sent, and whether it ends.
+fn told(purges: u64, ends: bool) -> Message {
+    Message::Alive { since_ms: (1 << 63) | (u64::from(ends) << 62) | purges }
 }
 
 fn since_1970() -> u64 {
@@ -353,7 +369,7 @@ fn an_issuer_may_ask_another_server_than_the_one_that_has_ordered() {
     let request = "GET /.well-known/acme-challenge/token HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n";
     assert_eq!(common::parts(&one.send(request)).0, 404);
     // The HTTP worker can answer before the cluster thread has opened its socket.
-    played.expect(|message| matches!(message, Message::Alive { .. }));
+    played.expect(is_usual);
     played.say(&Message::Proof { number: 7, answer: "token.thumb".to_owned() });
     played.expect(|message| matches!(message, Message::Heard { number: 7 }));
     assert_eq!(common::parts(&one.send(request)), (200, b"token.thumb".to_vec()));
@@ -362,4 +378,47 @@ fn an_issuer_may_ask_another_server_than_the_one_that_has_ordered() {
     one.signal(libc::SIGTERM);
     assert_eq!(played.hear(TOLD), [Message::Bye]);
     assert_eq!(one.ended().0, Some(0));
+}
+
+#[test]
+fn who_lacks_a_purge_for_good_empties_its_cache() {
+    let (meeting, application) = (Meeting::new(), application());
+    let mut played = Played::new(&meeting);
+    let one = Server::with(&meeting.caching(1, "127.0.0.1 127.0.0.3", application), &[]);
+    played.expect(is_usual);
+    let page = get(&one, "/a");
+    // Four purges were over before the first word. The fifth gets lost, and somebody passes on the farewell to a server that has it.
+    for message in [told(4, false), told(5, false), Message::Bye] {
+        played.say(&message);
+    }
+    thread::sleep(TOLD / 4);
+    assert_eq!(get(&one, "/a"), page, "the fifth may still come");
+    played.start_again();
+    played.say(&told(0, false));
+    thread::sleep(TOLD / 4);
+    let next = get(&one, "/a");
+    assert_ne!(next, page, "nobody repeats the fifth purge after a new start");
+    played.say(&told(1, true));
+    thread::sleep(TOLD / 4);
+    assert_ne!(get(&one, "/a"), next, "nobody repeats a purge after the end");
+}
+
+#[test]
+fn a_message_from_a_foreign_address_is_not_even_opened() {
+    let (meeting, application) = (Meeting::new(), application());
+    let mut played = Played::new(&meeting);
+    let one = Server::with(&meeting.caching(1, "127.0.0.1 127.0.0.3", application), &[]);
+    played.expect(is_usual);
+    let page = get(&one, "/a");
+    let purge = Message::Purge { number: 1, store: 0, key: b"http://example.org/a".to_vec(), is_beginning: true };
+    let (datagram, to) = (played.cluster.seal(&purge, since_1970()).unwrap().remove(0), ("127.0.0.1", meeting.port));
+    UdpSocket::bind("127.0.0.99:0").unwrap().send_to(&datagram, to).unwrap();
+    thread::sleep(TOLD / 4);
+    assert_eq!(get(&one, "/a"), page, "a stranger has sent it");
+    let numbers = String::from_utf8(get(&one, "/numbers")).unwrap();
+    assert!(numbers.contains("jetgate_cluster_messages_refused_total 1\n"), "{numbers}");
+    // It would be refused the second time if somebody had looked into it.
+    played.socket.send_to(&datagram, to).unwrap();
+    assert_eq!(played.hear(TOLD / 4), [Message::Heard { number: 1 }]);
+    assert_ne!(get(&one, "/a"), page);
 }

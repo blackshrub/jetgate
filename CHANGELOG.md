@@ -150,6 +150,17 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   took 340 MB of memory. jetgate now keeps at most 16 MB for each worker, and the first datagram of a new client still finds room.
 - **TCP services with names:** a TLS greeting in thousands of tiny pieces cost far more processor time than it cost the sender. jetgate now
   reads 64 pieces at most.
+- **[Cluster](docs/cluster.md#failures):** if a purge did not reach a server within 62 seconds, for example because the network drops large
+  packets, nobody was told, and this server continued to deliver the old page. A server now notices that it lacks a purge, clears its caches
+  and logs a warning. The sender names that server in its log. Servers with version 1.0.0 and with later versions work together, but version
+  1.0.0 does not notice it.
+- **Cluster:** somebody on the network between the servers could send the last message of a server that ends to another one, which then kept
+  pages although it lacked a purge. This message now says how many purges there are.
+- **Cluster:** messages from an address that is not in the line `cluster` are now discarded before they are decrypted, as the documentation
+  already said. Before, a stranger who could reach the port was able to keep the servers from hearing each other. If an address translation
+  between your servers changes the address of the sender, exclude them from it.
+- **Cluster:** when a server hands on the proof for a certificate, the others name it in their logs. The documentation now says what somebody
+  [who controls one server](docs/cluster.md#security) can do to the others.
 - **Compression:** if another website makes a browser request something in the background, and the browser sends the cookies or the password of
   its user with the request, the response is no longer compressed. This stops the usual form of the
   [BREACH attack](https://en.wikipedia.org/wiki/BREACH), which guesses a secret in a page by the length of the responses. Links from other

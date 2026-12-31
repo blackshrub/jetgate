@@ -74,24 +74,41 @@ A purge reaches the other servers with the next message, within about a tenth of
   counts. Within about a second, it also blocks clients
   that the others blocked during the interruption. If counts differ, the higher count applies. For more than 16,000 clients, the
   server receives the highest counts.
-- **A message is lost:** jetgate repeats a purge until every server acknowledges it or 62 seconds have elapsed.
+- **A message is lost:** jetgate repeats a purge until every server acknowledges it or 62 seconds have elapsed. The servers number their
+  purges, so a server that still lacks one after this time notices it. It clears its caches and logs a warning. The sender names that server
+  in its log, and `jetgate_cluster_purges_lost_total` counts the messages of the purge, up to three for one. The usual cause is a network
+  that drops large packets, for example a tunnel. UDP packets of up to 1248 bytes must get through between the servers.
 - **A server was unreachable for more than one minute:** the server may have missed a purge. When it reconnects, both sides clear
   their caches to avoid serving a purged page. This also
   applies when a new server joins the cluster.
 - **A server is stopped or updated:** it notifies the other servers, which keep their caches when it returns. A server stopped for
   more than one minute starts with an empty
   cache because it may have missed a purge.
-- **Many purges at once:** up to 10,000 purges wait for their confirmation. If there are more, the oldest ones are omitted, and
-  `jetgate_cluster_purges_lost_total` counts them. For a large number of pages, use one purge with an asterisk at the end.
+- **Many purges at once:** up to 10,000 messages about purges wait for their confirmation. If there are more, the oldest ones are omitted.
+  `jetgate_cluster_purges_lost_total` counts them, and the servers that lack them clear their caches. For a large number of pages, use one
+  purge with an asterisk at the end.
 
-After a restart, a server does not repeat purges that were still awaiting confirmation when it stopped.
+After a restart, a server does not repeat purges that were still awaiting confirmation when it stopped. The servers that lack one of them
+clear their caches.
+
+Servers with version 1.0.0 and with later versions work together, so you can update them one after the other. Version 1.0.0 does not notice
+that it lacks a purge.
 
 ## Security
 
 - **Encryption:** every message is encrypted and authenticated with AES-256-GCM. The keys are derived from the key file. A sender without
   this file can neither read nor create a message.
 - **Replay:** each message is accepted once. A recorded message has no effect.
-- **Addresses:** messages from addresses that are not listed in the line `cluster` are discarded.
+- **Addresses:** messages from addresses that are not listed in the line `cluster` are discarded before they are decrypted, and
+  `jetgate_cluster_messages_refused_total` counts them. An address translation (NAT) between the servers must not change the address of the
+  sender.
+- **A server that is taken over:** all servers have the same key and trust each other. Whoever controls one of them can speak for every
+  server of the cluster. They can block any client on all servers, empty all caches, and have every server show a false proof to a
+  certificate authority. With such a proof they can get a certificate for every name that leads to one of the servers, also for names that
+  the server under their control does not serve. They also know the key for the cookies of sticky sessions. No message of the cluster reads
+  files, private keys or stored pages of another server, or changes its configuration. Connect only servers that you protect equally well.
+  When a server hands on a proof, the other servers write its address to their logs, at most once a minute. After a break-in, remove the
+  server from the line `cluster`, replace the key on all others, and look for unknown certificates for your names, for example at crt.sh.
 - **Key file:** it contains at least 32 characters and must not be readable by all users of the system. Otherwise, jetgate rejects the
   configuration and states the reason.
 - **Clocks:** the clocks of the servers may differ by at most 30 seconds. Messages with a larger difference are refused, and
