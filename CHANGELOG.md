@@ -250,6 +250,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Limit of work:** the engine spends a [limited number of steps](docs/firewall.md#how-the-engine-decides) on each value and each request.
 - **Large and binary bodies:** the limit of 8 MB no longer applies to a raw upload that is no text, with `rules owasp` either. Calls of Google Web
   Toolkit are checked text by text.
+- In files of nginx with `modsecurity on` for some sites only, the firewall also refused requests to all other sites, which nginx did not
+  check. There it now starts in [detection mode](docs/switching.md#switch-the-firewall-on), as it does if no site has this line. To refuse
+  requests to every site, write `modsecurity on;` in the `http` block. `modsecurity off` now switches the firewall off, even if no block
+  around it switches it on.
 - The [firewall](docs/firewall.md#what-is-checked) now accepts common application traffic without extra rules. Previously, you had to
   allow methods such as `PUT`, `PATCH` and `DELETE`, most content types, compressed request bodies and many header fields explicitly.
 - Of a compressed request body, jetgate checks both the text and the compressed bytes, because many applications read a body without

@@ -499,7 +499,11 @@ fn everybody_has_a_folder_of_their_own() {
     for (who, text) in [(&bob, "of bob"), (&dora, "of dora")] {
         assert_eq!(ask(&server, "GET /a.txt", who, "").text, text);
         assert_eq!(status(&server, "PUT /new.txt", who, text), 201);
-        assert_eq!(ask(&server, "PROPFIND /", &format!("{who}Depth: 1\r\n"), "").paths(), ["/", "/a.txt", "/new.txt"]);
+        let list = ask(&server, "PROPFIND /", &format!("{who}Depth: 1\r\n"), "");
+        let mut paths = list.paths();
+        // The file system decides which one comes first.
+        paths.sort_unstable();
+        assert_eq!(paths, ["/", "/a.txt", "/new.txt"]);
     }
     // Nobody gets to the folder beside their own, on no way there is.
     for path in ["/../dora/a.txt", "/%2e%2e/dora/a.txt", "/..%2fdora/a.txt"] {

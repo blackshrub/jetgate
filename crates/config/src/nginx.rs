@@ -1251,8 +1251,9 @@ impl<'a> Translator<'a> {
             }
             Self::keep_remarks(line, before, out);
         }
-        // Requests were not checked before. The first step shows what would be refused, and refuses nothing.
-        if !uses_rules(lines) {
+        // Requests were not checked before, or only those of some sites, which say so themselves. The first step shows what would be
+        // refused, and refuses nothing.
+        if level.one("modsecurity").is_none() {
             let at = Word { at: lines.first().map(Line::at).unwrap_or_default(), ..Word::default() };
             out.push(Line {
                 words: vec![word(&at, "rules"), word(&at, "watch")],
@@ -1590,13 +1591,6 @@ pub fn in_our_words(line: &Line) -> Option<String> {
     let text = crate::tree::write(&out);
     let short: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty() && line.trim() != "match like nginx").take(12).collect();
     Some(short.join("\n"))
-}
-
-fn uses_rules(lines: &[Line]) -> bool {
-    lines.iter().any(|line| {
-        line.name() == "modsecurity" && line.words.get(1).is_some_and(|word| word.text == "on")
-            || line.block.as_deref().is_some_and(uses_rules)
-    })
 }
 
 /// Lines outside of `http` that say something here too.
@@ -2358,7 +2352,8 @@ impl Translator<'_> {
 
     fn rules(&mut self, level: &Level, line: &Line, out: &mut Vec<Line>) {
         if !level.is_on("modsecurity") {
-            if level.has_above(&["modsecurity"]) {
+            // Whoever writes "off" means it, also where no level around it says "on".
+            if level.one("modsecurity").is_some() {
                 out.push(make(line, "rules", vec![word(&line.words[0], "off")]));
             }
             return;
@@ -4910,5 +4905,21 @@ server {
             let (new, _) = good(&(way(everybody, lines) + &known));
             assert!(new.contains("http://example.com, http://* {") && new.contains(wanted), "{new}");
         }
+    }
+
+    #[test]
+    fn the_firewall_refuses_only_where_nginx_did() {
+        let says = |all: &str, site: &str| {
+            let (new, _) = good(&format!("http {{ {all} server {{ listen 80; server_name a.test; {site} return 200; }} }}"));
+            new.lines().map(str::trim).filter(|line| line.starts_with("rules")).collect::<Vec<_>>().join(", ")
+        };
+        assert_eq!(says("", ""), "rules watch");
+        assert_eq!(says("modsecurity off;", ""), "rules off");
+        assert_eq!(says("", "modsecurity off;"), "rules watch, rules off");
+        assert_eq!(says("modsecurity on;", "modsecurity off;"), "rules on, rules off");
+        assert_eq!(says("modsecurity on;", ""), "rules on");
+        assert_eq!(says("", "modsecurity on;"), "rules watch, rules on");
+        // Files alone switch nothing on or off.
+        assert_eq!(says("modsecurity_rules_file /etc/own.conf;", ""), "rules watch");
     }
 }

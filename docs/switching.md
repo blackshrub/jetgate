@@ -197,6 +197,9 @@ http {
 }
 ```
 
+With this line in the `server` block of some sites only, the firewall blocks requests to those and stays in detection mode for all others.
+`modsecurity off;` switches it off.
+
 If a rule matches a request that belongs to an application, let it through with [`jetgate allow`](help.md#the-firewall-was-wrong).
 `modsecurity_rules_file` is read as well, and rules written in SecRule need no change.
 
