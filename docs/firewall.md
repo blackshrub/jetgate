@@ -65,7 +65,8 @@ and the values of a JSON or XML document.
 - **Files within a document:** of a picture or another file that is written as Base64 within JSON, the rules read the beginning. It does not
   count towards the 8 MB.
 - **Compressed bodies:** a body in gzip, deflate, Brotli or Zstandard is unpacked for the check, up to 32 MB. The application receives it
-  exactly as it was sent.
+  exactly as it was sent. Many applications ignore `Content-Encoding` and read the compressed bytes themselves, so jetgate checks these bytes as
+  well. A compressed form (`application/x-www-form-urlencoded` or `multipart/…`) receives status 415. Send forms uncompressed, as browsers do.
 - **Files for a drive:** the content of files that [WebDAV](drive.md) stores is not inspected.
 
 A rule file raises both limits. This example is for an application that receives JSON documents of up to 20 MB:

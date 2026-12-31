@@ -9,6 +9,7 @@ pub mod origin;
 pub mod provider;
 pub mod visitors;
 
+use compress::{Coding, Encoder, Then};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -62,6 +63,17 @@ impl Random {
     pub fn one<T: Copy>(&mut self, of: &[T]) -> T {
         of[self.below(of.len())]
     }
+}
+
+/// What somebody sends who packs everything, in a coding with this name.
+pub fn packed(name: &str, text: &str) -> Vec<u8> {
+    let Some(coding) = Coding::ALL.into_iter().find(|coding| coding.name() == name) else {
+        return miniz_oxide::deflate::compress_to_vec_zlib(text.as_bytes(), 6);
+    };
+    let (mut encoder, mut out) = (Encoder::new(coding, 5), Vec::new());
+    encoder.begin(None);
+    encoder.add(text.as_bytes(), Then::Nothing, &mut out);
+    out
 }
 
 /// An application that keeps its connections open. The path says what it answers.

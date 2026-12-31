@@ -222,6 +222,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 - The [firewall](docs/firewall.md#what-is-checked) now accepts common application traffic without extra rules. Previously, you had to
   allow methods such as `PUT`, `PATCH` and `DELETE`, most content types, compressed request bodies and many header fields explicitly.
+- Of a compressed request body, jetgate checks both the text and the compressed bytes, because many applications read a body without
+  unpacking it. A compressed form receives status 415.
 - The firewall recognises legitimate requests to language models at the addresses of OpenAI, Azure, Gemini, Vertex AI and Bedrock, calls of MCP
   tools, and queries of Loki and OData that contain code or commands.
 - [Profiles for interfaces](docs/firewall.md#interfaces-and-kinds-of-text) that many applications share: `profile llm`, `profile markdown`,

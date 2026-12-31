@@ -1656,13 +1656,12 @@ async fn judge(plan: &mut Plan<'_>, number: usize, mut t: Box<Inspection>) -> Op
 /// Shows a body to the rules as the application will read it.
 fn judge_body(firewall: &engine::Firewall, watch: &mut engine::Worker, t: &mut Inspection, body: &[u8], packings: &[Packing]) -> Verdict {
     let most = firewall.program.settings.request_limit_without_files.saturating_mul(PACKED);
-    match unpacked(packings, body, most) {
-        Some(text) => {
-            let is_cut = text.len() > most || packings.len() > LAYERS;
-            firewall.unpacked_body(watch, t, &text[..text.len().min(most)], is_cut)
-        }
-        None => firewall.request_body(watch, t, body),
-    }
+    let layers = unpacked(packings, body, most);
+    let Some((text, between)) = layers.split_last() else { return firewall.request_body(watch, t, body) };
+    let is_cut = text.len() > most || packings.len() > LAYERS;
+    // Most applications never ask whether a body is packed, and some ask only once.
+    let packed: Vec<_> = std::iter::once(body).chain(between.iter().map(Vec::as_slice)).collect();
+    firewall.unpacked_body(watch, t, &text[..text.len().min(most)], is_cut, &packed)
 }
 
 /// How this body is packed, the last way first.
@@ -1673,18 +1672,18 @@ fn packings(known: &Known) -> Vec<Packing> {
     packings
 }
 
-/// The text of a packed body, or nothing if it is not packed. What cannot be unpacked is looked at as it is: many applications never ask
-/// whether a body is packed. Of a longer text comes one byte more than `most`.
-fn unpacked(packings: &[Packing], body: &[u8], most: usize) -> Option<Vec<u8>> {
-    let mut text: Option<Vec<u8>> = None;
+/// What comes out of a packed body with each layer, the text last. Nothing if it is not packed, or cannot be unpacked: then it is looked at as
+/// it is. Of a longer text comes one byte more than `most`.
+fn unpacked(packings: &[Packing], body: &[u8], most: usize) -> Vec<Vec<u8>> {
+    let mut layers: Vec<Vec<u8>> = Vec::new();
     for packing in packings.iter().take(LAYERS) {
-        let inner = packing.unpack(text.as_deref().unwrap_or(body), most.saturating_add(1));
+        let inner = packing.unpack(layers.last().map_or(body, Vec::as_slice), most.saturating_add(1));
         if inner.is_empty() {
             break;
         }
-        text = Some(inner);
+        layers.push(inner);
     }
-    text
+    layers
 }
 
 /// Holds a request until its body is here and judged, as far as the rules want to see it.

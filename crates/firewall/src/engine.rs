@@ -540,6 +540,10 @@ impl Firewall {
 
     /// Runs phase 2. `body` is the whole body, or more of its start than the limit allows.
     pub fn request_body(&self, w: &mut Worker, t: &mut Inspection, body: &[u8]) -> Verdict {
+        self.body_and_others(w, t, body, &[])
+    }
+
+    fn body_and_others(&self, w: &mut Worker, t: &mut Inspection, body: &[u8], others: &[&[u8]]) -> Verdict {
         let mut seen = &body[..0];
         if t.wants_request_body() {
             let s = &self.program.settings;
@@ -550,18 +554,20 @@ impl Firewall {
             }
             t.add(&self.program, Var::InboundDataError, b"", if is_cut { b"1" } else { b"0" });
             t.read_body(&self.program, seen);
+            others.iter().for_each(|bytes| t.read_packed(&self.program, bytes));
             t.keep_for_audit(b'C', seen);
         }
         t.join_request(&self.program, seen);
         self.phase(w, t, 2)
     }
 
-    /// The same for a body that was packed. `is_cut` says that this is only the start of the text, because nobody unpacks more of one.
-    pub fn unpacked_body(&self, w: &mut Worker, t: &mut Inspection, text: &[u8], is_cut: bool) -> Verdict {
+    /// The same for a body that was packed. `is_cut` says that this is only the start of the text, because nobody unpacks more of one. `packed`
+    /// is what the applications read that do not unpack it, or not as often: the bytes as they came, and what is between them and the text.
+    pub fn unpacked_body(&self, w: &mut Worker, t: &mut Inspection, text: &[u8], is_cut: bool, packed: &[&[u8]]) -> Verdict {
         if is_cut && self.program.settings.refuse_long_request && t.mode == Mode::On && t.reads(text) {
             return t.refuse(413, "the request body is too long once it is unpacked");
         }
-        self.request_body(w, t, text)
+        self.body_and_others(w, t, text, packed)
     }
 
     /// Judges a message of a WebSocket connection. For the rules it is the body of `r`, the request that has opened the connection. They have
@@ -1370,12 +1376,7 @@ impl Inspection {
         }
         let error = match self.processor {
             Some(Processor::UrlEncoded) => {
-                self.add(p, RequestBody, b"", body);
-                self.read_arguments(p, body, Source::BODY);
-                // Some send JSON and forget to say so, and some applications read it all the same.
-                if let Guess::Json(text) = guess::guess(body, true) {
-                    self.read_loose_json(p, &text, false);
-                }
+                self.read_form(p, body);
                 None
             }
             Some(Processor::Json) if self.bytes_of(self.content_type).starts_with(b"application/connect+") => {
@@ -1461,12 +1462,39 @@ impl Inspection {
                     self.add(p, RequestBody, b"", body);
                 }
                 let kind = self.arena[self.content_type.range()].to_vec();
-                self.read_unnamed(p, &kind, whole, true);
-                None
+                if media_type(&kind).eq_ignore_ascii_case(b"application/graphql") {
+                    self.add_argument(p, Source::BODY, b"query", Some(whole)).err()
+                } else {
+                    self.read_unnamed(p, &kind, whole, true);
+                    None
+                }
             }
         };
         if let Some(e) = error {
             self.complain(e);
+        }
+    }
+
+    fn read_form(&mut self, p: &Program, body: &[u8]) {
+        self.add(p, Var::RequestBody, b"", body);
+        self.read_arguments(p, body, Source::BODY);
+        // Some send JSON and forget to say so, and some applications read it all the same.
+        if let Guess::Json(text) = guess::guess(body, true) {
+            self.read_loose_json(p, &text, false);
+        }
+    }
+
+    /// Reads the bytes of a packed body as an application does that never asks whether it is packed. For most of them these are noise. But
+    /// whoever reads a form finds its values anywhere in it, and some bytes are a document as well as a packed one.
+    fn read_packed(&mut self, p: &Program, bytes: &[u8]) {
+        match self.processor {
+            Some(Processor::UrlEncoded) if bytes.len() > p.settings.request_limit_without_files => self.complain(body::TOO_BIG),
+            Some(Processor::UrlEncoded) => self.read_form(p, bytes),
+            Some(Processor::Multipart) => self.complain("Multipart: the body is packed. Most applications read one without unpacking it."),
+            _ => {
+                let kind = self.arena[self.content_type.range()].to_vec();
+                self.read_unnamed(p, &kind, bytes, true);
+            }
         }
     }
 
@@ -1488,12 +1516,6 @@ impl Inspection {
                 }
                 self.read_unnamed(p, b"", content, false);
                 self.read_inner_request(p, content);
-            }
-            return;
-        }
-        if media_type(kind).eq_ignore_ascii_case(b"application/graphql") {
-            if let Err(e) = self.add_argument(p, Source::BODY, b"query", Some(body)) {
-                self.complain(e);
             }
             return;
         }
@@ -2561,6 +2583,50 @@ mod tests {
             assert_eq!(f.request_head(&mut w, &mut t, &req), Verdict::Pass);
             assert_eq!(t.events().iter().map(|e| f.program.rules[e.rule].id).collect::<Vec<_>>(), expected);
             f.finish(&mut w, &mut t);
+        }
+    }
+
+    /// The text of a packed body counts, and so does what its bytes are for an application that does not unpack them.
+    #[test]
+    fn a_packed_body_is_read_as_it_came_as_well() {
+        let f = Firewall::new(program(
+            r#"SecRequestBodyAccess On
+            SecRule REQUEST_HEADERS:Content-Type "@contains json" "id:1,phase:1,pass,ctl:requestBodyProcessor=JSON"
+            SecRule REQBODY_ERROR "@eq 1" "id:2,phase:2,deny,status:400"
+            SecRule ARGS "@contains attack" "id:3,phase:2,deny,status:403""#,
+        ));
+        let noise = |beside: &str| [b"\x1f\x8b\x08\x10\0\xff", beside.as_bytes(), b"\0\xfe=\x03&%"].concat();
+        let (form, files) = ("application/x-www-form-urlencoded", "multipart/form-data; boundary=b");
+        let (bad, fine) = (r#"{"a":"attack"}"#, r#"{"a":"fine"}"#);
+        let part = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nfine\r\n--b--\r\n";
+        for (kind, packed, text, expected) in [
+            ("application/json", noise(""), fine, Verdict::Pass),
+            ("application/json", noise(""), bad, Verdict::Deny(403)),
+            // Whatever unpacks to something else, these bytes are a document too.
+            ("application/json", bad.into(), fine, Verdict::Deny(403)),
+            ("text/plain", bad.into(), fine, Verdict::Deny(403)),
+            ("text/plain", noise(""), "attack", Verdict::Deny(403)),
+            ("application/graphql", noise(""), "{ a }", Verdict::Pass),
+            (form, noise(""), "a=fine", Verdict::Pass),
+            (form, noise(""), "a=attack", Verdict::Deny(403)),
+            (form, noise("&a=attack&"), "a=fine", Verdict::Deny(403)),
+            (files, noise(""), part, Verdict::Deny(400)),
+        ] {
+            let (mut w, mut t) = (f.worker(), Inspection::default());
+            let head = Request {
+                method: b"POST",
+                target: b"/",
+                protocol: b"HTTP/1.1",
+                headers: &[(b"Content-Type", kind.as_bytes())],
+                client: NOWHERE,
+                server: NOWHERE,
+                watch: false,
+                purpose: Purpose::Page,
+                is_counted: false,
+            };
+            assert_eq!(f.request_head(&mut w, &mut t, &head), Verdict::Pass);
+            let verdict = f.unpacked_body(&mut w, &mut t, text.as_bytes(), false, &[&packed]);
+            assert_eq!(verdict, expected, "{kind}: {text} in {}", packed.escape_ascii());
         }
     }
 

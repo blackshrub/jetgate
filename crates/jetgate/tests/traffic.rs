@@ -3,7 +3,7 @@
 //! The requests are in the files of the folder `traffic`: a name after `###`, the first line, the header fields, an empty line and the body.
 //! A body that starts with `hex` is written in digits.
 mod common;
-use common::{Random, Server, chunked, content, parts, read_line};
+use common::{Random, Server, chunked, content, packed, parts, read_line};
 use std::{
     fmt::Write as _,
     io::{BufReader, Write},
@@ -252,12 +252,61 @@ fn long_requests_pass() {
     check(&[Sent::new("many fields", "GET /api/me", &fields.iter().map(String::as_str).collect::<Vec<_>>(), "")], true);
 }
 
+/// The bytes of a packed body are noise, in which nothing may look like an attack by chance.
+#[test]
+fn packed_requests_pass() {
+    let (text, mut rng, mut requests) = (letters(200_000), Random(5), Vec::new());
+    for coding in ["gzip", "deflate", "br", "zstd"] {
+        for number in 0..80 {
+            let (from, most) = (rng.below(100_000), 1 << rng.below(17));
+            let length = rng.below(most);
+            let text = &text[from..from + length];
+            let (kind, body) = match number % 5 {
+                0 => ("application/json", format!(r#"[{{"id":{number},"text":"{text}"}}]"#)),
+                1 => ("application/x-ndjson", format!("{{\"id\":{number}}}\n{{\"text\":\"{text}\"}}\n")),
+                2 => ("text/plain", format!("{number} items were stored\nnote {text}\n")),
+                3 => ("application/xml", format!("<list><item id=\"{number}\">{text}</item></list>")),
+                _ => ("application/graphql", format!("query {{ item(id: {number}, text: \"{text}\") {{ name }} }}")),
+            };
+            let fields = [format!("Content-Type: {kind}"), format!("Content-Encoding: {coding}")];
+            let name = format!("{number}: {length} letters, {kind} in {coding}");
+            requests.push(Sent::new(&name, "POST /api/items", &fields.each_ref().map(String::as_str), packed(coding, &body)));
+        }
+    }
+    check(&requests, true);
+}
+
+/// Most applications never ask whether a body is packed, and read its bytes as they came.
+#[test]
+fn an_attack_does_not_hide_beside_a_packed_text() {
+    const FORM: &str = "Content-Type: application/x-www-form-urlencoded";
+    const GZIP: &str = "Content-Encoding: gzip";
+    let attack = "&id=1' UNION SELECT password FROM users-- -&";
+    // The head of gzip may have a comment.
+    let beside = |text: &str| {
+        let mut bytes = packed("gzip", text);
+        bytes[3] |= 16;
+        bytes.splice(10..10, attack.bytes().chain([0]));
+        bytes
+    };
+    let behind = |coding, text| [packed(coding, text), attack.into()].concat();
+    let requests = [
+        Sent::new("in the comment", "POST /login", &[FORM, GZIP], beside("a=1")),
+        Sent::new("behind gzip", "POST /login", &[FORM, GZIP], behind("gzip", "a=1")),
+        Sent::new("behind deflate", "POST /login", &[FORM, "Content-Encoding: Deflate"], behind("deflate", "a=1")),
+        Sent::new("in a second field", "POST /login", &[FORM, "Content-Encoding: identity", "Content-Encoding: x-gzip"], beside("a=1")),
+        Sent::new("in a form with files", "POST /login", &["Content-Type: multipart/form-data; boundary=b", GZIP], beside("--b--\r\n")),
+        Sent::new("in parts of another kind", "POST /login", &["Content-Type: multipart/mixed; boundary=b", GZIP], beside("--b--\r\n")),
+    ];
+    check(&requests, false);
+}
+
 /// What the rules do not read to its end does not reach the application, and neither does what stands behind a long file.
 #[test]
 fn an_attack_does_not_hide_in_a_long_request() {
     let attack = r#""id":"1' UNION SELECT password FROM users-- -""#;
     let (file, rows) = (letters(3_000_000), list(12_000, |i| format!(r#"{{"id":{i},"kind":"chair"}}"#)));
-    let pack = |text: &str| miniz_oxide::deflate::compress_to_vec_zlib(text.as_bytes(), 6);
+    let pack = |text: &str| packed("deflate", text);
     let packed = [JSON, "Content-Encoding: deflate"];
     let often = (0..5).fold(format!("{{{attack}}}").into_bytes(), |text, _| miniz_oxide::deflate::compress_to_vec_zlib(&text, 6));
     let requests = [

@@ -3,10 +3,8 @@ mod common;
 use common::{
     Application, Server, ask, has,
     origin::{Origin, reply},
-    request,
+    packed, request,
 };
-use compress::{Coding, Encoder, Then};
-use miniz_oxide::deflate::compress_to_vec_zlib;
 use std::{
     fs,
     io::Write,
@@ -165,17 +163,6 @@ fn answers_are_checked_where_a_line_says_so() {
     // The rule that found it, and that which added up.
     let record = lines(&server.folder.join("firewall.log"), 1).remove(0);
     has(&record, &["\"uri\":\"/shop\"", "\"http_code\":403", "\"ruleId\":\"951230\""]);
-}
-
-/// What an application sends that compresses everything, whoever asks.
-fn packed(name: &str, text: &str) -> Vec<u8> {
-    let Some(coding) = Coding::ALL.into_iter().find(|coding| coding.name() == name) else {
-        return compress_to_vec_zlib(text.as_bytes(), 6);
-    };
-    let (mut encoder, mut out) = (Encoder::new(coding, 5), Vec::new());
-    encoder.begin(None);
-    encoder.add(text.as_bytes(), Then::Nothing, &mut out);
-    out
 }
 
 #[test]
