@@ -59,41 +59,11 @@ PY
   echo "deep sleep: $(for state in /sys/devices/system/cpu/cpu*/cpuidle/state*; do echo "$(cat "$state/name") $(cat "$state/disable")"; done | sort | uniq -c | awk '{ printf "%s%s on %d threads: %s", sep, $2, $1, $3 ? "off" : "on"; sep = ", " }')"
   echo "timers: $(systemctl list-timers --no-legend | wc -l)"; echo "kernel work: $(cat /sys/devices/virtual/workqueue/cpumask)"
   echo "too hot, times: $(cat /sys/devices/system/cpu/cpu*/thermal_throttle/package_throttle_count | sort -n | tail -1)"; } > results/calm.txt
-rm -f results/failed.txt results/overloaded.txt
+rm -f results/failed.txt results/overloaded.txt results/disturbed.txt
 python3 "$bench/lanes.py" "$jetgate" "${FROM:-1}" "$rounds" "${order[@]}"
 
 # Every sample in which the server did not use at least 95% of its cores.
-python3 - <<'PY' | tee results/not-the-limit.txt
-import json
-from pathlib import Path
-
-found = 0
-for file in sorted(Path("results").glob("*/*.jsonl")):
-    pending = set()
-    for row in map(json.loads, file.read_text().splitlines()):
-        if "failed" in row:
-            # A competitor that cannot carry a load, even with more time, is a result. Everything else has to be repaired.
-            kind = "overloaded" if row["failed"] != "jetgate" and True in (row.get("no_responses"), row.get("refused")) and "seconds" in row else "failed"
-            with Path(f"results/{kind}.txt").open("a") as log:
-                print(f"{file}: {row['failed']}, {row['case']}: {row['reason'].splitlines()[0]}", file=log)
-            continue
-        if "case" not in row:
-            continue
-        key = row["server"], row["case"], row["round"]
-        if row.get("disturbed"):
-            pending.add(key)
-            print(f"{file}: {row['server']}, {row['case']}, round {row['round']}: DISTURBED, others {row['others']}%, {row['mhz']} MHz")
-            continue
-        pending.discard(key)
-        if row.get("busy", 1) < 0.95:
-            found += 1
-            print(f"{file}: {row['server']}, {row['case']}, round {row['round']}: {row['busy']:.0%} of {row['cores']} cores")
-    if pending:
-        with Path("results/failed.txt").open("a") as log:
-            for name, case, number in sorted(pending):
-                print(f"{file}: {name}, {case}, round {number}: all attempts disturbed", file=log)
-print(f"{found} samples in which the server was not the limit")
-PY
+python3 "$bench/field_summary.py" | tee results/not-the-limit.txt
 echo "too hot, times: $(cat /sys/devices/system/cpu/cpu*/thermal_throttle/package_throttle_count | sort -n | tail -1)" >> results/calm.txt
 total=$((SECONDS - started))
 echo "total time: $((total / 60)) minutes $((total % 60)) seconds" | tee results/total-time.txt

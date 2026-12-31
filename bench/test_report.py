@@ -1,4 +1,5 @@
 """Check publication from small field records without running a benchmark."""
+import contextlib
 import csv
 import io
 import json
@@ -6,7 +7,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from common import TRIES
 from evidence import every_sample, evidence, verdict
+from field_summary import summarize
 from report import field_results, field_samples
 from servers import SERVERS
 
@@ -52,9 +55,9 @@ class Field(unittest.TestCase):
 
     def test_a_disturbed_pass_is_neither_a_response_nor_a_failure(self):
         self.write(3)
-        self.rows[1]["disturbed"] = True
+        self.rows[1:2] = [self.rows[1] | {"disturbed": True}] * TRIES
         self.write(2)
-        self.rows[1] = self.failed
+        self.rows[1:1 + TRIES] = [self.failed]
         self.write(1)
         self.assertEqual(self.passes(), ["3"])
         table = field_results(self.root)
@@ -69,6 +72,37 @@ class Field(unittest.TestCase):
         failures.write_text(failures.read_text() + "FAILED: files, 2 cores, round 1: exit status 1\n")
         with self.assertRaisesRegex(SystemExit, "resolve the failed runs"):
             self.passes()
+
+    def test_only_a_complete_set_of_disturbed_peer_attempts_is_a_missing_result(self):
+        self.write(2)
+        self.rows[1:2] = [self.rows[1] | {"disturbed": True, "others": 2}] * TRIES
+        self.write(1)
+        with contextlib.redirect_stdout(io.StringIO()):
+            summarize(self.root)
+        self.assertEqual(self.passes(), ["2"])
+        self.assertIn("Angie", (self.root / "disturbed.txt").read_text())
+        self.assertFalse((self.root / "failed.txt").exists())
+
+    def test_missing_clean_jetgate_sample_and_partial_retries_still_fail(self):
+        peer, ours = self.rows[1:3]
+        self.rows[1:3] = [peer | {"disturbed": True}] * (TRIES - 1) + [ours | {"disturbed": True}] * TRIES
+        self.write(1)
+        (self.root / "failed.txt").write_text("earlier job failed\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            summarize(self.root)
+        errors = (self.root / "failed.txt").read_text()
+        for reason in ("earlier job failed", "Angie", "jetgate"):
+            self.assertIn(reason, errors)
+        with self.assertRaisesRegex(SystemExit, "resolve the failed runs"):
+            field_samples(self.root)
+
+    def test_a_clean_retry_clears_only_its_own_load(self):
+        self.rows.insert(1, self.rows[1] | {"disturbed": True})
+        self.write(1)
+        with contextlib.redirect_stdout(io.StringIO()):
+            summarize(self.root)
+        self.assertEqual(self.passes(), ["1"])
+        self.assertFalse((self.root / "disturbed.txt").exists())
 
     def test_a_pass_cannot_both_succeed_and_fail(self):
         self.rows.append(self.failed)
@@ -87,9 +121,18 @@ class Field(unittest.TestCase):
                 if files and name != row["server"]:
                     self.rows.append(dict(row, server=name))
         self.rows[1] = self.failed
-        self.rows[3]["disturbed"] = True
+        self.rows[3:4] = [self.rows[3] | {"disturbed": True}] * (TRIES - 1)
+        self.write(1)
+        with self.assertRaisesRegex(SystemExit, f"only {TRIES - 1} of {TRIES} attempts"):
+            field_samples(self.root, publishing=True)
+        self.rows.insert(3, self.rows[3])
         self.write(1)
         field_samples(self.root, publishing=True)
+        self.rows.insert(3, self.rows[3])
+        self.write(1)
+        with self.assertRaisesRegex(SystemExit, f"more than {TRIES} attempts"):
+            field_samples(self.root, publishing=True)
+        self.rows.pop(3)
         self.rows.append(dict(self.rows[2], server="HAProxy"))
         self.write(1)
         with self.assertRaisesRegex(SystemExit, "unexpected results for HAProxy"):

@@ -17,7 +17,7 @@ from pathlib import Path
 from statistics import median
 
 import pictures
-from common import ATTACKS, guarded, split
+from common import ATTACKS, TRIES, guarded, split
 from evidence import cases_for, not_there
 from servers import FEWER, FIREWALLS, GUARDED_LIMITS, SERVERS
 
@@ -218,7 +218,7 @@ def field_round(path, cores, field, clock, topology, reserved):
                 or not all(cpus[role] for role in roles) or reserved.intersection(physical)
                 or len(sockets["server"]) != 1 or sockets != head["sockets"]):
             raise ValueError("check the core count, socket and CPU assignments")
-        samples, pending, overloaded = {}, set(), set()
+        samples, pending, overloaded = {}, Counter(), set()
         expected = cases_for(field, cores)
         names = (FIREWALLS if guarded(field) else SERVERS).keys() | {OURS}
         for line in source:
@@ -228,20 +228,22 @@ def field_round(path, cores, field, clock, topology, reserved):
                 raise ValueError(f"unexpected load or server for {field} on {cores} cores: {key}")
             if key in samples or key in overloaded or ("failed" in row and "server" in row):
                 raise ValueError(f"duplicate result for {key}")
+            if pending[key] >= TRIES:
+                raise ValueError(f"more than {TRIES} attempts for {key}. Check the run log.")
             if "failed" in row:
                 # A server that starts but cannot carry the load even with more time has a result too. Ours may not have this one.
                 if name == OURS or True not in (row.get("no_responses"), row.get("refused")) or "seconds" not in row:
                     raise ValueError(f'{row["failed"]} failed on {row["case"]}. Review the run log.')
-                pending.discard(key)
+                pending.pop(key, None)
                 overloaded.add(key)
                 continue
             if (row["round"] != 1 or row["cores"] != cores
                     or row["cpus"] != cpus["server"] or row["sockets"] != sockets["server"]):
                 raise ValueError(f"misplaced sample for {key}")
             if row.get("disturbed"):
-                pending.add(key)
+                pending[key] += 1
                 continue
-            pending.discard(key)
+            pending.pop(key, None)
             counts = (row["requests"], row["connections"], row["threads"], row.get("streams", 1))
             if not all(type(n) is int and n > 0 for n in counts):
                 raise ValueError(f"invalid count for {key}")
@@ -272,6 +274,9 @@ def field_round(path, cores, field, clock, topology, reserved):
                 raise ValueError(f"check CPU use and frequency for {key}")
             samples[key] = row
     # A competitor whose attempts were all disturbed has no result at this load, and the table says so. Ours needs a clean one.
+    for key, attempts in pending.items():
+        if attempts != TRIES:
+            raise ValueError(f"only {attempts} of {TRIES} attempts for {key}. Repeat the incomplete pass.")
     missing = sorted(case for case in expected if (case, OURS) not in samples)
     if missing:
         raise ValueError(f"missing clean {OURS} measurements for {field} on {cores} cores. Check the run log for {missing}")
@@ -280,7 +285,7 @@ def field_round(path, cores, field, clock, topology, reserved):
         who = [f"all {len(FIREWALLS) + 1} servers"] if field == "with" else {name for _, name in samples}
         if not all(f"{name} answered 403 to the {len(ATTACKS)} attacks" in said for name in who):
             raise ValueError("missing firewall check")
-    return samples, overloaded, pending
+    return samples, overloaded, set(pending)
 
 
 def field_tables(cores, field, samples, overloaded):

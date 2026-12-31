@@ -317,7 +317,10 @@ To repeat the tests, use a machine with no other workloads.
   connections than requested. The charts group tests by the requested load. The complete tables give the actual count for each test.
 - **Samples.** Every server starts afresh for each pass and a sample takes between one and five seconds. It counts only if other programs
   used at most 1% of the cores meanwhile. Otherwise it is repeated up to four times. If all attempts of another server are
-  disturbed, the complete table says that it has no result. With more than one pass, we report median throughput, latency and
+  disturbed, the complete table says that it has no result. `bench/field.sh` lists these loads in `results/disturbed.txt`.
+  A job that fails, an incomplete set of retries or a load without a clean jetgate result leaves `results/failed.txt`.
+  Check the corresponding log and repeat the affected pass before publishing.
+  With more than one pass, we report median throughput, latency and
   processor time across the clean passes. When both servers have at least three clean passes, overlapping ranges count as a tie.
   With fewer passes for either server, differences below 3% count as a tie.
   Memory is the highest value (proportional set size). It is compared only between servers that sent at least as many
