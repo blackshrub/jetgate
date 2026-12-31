@@ -24,7 +24,7 @@ use std::{
     rc::Rc,
     sync::Arc,
     task::Poll,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Heads of one connection may have so many bytes together while they wait for their turn among all others. A single one may be longer.
@@ -36,12 +36,25 @@ const TRUST: u64 = 256 * 1024;
 const LITTLE: u64 = 4 * 1024;
 /// So many requests of one connection at the same time are nothing special.
 const FEW: usize = 8;
+/// A request can take so much memory while an application answers it and the client takes nothing. Most of that is in the buffers of the kernel.
+const COST: usize = 128 * 1024;
+/// How often the first request that waits for memory looks whether there is some, and how long it does so at most. Those before it may have no end,
+/// or wait for just this one. The next one then waits as long again, or all of them would take the memory at once.
+const AGAIN: Duration = Duration::from_millis(250);
+const LONGEST: Duration = Duration::from_secs(5);
+
+thread_local! {
+    /// The requests of all connections that run in this worker.
+    static RUNNING: Cell<usize> = const { Cell::new(0) };
+}
 
 /// Shared by all the streams of one HTTP/2 or HTTP/3 connection.
 pub struct Connection {
     pub visitor: Visitor,
     active: Cell<u32>,
     line: Line,
+    /// Its requests that run, and do not wait in the line.
+    running: Cell<usize>,
     /// The bytes that the client has taken of all bodies, and those that wait in memory until it does.
     moved: Cell<u64>,
     held: Cell<u64>,
@@ -49,7 +62,14 @@ pub struct Connection {
 
 impl Connection {
     pub fn new(visitor: Visitor) -> Rc<Self> {
-        Rc::new(Self { visitor, active: Cell::new(0), line: Line::default(), moved: Cell::new(0), held: Cell::new(0) })
+        Rc::new(Self {
+            visitor,
+            active: Cell::new(0),
+            line: Line::default(),
+            running: Cell::new(0),
+            moved: Cell::new(0),
+            held: Cell::new(0),
+        })
     }
 
     /// Whether more may wait for the client. It can ask for much at once and take none of it, so all its answers together get no more memory than it
@@ -66,6 +86,15 @@ impl Connection {
     /// Whether it needs much more memory than others.
     fn is_large(self: &Rc<Self>) -> bool {
         Rc::strong_count(self) > FEW || self.is_behind()
+    }
+
+    /// Whether there is memory for one more of its requests. A few always may run, and when it is short, a single one. Further ones do if the client has
+    /// taken as many bytes before, or if there is room for all that run.
+    fn may_run(&self) -> bool {
+        let (running, takes) = (self.running.get(), |requests: usize| requests.saturating_mul(COST));
+        running < if memory::is_short() { 1 } else { FEW }
+            || takes(running) as u64 <= self.moved.get()
+            || takes(RUNNING.get() + 1) <= memory::room_here()
     }
 
     /// Takes memory for the next piece of a file.
@@ -103,8 +132,8 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// The requests of one connection that wait until few enough others of it wait for their turn. HTTP/2 can say a long head in a few bytes, so without
-/// this one connection could put seconds of work in front of everybody else with a single packet.
+/// The requests of one connection that wait until few enough others of it wait for their turn, and until there is memory for them. HTTP/2 can say a
+/// long head in a few bytes, so without this one connection could put seconds of work in front of everybody else with a single packet.
 #[derive(Default)]
 struct Line {
     /// The bytes of the heads that wait for their turn.
@@ -119,30 +148,77 @@ struct Place<'a> {
     size: usize,
 }
 
-impl Line {
-    /// Waits for a place for a head with so many bytes.
-    async fn enter(&self, size: usize) -> Place<'_> {
-        let mut has_come = false;
-        poll_fn(|_| {
-            let mut behind = self.behind.borrow_mut();
-            let is_first = if has_come { behind.front() == Some(&here().current()) } else { behind.is_empty() };
-            let ahead = self.ahead.get();
-            if is_first && (ahead == 0 || ahead + size <= MOST_WAITING) {
+/// A request that runs. When it ends, the next one of its connection may do so.
+struct Running<'a>(&'a Connection);
+
+impl<'a> Running<'a> {
+    fn new(connection: &'a Connection) -> Self {
+        connection.running.set(connection.running.get() + 1);
+        RUNNING.set(RUNNING.get() + 1);
+        Self(connection)
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        let Self(connection) = self;
+        let could_run = connection.may_run();
+        connection.running.set(connection.running.get() - 1);
+        RUNNING.set(RUNNING.get() - 1);
+        if !could_run && connection.may_run() {
+            connection.line.call();
+        }
+    }
+}
+
+impl Connection {
+    /// Waits for a place for a head with so many bytes, and for memory. None if the client has taken back the request while there was none, or takes
+    /// nothing of the answers before it.
+    async fn enter(&self, stream: &Stream, size: usize) -> Option<(Place<'_>, Running<'_>)> {
+        let line = &self.line;
+        let (mut has_come, mut since) = (false, None);
+        let has_place = poll_fn(|_| {
+            let mut behind = line.behind.borrow_mut();
+            let own = here().current();
+            if has_come && !behind.contains(&own) {
+                return Poll::Ready(false);
+            }
+            let is_first = if has_come { behind.front() == Some(&own) } else { behind.is_empty() };
+            let (ahead, may_run) = (line.ahead.get(), self.may_run());
+            let has_waited = || since.is_some_and(|since: Instant| since.elapsed() >= LONGEST);
+            if is_first && (may_run || has_waited()) && (ahead == 0 || ahead + size <= MOST_WAITING) {
                 if has_come {
                     behind.pop_front();
                 }
-                self.ahead.set(ahead + size);
-                return Poll::Ready(());
+                line.ahead.set(ahead + size);
+                return Poll::Ready(true);
+            }
+            if !may_run && stream.is_gone.get() {
+                behind.retain(|&task| task != own);
+                return Poll::Ready(false);
             }
             if !mem::replace(&mut has_come, true) {
-                behind.push_back(here().current());
+                behind.push_back(own);
+            }
+            // The end of a request of another connection calls nobody here.
+            if is_first && !may_run {
+                since.get_or_insert_with(Instant::now);
+                here().remind(AGAIN);
             }
             Poll::Pending
         })
         .await;
+        let place = has_place.then(|| (Place { line, size }, Running::new(self)));
         // There may be room for one more.
-        self.call();
-        Place { line: self, size }
+        line.call();
+        place
+    }
+}
+
+impl Line {
+    /// Sends everybody away who waits here.
+    fn clear(&self) {
+        self.behind.take().into_iter().for_each(|task| here().wake(task));
     }
 
     fn call(&self) {
@@ -290,7 +366,7 @@ fn answer(client: Client, request: Incoming) -> impl Future<Output = ()> {
     async move {
         let connection = &*client.connection;
         let size = request.fields.size();
-        let place = connection.line.enter(size).await;
+        let Some((place, _running)) = connection.enter(&client.stream, size).await else { return };
         if size > LONG { Turn::to_begin_long() } else { Turn::to_begin() }.await;
         drop(place);
         let Some(setup) = server::current() else { return };
@@ -425,7 +501,12 @@ impl Client {
             }
             part.skip(taken);
             open -= taken;
-            wait.end(self, taken, is_late)?;
+            let slow = wait.end(self, taken, is_late);
+            if slow.is_err() && memory::is_short() {
+                // Those that still wait would only take the memory again.
+                self.connection.line.clear();
+            }
+            slow?;
             if open == 0 {
                 open = self.step(part.len()).await;
                 continue;
@@ -583,7 +664,7 @@ impl Drop for Client {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::{give_way, tests::in_both};
+    use crate::runtime::{give_way, sleep, tests::in_both};
     use std::{net::SocketAddr, pin::pin};
 
     impl Connection {
@@ -699,12 +780,12 @@ mod tests {
 
     /// Heads of these sizes wait for their turn. Returns which of them went on in each step.
     async fn wait_in_line() -> Vec<Vec<usize>> {
-        let (line, steps) = (Rc::new(Line::default()), Rc::new(RefCell::new(vec![Vec::new()])));
+        let (connection, steps) = (Connection::stand_in(), Rc::new(RefCell::new(vec![Vec::new()])));
         let places = Rc::new(RefCell::new(VecDeque::new()));
         for size in [100, MOST_WAITING - 100, 1, 2 * MOST_WAITING, 5, 6] {
-            let (line, steps, places) = (line.clone(), steps.clone(), places.clone());
+            let (connection, steps, places) = (connection.clone(), steps.clone(), places.clone());
             here().spawn(async move {
-                let place = line.enter(size).await;
+                let place = connection.enter(&Stream::default(), size).await;
                 steps.borrow_mut().last_mut().unwrap().push(size);
                 let turn = Rc::new(Bell::default());
                 places.borrow_mut().push_back(turn.clone());
@@ -721,6 +802,70 @@ mod tests {
             steps.borrow_mut().push(Vec::new());
             turn.ring();
         }
+    }
+
+    /// Requests of one connection while there is no memory for more than a few. Returns which of them ran, in this order.
+    async fn wait_for_memory() -> Vec<usize> {
+        // As if other connections had so many.
+        RUNNING.set(usize::MAX / COST);
+        let (connection, begun) = (Connection::stand_in(), Rc::new(RefCell::new(Vec::new())));
+        let begin = |number| {
+            let stream = Rc::new(Stream::default());
+            let (connection, begun, own) = (connection.clone(), begun.clone(), stream.clone());
+            stream.task.set(here().spawn(async move {
+                let Some((place, _running)) = connection.enter(&own, 100).await else { return };
+                drop(place);
+                begun.borrow_mut().push(number);
+                own.bell.wait(|| own.is_whole.get().then_some(())).await.unwrap();
+            }));
+            stream
+        };
+        let settle = async |running| {
+            for _ in 0..20 {
+                give_way().await;
+            }
+            assert_eq!(connection.running.get(), running);
+        };
+        // The clock that reminds them is not exact, and the machine may be busy.
+        let wait_for = async |running| {
+            let start = Instant::now();
+            while connection.running.get() != running && start.elapsed() < 4 * LONGEST {
+                sleep(AGAIN).await;
+            }
+            assert_eq!(connection.running.get(), running);
+        };
+        let requests: Vec<_> = (0..FEW + 4).map(begin).collect();
+        settle(FEW).await;
+        // Its client does not want these any more: the next one, and one behind it.
+        requests[FEW].give_up();
+        requests[FEW + 2].give_up();
+        settle(FEW).await;
+        assert_eq!(connection.line.behind.borrow().len(), 2);
+        // One ends, and another one takes its place.
+        requests[3].add(b"", true);
+        settle(FEW).await;
+        // The others have ended. Nobody says so here.
+        RUNNING.set(FEW);
+        wait_for(FEW + 1).await;
+        assert!(connection.line.behind.borrow().is_empty());
+        // The client takes nothing of its answers.
+        RUNNING.set(usize::MAX / COST);
+        let _first = begin(FEW + 4);
+        let last = begin(FEW + 5);
+        settle(FEW + 1).await;
+        // There is still no memory: one of them begins all the same, and the other one has to wait as long again.
+        wait_for(FEW + 2).await;
+        assert_eq!(connection.line.behind.borrow().len(), 1);
+        connection.line.clear();
+        settle(FEW + 2).await;
+        assert_eq!(Rc::strong_count(&last), 1);
+        begun.take()
+    }
+
+    #[test]
+    fn requests_wait_while_there_is_no_memory_for_them() {
+        let ran = (0..FEW).chain([FEW + 1, FEW + 3, FEW + 4]).collect();
+        assert_eq!(in_both(wait_for_memory), [&ran; 2].map(Vec::clone));
     }
 
     #[test]

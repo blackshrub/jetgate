@@ -433,6 +433,13 @@ them can have in progress, for example with [`limit 50 connections per client`](
 Regardless of the available memory, the responses of one connection wait in memory only for as many bytes as the client has accepted before,
 and at least 256 KB.
 
+With HTTP/2 and HTTP/3, a client can send many requests at once over one connection. jetgate expects that each of them needs up to 128 KB while
+an application answers it, most of it in the buffers of the system. A connection can always have 8 requests in progress. Further requests of
+the same connection wait if all requests in progress together could need more than half of the available memory, unless the client has
+accepted as many bytes before. As soon as the first measure of the table applies, a new client starts with a single request at a time. If there
+is still no memory after 5 seconds, the next request begins anyway, and then one more every 5 seconds. If a client accepts nothing and its
+response ends for this reason, its waiting requests end as well.
+
 ## Backup and move to another machine
 
 | Folder | Content |

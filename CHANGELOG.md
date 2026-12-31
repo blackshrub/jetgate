@@ -93,6 +93,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   5 seconds. When the [memory of the server](docs/running.md#memory-limit) or of its container runs short, jetgate ends the responses that
   nobody accepts sooner, compresses less, and closes new connections until there is enough again. A container with 512 MB, which 100 such
   connections could stop within two seconds, now continues to serve its visitors. The new line `memory 2G` sets a limit below that of the machine.
+- **Many requests over one connection:** with HTTP/2 and HTTP/3, jetgate passed on all requests of a connection at once, and the system kept up
+  to 128 KB of each response that the client did not accept. In a container with 512 MB, 300 connections with 100 such requests each could use up
+  the memory in this way. Requests now [wait until there is memory for them](docs/running.md#memory-limit). Such a container continues to
+  serve its visitors, and so does one with 150 MB left under the requests of 60 connections.
 - **Connections that jetgate gives up:** the system kept what the client had not accepted for some minutes, up to several megabytes for each
   connection. It now discards this data at once.
 - **HTTP/2 and HTTP/3:** a client can repeat a long header field with one byte, and the firewall read all of it each time. With 48 KB, eight

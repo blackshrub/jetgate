@@ -12,6 +12,10 @@ use std::{
     collections::HashMap,
     io::{BufReader, ErrorKind, Read, Write},
     net::TcpStream,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -446,11 +450,55 @@ fn smaller_answers_that_nobody_takes_hold_little_memory() {
     assert!(held < 45_000, "{held} KB for {} clients", all.len());
 }
 
+/// Those that wait behind them go too, instead of taking the memory again.
 #[test]
 fn answers_that_nobody_takes_end_sooner_when_memory_runs_short() {
-    let (_origin, server) = long_text("memory 64M", "");
-    let _all = ask_in_vain(&server, 12);
+    let (origin, server) = long_text("memory 64M", "");
+    let all = ask_in_vain(&server, 12);
     assert!(server.logged("Memory runs short: this server uses ") && server.logged("There is enough memory again: "));
+    thread::sleep(Duration::from_secs(3));
+    let come = origin.count("/");
+    assert!(come < 50 * all.len(), "{come} requests were passed on");
+}
+
+/// The buffers of the kernel for an answer that nobody has asked to stop can take more memory than there is. So requests wait until there is room for
+/// what they could take. A client always gets a few answers at a time, and all of them in the end.
+#[test]
+fn requests_wait_for_memory() {
+    let is_open = Arc::new(AtomicBool::new(false));
+    let shut = is_open.clone();
+    let origin = Origin::new(move |_, _, stream| {
+        while !shut.load(Relaxed) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        reply(stream, 200, "", b"done");
+    });
+    let site = format!("listen 127.0.0.1:0\nrules off\n/here respond 200\napp http://{}", origin.address);
+    let server = Server::with(&format!("workers 1\nmemory 64M\nexample.org {{\n{site}\n}}"), &[]);
+    let mut all: Vec<_> = (0..4)
+        .map(|_| {
+            let mut client = Client::new(&server);
+            let asked: Vec<_> = (0..100).map(|_| client.ask("GET", "/", &[], true)).collect();
+            (client, asked)
+        })
+        .collect();
+    let (mut come, start) = (0, Instant::now());
+    while come == 0 || come < origin.count("/") {
+        assert!(start.elapsed() < PATIENCE);
+        come = origin.count("/");
+        // The system tries a connection again after a second when too many come at once.
+        thread::sleep(Duration::from_millis(1500));
+    }
+    assert!((32..300).contains(&come), "{come} of 400 requests were passed on at once");
+    let mut other = Client::new(&server);
+    let asked = other.ask("GET", "/here", &[], true);
+    assert_eq!(other.answer(asked).status(), "200");
+    is_open.store(true, Relaxed);
+    for (client, asked) in &mut all {
+        for &stream in &*asked {
+            assert_eq!(client.answer(stream).status(), "200");
+        }
+    }
 }
 
 /// A few bytes of HTTP/2 can say a head of 28 kB, which takes long to judge. Whoever sends many of them has to wait, and nobody else.
