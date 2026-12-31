@@ -114,7 +114,8 @@ enum Order {
     Tell(Box<dyn FnOnce() + Send>),
     /// Ends the present file properly. If nobody looks after the folder from now on, nothing in it may come back later.
     Close {
-        is_forgotten: bool,
+        forget: Option<Gone>,
+        done: mpsc::Sender<()>,
     },
 }
 
@@ -238,15 +239,18 @@ impl Depot {
     }
 
     /// Nobody asks here any more. The answer ends when everything is noted.
-    fn end(&self, is_forgotten: bool) -> mpsc::Receiver<()> {
+    fn end(&self, is_forgotten: bool) -> Ending {
         self.inner.is_over.store(true, Relaxed);
-        self.close(is_forgotten)
+        // A later configuration may already be using the folder when the writer gets here.
+        let forget = is_forgotten.then(Gone::all);
+        Ending { done: self.close(forget.clone()), forget }
     }
 
     /// Ends the present file properly.
-    fn close(&self, is_forgotten: bool) -> mpsc::Receiver<()> {
-        self.send(Order::Close { is_forgotten });
-        self.told()
+    fn close(&self, forget: Option<Gone>) -> mpsc::Receiver<()> {
+        let (done, heard) = mpsc::channel();
+        self.send(Order::Close { forget, done });
+        heard
     }
 
     /// Ends when all orders until now are done.
@@ -486,6 +490,7 @@ impl Writer {
                 }
             }
             Order::Tell(done) => done(),
+            // Dropping the sender leaves the removal with the next writer for this folder.
             Order::Close { .. } => {}
         }
     }
@@ -566,14 +571,15 @@ impl Writer {
                 self.note(disk, &[]);
                 done();
             }
-            Order::Close { is_forgotten } => {
-                if is_forgotten {
-                    self.note(disk, &[Gone::all()]);
-                }
+            Order::Close { forget, done } => {
+                self.note(disk, forget.as_slice());
                 if inner.is_over() {
                     (*inner.index_mut(), self.room) = (Index::default(), None);
                 }
                 disk.close();
+                if inner.recorded() {
+                    let _ = done.send(());
+                }
             }
         }
     }
@@ -763,21 +769,45 @@ fn make_folder(folder: &Path, rights: &Rights) {
     }
 }
 
-/// Has the places of this configuration begin. Those of the one before that it does not have any more end first. `coming`: the server before
-/// this one has something to say about them.
-pub fn start(live: &Live, before: Option<&Live>, rights: Option<&Rights>, coming: Option<&Before>) {
-    let own = || live.depots.iter().flatten();
-    let old = before.iter().flat_map(|live| live.depots.iter().flatten());
-    let ended = old.filter(|old| own().all(|new| !Arc::ptr_eq(new, old))).map(|old| {
-        let folder = &old.inner.folder;
-        let is_forgotten = own().all(|new| new.inner.folder != *folder);
-        (folder, Arc::new(Mutex::new(old.end(is_forgotten))))
-    });
-    let ended: Vec<_> = ended.collect();
-    for depot in own() {
-        let last = ended.iter().find(|(folder, _)| **folder == depot.inner.folder).map(|(_, before)| before);
-        depot.start(rights, coming.or(last).cloned());
+/// A folder can disappear for several reloads before its writer has finished.
+#[derive(Default)]
+pub struct Closing(HashMap<PathBuf, Ending>);
+
+struct Ending {
+    done: mpsc::Receiver<()>,
+    /// The next writer must repeat the removal if this one could not record it.
+    forget: Option<Gone>,
+}
+
+impl Closing {
+    /// Only the next writer for the same folder waits. The server can take over the configuration at once.
+    pub fn change(&mut self, old: &[Option<Arc<Depot>>], new: &[Option<Arc<Depot>>], rights: Option<&Rights>) {
+        self.0.retain(|_, end| match end.done.try_recv() {
+            Ok(()) => false,
+            Err(mpsc::TryRecvError::Empty) => true,
+            Err(mpsc::TryRecvError::Disconnected) => end.forget.is_some(),
+        });
+        let own = || new.iter().flatten();
+        for old in old.iter().flatten().filter(|old| own().all(|new| !Arc::ptr_eq(new, old))) {
+            let folder = &old.inner.folder;
+            let forgotten = own().all(|new| new.inner.folder != *folder);
+            self.0.insert(folder.clone(), old.end(forgotten));
+        }
+        for depot in own() {
+            let before = self.0.remove(&depot.inner.folder).map(|end| {
+                if let Some(gone) = end.forget {
+                    depot.have_done(Order::Gone(gone));
+                }
+                Arc::new(Mutex::new(end.done))
+            });
+            depot.start(rights, before);
+        }
     }
+}
+
+/// Starts the writers of the first configuration, after the previous process has finished with the folders.
+pub fn start(live: &Live, rights: Option<&Rights>, coming: Option<&Before>) {
+    live.depots.iter().flatten().for_each(|depot| depot.start(rights, coming.cloned()));
 }
 
 /// What it gives back waits until each place knows what lies on its disk.
@@ -838,14 +868,14 @@ pub fn go_on(live: &Live, has_served: bool) {
 
 /// Ends the files of all places properly, because the server ends. What it gives back waits for that.
 pub fn close(live: &Live) -> impl FnOnce(Duration) -> bool + use<> {
-    all_of(live.depots.iter().flatten().map(|depot| depot.close(false)).collect())
+    all_of(live.depots.iter().flatten().map(|depot| depot.close(None)).collect())
 }
 
 fn all_of(told: Vec<mpsc::Receiver<()>>) -> impl FnOnce(Duration) -> bool {
     move |time| {
         let until = Instant::now() + time;
         let left = || until.saturating_duration_since(Instant::now());
-        told.iter().all(|told| told.recv_timeout(left()) == Err(RecvTimeoutError::Disconnected))
+        told.iter().all(|told| told.recv_timeout(left()) != Err(RecvTimeoutError::Timeout))
     }
 }
 
@@ -893,6 +923,56 @@ mod tests {
         writer.begin(Disk::open(&depot.inner.folder, 64 << 20, &mut |_| {}).unwrap(), There::default(), later);
         assert!(depot.is_idle());
         assert!(wait_for(&depots)(Duration::ZERO));
+        assert_eq!(notes_on_disk(&depot), [wanted]);
+    }
+
+    #[test]
+    fn a_late_close_does_not_discard_pages_from_the_next_configuration() {
+        let (depot, mut writer) = writing("reattach");
+        let folder = &depot.inner.folder;
+        fs::create_dir(folder).unwrap();
+        writer.begin(Disk::open(folder, 64 << 20, &mut |_| {}).unwrap(), There::default(), Vec::new());
+        let depot = Arc::new(depot);
+        let mut closing = Closing::default();
+        closing.change(&[Some(depot.clone())], &[], None);
+        // An intervening reload with no disk must not forget the pending writer.
+        closing.change(&[], &[], None);
+        let done = &closing.0.get(&depot.inner.folder).unwrap().done;
+        assert_eq!(done.try_recv(), Err(mpsc::TryRecvError::Empty));
+        // The writer has not run yet. A later configuration has already received another page.
+        let removed = clock::since_1970();
+        let start = Instant::now();
+        while clock::since_1970() <= removed {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(1));
+        }
+        let arrived = clock::since_1970();
+        writer.handle(writer.orders.try_recv().unwrap());
+        closing.change(&[], &[], None);
+        assert!(closing.0.is_empty());
+        let notes = notes_on_disk(&depot);
+        assert_eq!(notes.len(), 1);
+        let until = Gone::read(&notes[0]).unwrap().until;
+        assert!(until < arrived, "the close removed pages through {until}, the new page arrived at {arrived}");
+    }
+
+    #[test]
+    fn removing_an_unavailable_folder_is_remembered_until_it_opens_again() {
+        let (old, writer) = writing("unavailable");
+        let mut closing = Closing::default();
+        closing.change(&[Some(Arc::new(old))], &[], None);
+        writer.put_off(writer.orders.try_recv().unwrap(), &mut Vec::new(), true);
+        closing.change(&[], &[], None);
+        let (depot, mut writer) = writing("unavailable");
+        let depot = Arc::new(depot);
+        let folder = &depot.inner.folder;
+        let wanted = closing.0[folder].forget.as_ref().unwrap().write();
+        closing.change(&[], &[Some(depot.clone())], None);
+        assert!(closing.0.is_empty());
+        assert!(!depot.is_idle());
+        fs::create_dir(folder).unwrap();
+        writer.begin(Disk::open(folder, 64 << 20, &mut |_| {}).unwrap(), There::default(), Vec::new());
+        assert!(depot.is_idle());
         assert_eq!(notes_on_disk(&depot), [wanted]);
     }
 

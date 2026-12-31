@@ -139,7 +139,9 @@ without a question to the application. After a crash, a power failure or a resta
 - Pages with a remaining time to live of less than ten seconds are kept in memory only.
 - Each page on the disk uses about 250 bytes of memory, more if its address is long. This memory is part of the first size in the line.
 - Each `cache-store` requires a folder of its own, and each server as well. jetgate creates the folder for the user of its workers.
-- If you remove `disk` from the line, delete the folder as well. jetgate does not use its old pages again.
+- Removing `disk` from the line retires the pages in that folder. If you add it back on a later reload, the removal
+  applies to the old pages, even if the disk was unavailable when you removed it. If jetgate could not write to the
+  folder, delete the old files before restarting the server. You can also delete the unused folder to reclaim space.
 
 The metrics `jetgate_cache_disk_bytes`, `jetgate_cache_disk_pages` and `jetgate_cache_disk_hits_total` show the use of the disk.
 

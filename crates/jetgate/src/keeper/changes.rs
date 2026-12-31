@@ -66,11 +66,21 @@ pub fn finish(path: &Path) {
     }
 }
 
-fn number_of(text: &str) -> Result<Number, String> {
-    text.parse().map_err(|_| format!("\"{text}\" is not the number of a change. See all of them with: jetgate changes\n"))
-}
-
 impl Keeper {
+    /// A number on its own after "changes" can be the number of a change. Name the configuration instead.
+    fn list_changes(&self) -> String {
+        let path = self.place.path.to_string_lossy().replace('\'', "'\\''");
+        format!("List the saved changes with\n  jetgate changes '{path}'\n")
+    }
+
+    fn number_of(&self, text: &str) -> Result<Number, String> {
+        text.parse().map_err(|_| format!("\"{text}\" is not the number of a change. {}", self.list_changes()))
+    }
+
+    fn change_error(&self, why: Error) -> String {
+        if matches!(why, Error::Unknown(_)) { format!("{why} {}", self.list_changes()) } else { format!("{why}\n") }
+    }
+
     /// Writes down what is in use now. The disk may be slow, so nobody waits for it.
     pub(super) fn remember(&mut self, files: Option<Files>, who: String) {
         let Some(files) = files else { return };
@@ -143,20 +153,20 @@ impl Keeper {
     }
 
     pub(super) fn change_of(&mut self, number: &str) -> Result<String, String> {
-        let (number, history) = (number_of(number)?, self.history()?);
+        let (number, history) = (self.number_of(number)?, self.history()?);
         let (changes, _) = history.list().map_err(|why| format!("{why}\n"))?;
         let Some(at) = changes.iter().position(|change| change.number == number) else {
-            return Err(format!("{} See all of them with: jetgate changes\n", Error::Unknown(number)));
+            return Err(self.change_error(Error::Unknown(number)));
         };
         let Some(before) = changes.get(at + 1) else {
             return Ok(format!("Change {number} is the oldest one that is kept, so there is none to compare it with.\n"));
         };
-        history.difference(before.number, number).map_err(|why| format!("{why}\n"))
+        history.difference(before.number, number).map_err(|why| self.change_error(why))
     }
 
     pub(super) fn back_try(&mut self, number: &str) -> Result<String, String> {
-        let (number, history) = (number_of(number)?, self.history()?);
-        let text = history.preview(number, &self.files_now().sources()).map_err(|why| format!("{why}\n"))?;
+        let (number, history) = (self.number_of(number)?, self.history()?);
+        let text = history.preview(number, &self.files_now().sources()).map_err(|why| self.change_error(why))?;
         Ok(if text.is_empty() { format!("Nothing would change: the files are as in change {number}.\n") } else { text })
     }
 
@@ -168,13 +178,13 @@ impl Keeper {
     }
 
     pub(super) fn back(&mut self, number: &str, who: &str) -> Result<String, String> {
-        let number = number_of(number)?;
+        let number = self.number_of(number)?;
         self.is_open_to_change()?;
         let history = self.history()?;
         let (files, before) = (self.files_now(), format!("{who}, before back {number}"));
         let restored = history
             .restore(number, &files.sources(), SystemTime::now(), &before)
-            .map_err(|why| format!("{why}\nThe server goes on as before.\n"))?;
+            .map_err(|why| format!("{}The server goes on as before.\n", self.change_error(why)))?;
         let active = self.active_change.filter(|&previous| {
             previous == restored.before || history.list().is_ok_and(|(changes, _)| changes.iter().any(|change| change.number == previous))
         });

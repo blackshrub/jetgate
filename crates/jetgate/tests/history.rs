@@ -74,6 +74,20 @@ fn a_change_is_listed_and_taken_back() {
 }
 
 #[test]
+fn a_missing_change_points_to_the_same_servers_history() {
+    let server = start();
+    let other = start();
+    assert!(server.change(&site("two")).0);
+    let hint = format!("jetgate changes '{}'", server.folder.display());
+    for command in [&["changes", "99"][..], &["changes", "1000000000000000000000"], &["back", "99", "--try"], &["back", "99"]] {
+        let (done, said) = say(&server, command);
+        assert!(!done && said.contains(&hint), "{said}");
+    }
+    assert_eq!((changes(&server).len(), changes(&other).len()), (2, 1));
+    assert_eq!(answer(&server), "two");
+}
+
+#[test]
 fn undo_after_a_rejected_reload_returns_to_the_last_working_change() {
     let server = start();
     assert!(server.change(&site("two")).0);

@@ -54,9 +54,11 @@ $ jetgate back 11 --try
 $ jetgate back 11
 ```
 
-`jetgate changes 12` shows the lines that change 12 altered. With `--try`, `jetgate back` shows what it would alter and leaves everything as
-it is. If the earlier configuration no longer works, for example because a certificate is missing, the command states the reason, all files
-are as before, and the server continues as before.
+`jetgate changes 12` shows the lines that change 12 altered. If a change number is invalid or no longer available, the suggested
+command lists the saved changes for that configuration, even when several servers are running.
+
+With `--try`, `jetgate back` shows what it would alter and leaves everything as it is. If the earlier configuration no longer works,
+for example because a certificate is missing, the command states the reason, all files are as before, and the server continues as before.
 
 If the files on disk differ from the running configuration, jetgate saves those edits before restoring the selected change.
 This backup can include edits that failed a reload. The command prints `jetgate changes` with the backup number for inspection

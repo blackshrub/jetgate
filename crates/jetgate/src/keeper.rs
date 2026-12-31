@@ -148,6 +148,7 @@ struct Keeper {
     live: Arc<Live>,
     /// Those from before, for as long as somebody still gets an answer from them.
     old: Vec<Arc<Live>>,
+    closing: depot::Closing,
     doors: Doors,
     shared: &'static Shared,
     rights: Option<Rights>,
@@ -217,7 +218,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     let taken = doors.taken();
     // Nobody else serves these addresses now.
     if gift.is_none() {
-        depot::start(&live, None, rights.as_ref(), None);
+        depot::start(&live, rights.as_ref(), None);
     }
     let kept = if gift.is_none() { Kept::begin(&place.path, &live, true) } else { None };
     live.lookup.keep_fresh();
@@ -265,7 +266,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     let _ = all_ready.recv();
     if gift.is_some() {
         let coming = coming.map(|coming| coming.wait(left()));
-        depot::start(&live, None, rights.as_ref(), coming.as_ref());
+        depot::start(&live, rights.as_ref(), coming.as_ref());
     }
     // So that no application is asked for a page that is on the disk. Until then, visitors are answered by the server before, or they wait.
     let _ = depot::known(&live)(left());
@@ -311,6 +312,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         base,
         live,
         old: Vec::new(),
+        closing: depot::Closing::default(),
         doors,
         shared,
         rights,
@@ -800,7 +802,7 @@ impl Keeper {
         let closed = complain(self.rights.as_ref(), &live, &base);
         live.notes().chain(&closed).for_each(|note| _ = writeln!(said, "{note}"));
         live.resize_stores();
-        depot::start(&live, Some(&self.live), self.rights.as_ref(), None);
+        self.closing.change(&self.live.depots, &live.depots, self.rights.as_ref());
         let live = Arc::new(live);
         self.certificates = certificates::start(live.clone(), &base, self.certificates.take());
         self.issuers = issuers::start(&live, self.issuers.take());

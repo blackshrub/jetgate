@@ -3,10 +3,8 @@ use firewall::{
     engine::{Firewall, Inspection, Purpose, Request, Verdict, Worker},
     program,
 };
-use std::{
-    path::Path,
-    time::{Duration, Instant},
-};
+use rustix::time::{ClockId, clock_gettime};
+use std::{path::Path, time::Duration};
 
 /// A line for each request: its method and its target, then the kind of its body or the name of a line in its head, and what that holds.
 const HARMLESS: &str = include_str!("trial/harmless.txt");
@@ -109,11 +107,15 @@ pub fn check(new: &Path, used: &Path) -> Result<(), String> {
     }
     let mut least = [Duration::MAX; 2];
     for _ in 0..RUNS {
-        // In turns, so that a slow moment of the machine meets both.
+        // Work in turns and count only this thread's time. Either run may be interrupted.
         for (judge, least) in both.iter_mut().zip(&mut least) {
-            let start = Instant::now();
+            let start = clock_gettime(ClockId::ThreadCPUTime);
             samples.iter().for_each(|sample| _ = judge.is_right(sample));
-            *least = start.elapsed().min(*least);
+            let elapsed = Duration::try_from(clock_gettime(ClockId::ThreadCPUTime) - start)
+                .ok()
+                .filter(|time| !time.is_zero())
+                .ok_or("the processor clock did not advance during the test")?;
+            *least = elapsed.min(*least);
         }
     }
     let times = least[0].as_secs_f64() / least[1].as_secs_f64();

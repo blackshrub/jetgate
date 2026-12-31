@@ -131,7 +131,7 @@ and tests it before it decides about a client:
 | --- | --- |
 | Query | Once a day, the server asks `github.com` for the latest release. The query contains no information about the server or its clients. |
 | Signature | The release is accepted only with a valid signature of the OWASP project. A new major version is never installed automatically, because it can require other settings. |
-| Test | The new rules must refuse 58 known attacks, accept 71 harmless requests, and take at most 1.5 times as long as the current rules. |
+| Test | The new rules must refuse 58 known attacks, accept 71 harmless requests, and use at most 1.5 times as much CPU time as the current rules. |
 | Trial | For at least one day and at most one week, a request is refused only if both the new and the current rules refuse it. The log marks every difference with "on trial". |
 | Activation | The new rules decide alone. Connections, cache and limits are retained. |
 

@@ -10,6 +10,7 @@ aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys",
 certificates = { path = "../certificates" }
 compress = { path = "../compress" }
 firewall = { path = "../firewall" }
+rustix = { version = "1", features = ["time"] }
 
 # The server of the tests.
 [dev-dependencies]

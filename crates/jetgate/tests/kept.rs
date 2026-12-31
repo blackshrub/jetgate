@@ -568,6 +568,9 @@ fn a_new_configuration_can_have_another_place_or_none() {
     assert_eq!(seen(&server, "/a"), hit("0"));
     purge(&server, "/a");
     assert!(server.change(&on_disk(&origin, &DISK.replace("large", "other"))).0);
+    // Wait for the reopened disk to read its index without removing any of the pages under test.
+    purge(&server, "/unused");
+    assert_eq!(number(&server, "jetgate_cache_disk_pages"), 0);
     assert_eq!(seen(&server, "/c"), miss("0"));
     until_there(&server, 1);
     crash(&mut server);

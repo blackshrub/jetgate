@@ -566,7 +566,7 @@ fn threads(number: u32) -> Option<usize> {
 
 /// Waits for something that takes a moment.
 #[track_caller]
-fn wait_until(what: &str, is_so: impl Fn() -> bool) {
+fn wait_until(what: &str, mut is_so: impl FnMut() -> bool) {
     let start = Instant::now();
     while !is_so() {
         assert!(start.elapsed() < PATIENCE, "{what}: this has not come");
@@ -674,12 +674,21 @@ fn nobody_notices_that_another_server_takes_over() {
 #[test]
 fn a_stop_reaches_a_server_adopted_after_the_signal() {
     use std::process::Stdio;
+    // Keep the child alive on a pipe until it gets the signal, even if the supervisor takes time to start.
+    // The child itself announces that it has restored the default action for TERM.
     let script = r#"
-        (trap 'exit 0' TERM; sleep 5 & echo ready; wait) &
+        exec 3<&0
+        (trap 'exit 0' TERM; (trap - TERM; echo ready; read -r line <&3) & wait) &
         export JETGATE_TASK='stand in'
         exec "$1"
     "#;
-    let mut first = Command::new("sh").args(["-c", script, "test", env!("CARGO_BIN_EXE_jetgate")]).stdout(Stdio::piped()).spawn().unwrap();
+    let mut first = Command::new("sh")
+        .args(["-c", script, "test", env!("CARGO_BIN_EXE_jetgate")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _keep_open = first.stdin.take().unwrap();
     let mut line = String::new();
     BufReader::new(first.stdout.take().unwrap()).read_line(&mut line).unwrap();
     assert_eq!(line, "ready\n");
@@ -691,6 +700,7 @@ fn a_stop_reaches_a_server_adopted_after_the_signal() {
             .any(|fd| fs::read_link(fd.path()).is_ok_and(|path| path == std::path::Path::new("anon_inode:[signalfd]")))
     });
     assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
+    wait_until("the last server has ended", || first.try_wait().unwrap().is_some());
     assert_eq!(first.wait().unwrap().code(), Some(128 + libc::SIGTERM));
 }
 
@@ -820,18 +830,20 @@ fn a_new_version_that_does_not_work_harms_nobody() {
     works(&server, "one");
     server.write(&site("two", &application));
 
-    // One says something and ends, one is killed, one does nothing, and one is no program.
+    // One reports an error, one exits silently, one is killed, and one cannot start.
     for (script, wanted) in [
         ("#!/bin/sh\necho 'no such library' >&2\nexit 7\n", "no such library"),
         ("#!/bin/sh\nexit 7\n", "The new server has ended with the answer 7, without a word."),
         ("#!/bin/sh\nkill -9 $$\n", "The new server has ended by signal 9, without a word."),
-        ("this is no program", "cannot be started"),
+        // Some systems run plain text through a shell. The shell itself cannot be a directory.
+        ("#!/bin/sh/jetgate\n", "cannot be started"),
     ] {
         program.put(script.as_bytes());
         has(&server.say("status").1, &["The program was changed since then", "jetgate restart"]);
         let (is_done, said) = server.restart();
         assert!(!is_done, "{said}");
         has(&said, &[wanted]);
+        assert_eq!(server.number, first);
         works(&server, "one");
     }
     program.put(&fs::read(env!("CARGO_BIN_EXE_jetgate")).unwrap());
