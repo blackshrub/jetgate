@@ -1,15 +1,16 @@
 # Known limits
 
-This page lists what version 1 does not do, so that you can decide before the installation. `jetgate check` compares an existing configuration
-with these limits. It names the line, the reason and, where there is one, the alternative.
+Before installing jetgate, check whether version 1 supports the features your sites need. Run `jetgate check` on an existing configuration
+to find anything outside the limits below. For each problem, the command reports the line, explains why it fails and suggests an
+alternative when one exists.
 
-Some rarely used directives of other web servers have no counterpart in jetgate. They are not listed here one by one. `jetgate check` reports
-each of them as a mistake with its line, so none is skipped without notice.
+Some rarely used directives from other web servers have no equivalent in jetgate. For each unsupported directive,
+`jetgate check` reports an error and identifies the line, even if this page does not list the directive.
 
 ## Systems
 
-jetgate runs on Linux, on x86-64 and ARM64 processors. There is no version for Windows, macOS or FreeBSD. On these systems it runs in a
-Linux container or in a virtual machine.
+jetgate runs on Linux on x86-64 and ARM64 processors. On Windows, macOS and FreeBSD, use a Linux container or a virtual machine.
+There are no native builds for those systems.
 
 ## Functions inside the server
 

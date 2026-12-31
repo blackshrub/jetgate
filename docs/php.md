@@ -1,7 +1,7 @@
 # PHP and FastCGI
 
-jetgate runs PHP applications through PHP-FPM and sends their static files itself. Two lines are sufficient for WordPress, Laravel, Drupal
-and nearly every other PHP application:
+jetgate runs PHP applications through PHP-FPM and serves static files directly. Two lines configure WordPress, Laravel, Drupal
+and nearly every other PHP application.
 
 ```jetgate
 example.com {
@@ -10,12 +10,12 @@ example.com {
 }
 ```
 
-Every script goes to PHP-FPM. A request that matches neither a file nor a script goes to `index.php`, together with its query. The front
-controllers of these applications expect this, so no `try` line is required. A folder is answered with its `index.php` or `index.html`, or
-with the files that an `index` line in the same block names.
+jetgate sends scripts to PHP-FPM. If a request matches neither a file nor a script, jetgate forwards it to `index.php` with the original
+query string. The front controllers in these applications expect this, so you can omit the `try` line. For a directory request,
+jetgate serves `index.php` or `index.html`, or the files you specify with `index` in the same block.
 
-Everything that jetgate provides for other applications also applies to PHP: the firewall inspects each request before a script receives it,
-responses are [compressed](compression.md) and can be [cached](cache.md), and clients connect over HTTP/2 and HTTP/3.
+PHP applications get the same features as other applications. The firewall inspects each request before it reaches a script.
+jetgate [compresses](compression.md) responses and can [cache them](cache.md). Clients can connect over HTTP/2 and HTTP/3.
 
 ## Handled without configuration
 
@@ -23,10 +23,10 @@ responses are [compressed](compression.md) and can be [cached](cache.md), and cl
   under its own name. Otherwise jetgate responds with status 404, and PHP does not receive the request.
 - **Scripts in upload folders:** a script below a folder named `uploads` or `upload` does not run. [One line](access.md#files-that-stay-closed)
   permits it.
-- **New releases:** a new release takes effect immediately. If the folder is a symbolic link, as set by Deployer and Capistrano, jetgate
-  passes the folder behind the link to PHP. OPcache then sees a new path for each release, and PHP-FPM does not need a restart.
-- **Log entries:** if PHP has no `error_log` of its own, its messages appear in the log of jetgate, preceded by the request. If a request
-  receives no response, the log states the reason:
+- **New releases:** a release takes effect immediately. If the folder is a symbolic link, as with Deployer and Capistrano, jetgate passes
+  the target directory to PHP. OPcache sees a new path for each release, so you can leave PHP-FPM running.
+- **Log entries:** if PHP has no `error_log` of its own, jetgate logs the request followed by the PHP message. If the request gets
+  no response, the log explains why.
 
   ```text
   php: GET example.com/shop/7: PHP Warning:  Undefined variable $price in /var/www/example/public/shop.php on line 12
@@ -91,9 +91,9 @@ example.com {
 
 ## Caching
 
-WordPress generates a page again for every client. `cache` stores the response, so that PHP does not have to run for each request.
-Visitors who are logged in, have written a comment, have opened a protected page or have something in the shopping cart continue to receive
-pages of their own:
+WordPress normally generates a page for each visitor. Use `cache` to store the response so PHP can skip that work on later requests.
+Visitors still receive personalized pages if they are signed in, have posted a comment, have opened a protected page or have items
+in their shopping cart.
 
 ```jetgate
 example.com {
@@ -126,8 +126,8 @@ front of jetgate, `REMOTE_ADDR` still contains the address of the client, provid
 
 ## Other FastCGI applications
 
-`fastcgi` connects applications other than PHP that use the FastCGI protocol. It does not evaluate folders and scripts. The application
-receives the values of the request and those that you add with `param`:
+Use `fastcgi` for applications other than PHP that support FastCGI. jetgate skips directory and script checks and sends the request
+parameters to the application along with any values you set with `param`.
 
 ```jetgate
 example.com {
@@ -140,7 +140,7 @@ example.com {
 
 ## Python, Ruby and Perl behind uWSGI or SCGI
 
-`uwsgi` and `scgi` lead to applications that speak one of these protocols. uWSGI runs Django, Flask and other Python applications:
+Use `uwsgi` or `scgi` to connect to applications that support the corresponding protocol. uWSGI runs Django, Flask and other Python applications.
 
 ```jetgate
 example.com {

@@ -1,6 +1,6 @@
 # Contributing to jetgate
 
-Contributions of every size are welcome: a corrected sentence, a guide for an application, a benchmark on your hardware, or a new function.
+A correction to a sentence is welcome. So is a guide to running your application with jetgate, a benchmark on your hardware or a new feature.
 
 ## Find something to do
 
@@ -9,15 +9,14 @@ Contributions of every size are welcome: a corrected sentence, a guide for an ap
 - [Issues where we need help](https://github.com/blackshrub/jetgate/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22) are larger, or
   need hardware or experience that we do not have.
 
-Every issue states what is missing, in which files to begin, and when it counts as finished. Please leave a comment when you begin, so that
-nobody does the same work twice.
+Each issue lists the files to start with and what a complete fix should do. Leave a comment when you start so others know who is working on it.
 
-If there is no issue for your idea, open one before you write the code. This also applies to the points under "In development" in the
-[README](README.md#project-status), because work on them has already begun.
+Have an idea that has no issue yet? Open one before you start coding. If the work is already listed in the
+[README](README.md#project-status), check with the maintainers to avoid duplicating work.
 
-Vulnerabilities are the exception. Please report them confidentially, as the [security policy](SECURITY.md) describes, and never in an issue.
+Please report vulnerabilities privately. Follow the [security policy](SECURITY.md).
 
-Out of scope are systems other than Linux, modules that are loaded at run time, application code inside the server, and mail.
+We focus on Linux. We do not accept runtime modules, application code inside the server or mail features.
 
 ## Build and test
 
@@ -29,7 +28,7 @@ cd jetgate
 cargo test --profile quick
 ```
 
-The tests start real servers on free ports of your computer. They do not need root. Tests for one area are quicker:
+The tests start servers on available local ports without root privileges. To test one area at a time, run the command for that area.
 
 ```sh
 cargo test --profile quick -p config
@@ -67,14 +66,14 @@ target/quick/jetgate example.conf
 | `crates/tls` | TLS |
 | `crates/certificates` | Ordering and renewing certificates |
 | `crates/cache` | The cache |
-| `crates/disk` | The place of the cache on the disk |
-| `crates/includes` | The reader for commands in pages, such as `<!--#include virtual="/menu.html" -->` |
+| `crates/disk` | Disk cache storage |
+| `crates/includes` | Server-side includes, such as `<!--#include virtual="/menu.html" -->` |
 | `crates/compress` | Compression |
 | `crates/fastcgi` | FastCGI, SCGI and uwsgi |
 | `crates/tokens`, `crates/passwords`, `crates/signin` | JSON Web Tokens, password files and OpenID Connect |
 | `crates/rules` | Updates of the OWASP Core Rule Set |
 | `crates/history` | Saved configurations and backups for `jetgate changes` and `jetgate back` |
-| `crates/events` | The store for refused requests, errors and changes, where a number leads back to each |
+| `crates/events` | Records of rejected requests, errors and changes, indexed by event number |
 | `docs` | The documentation, which [jetgate.io](https://jetgate.io/docs/) shows as well |
 | `packaging` | Packages for the Linux distributions |
 | `bench` | The benchmarks |
@@ -83,16 +82,14 @@ Only `crates/jetgate` contains `unsafe` code. All other crates forbid it.
 
 ## Pull requests
 
-- **One subject for each pull request.** Two small ones are reviewed sooner than a large one.
-- **A test that fails without your change.** For a corrected error, this is the request or the configuration that showed it.
-- **Documentation in the same pull request.** A test checks every configuration example in `docs`, so an example that does not work is
-  noticed.
+- **Keep each pull request focused.** We can review two small changes sooner than one large one.
+- **Include a regression test.** For a bug fix, use the request or configuration that triggered the bug. The test should fail without your fix.
+- **Update the documentation in the same pull request.** The test suite checks every configuration example in `docs`.
 - **Error messages that help.** A message names the file and the line, states in everyday words what is wrong, and says what to write
-  instead. `WRITE=1 cargo test -p config --test mistakes` renews the list of all messages. The difference in
+  instead. `WRITE=1 cargo test -p config --test mistakes` updates the list of messages. The difference in
   `crates/config/tests/mistakes.txt` then shows what users will read.
 - **No new dependency without a reason.** Distributions have to package and maintain each one.
-- **Bounded work.** The time and memory that a request costs must not grow faster than the request itself. Anybody on the internet can send
-  the worst one.
+- **Bounded work.** Processing time and memory use must grow at most linearly with request size, even in the worst case.
 
 Before you send it:
 

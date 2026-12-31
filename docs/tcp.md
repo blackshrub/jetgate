@@ -1,8 +1,8 @@
 # TCP and TLS forwarding
 
-Databases, mail servers and TURN servers use protocols other than HTTP. With `tcp://` or `tls://` in the head of a site, jetgate forwards
-their connections to an application, whatever the protocol is. A name can share port 443 with the websites. Services that use UDP are
-described in [UDP services](udp.md).
+Use `tcp://` or `tls://` at the start of a site definition to forward connections to a database, mail server, TURN server or any other
+TCP application. The service can share port 443 with your websites under its own hostname.
+For UDP traffic, see [UDP services](udp.md).
 
 | Head of the site | Effect |
 | --- | --- |
@@ -24,16 +24,16 @@ tcp://turn.example.com:443 {
 }
 ```
 
-Both sites use port 443. A client states the requested name in the first message of TLS, before the encryption begins. jetgate reads the
-name there and forwards every byte, including this message. It cannot read what follows and needs no certificate for this name.
+Both sites use port 443. The client sends the hostname in its first TLS message, before encryption begins. jetgate reads the hostname
+and forwards the entire connection, including that first message. It cannot read the encrypted content and needs no certificate for this name.
 
-A connection is assigned in this order:
+jetgate matches connections in the following order.
 
-1. The exact name, of a website or of a site with `tcp://`. The same name in both on one port is a mistake.
-2. The longest name with a star. `tcp://*.example.com:443` covers all names below example.com, including `a.b.example.com`, but not
-   example.com itself.
-3. `tcp://:443`, which receives all other connections: other names, no name, and connections without TLS. It cannot share a port with
-   websites.
+1. An exact match for a website or a `tcp://` site. Using the same name for both on one port is an error.
+2. The longest matching wildcard. `tcp://*.example.com:443` covers all names under example.com, including `a.b.example.com`.
+   It excludes example.com itself.
+3. `tcp://:443` handles all remaining connections, including other names, connections without a name and connections without TLS.
+   It cannot share a port with websites.
 4. Without such a site, the websites on that port respond. If there are none, the connection is closed.
 
 `jetgate explain https://turn.example.com` states where a name leads.
@@ -132,8 +132,8 @@ jetgate writes a line when a connection has ended:
 192.0.2.7 - - [27/Dec/2026:14:33:18 +0000] "turn.example.com" 127.0.0.1:5349 in=3887 out=30038 time=8.553 end=visitor
 ```
 
-The line contains the client, the time of the end, the requested name, the server, the bytes from the client and to the client, the
-duration in seconds and the reason for the end. With `tls://`, the numbers of bytes refer to the decrypted content.
+Each entry records the client, closing time, requested hostname, server, bytes transferred in each direction, duration in seconds
+and reason the connection closed. With `tls://`, jetgate counts bytes after decryption.
 
 | `end=` | Meaning |
 | --- | --- |
@@ -148,11 +148,11 @@ The [metrics for Prometheus](metrics.md) count the same reasons.
 
 ## Limits of the firewall
 
-The firewall inspects HTTP and does not see the content of these connections. OWASP rules, limits, logins and the cache do not apply to
-them, and a line for one of these functions is a mistake with an explanation. `allow` and `deny` check the address only. All further
-protection is the task of the application.
+The firewall inspects HTTP and cannot read the contents of these connections. OWASP rules, limits, logins and caching do not apply.
+If you configure any of them here, jetgate reports an error and explains why. `allow` and `deny` check only the client address.
+The application must provide any additional protection.
 
-A website that needs the protection of the rules therefore belongs in a site of its own, not behind `tcp://`:
+To apply the firewall rules to a website, give it its own site block outside `tcp://`.
 
 ```jetgate
 shop.example.com {

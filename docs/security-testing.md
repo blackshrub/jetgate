@@ -12,18 +12,18 @@ Every response passed verification without a retry. The client, server and firew
 | [Application recovery](../bench/reliability/recovery.py) | All 4,000 requests across 1,000 failure and recovery cycles returned the expected body and HTTP 200. |
 | [Planned version changes](../bench/reliability/upgrades.py) | 1,000 rollbacks and 1,000 upgrades. All 325,636 responses passed, including 6,000 checks at the transitions. |
 
-We ran the three tests separately on a rented Linux server using synthetic, unencrypted HTTP/1.1 traffic over loopback in isolated networks.
-The [run log](../bench/results/reliability.txt) includes the machine specifications, source revisions, executable hashes and counts.
-The static x86-64 builds used epoll. The tested server code was at `3ff6553`. Only a WebSocket test fixture changed between compilation and that commit.
+We ran each of the three tests separately on a rented Linux server. The tests used synthetic, unencrypted HTTP/1.1 traffic over loopback
+in isolated networks. The [run log](../bench/results/reliability.txt) lists machine specifications, source revisions, executable hashes and counts.
+The static x86-64 builds used epoll. The server code matched commit `3ff6553`. Only a WebSocket test fixture changed between the build and that commit.
 
 ### What the tests measured
 
 The two-hour test used 12 workers and OWASP Core Rule Set 4.32.0. The client requested each of four files 250 million times.
 The server and firewall counters agreed in all 240 samples. The server shut down cleanly after the final check.
 
-During each recovery cycle the primary application served one request, then returned HTTP 503. jetgate retried that request on the backup.
-The backup served a separate request during the 100 ms exclusion period, even though the primary was already healthy.
-The primary served the next request after that period. The test checked the order of all five application calls.
+In each recovery cycle, the primary application served one request and returned HTTP 503 on the next. jetgate retried the failed request
+on the backup. The backup handled a separate request during the 100 ms exclusion period, even though the primary had already recovered.
+After that period, the primary served the next request. The test verified the order of all five application calls.
 
 The upgrade test started on `3ff6553`, switched to `fe04f01` and returned to `3ff6553` in each pair.
 It checked the process ID and executable at every change, a new connection to the new process and a final response on an existing connection to the old process.
@@ -108,9 +108,9 @@ Read the [custom rule limits](firewall.md#custom-rule-limits) before moving an e
 
 ### Reproduce the reliability tests
 
-From the repository root, run `python3 bench/reliability/check.py` to compare the published counts with the log.
-It checks the source hashes of the test programs, completion of all three runs and agreement between the counters and the client.
-This consistency check works offline.
+To verify the published counts against the log, run `python3 bench/reliability/check.py` from the repository root.
+The script works offline. It verifies the test programs' source hashes, confirms that all three runs finished and checks that the
+server and firewall counters match the client totals.
 
 To repeat the measurements, use a dedicated x86-64 Linux machine with Python 3.12, iproute2, util-linux and a checkout containing both revisions.
 The three `unshare` commands need permission to create network namespaces, bring up loopback and read process details in `/proc`.

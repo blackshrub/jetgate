@@ -1,8 +1,8 @@
 # Reverse proxy and load balancing
 
-jetgate forwards requests to application servers as a reverse proxy and distributes them across the servers of a group. Use it for every
-application that listens on a TCP port or a Unix socket. The One-Pass Engine reads each request only once: load balancer, cache, firewall and
-web server work on the same result, so no second program has to parse the request again.
+Use jetgate as a reverse proxy to forward requests to one application server or distribute them across a group. The application can
+listen on a TCP port or a Unix socket. The One-Pass Engine reads each request once. The load balancer, cache, firewall and web server
+all use the result, so no other program needs to parse the request again.
 
 ```jetgate
 example.com {
@@ -10,8 +10,8 @@ example.com {
 }
 ```
 
-This configuration is sufficient for most applications. The application server receives the address of the client and the requested host
-name, WebSocket connections and uploads are supported, and responses are compressed.
+For most applications, this is all you need. jetgate sends the client's address and the requested host name to the application server.
+It also supports WebSocket connections and uploads, and compresses responses.
 
 ## Server groups
 
@@ -65,8 +65,9 @@ shop.example.com {
 
 ## Self-Healing Load Balancing
 
-A failed server leaves the group at once and returns when it has recovered. An application server can accept connections and still be unable to work, for example without its database. Health checks request a status
-address at a fixed interval and take servers that fail out of use:
+jetgate removes a failed server from the group immediately and puts it back when it recovers. A server can still accept connections
+when its database is down. To detect failures like this, configure jetgate to request a status page at regular intervals and stop
+sending traffic to servers that fail the check.
 
 ```jetgate
 group shop {
@@ -94,8 +95,8 @@ immediately and for all workers.
 
 ## Connection limits and request queue
 
-Many applications slow down with every request that they process at the same time. `limit` sets the maximum number of concurrent requests
-for a server, and `queue` the number of requests that may wait:
+Applications can slow down as they handle more requests at once. Use `limit` to cap the number of concurrent requests per server and
+`queue` to set how many requests can wait.
 
 ```jetgate
 group shop {
@@ -225,12 +226,12 @@ shop.example.com {
 
 ## Slow clients
 
-Most application servers process a limited number of requests at a time: PHP one for each process, Puma one for each thread. jetgate buffers
-requests and responses, so that a client on a slow connection does not occupy one of them.
+Most application servers can handle only a limited number of requests at once. PHP handles one per process and Puma one per thread.
+jetgate buffers requests and responses so a slow client does not tie up a process or thread.
 
 - **Requests** are forwarded once they have been received completely, up to 1 MB. PHP always receives complete requests.
-- **Bodies that hardly move** are ended with status 408: after `timeout body`, at least 100 bytes have to arrive in each second on average.
-  This does not apply to gRPC, and with `buffer requests off` only the time between two pieces counts.
+- **Slow uploads** receive status 408 if the body arrives at an average rate below 100 bytes per second after `timeout body`. This rule
+  excludes gRPC. With `buffer requests off`, only the interval between consecutive chunks counts.
 - **Responses** are buffered, up to 1 MB, when a client reads more slowly than the application server sends. The application server is
   released within 250 milliseconds. A fast client receives the response directly.
 
@@ -318,14 +319,14 @@ example.com {
 
 ## Includes
 
-A menu or a footer that belongs to every page is written once and included by the pages, with a command in a comment:
+Write a shared menu or footer once, then include it in each page with a command inside an HTML comment.
 
 ```html
 <!--#include virtual="/menu.html" -->
 <!--#include virtual="/cart?user=$cookie_id" stub="empty" -->
 ```
 
-`includes on` fills in these commands when a page is sent, so the cache and the files keep the page as it was written:
+`includes on` expands the commands as jetgate sends the page. The file and the cached copy retain the original text.
 
 ```jetgate
 example.com {
@@ -364,9 +365,8 @@ encode `<` in the text of their users, because a comment in such a text would be
 
 ## Redirects and cookies
 
-An application often does not know the host name and the path that visitors use. jetgate corrects its redirects without configuration: an
-address of the application server becomes the address of the site. `app-redirect` covers other addresses, and `app-cookie` adapts the
-cookies:
+An application may be unaware of the host name and path visitors use. By default, jetgate replaces the application server's address in
+redirects with the site's address. Use `app-redirect` for other addresses and `app-cookie` to adjust cookies.
 
 ```jetgate
 example.com {
@@ -422,9 +422,9 @@ example.com {
 }
 ```
 
-The first file contains the certificate, followed by those of the intermediate authorities, the second one its private key. If one file contains
-everything, it is enough to name that one. When one of the files is replaced, jetgate uses the new content within one minute, without a reload.
-The same applies to the files of `app-certificate`.
+The first file contains the certificate followed by the intermediate certificates. The second contains the private key. If a single
+file contains both, specify just that file. When you replace either file, jetgate uses the new contents within one minute without a
+reload. The same applies to `app-certificate` files.
 
 - **Name:** the certificate must be issued for the host in the `app` line, or for the name of the group. If it is issued for another name,
   add that name with `as`. jetgate also sends the name to the application (SNI). An IP address is not sent, and the certificate must
@@ -438,8 +438,9 @@ The same applies to the files of `app-certificate`.
 
 ## Applications over HTTP/2
 
-Most applications are reached over HTTP/1.1, which is also the fastest way to one on the same machine. An application that accepts only
-HTTP/2, or that should receive many requests over few connections, gets `h2c://` in front of its address, or `h2://` for HTTP/2 over TLS:
+jetgate connects to most applications over HTTP/1.1, the fastest option for an application on the same machine. Use HTTP/2 if the
+application requires it or if you want to send many requests over a few connections. Prefix the address with `h2c://` for a cleartext
+connection or `h2://` for HTTP/2 over TLS.
 
 ```jetgate
 example.com {
@@ -571,7 +572,8 @@ calls.example.com {
 
 ## Pages from memcached
 
-An application can put its finished pages into memcached. jetgate then sends them directly, and the application works only for the pages that are not there:
+An application can store completed pages in memcached. jetgate serves them directly and forwards requests to the application only when
+memcached cannot supply the page.
 
 ```jetgate
 shop.example {
@@ -586,9 +588,11 @@ shop.example {
 
 For `/product/12`, jetgate asks memcached for the key `page:/product/12`. If memcached has no such page or does not answer, the line `errors` leads the request to the application.
 
-The key is a text with values, and `{uri}` if the line names none. Spaces, control characters and `%` are written as `%XX` in it: `/a%20b` is asked for as `/a%2520b` with `{uri}`, and as `/a%20b` with `{path}`. memcached has no keys of more than 250 bytes, so a longer one is answered with 404.
+The key is a string that can include variables. It defaults to `{uri}`. jetgate encodes spaces, control characters and `%` as `%XX`.
+For example, `/a%20b` becomes `/a%2520b` with `{uri}` and `/a%20b` with `{path}`. memcached limits keys to 250 bytes. jetgate returns
+404 for longer keys.
 
-The type of a page follows from the end of its path, as for a file. The line `default-type` names the type of all others.
+As with a file, jetgate determines the content type from the path extension. Use `default-type` for pages with no matching extension.
 
 An application may store pages compressed with gzip and mark them with a bit in their flags. With `gzip 2` at the end of the line, every page that has the bit 2 is sent with `content-encoding: gzip`.
 
@@ -615,7 +619,7 @@ For a site or a path:
 | `app-finishes on` | The application server completes its work after the client has disconnected. | `off` |
 | `early-hints off` | `off`: browsers learn [which files a page needs](order.md#predictive-loading) only from the page itself. | `on` |
 | `app-header X-Real-IP {client}` | An additional request header, besides [the standard ones](behind.md#what-the-application-learns). | |
-| `app-underscore on` | Request headers with an underscore in their name are forwarded, see below. | `off` |
+| `app-underscore on` | Forward headers whose names contain `_`, subject to the restrictions below. | `off` |
 | `app-certificate /etc/ssl/own-ca.pem` | The certificates that an application with `https://` may present: `checked`, `any` or a file with the certificate of the authority. With `as NAME`, the name in the certificate. With `revoked FILE`, the list of revoked certificates. | `checked` |
 | `app-client-certificate cert.pem key.pem` | The certificate that jetgate [presents to an application](#applications-behind-https) with `https://`, and its private key. `password FILE` after them opens a key that is protected by a password. Also `off`. | none |
 | `app-from 10.0.0.9` | The address of this machine from which [connections to the application](#source-address-and-proxy-protocol) originate. Also `off`. | chosen by the operating system |
@@ -627,8 +631,8 @@ For a site or a path:
 | `replace old new once` | Replaces text in responses. `off` disables the replacements of the site. | |
 
 Request headers whose names contain characters other than letters, digits and hyphens are not forwarded. Many application servers treat
-`X_Forwarded_For` and `X-Forwarded-For` as the same variable, so a client could forge its address. With `app-underscore on`, names with an
-underscore are permitted, except for those that correspond to a header set by jetgate, and `{header.api-key}` also stands for a header named
+`X_Forwarded_For` and `X-Forwarded-For` as the same variable, so a client could forge its address. With `app-underscore on`, names containing
+`_` are permitted, except for those that correspond to a header set by jetgate, and `{header.api-key}` also stands for a header named
 `api_key`.
 
 For a group:

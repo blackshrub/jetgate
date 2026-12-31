@@ -1,7 +1,7 @@
 # UDP services
 
-DNS, WireGuard, game servers and voice calls send single datagrams over UDP. With `udp://` in the head of a site, jetgate passes them to
-your servers and brings the answers back.
+Use `udp://` at the start of a site definition to forward UDP datagrams to your servers and return replies to the client.
+DNS, WireGuard, game servers and voice calls all use UDP.
 
 ```jetgate
 # Two DNS servers behind one address.
@@ -12,24 +12,25 @@ udp://:53 {
 }
 ```
 
-- The servers take turns, and a client stays with its server as long as it has a session. A [group](applications.md) adds weights, spare
-  servers and other ways to share.
-- A client is an address with its port. Its session begins with the first datagram.
-- If nobody listens at a server, the next one gets the same datagram, and the client notices nothing.
-- The client gets each answer from the address that it has asked, also on a machine with several addresses.
+- By default, servers take turns accepting new sessions. Each client stays with the same server for the duration of the session.
+  A [group](applications.md) lets you assign weights, add backup servers and choose other load balancing methods.
+- jetgate identifies a client by its address and port. The first datagram starts a session.
+- If no service is listening on the selected server, jetgate forwards the same datagram to the next server without interrupting the client.
+- Replies come from the address the client contacted, even on a machine with several addresses.
 
 ## When a session ends
 
-A session ends when nothing has moved for 60 seconds. `timeout idle` sets another time: a few seconds for DNS, some minutes for WireGuard or
-a game.
+A session ends after 60 seconds of inactivity. Use `timeout idle` to choose a different interval, such as a few seconds for DNS
+or several minutes for WireGuard or a game.
 
-`answers 1` is for services that give one answer to each question, such as DNS. The session ends with the answer, so many clients need
-little memory.
+For services such as DNS that send one reply per request, set `answers 1`. The session ends as soon as the reply arrives.
+This keeps memory use low even with many clients.
 
-It also finds a server that has gone silent. If a question got no answer in the time of `timeout idle`, and nobody else has heard from this
-server since, the next clients go to the others. Whoever sends nonsense cannot have a server left out that answers everybody else.
+If a request goes unanswered for the duration of `timeout idle` and the server has sent no replies to other clients in that time,
+jetgate sends new clients to the remaining servers. A client sending invalid requests cannot take a server out of rotation while it
+continues to answer other clients.
 
-`check` in a group opens a TCP connection to the same port. DNS servers have one. Leave the line out for a server that only has UDP.
+The `check` directive in a group opens a TCP connection to the same port. DNS servers accept TCP connections there. Omit this line for UDP-only servers.
 
 ## The lines of such a site
 
@@ -41,25 +42,25 @@ server since, the next clients go to the others. Whoever sends nonsense cannot h
 | `app-from 10.0.0.9` | Datagrams leave for the servers from this address of the machine. | the system chooses |
 | `log /var/log/jetgate/dns.log` | Writes a line for each session. | no log |
 
-- `udp://10.0.0.1:53` opens the port at one address of the machine only. Datagrams carry no name, so a name in the head is a mistake.
-- `tcp://:53, udp://:53` in one head sends both to the same servers. That is what a DNS server needs, because long answers go over TCP.
-- HTTP/3 uses UDP too. A port with websites that have it cannot be used by `udp://`.
-- The sender of a datagram can be forged. If a service answers a short question with a long answer, let only your own networks ask with
-  `allow`, or have the service limit its answers.
+- `udp://10.0.0.1:53` opens the port on a single local address. Datagrams carry no hostname, so specifying one here is an error.
+- `tcp://:53, udp://:53` forwards both protocols to the same servers. DNS needs both because long responses use TCP.
+- HTTP/3 also uses UDP, so `udp://` cannot share a port with a website that uses this protocol.
+- A sender can forge the source address of a datagram. If a service sends large replies to small requests, use `allow` to restrict
+  access to your own networks or limit replies in the service itself.
 
 ## The log and the numbers
 
-The lines look [like those of TCP services](tcp.md#the-log): the client, the server, the bytes both ways, the time, and why the session has
-ended. A session that ends after its last answer says `end=application`, and one that has become silent says `end=idle`.
-[The numbers for Prometheus](metrics.md) count them with the TCP services.
+As in the [TCP log](tcp.md#the-log), each entry identifies the client and server, bytes in both directions, time and reason the session
+ended. A session that ends after the last reply has `end=application`. An idle session has `end=idle`.
+[The numbers for Prometheus](metrics.md) count UDP sessions together with TCP connections.
 
 ## Reload and upgrade
 
-A reload leaves sessions as they are. With a new version of jetgate, the port stays open: what is on its way is not lost, and an answer that
-is still to come reaches its client. The next datagram of a client begins a new session, so its server sees another port of jetgate. DNS and
-WireGuard do not mind. A game may ask its players to connect again.
+A reload preserves existing sessions. During an upgrade, the port stays open so datagrams in transit and pending replies still reach
+their destinations. Each client's next datagram starts a new session, and the server sees a different source port on jetgate.
+DNS and WireGuard handle this change automatically. A game may ask players to reconnect.
 
-A worker keeps up to 16,384 sessions. If more come, those that have been silent for the longest time make room.
+Each worker keeps up to 16,384 sessions. When it reaches that limit, jetgate removes the longest idle sessions first.
 
 ## Migrating from nginx
 
@@ -70,5 +71,5 @@ A worker keeps up to 16,384 sessions. If more come, those that have been silent 
 | `proxy_timeout 5s;` | `timeout idle 5s` |
 | `reuseport` | not needed, every worker has its own socket |
 
-jetgate reads the `stream` block as it is and names the line if something is not possible. That is so for `proxy_requests`, and for
+jetgate reads the `stream` block directly. It reports the line number of any unsupported setting, including `proxy_requests` and
 `proxy_protocol on` in a server with `udp`.

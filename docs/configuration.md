@@ -1,7 +1,7 @@
 # Configuration language
 
-A configuration of jetgate is a text file. It names the websites, the paths in them and what a visitor gets there. This page explains how
-such a file is built. It requires no experience with other web servers.
+The jetgate configuration is a text file that lists your sites and tells jetgate how to handle requests for each path. This guide
+shows how to write one from scratch. You can follow it without experience configuring other web servers.
 
 ## A first example
 
@@ -20,33 +20,33 @@ www.example.com {
 }
 ```
 
-- `example.com { ... }` is a site: the lines between its braces apply to this name. `files` answers with the files of a folder.
+- `example.com { ... }` defines a site. The lines inside the braces apply to that host name. `files` serves files from a folder.
 - Requests below `/cart/` and `/account/` go to the application on port 3000 of the same machine. Browsers keep images for 30 days.
-- `/old-shop` leads to the start page, and visitors of `www.example.com` are sent to the same address at `example.com`.
+- `/old-shop` redirects to the home page. Visitors to `www.example.com` are redirected to the same path on `example.com`.
 
-Both names are public, so both sites use HTTPS. jetgate obtains and renews the certificates itself ([Zero-Touch
-Certificates](certificates.md)) and sends requests over HTTP to HTTPS. `jetgate explain https://example.com/cart/1` shows the site and the
-block that answer an address, and the rules of the [Always-On Firewall](firewall.md) that apply to it.
-With `--from`, `--method` or `--header` it tries [the request of one visitor](help.md#try-it-as-this-visitor) before a change goes live.
+Both names are public, so both sites use HTTPS. jetgate [obtains and renews their certificates automatically](certificates.md) with
+Zero-Touch Certificates and redirects HTTP requests to HTTPS. Run `jetgate explain https://example.com/cart/1` to see which site,
+block and [Always-On Firewall](firewall.md) rules apply to that URL. Add `--from`, `--method` or `--header` to [simulate a visitor's
+request](help.md#try-it-as-this-visitor) before a change goes live.
 
 ## Files and folders
 
-The main file is `/etc/jetgate/jetgate.conf`. It contains what applies to the whole server, and the line `include sites/*.conf`. This line
-inserts one file for each site, for example `/etc/jetgate/sites/example.com.conf`. A relative path starts at the folder of the file that
-contains the line, and `*` stands for any part of a name. After each change:
+The main file, `/etc/jetgate/jetgate.conf`, contains server-wide settings. Its `include sites/*.conf` line loads one file per site,
+for example `/etc/jetgate/sites/example.com.conf`. Relative paths start in the folder containing the file with that line. An asterisk
+(`*`) matches any part of a name. Run these commands after each change.
 
 ```sh
 jetgate check     # looks for mistakes and changes nothing
 jetgate reload    # applies the configuration while visitors stay connected
 ```
 
-With Fail-Safe Configuration, a file that contains a mistake is never applied. The server continues with the previous configuration, and the
-message names the place of the mistake and what to write instead. `jetgate words` lists all lines with an example for each, and `jetgate
-words expires` explains one of them. [Operation and updates](running.md) describes the other commands.
+Fail-Safe Configuration keeps the previous settings in effect if a file contains an error. The message shows where the error occurred
+and what to write instead. Run `jetgate words` for a list of directives with examples, or `jetgate words expires` for details about
+one directive. See [Operation and updates](running.md) for other commands.
 
 ## How a line is written
 
-A line consists of its name and further words, with spaces between them. These signs have a meaning:
+Start a line with the directive name. Separate its arguments with spaces. These characters have special meanings.
 
 | Sign | Meaning |
 | --- | --- |
@@ -58,17 +58,17 @@ A line consists of its name and further words, with spaces between them. These s
 | `\` | Continues the line in the next row, if it stands at the end |
 | `{path}` | A name in braces is a [value](#values). `\{` is an ordinary brace |
 
-Where a file or a word may stand, as in `log off` and `log access.log`, a single word is always a word of the language. A file with such a
-name is written with its folder: `./access`.
+Some directives accept either a keyword or a file name, as in `log off` and `log access.log`. If a file name matches a keyword,
+jetgate treats the bare name as the keyword. Include the folder to refer to the file, for example `./access`.
 
-Indentation and empty rows have no meaning. A block for a path needs no braces if it contains a single line, such as `/images/* expires 30d`
+jetgate ignores indentation and blank lines. A block for a path needs no braces if it contains a single line, such as `/images/* expires 30d`
 in the example above.
 
 [Syntax highlighting](../editors/README.md) is available for Visual Studio Code, Vim, Neovim and other editors.
 
 ## Sites and their names
 
-A site begins with its name. Several names are separated by commas: `example.com, www.example.com { ... }`.
+Start a site block with its host name. For multiple names, separate them with commas, as in `example.com, www.example.com { ... }`.
 
 | Name | Requests that the site answers |
 | --- | --- |
@@ -82,15 +82,17 @@ A site begins with its name. Several names are separated by commas: `example.com
 | `*`, `:8080` | Every name on port 80, and every name on port 8080 |
 
 Names that exist only inside a network, such as `localhost`, `shop.lan` or `192.168.1.10`, use HTTP on port 80. A site with the line
-`listen` uses the addresses and ports given there. Names with `tcp://` or `tls://` forward whole connections: [TCP services](tcp.md).
-A port with `udp://` forwards datagrams: [UDP services](udp.md).
+`listen` uses the addresses and ports given there. Use `tcp://` or `tls://` for [TCP services](tcp.md) that forward whole connections.
+Use `udp://` for [UDP services](udp.md) that
+forward datagrams.
 
-If several sites match, the complete name comes first, then the longest ending (`*.example.com`), the longest beginning (`www.example.*`),
-the first pattern in the file, and finally the site for every name. A name without a site receives the answer 421.
+When several sites match, jetgate looks for an exact name first, then the longest matching suffix (`*.example.com`), then the longest
+matching prefix (`www.example.*`). It tries patterns in file order before falling back to the site that matches every name. If no site
+matches, jetgate returns 421.
 
 ## Paths
 
-A line in a site that begins with a path applies to that path only:
+Within a site block, start a line with a path to apply the setting only to that path.
 
 | Path | Requests |
 | --- | --- |
@@ -101,15 +103,15 @@ A line in a site that begins with a path applies to that path only:
 | `~ ^/user/([0-9]+)$` | Every path that matches this regular expression. `^` is the start of the path and `$` its end |
 | `~* ^/photos/` | The same, without a difference between capital and small letters |
 
-Several paths are separated by commas: `*.png, *.jpg expires 30d`. One block answers a request:
+Separate multiple paths with commas, as in `*.png, *.jpg expires 30d`. jetgate chooses one block for each request, in this order.
 
-1. the block with exactly this path,
-2. otherwise the one with the longest beginning,
-3. otherwise the first ending or pattern in the order of the file,
-4. otherwise the site itself.
+1. An exact path match.
+2. The longest matching prefix.
+3. The first matching suffix or pattern in file order.
+4. The site block itself.
 
-A block takes over the lines of the site and of every shorter path. Its own answer or time, or a header with the same name, replaces what it
-has taken over. Other headers and access rules are added.
+A block inherits settings from the site and all shorter matching paths. Its own response or time setting overrides the inherited one.
+A header replaces an inherited header with the same name. Other headers and access rules are cumulative.
 
 ```jetgate
 example.com {
@@ -124,13 +126,13 @@ example.com {
 }
 ```
 
-Here every answer has the header, and only the network `10.0.0.0/8` reaches the reports. `/images/*` comes before every ending, so the line
-for `*.svg` in this folder stands inside of its block. Paths inside of a block are written in full.
+In this example, every response includes the header. Only clients on `10.0.0.0/8` can access the reports. Because `/images/*` takes
+precedence over any suffix, put the `*.svg` rule for this folder inside that block. Write paths in full even inside a block.
 
 ### Named blocks and internal paths
 
-No address leads to a block whose name begins with `@`. Other lines, such as `try` and `errors`, send requests there. In this example a file
-that exists is sent at once, and all other requests go to the application:
+Clients cannot request a block whose name starts with `@` directly. Directives such as `try` and `errors` can send requests there. In
+this example, jetgate serves the requested file immediately if it exists and forwards all other requests to the application.
 
 ```jetgate
 example.com {
@@ -168,12 +170,12 @@ example.com {
 | `{scheme} is http and {query.id}` | Both conditions are met |
 | `{client} is 192.0.2.7 or {cookie.beta} is 1` | At least one of them is met |
 
-`and` joins more closely than `or`: `A and B or C` is met if both `A` and `B` are, or if `C` is.
+`and` takes precedence over `or`. The expression `A and B or C` is true when both `A` and `B` are true, or when `C` is true.
 
 ## Values
 
-A name in braces stands for a value of the request, the connection or the answer. It may stand in headers, redirects, conditions, addresses
-and log formats, also inside of quotation marks. `jetgate values` lists all of them.
+A name in braces represents a value from the request, connection or response. You can use these values in headers, redirects,
+conditions, addresses and log formats, including inside quotation marks. Run `jetgate values` to list them all.
 
 | Group | Values | Content |
 | --- | --- | --- |
@@ -202,9 +204,9 @@ and log formats, also inside of quotation marks. `jetgate values` lists all of t
 | Application | `{app}`, `{app.port}`, `{app.address}` | The application as the line names it, its port, and the address that was used |
 | | `{app.status}`, `{app.size}`, `{app.header.content-type}`, `{app.connect}`, `{app.head}`, `{app.seconds}` | The number, the bytes and a header of its answer, and the time to the connection, to the head and to the end |
 
-`set {name} {header.x-name}` gives a name to a value. `map`, outside of sites, derives one value from another. This line sets `{mobile}` to
-`1` for a browser on a phone: `map {mobile} from {header.user-agent} { ~*phone 1 }`. A name of your own has no dot, because names with a dot
-are kept for the values of jetgate.
+`set {name} {header.x-name}` assigns a value to a name. Outside site blocks, use `map` to derive one value from another. For example,
+`map {mobile} from {header.user-agent} { ~*phone 1 }` sets `{mobile}` to `1` for a phone browser. Choose names without dots. jetgate
+reserves names with dots for built-in values.
 
 `{defined.name}` is `yes` once a `set` line or a named group has assigned a value to `{name}` for this request, even if the
 value is empty. It is `no` before that. For example, after `set {name} ""`, a plain text access log writes an empty field for
@@ -212,8 +214,8 @@ value is empty. It is `no` before that. For example, after `set {name} ""`, a pl
 
 ## Several servers for one application
 
-`group shop { 10.0.0.5:8080; 10.0.0.6:8080 }`, outside of sites, gives two servers of an application one name, and `app shop` uses it.
-[Applications](applications.md) describes the distribution of requests and Self-Healing Load Balancing.
+Outside site blocks, `group shop { 10.0.0.5:8080; 10.0.0.6:8080 }` gives two application servers a shared name. Use `app shop` to send
+requests to the group. See [Applications](applications.md) for request distribution and Self-Healing Load Balancing.
 
 ## Units
 
@@ -232,4 +234,5 @@ value is empty. It is `no` before that. For example, after `set {name} ""`, a pl
 | In a site or in a block | `files`, `file`, `app`, `php`, `fastcgi`, `uwsgi`, `scgi`, `memcached`, `redirect`, `respond`, `metrics`, `purge`, `set`, `rewrite`, `if`, `else`, `break` |
 | Everywhere | All others, for example `header`, `compress` and `log`. Outside of sites they apply to all sites |
 
-jetgate also reads the configurations of nginx, Apache, HAProxy and Caddy: [Switching](switching.md) describes this and the line `match`.
+jetgate can also read configuration files from nginx, Apache, HAProxy and Caddy. See [Switching](switching.md) for details about these
+formats and the `match` directive.

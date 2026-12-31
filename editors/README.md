@@ -1,9 +1,11 @@
 # Syntax highlighting for editors
 
-These files colour the configuration of jetgate: directives, names of sites, paths, addresses, quantities, values such as `{host}`, quoted
-texts and comments. They apply to `*.jetgate`, to `jetgate.conf` and to every `.conf` file in a folder `jetgate/sites`.
+Syntax highlighting makes it easier to read a jetgate configuration. It distinguishes directives, site names, paths,
+addresses, quantities, variables such as `{host}`, quoted strings and comments.
 
-Clone the repository first, and run the commands below in its main folder.
+The editor recognises `*.jetgate`, `jetgate.conf` and any `.conf` file in a `jetgate/sites` directory.
+
+Clone the repository and run the commands for your editor from the root of the repository.
 
 ## Visual Studio Code
 
@@ -38,4 +40,4 @@ python3 -c 'import json, plistlib, sys; plistlib.dump(json.load(sys.stdin), sys.
 
 ## Changes
 
-`cargo test -p config --test editors` names every directive and value that is missing from one of the files, or that jetgate no longer has.
+`cargo test -p config --test editors` lists missing or obsolete directives and values in the syntax files.

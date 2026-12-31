@@ -1,29 +1,30 @@
 # Predictive Loading and Paint-First Delivery
 
-Two functions make a page visible sooner, especially on slow connections. With [Predictive Loading](#predictive-loading) the browser fetches
-the files of a page before the page has arrived. With [Paint-First Delivery](#paint-first-delivery) the files that the page needs to appear
-arrive before everything else. Both are active by default over HTTP/2 and HTTP/3.
+On slow connections, a browser can spend much of its time waiting for the files it needs to display a page.
+[Predictive Loading](#predictive-loading) lets the browser start fetching files before the page arrives.
+[Paint-First Delivery](#paint-first-delivery) sends the files needed to display the page first.
+Both features are on by default over HTTP/2 and HTTP/3.
 
 ## Predictive Loading
 
-A browser learns from the page which files it needs, and therefore requests them late. An application may take half a second to create the
-page. A page that is ready must still be transferred, and in our tests Chrome took about 50 ms more before it evaluated the content. jetgate
-announces the files in advance with status 103 (Early Hints, [RFC 8297](https://www.rfc-editor.org/rfc/rfc8297)), and the browser requests
-them immediately.
+A browser normally waits for the page to find out which files to request. An application may take half a second to generate the page.
+Even a prebuilt page takes time to transfer. In our tests, Chrome took about another 50 ms to start processing the content.
+jetgate sends status 103 (Early Hints, [RFC 8297](https://www.rfc-editor.org/rfc/rfc8297)) to tell the browser which files it can request
+immediately.
 
-No list of files is necessary. jetgate reads the head of the page, also if the application has compressed it with gzip, and the `Link`
-headers of the response.
+You do not need to list the files. jetgate reads the response's `Link` headers and the head of the page, even when the application
+compresses the page with gzip.
 
 - **Order:** all style sheets are announced first, because a browser displays nothing without them, followed by the fonts and images that
   the page itself preloads.
 - **Limits:** jetgate announces only files of the same host, 20 at most, and no scripts.
 
-HTML files and pages from the [response cache](cache.md) are available immediately, so even the first client receives the hints. While an
-application is still creating a page, jetgate relies on earlier responses:
+For HTML files and pages in the [response cache](cache.md), jetgate can send hints even on the first request.
+While an application generates a page, jetgate uses earlier responses to decide which files to announce.
 
-- If the page has been requested before, jetgate announces the files that it needed the last time.
-- If nobody has requested the page yet, jetgate announces the files that the last two pages of the same host had in common.
-- After a new version of the site, the old file names are announced once more at most.
+- For a page requested before, jetgate announces the files that page needed last time.
+- For a new page, jetgate announces the files the last two pages on the same host had in common.
+- After a site update, jetgate announces the old filenames at most once more.
 
 jetgate sends the hints to browsers that open a page over HTTP/2 or HTTP/3. It sends none where
 [`replace`](applications.md#response-rewriting) or [`includes`](applications.md#includes) changes the page. If the application sends a 103
@@ -31,9 +32,8 @@ response of its own, jetgate forwards its `Link` headers to the browser as well.
 
 ## Paint-First Delivery
 
-A browser finds all files that a page names at almost the same moment and requests them together. It also states how soon it needs each of
-them: the style sheet before the script at the end of the page, and both before an image further down. jetgate sends the responses in this
-order.
+A browser often requests several files at once and tells jetgate which ones it needs first. For example, a style sheet takes priority over
+a script at the end of the page, and both take priority over an image further down. jetgate sends the responses in that order.
 
 If a font of 90 KB is sent before a style sheet of 8 KB, the page remains blank until both have arrived. If the style sheet is sent first,
 the text appears after the first 8 KB.

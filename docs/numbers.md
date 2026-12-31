@@ -1,21 +1,21 @@
 # Test results and method
 
-This page contains the results of 15 web servers on 2 to 32 processor cores, with the firewall off and with it on, the test method and its
-limits. The scripts, the configuration of every server and the raw output are in [`bench`](../bench). If you find a faster configuration for
-one of the servers, or a server that is missing here, please open an [issue](https://github.com/blackshrub/jetgate/issues). It will be tested
-and the result published here.
+We tested 15 web servers on 2 to 32 processor cores. The tables separate results with the firewall on from those with it off.
+You can inspect the [scripts, configurations and raw output](../bench) or [repeat the tests](#test-method).
+If you know a faster configuration or want us to include another server, [open an issue](https://github.com/blackshrub/jetgate/issues).
+We will test it and publish the result here.
 
 <!-- places -->
-jetgate leads in **827 of 833** comparisons, 6 are level and another server leads in 0. With the firewall on it leads
-in **334 of 334**. A comparison is one load on 2, 4, 8, 16 or 32 cores in one measure, against the best of all other servers
-in that load. Every value is one sample, and a difference below 3% counts as level.
-With the firewall off, the values of the reverse proxy are the median of 3 passes, and two servers whose passes overlap count as level.
+jetgate leads in **827 of 833** comparisons. We recorded 6 ties. No other server took the lead. With the firewall on, jetgate leads
+in **334 of 334**. For each workload, metric and core count (2, 4, 8, 16, 32), we compare jetgate
+with the best result from any other server. For single runs, differences below 3% count as ties.
+For the reverse proxy with the firewall off, we report the median of 3 runs, and overlapping ranges count as ties.
 
-The tests with the firewall off are not complete yet. Still being measured: 1 to 10,240 connections. The results follow here.
+We are still measuring the following workloads with the firewall off (1 to 10,240 connections).
 <!-- end -->
 
-- Columns without a unit are requests per second: higher is better.
-- "99% within" is the time in which 99% of the requests are answered while the server is fully loaded.
+- Columns without units show requests per second. Higher is better.
+- "99% within" shows how long it took to answer 99 out of every 100 requests at full load. Lower is better.
 - The complete tables, one page for each number of cores, are in [`bench/results/field`](../bench/results/field).
 
 ## The lead by kind of work
@@ -66,9 +66,9 @@ same](https://github.com/jcchavezs/coraza-http-wasm-traefik/issues/9), and its d
 ### Why the gap is this wide
 
 <!-- why -->
-All servers check the same rules. They differ in the processor time that one request takes with them: 0.062 ms in jetgate and 2.6 ms in
-OpenResty with ModSecurity 3. 32 cores have 32 seconds of processor time in every second, which makes about 515,000 requests of the first
-kind or 12,300 of the second. Measured were 522,992 and 12,622.
+With the same rules enabled, jetgate used 0.062 ms of CPU time per request. OpenResty with ModSecurity 3 used 2.6 ms. At full CPU use, 32
+cores provide 32 seconds of CPU time each second. That gives an estimate of 515,000 requests per second for jetgate and 12,300 for
+OpenResty. We measured 522,992 and 12,622, respectively.
 <!-- end -->
 
 jetgate reads each value once and finds out in this one pass which rules could match it. It skips the others. Rules that always have the
@@ -76,7 +76,7 @@ same result run once, at the start. [How the firewall works](firewall.md)
 
 When the same request is repeated, jetgate reuses the result of the rules for the same values.
 
-The same test on smaller servers too, every request different:
+Here is the same test on fewer cores. Every request is different.
 
 <!-- sizes-with -->
 |  | 2 cores | 4 cores | 8 cores | 16 cores | 32 cores |
@@ -173,7 +173,7 @@ Requests per second for 1 KB on 32 cores. An empty cell means that the server ha
 | Zentinel |  |  | 18,564 | 42,602 |  |
 <!-- end -->
 
-On the smallest server of the test, with 2 cores, new HTTPS connections too:
+On two cores, we also measured new HTTPS connections.
 
 <!-- scenes-small -->
 |  | File | Cache | HTTPS | New HTTPS connections | HTTP/2 | HTTP/3 |
@@ -240,10 +240,12 @@ none either. The result of the second run is in [`bench/results/changes.json`](.
 
 ## Test method
 
-[`bench/field.sh`](../bench/field.sh) runs the whole test, and [`bench/publish.py`](../bench/publish.py) writes the tables of this page and
-the pictures from its output. To repeat it, rent or free a machine, install the servers with `bench/images.sh`, `bench/sources.sh` and
-`bench/loads.sh` and their firewalls with `bench/firewalls.sh`, then start `bench/calm.sh bench/field.sh JETGATE`. The configuration of every
-server is in [`bench/servers.py`](../bench/servers.py).
+[`bench/field.sh`](../bench/field.sh) runs the tests. [`bench/publish.py`](../bench/publish.py) turns the output into the tables and charts on this page.
+To repeat the tests, use a machine with no other workloads.
+
+1. Install the servers with `bench/images.sh`, `bench/sources.sh` and `bench/loads.sh`.
+2. Install the firewalls with `bench/firewalls.sh`.
+3. Run `bench/calm.sh bench/field.sh JETGATE`. See [`bench/servers.py`](../bench/servers.py) for each server’s configuration.
 
 - **The tested program.** jetgate was built with [`bench/learn.py`](../bench/learn.py), which builds it twice and lets the compiler learn from
   a run of the server in between (profile-guided optimization). A plain `cargo build --release` gives a slower program. The other servers are

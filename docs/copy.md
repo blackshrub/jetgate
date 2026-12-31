@@ -1,7 +1,7 @@
 # Shadow Traffic
 
-Shadow Traffic sends a copy of every request to a second application. A new version proves itself with the requests of real clients before
-it goes into service, and no visitor notices:
+Use Shadow Traffic to test a new version of your application with real requests before you switch over. jetgate sends a copy of each
+request to the second application without affecting what visitors see.
 
 ```jetgate
 example.com {
@@ -10,26 +10,26 @@ example.com {
 }
 ```
 
-Clients receive only the responses of the first application. No client waits for the second application, and its responses are discarded. If
-it is slow, faulty or unavailable, only its own log and the log of jetgate show this.
+Clients receive the first application's response without waiting for the second. jetgate discards the second response. If the second
+application is slow, returns an error or is unavailable, only its log and the jetgate log show the problem.
 
-Every message about a copy says so, for example `(a copy of GET example.com/cart)`, and copies have
-[metrics of their own](metrics.md#reference). An alert about failed requests therefore never concerns a copy.
+Each log entry identifies the copy, for example `(a copy of GET example.com/cart)`. Copies have [separate
+metrics](metrics.md#reference) and never trigger alerts about failed client requests.
 
 ## Use cases
 
 - **New versions:** the new version receives the same requests as the current one. Compare the logs and the response times, and switch when
   the results are satisfactory.
-- **Migration:** a second system collects the data while the first one is still in service, before you change from one to the other.
-- **Webhooks:** the service that calls your webhook knows only one address. With `copy`, two applications receive its events.
+- **Migration:** collect data on the new system while the current one still serves requests.
+- **Webhooks:** a service can send events to one webhook URL and `copy` delivers them to both applications.
 
-A copy has the same method, path, query, headers and body as the request. The second application therefore performs the same actions as the
-first one. Give it a database of its own, and do not connect it to a real mail server or payment service.
+By default, a copy includes the original method, path, query, headers and body. The second application performs the same actions as
+the first. Give it a separate database and keep it disconnected from real mail servers and payment services.
 
 ## Scope of the copies
 
 - **Without the body:** `copy 127.0.0.1:4000 without body` does not send large uploads twice.
-- **For certain paths:** a `copy` line in the block of a path applies in addition to those of the site. `copy off` ends them.
+- **For certain paths:** a `copy` line in a path block adds to the site's copy rules. Use `copy off` to stop copying requests for that path.
 - **To a path of the site:** `copy /second` sends the copy to the block of this path, which can change the request:
 
 ```jetgate
@@ -49,9 +49,9 @@ example.com {
 ## Requests that are not copied
 
 - Requests that the firewall, a limit or [a login](access.md) has rejected.
-- Requests that jetgate answers without an application or a file: `redirect`, `respond` and its error pages.
-- Requests beyond the capacity of the second application. If more than 1000 copies or 64 MB are in progress in one worker, jetgate omits new
-  copies until there is capacity again, and records this in the log. A body larger than 64 MB is not copied.
+- Requests that jetgate handles without an application or a file. These include `redirect`, `respond` and jetgate's own error pages.
+- Requests that exceed the second application's capacity. If a worker has more than 1000 copies or 64 MB in progress, jetgate skips new
+  copies until capacity is available and logs the skipped copies. It never copies a body larger than 64 MB.
 
 ## Directive reference
 
@@ -64,5 +64,6 @@ example.com {
 
 ## Migrating from nginx
 
-jetgate reads `mirror` and `mirror_request_body` unchanged. In nginx, a second application that does not respond can block the next request
-on the connection of a client. In jetgate, this does not occur.
+jetgate reads `mirror` and `mirror_request_body` unchanged. In nginx, an unresponsive second application can block the next request on
+the same client connection. jetgate lets the next request
+proceed.

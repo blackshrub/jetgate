@@ -1,10 +1,11 @@
 # Smart Compression
 
-Smart Compression compresses a text once for everybody, and in personal pages only what is new. Pages, scripts, style sheets, JSON and other
-texts arrive sooner, and the server spends almost no time on them. Zstandard, Brotli and gzip are active by default over HTTP/1.1, HTTP/2 and HTTP/3 and require neither an additional module nor a
-configuration line.
+Smart Compression compresses shared text once for all visitors. On personalized pages, jetgate reuses common sections and compresses
+only the parts that change. This speeds up delivery of pages, scripts, style sheets, JSON and other text with little processing time
+on the server. Zstandard, Brotli and gzip are enabled by default over HTTP/1.1, HTTP/2 and HTTP/3. You need no extra module or
+configuration.
 
-A line is necessary only for exceptions, for example for a part of a site that is not to be compressed:
+Configure exceptions only. For example, you can disable compression for one part of a site.
 
 ```jetgate
 example.com {
@@ -16,50 +17,51 @@ example.com {
 
 ## Default functions
 
-- **Stored forms:** files and pages from the [response cache](cache.md) keep their compressed forms. If many clients request a form that
-  does not exist yet, it is created once and sent to all of them. After that, these responses require no compression.
-- **Smaller forms for frequent content:** the first client receives the form that can be created fastest. With the second request, jetgate
-  creates a smaller form, and after about 16 requests the smallest one, with Brotli level 11. On 101 texts of real websites it was 19 to 22%
-  smaller than the first form. This work runs in threads with low priority, so no client waits for it.
-- **Unchanged pages:** when a page in the cache expires, most applications return the same text again. jetgate recognizes this and keeps the
-  compressed forms.
-- **Personalized pages:** most of the content of a page for one client is identical for all clients. jetgate determines this content and
-  from then on compresses [only the parts that are new](#personalized-pages).
-- **No changes to the application:** a response that the application sends in one piece is compressed immediately and has a `Content-Length`
-  header. A stream remains a stream: the data is sent whenever the application pauses, and jetgate does not wait for more.
+- **Cached versions.** jetgate keeps compressed copies of files and pages in the [response cache](cache.md). If several clients request
+  a version that does not yet exist, jetgate compresses it once and sends it to all of them. Later requests reuse that copy.
+- **Frequently requested content.** The first client gets the version jetgate can compress fastest. On the second request, jetgate
+  creates a smaller version. After about 16 requests, it creates the smallest version with Brotli level 11. In a test of 101 texts
+  from real websites, this version was 19 to 22% smaller than the first. Low-priority threads do this work in the background so
+  clients never wait for it.
+- **Unchanged pages.** When a cached page expires, most applications return the same text. jetgate detects this and keeps the compressed
+  versions.
+- **Personalized pages.** Most of a personalized page is the same for every client. Once jetgate identifies the common sections, it
+  compresses [only the parts that are new](#personalized-pages).
+- **Application responses.** If the application sends the response in one piece, jetgate compresses it immediately and sets
+  `Content-Length`. For streaming responses, jetgate sends the data whenever the application pauses without waiting for more.
 - **Conditional requests:** a compressed response needs an `ETag` of its own. If a server marks the value as weak for this purpose, the
   application must reject it in `If-Match` ([RFC 9110](https://www.rfc-editor.org/rfc/rfc9110#name-if-match)), and a user who saves a change
   receives "412 Precondition Failed". jetgate returns the original value to the application, so saving works.
 - **Protection against BREACH:** the length of an encrypted response can reveal a secret in it if the response is compressed. The first
   recommendation against this attack was [to disable compression](https://www.djangoproject.com/weblog/2013/aug/06/breach-and-django/).
   jetgate extends every compressed response for a single client by a random number of bytes, up to 107. An attack then requires [thousands
-  of times as many requests](https://en.wikipedia.org/wiki/BREACH). It does not become impossible: an application that writes its secrets
-  differently in each response remains the best protection.
+  of times as many requests](https://en.wikipedia.org/wiki/BREACH). The attack is still possible. The best protection is for the
+  application to represent secrets differently in each response.
 
 ## Personalized pages
 
-Shops, forums and user accounts create a separate page for each client, which a cache cannot store. The head, the menu, the scripts and most
-of the markup are nevertheless identical in all of these pages.
+Online stores, forums and account pages often generate a separate response for each client. A shared cache cannot reuse the entire
+page. The head, navigation menu, scripts and most of the markup are usually identical across responses.
 
-jetgate compares the responses to the first 24 clients, determines the identical parts and compresses each of them once, as small as
-possible. In all later pages it copies these parts and compresses only the rest, for example the name, the shopping cart and the token of a
-form. The result is standard gzip, which every browser supports.
+jetgate compares the responses sent to the first 24 clients and compresses each common section once to the smallest possible size. For
+later pages, it reuses those sections and compresses only the rest, such as a name, shopping cart or form token. The result is
+standard gzip, which every browser supports.
 
 - **Scope:** pages, JSON and other texts are compared separately, in each part of the configuration that has an application. jetgate waits
   one minute at most for the 24 clients. If the site changes and more of the content is new than before, the comparison starts again.
-- **Personal data:** a part is reused only if at least five clients have received it character for character, and clients from the same
-  network count as one. It must also contain `<` or `"`, which applications do not leave unchanged in text from users.
-- **Storage:** the compared responses remain in memory for one minute at most and are never written to a disk. This includes responses with
+- **Personal data:** jetgate reuses a section only after at least five clients have received exactly the same text. Clients on the same network count as
+  one. The section must also contain `<` or `"`, which applications do not leave unchanged in text from users.
+- **Storage:** jetgate keeps the responses it compares in memory for at most one minute and never writes them to disk. This includes responses with
   `Cache-Control: no-store`, because [PHP sends this header with every
-  page](https://www.php.net/manual/en/function.session-cache-limiter.php) as soon as a session exists. If responses must not be evaluated
-  even for this minute, use `compress-learn off`.
+  page](https://www.php.net/manual/en/function.session-cache-limiter.php) as soon as a session exists. To prevent jetgate from
+  comparing responses even briefly, use `compress-learn off`.
 
 ## Selection of the method
 
-A client names the methods that it supports in the `Accept-Encoding` header. If it prefers one of them, jetgate uses that method. Current
-browsers support all three without a preference and receive the smallest form that is available. If no form is available yet, jetgate uses
-the method with the shortest compression time: gzip as soon as the [identical parts of the pages](#personalized-pages) are known, and before
-that Zstandard, then Brotli, then gzip.
+The `Accept-Encoding` header lists the compression methods a client supports. jetgate honors the client's preference when it specifies
+one. Current browsers support all three methods without a preference, so they receive the smallest available version. When no
+compressed version exists, jetgate chooses the fastest method. Once it knows the [common sections of the pages](#personalized-pages),
+it uses gzip. Until then, the order of preference is Zstandard, Brotli, then gzip.
 
 ## Content types
 
@@ -77,8 +79,9 @@ The following responses are sent unchanged:
 
 ## Precompressed files
 
-If `style.css.br`, `style.css.zst` or `style.css.gz` is stored beside `style.css`, jetgate sends this file and compresses nothing itself. A
-compressed file that is older than the original is ignored, so no client receives an outdated style sheet after a forgotten build step.
+If you store `style.css.br`, `style.css.zst` or `style.css.gz` alongside `style.css`, jetgate serves the precompressed file without
+compressing it again. If you forget to rebuild the compressed file, jetgate ignores it whenever it is older than the original so
+clients still receive the current style sheet.
 
 ## Directive reference
 

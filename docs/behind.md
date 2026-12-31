@@ -1,12 +1,11 @@
 # Client addresses behind a load balancer or CDN
 
-jetgate identifies each client by its own address when a load balancer, a CDN or HAProxy forwards the connections. Without this information,
-all clients appear in logs, limits and rules with the address of that server. The server in front can transmit the address in two ways: with
-the PROXY protocol or in a header.
+When a load balancer, a CDN or HAProxy forwards connections to jetgate, every client can appear to have the same IP address. To use
+each client's own address in logs, limits and rules, configure the proxy to send it over the PROXY protocol or in a request header.
 
 ## PROXY protocol
 
-The address is transmitted once for each connection:
+The proxy sends the client's address once per connection.
 
 ```jetgate
 example.com {
@@ -17,17 +16,16 @@ example.com {
 }
 ```
 
-The server in front sends the address before the first byte of the connection and does not have to inspect the content. TLS, HTTP/2 and
-WebSocket pass through unchanged. jetgate reads both versions of the protocol, and verifies the checksum if there is one.
+The proxy sends the address before relaying any client data. It can pass TLS, HTTP/2 and WebSocket traffic through unchanged without
+inspecting the contents. jetgate reads both versions of the protocol and verifies the checksum if present.
 
-- **Strict check:** a port with the word `proxy` closes every connection that begins with other data, and the log names the source once a
-  minute. A port without this word treats the data of the server in front as an invalid request.
-- **Trusted servers:** `trust ... from proxy` names the servers whose information is accepted. Without this line, jetgate accepts it from
-  everyone who can reach the port. In this case, prevent other access: listen on an address of your internal network, or name the servers in
-  front.
-- **Health checks:** the health checks of the server in front are not sent for a client. They appear with the address of that server.
+- **Strict check:** on a port configured with `proxy`, jetgate closes any connection that starts with other data. It logs the source once a minute. On a
+  port without this setting, jetgate treats the PROXY protocol data as an invalid request.
+- **Trusted servers:** `trust ... from proxy` lists the servers that can supply client addresses. Without this line, jetgate accepts addresses from anyone
+  who can reach the port. Restrict access by listening on an internal network address or by listing the trusted proxies.
+- **Health checks:** the proxy sends these on its own behalf, so they appear under its own address.
 
-Configuration of the server in front:
+Configure the proxy to send the PROXY protocol.
 
 | Server in front | Configuration |
 | --- | --- |
@@ -36,7 +34,7 @@ Configuration of the server in front:
 
 ## Header in each request
 
-The address is transmitted with every request:
+The proxy includes the client's address in every request.
 
 ```jetgate
 example.com {
@@ -46,18 +44,17 @@ example.com {
 }
 ```
 
-jetgate evaluates the header from right to left and stops at the first address that is not one of the trusted servers. Entries that a client
-has added itself are never accepted. A CDN that sends only one address works in the same way: `trust 192.0.2.0/24 from X-Real-IP`, with the
-addresses of the CDN.
+jetgate reads addresses from right to left and stops at the first one outside the list of trusted servers. It ignores entries added by
+the client. For a CDN that sends a single address, use `trust 192.0.2.0/24 from X-Real-IP` with the CDN's address range.
 
-The same servers also transmit the protocol of the client. If one of them ends TLS and sends `X-Forwarded-Proto: https`, the request counts
-as https for the application, the cache, the sign-in and the redirect to https. jetgate ignores this header if it comes from anyone else.
-The line `trust ... from proxy` alone does not accept it, because a server that forwards connections unchanged does not verify it. A site
-that requires client certificates answers such a request with 403, because the certificate remains at the server in front. Use the PROXY
-protocol for this site.
+These trusted proxies also report the protocol the client used. If a proxy terminates TLS and sends `X-Forwarded-Proto: https`,
+jetgate treats the request as HTTPS for the application, cache, sign-in and HTTPS redirect. jetgate ignores this header from other
+sources. The line `trust ... from proxy` alone does not authorize it because a proxy that passes connections through unchanged cannot
+verify the header. A site that requires client certificates returns 403 when the proxy terminates TLS, since the certificate stays
+with the proxy. For that site, pass TLS through and use the PROXY protocol.
 
-Both methods can be combined when a CDN is located in front of your load balancer. The first `trust` line names the load balancer, the second
-one the CDN:
+If a CDN sits in front of your load balancer, you can combine the two methods. The first `trust` line identifies the load balancer and
+the second identifies the CDN.
 
 ```jetgate
 example.com {
@@ -70,16 +67,16 @@ example.com {
 
 ## What the application learns
 
-Every application receives `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` without configuration. The address and
-the protocol in them are those of the client.
+By default, jetgate sends `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` to the application. They report the client's
+address and protocol and the requested host.
 
-Applications believe other headers of this kind too, for example `X-Real-IP`, `Forwarded`, `X-Original-URL`, `X-Forwarded-Port`,
-`X-Forwarded-User` or `Remote-User`. jetgate removes them when a client sends them, and forwards them only from the servers in
-`trust ... from` with a header. An `app-header` line sets one of them itself: `app-header X-Real-IP {client}`. A configuration of nginx
-forwards them as nginx does, unless the response is stored for all clients.
+Applications may also trust headers such as `X-Real-IP`, `Forwarded`, `X-Original-URL`, `X-Forwarded-Port`, `X-Forwarded-User` or
+`Remote-User`. jetgate strips these headers from client requests. It forwards them only from proxies listed in a `trust ... from` line
+that specifies a header. To set a header yourself, use an `app-header` line such as `app-header X-Real-IP {client}`. When reading an
+nginx configuration, jetgate follows nginx's forwarding rules unless the response is cached for all clients.
 
-An application that expects the PROXY protocol receives it with
-[`app-proxy`](applications.md#source-address-and-proxy-protocol), also [without HTTP](tcp.md#client-address-for-the-application).
+Use [`app-proxy`](applications.md#source-address-and-proxy-protocol) if your application expects the PROXY protocol. This also works
+[without HTTP](tcp.md#client-address-for-the-application).
 
 The following values can be used in every line, including those for logs:
 

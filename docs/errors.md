@@ -1,7 +1,7 @@
 # Error pages
 
-jetgate reports every error in a form that the client can use: a page for people, JSON for programs. This requires no configuration, and
-`errors` replaces the default pages with your own:
+By default, jetgate returns an error page to browsers and a JSON response to programs that request JSON.
+Use `errors` to replace the default pages with your own.
 
 ```jetgate
 example.com {
@@ -13,14 +13,14 @@ example.com {
 
 ## Default responses
 
-The `Accept` header of the request determines the format:
+jetgate chooses the response format from the request's `Accept` header.
 
-- **Browsers** receive a small page. It states what has happened and what to do next, and offers one way to continue. After a form has been
-  sent, the page explains whether the data may have arrived and what to check before sending it again, so that no order is placed twice. The
-  page follows the light or dark colours of the device, works without scripts and does not name the server software. It is available in
-  English and German. The `Accept-Language` header of the request determines the language, and all other visitors receive English.
-- **Programs that request JSON** receive the format of [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) with the content type
-  `application/problem+json`:
+- **Browsers** receive a small page that explains what happened, what to do next and how to continue. After a form submission, the page
+  explains whether the server may have received the data and what to check before trying again. This helps prevent duplicate orders.
+  The page uses the device's light or dark theme, works without scripts and does not identify the server software. jetgate uses the
+  `Accept-Language` header to choose English or German and defaults to English for other languages.
+- **Programs that request JSON** receive a response in [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) format with the content type
+  `application/problem+json`.
 
   ```json
   {"title":"Not Found","status":404}
@@ -28,16 +28,16 @@ The `Accept` header of the request determines the format:
 
 - **All other clients**, such as `curl`, receive one line of text: `404 Not Found`.
 
-An error response of the application itself is passed on unchanged.
-[When something is wrong](help.md) explains for each status where to look for the cause.
+jetgate passes through error responses from the application unchanged.
+[When something is wrong](help.md) explains where to look for the cause of each status code.
 
 ## Custom error pages
 
-Place a file with the status code in its name in the folder of the site, such as `404.html` or `503.html`. jetgate uses it without a line in
-the configuration. `errors` is intended for pages with other names and for several status codes at once, as in the example above.
+To customize an error page, put a file named after the status code in the site folder, such as `404.html` or `503.html`.
+jetgate uses it automatically. Use `errors` to choose another filename or to use one page for several status codes, as shown above.
 
-The status code of the response does not change. `as` sets a different one. Applications that run in the browser require this, because they
-evaluate the address themselves:
+jetgate keeps the original status code unless you change it with `as`. Applications that handle routing in the browser need this
+option because they interpret the URL themselves.
 
 ```jetgate
 app.example.com {
@@ -46,8 +46,8 @@ app.example.com {
 }
 ```
 
-`errors 404 https://example.com/search` redirects clients to another address. A name with `@` refers to a block, which can contain
-everything that the block of a path can contain:
+`errors 404 https://example.com/search` redirects clients to another address. A name starting with `@` refers to a block that accepts
+the same directives as a path block.
 
 ```jetgate
 example.com {

@@ -15,14 +15,15 @@ jetgate follows [semantic versioning](https://semver.org/). Within version 1, an
 | Stored files | Certificates, keys and account files under `/var/lib/jetgate` are read by every later version. |
 | Clusters | Servers with different versions 1.x share their limits and purges, so that a cluster can be updated one server after the other. |
 
-A correction is not a change of this kind. If a version does something other than this documentation says, or other than the server whose
-file it reads, a later version corrects it, and the [list of changes](../CHANGELOG.md) names the correction.
+Bug fixes can change behavior. If jetgate differs from this documentation or from the server whose configuration it reads, a later
+version corrects the discrepancy. The [list of changes](../CHANGELOG.md) records each fix.
 
-Other servers add directives, parameters and values as well. One that is newer than your version of jetgate is reported as a mistake with its
-line, and is never left out without a word about it. The sources of these servers are compared with jetgate every week, and a later version
-reads what is new. Until then, `# jetgate: skip` leaves the line to the other server.
+If your configuration uses a directive, parameter or value that another server added after your version of jetgate came out, jetgate
+reports the line as an error. Weekly checks compare jetgate with the source code of those servers. A later release adds support for
+the new syntax. Until then, use `# jetgate: skip` to leave the line to the other server.
 
-A directive that has a better successor remains valid for the whole of version 1. `jetgate check` then names the successor in a note.
+When a new directive replaces an older one, the older directive remains valid throughout version 1. `jetgate check` suggests the
+replacement.
 
 ## What may change in a minor version
 
@@ -47,5 +48,6 @@ A security fix is published for all users at the same time, together with an adv
 
 ## Updates and the way back
 
-An update replaces the program without closing a connection, see [Zero-Loss Upgrades](running.md#zero-loss-upgrades). To return to the
-version before, install its package again and run `jetgate restart`: the stored files of version 1 can be read in both directions.
+[Zero-Loss Upgrades](running.md#zero-loss-upgrades) let you update jetgate without closing any connections. To roll back, reinstall
+the previous package and run `jetgate restart`. Each release in version 1 can read files saved by earlier and later releases in the
+same series.

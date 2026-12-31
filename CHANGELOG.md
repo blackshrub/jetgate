@@ -7,31 +7,31 @@ within version 1.
 
 ### Moving from another web server
 
-- [`jetgate switch`](docs/switching.md#change-over) finds the web servers of the machine, lists all their sites, and moves those that you tick.
-  The others stay with nginx, Angie or Caddy, behind jetgate. It compares the answers before and after, and takes the move back if a site
-  answers worse. `jetgate switch back` returns to the previous servers at any time.
-- Each site gets a file of its own. Before, `jetgate setup FILE` wrote one file for all of them.
+- [`jetgate switch`](docs/switching.md#change-over) lists the sites it finds on this machine. Choose which ones to move.
+  The rest continue to run on nginx, Angie or Caddy behind jetgate. jetgate compares responses before and after the move
+  and rolls back if the comparison fails. To return to the previous servers, run `jetgate switch back`.
+- Each site now has its own configuration file. Previously, `jetgate setup FILE` wrote one file for all sites.
 
 ### Firewall
 
-- [Requests of today's applications](docs/firewall.md#what-is-checked) pass without a line for them. Until now the firewall refused methods
-  such as `PUT`, `PATCH` and `DELETE`, most types of content, compressed bodies and many header fields unless a rule file allowed them.
-- Calls to language models, tools over MCP, and queries for Prometheus, Loki and OData pass although they contain code, commands or signs
-  that look like an attack.
-- JSON, XML and forms are checked under every type of content, so an attack does not hide behind a wrong one.
-- Documents of up to 8 MB and 100,000 values are checked instead of 1 MB and 10,000. Long ones are checked on other threads, so other clients
-  do not wait.
-- Sentences that name a system file, HTML from editors and mails, and code in Markdown pass in every application. A script or a command in them
-  is refused as before.
-- 263 requests of browsers, applications and devices, and 86 attacks, are [part of the tests](crates/jetgate/tests/traffic).
-- [`profile immich`](docs/firewall.md#application-profiles) lets the users of an application work with code, queries and templates that look
-  like an attack. There are 35 profiles, among them n8n, Grafana, Gitea, Forgejo, Vaultwarden, Jellyfin, Home Assistant and Ghost, each
-  tried with the application itself. The login of each application stays checked.
+- The [firewall](docs/firewall.md#what-is-checked) now accepts common application traffic without extra rules. Previously, you had to
+  allow methods such as `PUT`, `PATCH` and `DELETE`, most content types, compressed request bodies and many header fields explicitly.
+- The firewall recognises legitimate requests to language models and MCP tools, as well as Prometheus, Loki and OData queries
+  that contain code or commands.
+- jetgate checks JSON, XML and form data even when a request specifies the wrong content type.
+- The inspection limits rose from 1 MB and 10,000 values to 8 MB and 100,000 values. Separate threads handle large documents
+  so other clients can continue to make requests.
+- People can now mention system files in prose, paste HTML from editors and email, and include code blocks in Markdown.
+  The firewall continues to reject scripts and commands.
+- The [test suite](crates/jetgate/tests/traffic) now includes 263 requests from browsers, applications and devices, along with 86 attack cases.
+- Application profiles such as [`profile immich`](docs/firewall.md#application-profiles) let users submit code, queries and templates
+  that might otherwise trigger the firewall. We tested each of the 35 profiles with its application, including n8n, Grafana, Gitea,
+  Forgejo, Vaultwarden, Jellyfin, Home Assistant and Ghost. The firewall still checks login requests.
 
 ### Certificates through the DNS
 
-- [`certificates letsencrypt you@example.com dns cloudflare FILE`](docs/certificates.md) proves a domain with a record in its DNS, so names
-  with a star and servers without port 80 get a certificate too. `hetzner` and `digitalocean` work the same way, and `dns run` calls a program of yours.
+- [`certificates letsencrypt you@example.com dns cloudflare FILE`](docs/certificates.md) verifies domain ownership through a DNS record.
+  This works for wildcard certificates and servers where port 80 is closed. `hetzner` and `digitalocean` work the same way, and `dns run` calls a program of yours.
 
 ### Sites from labels of containers
 
@@ -41,8 +41,8 @@ within version 1.
 
 ### All sites at a glance
 
-- [`jetgate top`](docs/running.md#all-sites-at-a-glance) shows whether all is well: what is wrong, the busiest sites with their errors and
-  response times, and the last refusals.
+- [`jetgate top`](docs/running.md#all-sites-at-a-glance) shows current problems, errors and response times for the busiest sites,
+  and the most recent rejected requests.
 
 ### When somebody is refused
 

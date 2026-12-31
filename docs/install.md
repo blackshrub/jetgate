@@ -1,12 +1,12 @@
 # Installation
 
-One command leads from an empty server to a finished HTTPS site:
+Run one command to set up an HTTPS site on a new server.
 
 ```sh
 curl -fsSL https://jetgate.io/install.sh | sudo sh
 ```
 
-It installs the package for your Linux distribution and opens a guided setup in the terminal:
+The script installs the package for your Linux distribution and starts an interactive setup in the terminal.
 
 ```text
   ? What is the domain of your site?
@@ -35,15 +35,15 @@ It installs the package for your Linux distribution and opens a guided setup in 
   https://shop.example.com is ready.
 ```
 
-The setup finds the applications that listen on this machine, PHP-FPM and an existing nginx, Apache, HAProxy or Caddy by itself. It writes
-nothing before you agree. To add another site, run `sudo jetgate setup`.
+Setup automatically detects applications listening on this machine, PHP-FPM and existing installations of nginx, Apache, HAProxy or Caddy.
+It asks for confirmation before writing anything. To add another site, run `sudo jetgate setup`.
 
-The certificate arrives as soon as the domain leads to this server and port 80 or 443 can be reached from the internet. The firewall is active
-from the first request.
+jetgate obtains a certificate as soon as the domain points to this server and port 80 or 443 is reachable from the internet.
+The firewall protects the site from the first request.
 
 ## Without questions
 
-For scripts, or if you already know what the site serves, name the domain and the port of the application:
+To skip the prompts, specify the domain and application port. You can also use this command in a script.
 
 ```sh
 curl -fsSL https://jetgate.io/install.sh | sudo sh -s shop.example.com 3000
@@ -56,21 +56,21 @@ After the installation, `jetgate setup` accepts the same details:
 | `sudo jetgate setup shop.example.com 3000` | The application on port 3000 |
 | `sudo jetgate setup shop.example.com /var/www/shop` | The files of this folder. With an `index.php` in it, PHP is set up as well. |
 
-Each site has a file of its own, `/etc/jetgate/sites/NAME.conf`. jetgate finds a mistake before anything changes, and an existing file is
-never overwritten.
+Each site has its own file at `/etc/jetgate/sites/NAME.conf`. jetgate checks for errors before making changes and never overwrites
+an existing file.
 
 ## Sites of nginx, Apache, HAProxy or Caddy
 
-The setup takes over the sites of the previous server from its configuration file:
+To import sites from the previous server's configuration file, run the following command.
 
 ```sh
 sudo jetgate switch
 ```
 
-jetgate checks the file first and writes the sites as one file in its own language. With your consent, it then stops the previous server and
-starts in its place. If jetgate does not start, the previous server comes back.
+jetgate checks the configuration first and converts all sites into a single jetgate configuration file. With your approval, it stops
+the previous server and starts jetgate. If jetgate fails to start, the previous server starts again.
 
-[Switching from another web server](switching.md) lists the paths for the other servers and what to observe.
+[Switching from another web server](switching.md) lists the configuration paths for each server and explains what to check.
 
 ## Supported systems
 
@@ -131,7 +131,7 @@ Your configuration files are never replaced. [Versions and compatibility](compat
 
 ## Installation by hand
 
-These are the steps of the script, for example for a configuration management system.
+To reproduce the installation script in a configuration management system, follow the steps for your distribution.
 
 **Debian and Ubuntu**
 
@@ -178,8 +178,8 @@ pacman -Sy jetgate
 
 ## Program without a package
 
-Each [release](https://github.com/blackshrub/jetgate/releases) contains the program for x86_64 and aarch64. The files with `linux-static` run on
-every Linux. Those with `linux` use the C library of the system and need glibc 2.28 or later.
+Each [release](https://github.com/blackshrub/jetgate/releases) includes binaries for x86_64 and aarch64. Files marked `linux-static` run
+on any Linux distribution. Files marked `linux` use the system C library and require glibc 2.28 or later.
 
 ```sh
 curl -fsSLO https://github.com/blackshrub/jetgate/releases/latest/download/SHA256SUMS

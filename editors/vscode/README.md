@@ -1,7 +1,8 @@
 # jetgate for Visual Studio Code
 
-Colours the configuration of the [jetgate](https://github.com/blackshrub/jetgate) web server: directives, names of sites, paths, addresses,
-quantities, values such as `{host}`, quoted texts and comments.
+Syntax highlighting makes it easier to read a [jetgate](https://github.com/blackshrub/jetgate) configuration. It distinguishes directives, site names, paths,
+addresses, quantities, variables such as `{host}`, quoted strings and comments.
 
-It applies to `*.jetgate`, to `jetgate.conf` and to every `.conf` file in a folder `jetgate/sites`.
+The editor recognises `*.jetgate`, `jetgate.conf` and any `.conf` file in a `jetgate/sites` directory.
+
 The [documentation](https://github.com/blackshrub/jetgate/blob/main/docs/configuration.md) describes the language.

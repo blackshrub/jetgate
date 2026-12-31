@@ -1,7 +1,7 @@
 # When something is wrong
 
-This page leads from what visitors see to the cause. Every message of jetgate names the reason, and where it can, the correction. Four
-commands answer most questions:
+Start with the symptom your visitors see. Each jetgate message explains the cause and, where possible, suggests a fix.
+These four commands answer most troubleshooting questions.
 
 ```sh
 journalctl -u jetgate -n 50     # the latest messages
@@ -10,7 +10,7 @@ jetgate certificates            # which certificates are valid, and until when
 jetgate explain https://shop.example.com/cart   # which site and which block answer an address
 ```
 
-In a container, the messages are in `docker logs jetgate`, and `docker exec jetgate jetgate apps` runs a command.
+In a container, run `docker logs jetgate` to read messages. To run a command inside the container, use `docker exec jetgate jetgate apps`.
 
 ## The status tells where to look
 
@@ -28,10 +28,10 @@ In a container, the messages are in `docker logs jetgate`, and `docker exec jetg
 
 ## No page opens at all
 
-1. **Is the server running?** `systemctl status jetgate` shows it, and `jetgate status` lists the ports it listens on.
-2. **Does it answer on the machine itself?** `curl -I http://localhost` tests this. If it does, a firewall of the network or of the provider
-   is in front of it: the ports 80 and 443 must be open for TCP, and 443 also for UDP.
-3. **Does the name lead here?** `getent hosts shop.example.com` must show the address of this server.
+1. **Is the server running?** Run `systemctl status jetgate` to check and `jetgate status` to list the ports it listens on.
+2. **Does it respond locally?** Run `curl -I http://localhost` on the server. If it responds, check the network and provider firewalls.
+   Open ports 80 and 443 for TCP and port 443 for UDP.
+3. **Does the domain point to this server?** `getent hosts shop.example.com` should return the server's address.
 4. **Does it refuse to start?** `jetgate check` names the file, the line and the correction. If another program uses the port,
    `ss -ltnp 'sport = :443'` shows which one.
 
@@ -52,7 +52,7 @@ The message names the application, the reason and a request that failed:
   127.0.0.1:3000         left out         0  for 10 seconds more: nobody listens there. Start the application, or correct its address
 ```
 
-- **The application is stopped or listens elsewhere:** start it, or correct the line `app`. jetgate finds out by itself when it is back.
+- **The application is stopped or listening elsewhere.** Start it or correct the `app` line. jetgate detects when the application is available again.
 - **The application runs in a container:** `127.0.0.1` inside of a container is the container itself. Use the name of the service, as in
   [Operation in a container](running.md#operation-in-a-container).
 - **It answers too slowly:** `timeout answer 5m` gives a long report more time. For all other pages, the log of the application shows
@@ -62,8 +62,8 @@ The message names the application, the reason and a request that failed:
 
 ## A visitor is refused
 
-The page of a refused visitor shows a reference number. `jetgate why` names what refused the request, the line of the configuration, and
-what to write if that was a mistake:
+When jetgate blocks a request, the default error page shows a reference number. Use it with `jetgate why` to identify what blocked
+the request, find the relevant configuration line and see how to correct a false alarm.
 
 ```text
 $ jetgate why "1212"
@@ -142,7 +142,7 @@ shop.example.com/files/*    920440
 ```
 
 - `ARGS:NAME` is a field of a form, of the address or of JSON, `REQUEST_COOKIES:NAME` a cookie, and `REQUEST_HEADERS:NAME` a header.
-- A line with a mistake changes nothing: `jetgate check` names it, and a running server goes on as before.
+- If a line contains an error, `jetgate check` identifies it. The running server keeps its current configuration.
 - For conditions of any kind, [write a rule file](firewall.md#custom-rules-and-exceptions).
 
 - `rules log /var/log/jetgate/firewall.log` records [the complete request](firewall.md#audit-log), if the line in the journal is not enough.
@@ -154,8 +154,8 @@ shop.example.com/files/*    920440
 
 ## Try it as this visitor
 
-`jetgate explain` tries the request of one visitor with the configuration as it stands in the files, also before `jetgate reload`. It
-says whether the visitor gets in, and which line decides:
+Use `jetgate explain` to test a visitor's request against the configuration files, even before you run `jetgate reload`.
+The command tells you whether the request would pass and identifies the line that determines the result.
 
 ```sh
 jetgate explain example.org/admin --from 203.0.113.7
@@ -177,7 +177,7 @@ example.org/admin on port 443
 - What only the running server knows stays open: how much of a limit is used, what the application answers, and what a server behind `ask`
   or the provider of a sign-in decides.
 - The request is tried without a body and without a certificate of the visitor. Rules for these two do not decide here.
-- The command ends with 0 if it has an answer, also if that is a refusal, and with 1 if the configuration or the request has a mistake.
+- Exit code 0 means the command determined the response, even if it was a refusal. Exit code 1 indicates an invalid configuration or request.
 
 ## An upload is refused
 
@@ -192,7 +192,7 @@ shop.example.com {
 }
 ```
 
-The application has a limit of its own. PHP, for example, needs `upload_max_filesize` and `post_max_size`.
+Check the application's upload limits as well. For PHP, check `upload_max_filesize` and `post_max_size`.
 
 ## The browser warns about the certificate
 
@@ -205,7 +205,7 @@ The application has a limit of its own. PHP, for example, needs `upload_max_file
 shop.example.com: The address of acme-v02.api.letsencrypt.org was not found. Does DNS work on this server?
 ```
 
-- **The name must lead to this server,** and port 80 or 443 must be reachable from the internet. jetgate then tries again by itself.
+- **The domain must point to this server.** Port 80 or 443 must be reachable from the internet. jetgate then retries automatically.
 - **Behind a CDN,** the certificate authority may reach the CDN instead of this server. A [certificate of your own](certificates.md#existing-certificates)
   is the alternative.
 - **Until the certificate exists,** the site answers over `http://`, so that no visitor sees a warning.
@@ -235,17 +235,17 @@ shop.example.com {
 
 ## A new version causes trouble
 
-If a new version fails in its first ten seconds, the previous one [takes over by itself](running.md#zero-loss-upgrades). To return to it
-later, install its package again. The package replaces the running version without interrupting a request.
+If a new version fails in the first ten seconds, the previous version [takes over automatically](running.md#zero-loss-upgrades).
+To switch back later, reinstall the previous package. It replaces the running version without interrupting requests.
 
-If a new version of the OWASP rules refuses legitimate requests, `jetgate rules back` returns to the previous one.
+If a new OWASP rule set blocks legitimate requests, run `jetgate rules back` to restore the previous rule set.
 
 ## Report a problem
 
-Questions are welcome in the [discussions](https://github.com/blackshrub/jetgate/discussions), also if it is not clear whether there is a
-fault.
+Ask questions in the [discussions](https://github.com/blackshrub/jetgate/discussions), including when you are unsure whether you have
+found a bug.
 
-The [issue tracker](https://github.com/blackshrub/jetgate/issues/new/choose) has a form for each kind of problem: a fault, a harmless request
-that the firewall refuses, and a configuration of another server that is read differently. It asks for the output of `jetgate -V`, the shortest
-configuration that shows the problem, and the message. Remove names, addresses and passwords that are nobody's business. A vulnerability is
-[reported confidentially](../SECURITY.md) instead.
+The [issue tracker](https://github.com/blackshrub/jetgate/issues/new/choose) has separate forms for bugs, legitimate requests blocked by
+the firewall and differences in how jetgate interprets another server's configuration. Include the output of `jetgate -V`, the smallest
+configuration that reproduces the problem and the error message. Remove private names, addresses and passwords.
+[Report vulnerabilities confidentially](../SECURITY.md).

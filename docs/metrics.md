@@ -1,6 +1,7 @@
 # Prometheus metrics
 
-One line provides 53 metrics: traffic and response times of every site, health of the application servers, cache, firewall and certificates.
+Add one line to expose 53 metrics to Prometheus. They cover traffic and response times for each site, application server health,
+the cache, the firewall and certificates.
 
 ```jetgate
 status.example.com {
@@ -10,13 +11,13 @@ status.example.com {
 }
 ```
 
-[Prometheus](https://prometheus.io) reads this address at regular intervals. Every site and every application is counted automatically, so
-there are no zones to declare.
+[Prometheus](https://prometheus.io) reads this endpoint at regular intervals. jetgate includes every site and application automatically,
+so you can skip declaring zones.
 
 ## Access
 
-The metrics contain the names of all sites and applications. Without further configuration, only the server itself can read them. This
-example also admits a network:
+The metrics include the names of all sites and applications. By default, only local clients can read them.
+The following example also grants access to a network.
 
 ```jetgate
 status.example.com {
@@ -28,11 +29,11 @@ status.example.com {
 ```
 
 - Every other client receives status 403, with the line that would admit it.
-- [A login](access.md), a signed link or a client certificate admits a client in the same way as `allow`.
-- If another proxy stands in front of jetgate, [`trust`](behind.md) provides the real client address. Forwarded requests without `trust`
-  do not count as local.
-- A load balancer that forwards whole connections makes every client appear local. Enable the [PROXY protocol](behind.md) there, or state
-  the permitted addresses.
+- You can also grant access with [a login](access.md), a signed link or a client certificate. Each works like `allow`.
+- If a proxy sits in front of jetgate, use [`trust`](behind.md) to identify the original client address.
+  Without `trust`, jetgate treats forwarded requests as remote.
+- A load balancer that forwards entire connections makes all clients appear local. Enable the [PROXY protocol](behind.md) on the
+  load balancer or specify which addresses to allow.
 
 ## Configuration of Prometheus
 
@@ -183,7 +184,7 @@ The error log contains a line for each of these cases, with the address of the s
 
 ## Short form
 
-`metrics short` provides seven values in the format of nginx's `stub_status`, for monitoring programs that expect it:
+For monitoring tools that expect nginx's `stub_status` format, use `metrics short` to return the same seven values.
 
 ```text
 Active connections: 291

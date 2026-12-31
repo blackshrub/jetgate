@@ -1,10 +1,10 @@
 # Access control
 
-Access rules determine which clients can open a site or a path. They evaluate the client address, a name and a password, the login at an
-identity provider, an external login service, the request method or a signature in the link. Without such rules, a site is open to all
-clients.
+By default, anyone can access a site. Use access rules to restrict an entire site or individual paths. You can check the client's IP
+address, a username and password, a sign-in with an identity provider, a decision from an external authentication service, the request
+method or a signature in the link.
 
-Rules of a site apply to all of its paths. The block of a path can replace them.
+Site rules apply to every path unless you override them in a path block.
 
 ## IP address rules
 
@@ -20,11 +20,12 @@ example.com {
 `allow` admits the listed addresses and refuses all others. `deny` refuses the listed addresses and admits all others, for example
 `deny 203.0.113.7`. The word `private` stands for private networks. Refused clients receive status 403.
 
-`jetgate why` with the [reference number](help.md#a-visitor-is-refused) on their page names the line that refused them. An exception is an
-`allow` line above it, within the same braces. A single line such as `/admin/* deny all` is given braces first.
+Run `jetgate why` with the [reference number](help.md#a-visitor-is-refused) on the client's error page to find the rule that denied
+access. To grant an exception, add an `allow` line above that rule in the same block. If the rule is on a single line, such as
+`/admin/* deny all`, put it in a block first.
 
-If another server stands in front of jetgate, [name it with `trust`](behind.md). Otherwise all clients appear with the address of that
-server.
+If a proxy forwards requests to jetgate, [identify it with `trust`](behind.md). Otherwise every client appears to have the proxy's
+address.
 
 ## Countries
 
@@ -46,7 +47,8 @@ example.com {
 The line stands above the sites. It takes several files, for example one for cities and one for networks, and the first file with an
 answer counts. If no file knows an address, the value is empty. The example refuses such clients as well.
 
-If a [cache](cache.md) keeps pages that differ by country, the value belongs in its key: `cache-key {host}{uri}{client.country}`.
+If a [cache](cache.md) stores different pages for different countries, include the country in the cache key, for example `cache-key
+{host}{uri}{client.country}`.
 
 | Value | Content | Example |
 | --- | --- | --- |
@@ -81,17 +83,17 @@ app.example.com {
 }
 ```
 
-jetgate sends a request to this address before it processes each client request. A response from 200 to 299 grants access, and the request
-is forwarded to the application server. Any other response is returned to the client unchanged, for example a redirect to the login page or
-a page with status 401.
+Before processing each client request, jetgate asks the authentication service at this address for permission. A status code from 200
+to 299 grants access and jetgate forwards the request to the application server. For any other status, jetgate returns the service's
+response unchanged. The client might receive a redirect to the login page or a page with status 401.
 
-`pass` lists the headers of the positive response that are forwarded to the application server. They identify the user.
-`set` keeps a value of this response under a name of its own, for example for the [access log](running.md#access-log):
-`set {who} {app.header.remote-user}`.
+Use `pass` to select the headers that identify the user in a successful authentication response. jetgate forwards these headers to the
+application server. Use `set` to save a response value under a name of your choice. For example, `set {who} {app.header.remote-user}`
+saves the username for the [access log](running.md#access-log).
 
-If the service runs on another machine, write `https://` in front of its address, and jetgate verifies the certificate. If it runs on two
-servers, write the name of a [server group](applications.md#server-groups) in place of the address. When one server fails, jetgate asks the
-other one:
+For a service on another machine, prefix its address with `https://` so jetgate verifies its certificate. For a service on two
+servers, use the name of a [server group](applications.md#server-groups) in place of the address. If one server fails, jetgate
+contacts the other.
 
 ```jetgate
 group login {
@@ -201,7 +203,7 @@ example.com {
 }
 ```
 
-The names can also be in the configuration itself, which suits a site with a few users. `user` states a name and the hash of the password:
+For a small site, you can list users directly in the configuration. Each `user` line contains a username and a password hash.
 
 ```jetgate
 example.com {
@@ -385,15 +387,15 @@ example.com {
 
 ### Signing out
 
-A link to `/.jetgate/logout` ends the session. jetgate then forwards the browser to the provider, which ends its own session as well if it
-supports this ([RP-Initiated Logout](https://openid.net/specs/openid-connect-rpinitiated-1_0.html)):
+Sending the browser to `/.jetgate/logout` ends the session. jetgate then redirects the browser to the identity provider. If the
+provider supports [RP-Initiated Logout](https://openid.net/specs/openid-connect-rpinitiated-1_0.html), it ends its own session too.
 
 ```html
 <form method="post" action="/.jetgate/logout"><button>Sign out</button></form>
 ```
 
-A copy of the cookie is no longer accepted afterwards either. Each server remembers this for the sessions that end there, until it is
-restarted.
+After sign-out, jetgate also rejects copies of the session cookie. Each server remembers which sessions ended on that server until it
+restarts.
 
 Some providers keep a separate list of permitted addresses for this purpose. Enter the same return address there. If another website links
 to this path, the visitor is asked before the session ends.
@@ -567,7 +569,8 @@ shop.example.com {
 }
 ```
 
-An `if` accepts the same lines as a block for a path. It cannot contain such a block itself: write the `if` into the block instead.
+An `if` block accepts the same directives as a path block. If a condition applies to a particular path, put the `if` inside the path
+block. You cannot put a path block inside a condition.
 
 ### Several conditions
 
@@ -641,11 +644,11 @@ Backups, keys and copies of a database are often left in the folder of a site. j
 - **Keys and configurations:** `.key`, `.pem`, `.p12`, `.pfx`, `.ppk`, `.jks`, `.kdbx`, `.conf`, and private keys of SSH such as `id_rsa`.
 - **The source of PHP scripts**, if no `php` line runs them.
 
-A request for such a file is answered with 404, and a [folder listing](#folder-listings) does not contain it. PHP also runs no script in a
-folder named `uploads` or `upload`, where many attacks on WordPress place one.
+jetgate returns 404 for these files and omits them from [folder listings](#folder-listings). PHP also refuses to run scripts in
+folders named `uploads` or `upload`, where many attacks on WordPress leave scripts.
 
-Blocks that decide who may enter, for example with `login`, `allow` or `signed`, send backups and keys. So do [drives](drive.md). For all
-other blocks, one line permits everything in this list except names that begin with a dot:
+Blocks that restrict access with directives such as `login`, `allow` or `signed` can serve backups and keys. So can
+[drives](drive.md). In other blocks, the following setting allows everything in this list except names that begin with a dot.
 
 ```jetgate
 downloads.example.com {
@@ -659,14 +662,15 @@ downloads.example.com {
 | `guard-files on` | Keeps these files closed. This is the default. |
 | `guard-files off` | Sends them, and runs scripts in folders for uploads. |
 
-With the configuration of another server, only the source of PHP scripts stays closed.
+When jetgate reads another server's configuration, this protection applies only to PHP source code.
 
 `jetgate check` names such files, so that you can move them. It also reports other settings that open more than intended: a firewall that is
 off or only watches, passwords over `http://`, weak password hashes, uploads without a limit, redirects to an address from the request, and
 keys or configuration files that every user of the machine can read or change.
 
-Some lines are mistakes, and jetgate does not start with them: `trust` for every address, `app` with an address from the request, `files` for
-a system folder such as `/etc`, and a password file in the folder of the site. In the configuration of another server, they lead to a note.
+jetgate refuses to start if your configuration uses `trust` for every address, takes an `app` address from the request, uses `files`
+for a system folder such as `/etc`, or stores a password file in the site folder. When reading another server's configuration, jetgate
+reports these settings in a note.
 
 ## Symbolic links
 

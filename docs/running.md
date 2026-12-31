@@ -1,7 +1,7 @@
 # Operation and updates
 
-jetgate remains available during maintenance: a changed configuration, a new version and the rotation of log files cause neither
-interruptions nor errors for clients. These commands control the server:
+You can reload the configuration, upgrade jetgate and rotate log files without interrupting service or causing errors for clients.
+Use the following commands to manage the running server.
 
 ```sh
 jetgate /etc/jetgate    # starts the server
@@ -13,20 +13,21 @@ jetgate apps            # shows the state of the application servers
 jetgate stop            # stops the server
 ```
 
-The commands find the running server without further options. Each one returns when the operation is complete, reports the result, and exits
-with code 0 only if it was successful. `jetgate help` lists all commands, and
-[Configuration language](configuration.md) explains how a configuration is written.
+Each command locates the running server automatically, waits for the operation to finish and reports the result.
+An exit code of 0 means the operation succeeded. Run `jetgate help` for the full command list.
+[Configuration language](configuration.md) explains how to write a configuration.
 
-[When something is wrong](help.md) leads from what visitors see to the cause.
+Use [When something is wrong](help.md) to trace a problem from the symptoms visitors see.
 
 ## All sites at a glance
 
-`jetgate top` shows within a second whether all is well. What is wrong stands first: application servers that are down, sites with errors,
-certificates. Below are the busiest sites with their requests per second, errors and response times, and the last refusals, each with its
-number for `jetgate why`. The picture changes every second and covers the last 10 seconds. `q` ends it.
+Run `jetgate top` to see server health within a second. The display lists problems first, including unavailable application servers,
+sites with errors and certificate issues. Below that, you can see requests per second, errors and response times for the busiest sites.
+Each recent refusal includes a reference number for `jetgate why`. The display covers the last 10 seconds and refreshes every second.
+Press `q` to quit.
 
-It needs no line in the configuration: jetgate counts while somebody looks. `jetgate top --once` shows the picture once, and `--json` gives
-the same as data. Both exit with code 0 if all is well, and with 1 if not.
+No configuration is required. jetgate collects these counts only while you monitor it. Use `jetgate top --once` for a single snapshot
+or `--json` for the same data in JSON. Both return exit code 0 when all checks pass and 1 otherwise.
 
 ## Fail-Safe Configuration
 
@@ -34,8 +35,8 @@ the same as data. Both exit with code 0 if all is well, and with 1 if not.
 HTTP/3 and WebSocket. The pages in the cache and the counters of all limits are retained. A port that is no longer configured is closed when
 all clients connected to it have received their last response.
 
-**A mistake changes nothing.** jetgate checks the complete configuration before it takes effect. The command names the file, the line and the correction, and the server continues as
-before. It is therefore not necessary to run `jetgate check` first, although it is possible.
+**A mistake changes nothing.** jetgate checks the entire configuration before applying it. If a check fails, the command identifies
+the file and line and explains how to fix the error. The server keeps its current configuration. Running `jetgate check` first is optional.
 
 Changes to the lines `workers` and `user` take effect with the next `jetgate restart`. The command reports when one of them has changed.
 
@@ -81,10 +82,10 @@ A new version takes over while requests run, and none of them is lost. Install i
 jetgate restart
 ```
 
-The [packages](install.md) do this by themselves. After `apt upgrade`, `dnf upgrade`, `pacman -Syu` or `apk upgrade`, the new version takes over from
-every jetgate that was started from `/usr/bin/jetgate`, whatever its configuration is. If one of them cannot be restarted, the version before
-goes on, and the package shows its process, the reason and the command to type. A jetgate in a container is left alone, because the
-container has a program of its own.
+The [packages](install.md) handle this automatically. After `apt upgrade`, `dnf upgrade`, `pacman -Syu` or `apk upgrade`, the new version
+takes over from every instance started from `/usr/bin/jetgate`, regardless of its configuration. If an instance cannot restart,
+the previous version keeps running. The package identifies the process, explains why the restart failed and shows which command to run.
+Instances in containers use their own copy of jetgate and remain unchanged.
 
 The new process starts beside the old one and receives all of its open ports. From then on it answers all new connections. The old process
 remains until its last client has received everything.
@@ -168,8 +169,8 @@ systemctl enable --now jetgate
 
 ## Operation in a container
 
-The image `ghcr.io/blackshrub/jetgate` is there for `amd64` and `arm64`. One command starts it, and `http://localhost` then shows the start
-page:
+The `ghcr.io/blackshrub/jetgate` image supports `amd64` and `arm64`. Run the following command, then open `http://localhost`
+to see the start page.
 
 ```sh
 docker run --detach --name jetgate --publish 80:80 --publish 443:443 --publish 443:443/udp \
@@ -216,9 +217,9 @@ starts, without a reload.
 - **Priority:** a name in your configuration files always comes before the same name in a label. If two services ask for one name, the older
   container keeps it. A label that contains an error affects only its own container, and `docker compose logs jetgate` shows the reason.
 - **Networks:** jetgate and the application need a common network, as in every `compose.yaml` without `networks`.
-- **Access to the socket:** whoever can write to the socket of Docker controls the whole machine, also if it is mounted with `:ro`. jetgate
-  only reads the list of containers. The threads that communicate with clients have no access to the socket. For a stricter separation, place a
-  proxy in front of it that permits only `GET /containers/json` and `GET /events`, and name it in the configuration:
+- **Access to the socket:** anyone who can write to the Docker socket controls the entire machine, even if you mount the socket with
+  `:ro`. jetgate reads only the container list. Threads that handle client connections cannot access the socket. For stronger isolation,
+  put a proxy in front of the socket that allows only `GET /containers/json` and `GET /events`. Point jetgate at the proxy with
   `docker tcp://socket-proxy:2375`.
 - **jetgate directly on the system** reads the labels as well. Write the line `docker` above the sites, or `docker /run/podman/podman.sock`
   for Podman.
@@ -338,13 +339,13 @@ shop.example.com {
 }
 ```
 
-An `if` block is decided before there is an answer. If it asks for one of these values outside of a block for error pages,
-`jetgate check` reports a mistake.
+jetgate evaluates an `if` block before the response is available. If the block uses one of these values outside an error page block,
+`jetgate check` reports an error.
 
 ## Messages as JSON
 
-With `messages json` above the sites, each message of the server is one JSON object on a line of its own. Programs such as Loki and
-Elasticsearch read it without a pattern:
+Add `messages json` above the site definitions to write each server message as a single line of JSON.
+Loki and Elasticsearch can read these messages without a custom pattern.
 
 ```json
 {"time":"2026-12-28T04:35:24.530Z","level":"error","client":"203.0.113.9","site":"example.com","request":"GET /cart","text":"10.0.0.5:8080: nobody listens there. Start the application, or correct its address (GET example.com/cart)"}

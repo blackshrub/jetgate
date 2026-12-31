@@ -1,12 +1,13 @@
 # Always-On Firewall
 
-The web application firewall of jetgate evaluates every request against the [OWASP Core Rule Set](https://coreruleset.org), at
-[40 times the throughput](numbers.md#with-a-web-application-firewall) of the second fastest server with these rules, measured on 32
-cores. It is active for all sites without configuration and reads rules in SecRule, the language of the rule set.
+By default, jetgate checks every request on every site against the [OWASP Core Rule Set](https://coreruleset.org).
+In tests on 32 cores with the same rules enabled, jetgate delivered
+[40 times the throughput](numbers.md#with-a-web-application-firewall) of the second fastest server.
+The web application firewall reads SecRule, the language of the rule set.
 
 ## Configuration
 
-The `rules` line changes the firewall for all sites, for one site or for a path:
+Use `rules` to change firewall settings for all sites, one site or a specific path.
 
 ```jetgate
 rules on exceptions.conf   # the OWASP rules, followed by the file
@@ -15,8 +16,8 @@ rules own.conf             # only the rules of the file
 rules off
 ```
 
-A file that is used alone, as in the third line, begins with `SecRuleEngine On`. Without this setting, none of its rules runs, and
-`jetgate check` says so.
+If you use a rules file on its own, as in the third line, start the file with `SecRuleEngine On`. Without that setting, none of the
+rules in the file run. `jetgate check` reports the missing setting.
 
 ## What is checked
 
@@ -35,9 +36,9 @@ and the values of a JSON or XML document.
   JSON document for a gRPC application is inspected as for any other application.
 - **GraphQL:** a query in the field `query` is recognized by its form. The rules that mistake its brackets and dollar signs for commands or
   code are not applied to it. All other rules check it, and every rule checks its variables.
-- **Texts of people:** a sentence that only names a file of the system, such as "Edit ~/.ssh/config, then restart", passes in every field.
-  HTML from an editor or a mail passes if none of its tags and attributes can run a program; with a script in it, it is refused. In fields
-  for long texts, such as `body` and `description`, a block of code in Markdown is not taken for a command.
+- **User submissions:** people can mention a system file in a sentence. The firewall accepts HTML from editors and email when its
+  tags and attributes cannot run code. It rejects scripts. In long text fields such as `body` and `description`, it recognises
+  Markdown code blocks.
 - **Language models:** people ask them about code, commands and SQL. The texts of a call to the interfaces of OpenAI, Ollama, Gemini, Cohere
   and the servers that speak like them are therefore not taken for attacks, and neither are the arguments of a tool that is called over MCP.
   Everything else in such a call is checked.
@@ -58,11 +59,11 @@ SecRequestBodyNoFilesLimit 20971520
 SecArgumentsLimit 250000
 ```
 
-Add it with `rules on /etc/jetgate/large.conf`, best only for the path that needs it. The check of a long document takes a part of a second.
-Bodies of more than 64 KB are checked on other threads, so the requests of other clients do not wait for them.
+Add `rules on /etc/jetgate/large.conf`, preferably only on the path that needs it. Checking a long document takes a fraction of a second.
+jetgate checks bodies larger than 64 KB on separate threads so other clients do not have to wait.
 
-In a long document the same values come again and again, for example in each row of a table. The rules that come with jetgate read them once.
-If a rule file has rules of its own for `ARGS`, all rules read every value and every file to its end.
+Long documents often repeat values, for example in each row of a table. The built-in rules read each repeated value once.
+If a file contains custom rules for `ARGS`, all rules read every value and file in full.
 
 ### Responses
 
@@ -127,8 +128,8 @@ A higher level also refuses more legitimate requests. Test the application at th
 
 ## Self-Updating Protection
 
-New versions of the OWASP Core Rule Set take effect without an upgrade, a restart or any work. The server looks for a release once a day
-and tests it before it decides about a client:
+jetgate checks for new releases of the OWASP Core Rule Set once a day. It tests new rules before they can affect a request.
+Automatic updates require no manual intervention, server upgrade or restart.
 
 | Step | What happens |
 | --- | --- |
@@ -223,16 +224,15 @@ The firewall still checks everything else on this site, and other sites keep all
 | `profile vikunja` | Vikunja | Tasks and comments with code, filters |
 | `profile wikijs` | Wiki.js | Pages with code, scripts and styles of a page |
 
-Each of these was tried with the application itself, with every rule of the firewall active. A place that strangers can reach has no
-exception: the login, the registration, and webhooks such as those of n8n, Home Assistant and Mattermost.
+We tested each profile with its application and all firewall rules active. The profiles keep checks in place for login and registration
+pages and for webhooks such as those in n8n, Home Assistant and Mattermost.
 
-- **Adminer, FreshRSS and Wiki.js** have one address for everybody. Their profiles name only the fields that belong to somebody who is logged
-  in. The fields of the login stay checked.
+- **Adminer, FreshRSS and Wiki.js** use the same URL before and after login. Their profiles cover only fields used after login.
 - **Node-RED** has no login until you set `adminAuth`. Set it before you use this profile.
-- **Directus** can open a collection to visitors, for example for a contact form. The profile then holds for what they send too.
-- **S3:** the store checks the signature of each request. The profile takes every `PUT` as a file and does not read it.
+- **Directus** can open a collection to visitors, for example for a contact form. The profile also applies to data they submit.
+- **S3** verifies the signature on each request. The profile treats each `PUT` body as a file and skips inspection of its contents.
 
-For six more applications, the profile contains the exceptions that the OWASP project publishes:
+For six other applications, the profile includes the exceptions published by the OWASP project.
 
 | Line | Application | Version of the exceptions |
 | --- | --- | --- |
@@ -295,17 +295,17 @@ Each finding is one line on standard error, and under systemd the journal keeps 
 firewall: client 203.0.113.9 refused at example.com GET /index.html: [file "built-in/rules/REQUEST-949-BLOCKING-EVALUATION.conf"] [line "225"] [id "949110"] [msg "Inbound Anomaly Score Exceeded (Total Score: 25)"] [ver "OWASP_CRS/4.32.0"] [tag "anomaly-evaluation"] [tag "OWASP_CRS"]
 ```
 
-- `refused` stands for a request that the firewall turned away. `noticed` stands for one that a rule reported and that continued, for example
-  with `rules watch`. A program that blocks addresses, such as CrowdSec, must read only the lines with `refused`.
-- Then follow the host, the method and the path, without the query.
-- With [`messages json`](running.md#messages-as-json), the same facts are fields of their own: `client`, `site`, `request` and `firewall`.
-- Host and path end after 200 bytes. A space, a quotation mark, a backslash and every byte outside printable ASCII appear as `\xNN`, so no
-  request can add a line of its own.
+- `refused` means the firewall blocked the request. `noticed` means a rule flagged the request but the firewall let it through,
+  for example with `rules watch`. Programs that block addresses, such as CrowdSec, must read only entries marked `refused`.
+- The host, method and path follow. The log omits the query string.
+- With [`messages json`](running.md#messages-as-json), the same information appears in separate fields named `client`, `site`, `request` and `firewall`.
+- jetgate truncates the host and path to 200 bytes each. It escapes spaces, quotation marks, backslashes and bytes outside printable
+  ASCII as `\xNN` so a request cannot add a line to the log.
 
 ### Audit log
 
-The journal names the rule and the path. To find out what exactly a client sent, for example to tell a false alarm from an attack, give the
-firewall a file of its own:
+The journal identifies the rule and path. To see exactly what a client sent, for example to distinguish a false alarm from an attack,
+configure a separate audit log for the firewall.
 
 ```jetgate
 rules log /var/log/jetgate/firewall.log

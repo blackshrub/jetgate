@@ -50,7 +50,7 @@ def still_running(fields):
     if not NAMED.keys() - {"without"} >= fields:
         sys.exit(f"there are no samples of {', '.join(sorted(fields))}")
     names = ", ".join(words for field, words in NAMED.items() if field in fields)
-    return textwrap.fill(f"The tests with the firewall off are not complete yet. Still being measured: {names}. The results follow here.", 135)
+    return textwrap.fill(f"We are still measuring the following workloads with the firewall off ({names}).", 135)
 
 
 def more_passes(measured, passes):
@@ -62,7 +62,7 @@ def more_passes(measured, passes):
     if len({counts[field] for field in ahead}) > 1 or not NAMED.keys() >= {*ahead}:
         sys.exit(f"the pages have no words for the extra passes of {', '.join(ahead)}")
     *most, last = [words for field, words in NAMED.items() if field in ahead]
-    return f"With the firewall off, the values of {', '.join(most) + ' and ' if most else ''}{last} are the median of {counts[ahead[0]]} passes."
+    return f"For {', '.join(most) + ' and ' if most else ''}{last} with the firewall off, we report the median of {counts[ahead[0]]} runs."
 
 
 def the_machine(root):
@@ -169,9 +169,12 @@ def why(servers, cores):
     if any(one["with"] and one["with"]["us"] < own["with"]["us"] for one in servers):
         sys.exit("The text says that jetgate needs the least processor time with the firewall on, and that is not so here.")
     sums = [format(float(format(cores * 1e6 / one["with"]["us"], ".3g")), ",.0f") for one in (own, best)]
-    return (f"All servers check the same rules. They differ in the processor time that one request takes with them: {own['with']['us'] / 1000:.3f} ms in jetgate and "
-            f"{best['with']['us'] / 1000:.1f} ms in {best['name']} with {best['firewall']}. {cores} cores have {cores} seconds of processor time in every second, which makes "
-            f"about {sums[0]} requests of the first kind or {sums[1]} of the second. Measured were {own['with']['rate']:,} and {best['with']['rate']:,}.")
+    return (f"With the same rules enabled, jetgate used {own['with']['us'] / 1000:.3f} ms of CPU time per request. "
+            f"{best['name']} with {best['firewall']} used {best['with']['us'] / 1000:.1f} ms. "
+            f"At full CPU use, {cores} cores provide {cores} seconds of CPU time each second. "
+            f"That gives an estimate of {sums[0]} requests per second for jetgate and {sums[1]} for {best['name']}. "
+            f"We measured {own['with']['rate']:,} and {best['with']['rate']:,}, respectively.")
+
 
 
 def plugin(measured, sizes):
@@ -203,7 +206,7 @@ def rough(milliseconds):
     return f"{float(f'{milliseconds:.2g}'):,g} ms"
 
 
-def front(page, servers, everything, behind, running, cores):
+def front(page, servers, everything, behind, running, cores, measured):
     """The numbers of README.md: beside the picture of the speed, under the map of all comparisons, and in the words for those who hear the pictures."""
     own, *others = sorted(servers, key=lambda one: one["name"] != OURS)
     checked = [one for one in others if one["with"]]
@@ -211,26 +214,35 @@ def front(page, servers, everything, behind, running, cores):
     if own["without"]["rate"] < bare["without"]["rate"] or own["with"]["rate"] < second["with"]["rate"]:
         sys.exit(f"{page.name} calls jetgate the fastest with the firewall off and on, and one of the two is not so here.")
     adds = {one["name"]: (one["with"]["us"] - one["without"]["us"]) / 1000 for one in (own, *checked)}
-    # How many of the others are slower without a firewall than jetgate is with it.
-    passed = sum(one["without"]["rate"] < own["with"]["rate"] for one in others)
-    if not passed:
-        sys.exit(f"{page.name} says that jetgate with its firewall is faster than some servers without one, and that is not so here.")
     times = round(own["with"]["rate"] / second["with"]["rate"])
     rows = [
         ("Requests per second, firewall off", f"**{own['without']['rate']:,}**", f"{bare['without']['rate']:,} ({bare['name']})"),
         ("Requests per second, firewall on", f"**{own['with']['rate']:,}**", f"{second['with']['rate']:,} ({second['name']})"),
-        ("Processor time of the firewall for one request", f"**{rough(adds[OURS])}**", f"{rough(min(adds[one['name']] for one in checked))}"),
-        ("99% of the responses at full load arrive within, firewall on", f"**{rough(own['with']['ms'])}**", f"{rough(min(one['with']['ms'] for one in checked))}"),
+        ("Extra CPU time per request with the firewall on", f"**{rough(adds[OURS])}**", f"{rough(min(adds[one['name']] for one in checked))}"),
+        ("99th percentile response time at full load, firewall on", f"**{rough(own['with']['ms'])}**", f"{rough(min(one['with']['ms'] for one in checked))}"),
     ]
+    samples = by_case(measured[cores, "with"][0])[DIFFERENT]
+    peak, next_peak = (middle(samples[name], "pss_mb") for name in (OURS, second["name"]))
+    hours = []
+    for mode, label, peer in (("with", "On", second), ("without", "Off", bare)):
+        ours, theirs = (one[mode]["us"] / 3.6 for one in (own, peer))
+        hours.append((label, f"**{ours:,.2f}**", f"{theirs:,.2f} ({peer['name']})", f"{theirs - ours:,.2f}"))
     ahead, level, _ = tally(everything)
     total, sizes = sum(tally(everything)), everything["sizes"]
     losses = f"\n\n<details>\n<summary>The {len(behind)} comparisons in which another server leads</summary>\n\n" + table([":Load", ":Measured", "jetgate", "Best", "Difference", ":Server"], behind) + "\n\n</details>"
     filled(page, {
+        "capacity": lines(f"Estimated CPU core-hours for the reverse proxy on {cores} cores, with a different URL for each request and a 1 KB response. "
+                          "Each row compares jetgate with the next fastest server by throughput in that test.")
+        + "\n\n" + table([":Firewall", "jetgate", "Next fastest server", "Difference in core-hours"], hours)
+        + "\n\n" + lines(f"With the firewall on, peak memory was **{peak:,.1f} MB** for jetgate and **{next_peak:,.1f} MB** for {second['name']} "
+                         "(proportional set size). We measured memory during the run. Only CPU time scales with request count in this estimate."),
         "speed": table([f":On {cores} processor cores", "jetgate", "Second best"], rows)
-        + "\n\n" + lines(f"Most benchmarks leave security out. This one measures each server with the firewall off and on. With its firewall on, jetgate answers more requests than {passed} of the other servers do without one.")
-        + "\n\n**Why the gap is this wide.** " + lines("." * 32 + why(servers, cores))[32:],
+        + "\n\n" + lines("We compare servers with the firewall off in one test and with the same OWASP rules enabled in another. The runner-up can differ by metric.")
+        + "\n\n**What explains the gap?** " + lines("." * 32 + why(servers, cores))[32:],
         "leads": leads(everything),
-        "every": f"jetgate leads in **{ahead:,} of {total:,}** comparisons, on {sizes[0]} to {sizes[-1]} processor cores and{', with the firewall on,' if running else ''} with 1 to 10,240 connections{f', and {level} are level' if level else ''}."
+        "every": f"jetgate leads in **{ahead:,} of {total:,}** comparisons across {sizes[0]} to {sizes[-1]} cores. "
+                 + (f"We recorded {level} ties. " if level else "")
+                 + ("With the firewall on, we tested" if running else "We tested") + " 1 to 10,240 connections."
                  + (f"\n{running}" if running else "") + (losses if behind else ""),
     })
     words = page.read_text()
@@ -289,10 +301,10 @@ def main():
     marks = {
         "without": plain, "with": checked.replace(f"{more_memory['Traefik']:,.0f}&nbsp;MB", f"{more_memory['Traefik']:,.0f}&nbsp;MB*") + plugin(measured, sizes) if "Traefik" in more_memory else checked, "sizes": growth(measured, "without"), "sizes-with": growth(measured, "with"),
         "scenes": scenes(measured, large), "scenes-small": scenes(measured, small), "connections": few_to_many(measured, large),
-        "places": f"jetgate leads in **{ahead} of {ahead + level + behind}** comparisons{f', {level} are level and another server leads in {behind}' if level or behind else ''}. With the firewall on it leads\n"
-                  f"in **{guarded_ahead} of {guarded_ahead + guarded_level + guarded_behind}**. A comparison is one load on {', '.join(map(str, sizes[:-1]))} or {sizes[-1]} cores in one measure, against the best of all other servers\n"
-                  f"in that load. {'Every value is one sample, and a difference below 3% counts as level' if passes == 1 else f'Every value is the median of {passes} passes, and two servers whose passes overlap count as level'}."
-                  + (f"\n{repeated[:-1]}, and two servers whose passes overlap count as level." if repeated else "")
+        "places": f"jetgate leads in **{ahead} of {ahead + level + behind}** comparisons. {f'We recorded {level} ties. ' if level else ''}{f'Other servers led in {behind} comparisons.' if behind else 'No other server took the lead.'} With the firewall on, jetgate leads\n"
+                  f"in **{guarded_ahead} of {guarded_ahead + guarded_level + guarded_behind}**. For each workload, metric and core count ({', '.join(map(str, sizes))}), we compare jetgate\n"
+                  f"with the best result from any other server. {'For single runs, differences below 3% count as ties' if passes == 1 else f'We report the median of {passes} runs and count overlapping ranges as ties'}."
+                  + (f"\n{repeated[:-1]}, and overlapping ranges count as ties." if repeated else "")
                   + (f"\n\n{running}" if running else ""),
         "behind": table(["", ":Measured", "jetgate", "Best", "Difference", ":Server"], lost(everything)) if behind else "None.",
         "machine": f"- **Machine.** {machine['processor']} with {machine['cores']} cores at {clock / 1000:.1f} GHz, Linux {machine['kernel']}, rented for these tests, with nothing else running. The last\n"
@@ -328,7 +340,7 @@ def main():
     shown = numbers(without, guarded, memory, more_memory)
     marks |= {"why": lines(why(json.loads(shown), large)), "leads": leads(everything)}
     filled(HERE.parent / "docs/numbers.md", marks)
-    front(HERE.parent / "README.md", json.loads(shown), everything, lost(everything), running, large)
+    front(HERE.parent / "README.md", json.loads(shown), everything, lost(everything), running, large, measured)
     (site / "src/numbers.json").write_text(shown)
     pictures.main()
     print("ahead {}, level {}, behind {}".format(*tally(everything)), "| firewall on: {}, {}, {}".format(*tally(everything, True)))

@@ -1,7 +1,7 @@
 # Response headers
 
-jetgate removes response headers that disclose the software of an application, and sets the headers that you define. Use the lines on this
-page for security policies, browser caching and character encoding:
+Use response headers to set security policies, control browser caching or specify a character encoding. jetgate also removes headers
+that identify the software your application runs on.
 
 ```jetgate
 example.com {
@@ -13,13 +13,13 @@ example.com {
 }
 ```
 
-- A value can contain variables of the request, such as `{host}` or `{cache}`.
-- The block of a path also uses the `header` lines of its site. `header none` in the block discards them.
+- Values can include request variables such as `{host}` or `{cache}`.
+- A path block inherits the site's `header` lines. Add `header none` to the block to discard them.
 
 ## Headers removed by default
 
-Many applications disclose the software that they run on, often with its version. This information only helps those who search for a version
-with a known vulnerability. jetgate removes the following headers of an application without configuration:
+Many applications send their software name and version in response headers. This can reveal whether a site uses a version with known
+vulnerabilities. By default, jetgate removes these headers from application responses.
 
 `Server`, `X-Powered-By`, `X-AspNet-Version`, `X-AspNetMvc-Version`, `X-Generator`, `X-Runtime`, `X-Pad`, `X-Accel-Buffering`,
 `X-Accel-Charset`, `X-Accel-Expires`, `X-Accel-Limit-Rate` and `X-Accel-Redirect`.
@@ -65,7 +65,7 @@ example.com {
 | A response with an encoding that jetgate does not know | The same text. The log names the encoding. |
 | A response that the application compresses without being asked to | The same text with `charset=windows-1251`. The log names the cause. |
 
-If an application states the wrong encoding, `charset utf-8 from windows-1251 always` ignores what it states.
+If an application reports the wrong encoding, use `charset utf-8 from windows-1251 always` to override it.
 
 - **Names:** all encodings of the [Encoding Standard](https://encoding.spec.whatwg.org/#names-and-labels) are available as the source.
   Visitors always receive UTF-8.
@@ -73,9 +73,9 @@ If an application states the wrong encoding, `charset utf-8 from windows-1251 al
 - **Pages:** `<meta charset="windows-1251">` may remain in a page, because a browser gives precedence to the header.
 - **Forms:** a browser sends the form of a converted page in UTF-8. For an application that expects its own encoding, add
   `replace "<form" "<form accept-charset=windows-1251"`.
-- **Order:** `replace` and `includes` work with the converted text, so texts in the configuration are written in UTF-8.
-- **Caching:** the cache keeps the response of the application, and each visitor receives it converted. Like every changed response, it has
-  no `ETag` and is sent as a whole.
+- **Order:** `replace` and `includes` process the converted text, so write the text in your configuration in UTF-8.
+- **Caching:** jetgate caches the original application response and converts it for each visitor. As with any modified response, jetgate
+  sends the entire response without an `ETag`.
 
 ## Directive reference
 

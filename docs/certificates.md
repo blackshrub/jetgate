@@ -1,7 +1,7 @@
 # Zero-Touch Certificates
 
-jetgate obtains, installs and renews the TLS certificate of every host name in the configuration by itself. It also accepts existing certificates,
-for example from certbot or from a certificate authority of your organization.
+Add a host name to your configuration and jetgate automatically obtains, installs and renews its TLS certificate. You can also use
+existing certificates from certbot or your organization's certificate authority.
 
 ```jetgate
 example.com, www.example.com {
@@ -9,21 +9,21 @@ example.com, www.example.com {
 }
 ```
 
-jetgate obtains the certificate from Let's Encrypt, renews it for as long as the site is configured, and redirects clients from `http://` to
-`https://`. No additional program, timer or reload is required. The host names have to resolve to this server, and port 80 or port 443 has
-to be reachable from the internet. One of the two ports is sufficient.
+Point each host name at this server and make either port 80 or port 443 reachable from the internet. Only one port needs to be open.
+jetgate obtains the certificate from Let's Encrypt, renews it while the site remains configured and redirects clients from `http://`
+to `https://`. You need no additional program, timer or reload.
 
-The first certificate takes a few seconds. Until then, the site is available with `http://`.
+Issuing the first certificate takes a few seconds. In the meantime, the site is available over `http://`.
 
 ## Automatic renewal
 
-- **Time of renewal:** jetgate asks the certificate authority for the recommended time. If it does not specify one, the renewal takes place
-  after two thirds of the lifetime. Existing connections are not affected.
+- **Time of renewal:** jetgate asks the certificate authority when to renew. If the authority gives no recommendation, jetgate renews the certificate two
+  thirds of the way through its lifetime. Existing connections stay open.
 - **Failed renewals:** the current certificate stays in use. Further attempts follow after 1 minute, 5 minutes, 30 minutes, 2 hours and 6
   hours, and then once a day. For a certificate with a lifetime of 90 days, this leaves more than 30 attempts.
 - **Several names:** if `www.example.com` no longer resolves to this server, the certificate for both names stays in use. Shortly before it
   expires, `example.com` receives a certificate of its own.
-- **Restart:** certificates and the time of the next attempt are stored, so a restart does not order new certificates.
+- **Restart:** jetgate saves the certificates and the time of the next attempt, so restarting the server does not trigger new orders.
 
 ## Quantum-Safe Encryption
 
@@ -37,7 +37,7 @@ break both. It is active by default for every host name, for every client that s
 | Other clients that support ML-KEM | SecP384r1MLKEM1024 or SecP256r1MLKEM768 |
 | Older clients | X25519 or P-256, without protection against quantum computers |
 
-jetgate contains these methods itself, so the version of OpenSSL on the operating system does not matter. The signatures in the certificates
+jetgate implements these methods directly, so they work regardless of the operating system's OpenSSL version. The signatures in the certificates
 are still conventional, because public certificate authorities do not issue others yet. They protect the connection while it is
 established, and a recording cannot be decrypted by forging them later.
 
@@ -61,12 +61,12 @@ shop.example.com: the certificate ends soon. Put a new one into /etc/ssl/shop.pe
 2 of 4 names without a good certificate.
 ```
 
-The command queries the running server and therefore shows the certificates that clients receive. It returns exit code 0 if all certificates
-are valid, and 1 if a certificate is missing, has expired or expires soon. Monitoring systems can evaluate this exit code.
+The command asks the running server which certificates it serves to clients. For monitoring, check the exit code. It returns 0 if all
+certificates are valid and 1 if any certificate is missing, has expired or expires soon.
 
 ## Migrating from certbot, acme.sh or Angie
 
-Add `renew` to the line of the existing certificate. jetgate uses this certificate and obtains its successor:
+Add `renew` to the existing certificate line. jetgate uses the current certificate until it obtains a replacement.
 
 ```jetgate
 example.com, www.example.com {
@@ -75,9 +75,9 @@ example.com, www.example.com {
 }
 ```
 
-The migration itself does not order any certificate, regardless of the number of sites. The previous program can remain installed: if it
-renews a certificate first, jetgate uses that certificate. After the program and its files have been removed, jetgate continues with its own
-copy.
+Migrating sites places no certificate orders, regardless of how many sites you move. You can leave the previous program installed. If
+it renews a certificate first, jetgate picks up the new certificate. If you remove the program and its files, jetgate continues to use
+its own copy.
 
 **Configurations of nginx and Angie require no change.** jetgate recognizes the folders of certbot, acme.sh, dehydrated, lego and the ACME
 client of Angie, and applies the same procedure.
@@ -88,8 +88,9 @@ certificate authority. jetgate answers only for certificates that it has ordered
 
 ## Certificates through DNS
 
-A certificate can also be proven with a TXT record. This covers wildcard names, and servers that cannot be reached on ports 80 and 443.
-jetgate sets the record at Cloudflare, Hetzner or DigitalOcean itself, or calls a program that changes the DNS of your domain:
+Use a DNS TXT record to prove control of your domain when you need a wildcard certificate or when neither port 80 nor port 443 is
+reachable. jetgate can set the record directly at Cloudflare, Hetzner or DigitalOcean, or call a program that updates your domain's
+DNS records.
 
 | Your DNS | Line |
 | --- | --- |
@@ -106,8 +107,8 @@ example.com, *.example.com {
 }
 ```
 
-In all cases jetgate waits up to two minutes until the name servers of the domain show the record, and removes it when the check is over.
-Other records under the same name stay as they are. If a record cannot be removed, the log names it.
+jetgate waits up to two minutes for the record to appear on the domain's name servers. Once verification ends, jetgate removes the
+record and leaves other records with the same name intact. If removal fails, the log identifies the record.
 
 **Cloudflare.** Create an API token with the permissions Zone:Read and DNS:Edit, limited to this one zone.
 
@@ -116,18 +117,18 @@ valid for the whole project, so keep the zone in a project without servers. A to
 
 **DigitalOcean.** Create a personal access token with the custom scopes `domain:read`, `domain:create` and `domain:delete`.
 
-**The token file.** Write the token into a file and close the file with `chmod 600`. jetgate reads it before each use, so a new token needs
-no reload.
+**The token file.** Save the token in a file and restrict access with `chmod 600`. jetgate reads the file before each use, so you can replace the token
+without reloading.
 
-**A program.** jetgate calls it with `add NAME VALUE` and later with `remove NAME VALUE`. `NAME` is complete, such as
-`_acme-challenge.example.com`. Two records may have the same name at the same time. The program reports success with exit status 0, and
-its error output appears in the log of jetgate.
+**A program.** jetgate calls it with `add NAME VALUE` and later with `remove NAME VALUE`. `NAME` is the full record name, such as
+`_acme-challenge.example.com`. Two records can share the same name at the same time. The
+program must exit with status 0 on success. jetgate logs its error output.
 
 `jetgate check` reports a program that cannot be run, and a token file that is missing or that every user of the machine can read.
 
 ## Existing certificates
 
-A certificate from another source, such as an internal certificate authority, is named in the site:
+To use a certificate from another source, such as an internal certificate authority, specify the files in the site block.
 
 ```jetgate
 example.com, *.example.com {
@@ -158,8 +159,9 @@ contains, the current certificate stays in use. The log and `jetgate certificate
 
 ## Client certificates
 
-A company can issue certificates to its staff and admit nobody else. When a device is lost, the authority revokes its certificate and writes a
-list of all revoked certificates (CRL). jetgate refuses every certificate on this list:
+You can restrict access to employees by issuing client certificates and requiring one for each connection. If someone loses a device,
+the certificate authority revokes its certificate and adds it to a certificate revocation list (CRL). jetgate rejects every
+certificate on that list.
 
 ```jetgate
 intranet.example.com {
@@ -168,15 +170,15 @@ intranet.example.com {
 }
 ```
 
-The first file contains the certificates of the authorities that jetgate accepts, the second one their lists in PEM or DER format. A PEM file can
-contain several lists, because every authority between a visitor and the root needs its own. With `optional` after the first file, visitors
-without a certificate are admitted as well.
+The first file contains the certificates of the authorities you trust. The second contains their revocation lists in PEM or DER
+format. Each authority between the client and the root needs its own list. A single PEM file can hold several lists. To admit clients
+without a certificate as well, add `optional` after the first file.
 
 **A new list takes effect within one minute, without a reload.** It also ends the sessions that were opened before. If the new file is damaged,
 the previous list stays in use and the log states the reason.
 
-When a list has expired, jetgate refuses every certificate of its authority until the next list is there, because later revocations are unknown.
-The log announces this in advance: up to seven days before, or in the last tenth of the period of a shorter list.
+After a list expires, jetgate rejects all certificates from that authority until a new list arrives because it cannot check for later
+revocations. The log warns you up to seven days before expiration, or during the last tenth of the validity period for a shorter list.
 
 These values describe the certificate of the client, for example for the [access log](running.md#access-log) or for the application, with
 `app-header X-Client {tls.client.name}`:
@@ -191,7 +193,7 @@ These values describe the certificate of the client, for example for the [access
 
 ## Certificates for other services
 
-Other programs, such as a mail server, find the certificate of each name under a fixed path:
+Other services, such as a mail server, can read each host's certificate and key at fixed paths.
 
 ```text
 /var/lib/jetgate/certificates/live/mail.example.com/chain.pem

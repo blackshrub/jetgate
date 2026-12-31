@@ -1,3 +1,7 @@
 # Profile `dokuwiki`
 
-Version 1.0.0 of the [DokuWiki rule exclusions plugin](https://github.com/coreruleset/dokuwiki-rule-exclusions-plugin/releases/tag/v1.0.0) of the OWASP CRS project, under the Apache License 2.0 (`LICENSE`). The files are unchanged. `defaults.conf` is ours and repairs a mistake of this version, which the next one no longer has. `profiles.rs` takes out rule 9509100, which exempts the text of a page for everybody who sends a cookie with the right name.
+This profile uses version 1.0.0 of the [DokuWiki rule exclusions plugin](https://github.com/coreruleset/dokuwiki-rule-exclusions-plugin/releases/tag/v1.0.0) from the OWASP CRS project.
+The included plugin files are unchanged and licensed under the Apache License 2.0 (`LICENSE`).
+
+jetgate adds `defaults.conf` to correct a problem in this release that the next version fixed.
+`profiles.rs` omits rule 9509100, which exempts page text based on a cookie name alone.

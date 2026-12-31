@@ -1,7 +1,7 @@
 # Switching from another web server
 
-jetgate reads the configuration files of nginx, Angie, OpenResty, Apache, HAProxy and Caddy. Nothing has to be converted first, and the
-previous server can return at any time, because its files stay as they are.
+jetgate reads configuration files from nginx, Angie, OpenResty, Apache, HAProxy and Caddy without conversion.
+Your original files stay intact, so you can switch back to the previous server at any time.
 
 ## Check the existing configuration
 
@@ -21,8 +21,8 @@ Not needed here, because the server does it by itself: events, http2, proxy_http
 Start it with: jetgate /etc/nginx/nginx.conf
 ```
 
-The command changes nothing. Add `--all` to list every site and show long names in full. Each difference comes with its file and
-line. A line that jetgate cannot follow is reported as a mistake and is never skipped, so a site cannot lose a rule without notice.
+The command makes no changes. Add `--all` to list every site and display long names in full. Each difference includes the file and
+line number. If jetgate cannot apply a directive, it reports an error so no site loses a rule without warning.
 
 | Previous server | Command |
 | --- | --- |
@@ -40,7 +40,7 @@ too.
 
 ## Change over
 
-One command finds the web servers of the machine and lists their sites. You choose which ones move:
+Run the following command to find web servers on this machine and list their sites. Choose which sites to move.
 
 ```text
 $ sudo jetgate switch
@@ -57,8 +57,8 @@ $ sudo jetgate switch
     3 of 4 ticked
 ```
 
-Before anything changes, the command says which server stops and which one goes on, and asks for your consent. It requests the first page
-of each site before and after the move. For sites that answered with a 2xx, 3xx or 4xx status, it compares the final status class over
+Before making any changes, the command identifies which servers will stop and which will keep running, then asks for your approval.
+It requests each site's first page before and after the move. For sites that returned a 2xx, 3xx or 4xx status, it compares the final status class over
 HTTP and HTTPS where configured. On a nonstandard port it includes the port in the Host header, as in `shop.example.com:8443`.
 It skips interim responses such as 103 Early Hints. If a site stops answering or changes status class, jetgate retries for a few
 seconds and then reverses the move if the difference persists. Raw TCP, TLS and UDP services and local sockets receive no page request.
@@ -101,10 +101,10 @@ To keep the file of the previous server in use instead:
 
 ## Switch the firewall on
 
-With a configuration of nginx, the firewall starts in detection mode. It checks every request with the OWASP Core Rule Set, writes what it
-would reject to the log, and lets it pass. This way, a site cannot be interrupted by a rule on the day of the change.
+When you use an nginx configuration, the firewall starts in detection mode. It checks every request against the OWASP Core Rule Set
+and logs requests it would block. All requests pass through, so a rule cannot interrupt service during the switch.
 
-When the log shows only real attacks, add one line to the `http` block. From then on, the firewall rejects them:
+Once the log shows only genuine attacks, add the following line to the `http` block to start blocking them.
 
 ```nginx
 http {
@@ -187,8 +187,8 @@ jetgate reads virtual hosts, folders, access rules, logins, redirects, headers, 
   `FallbackResource`, `php_value` and `php_flag` are read. The WordPress rules in `.htaccess` work without changes. If PHP runs inside
   Apache (`mod_php`), install PHP-FPM first. In folders with `php_flag engine off` or `RemoveHandler .php`, and in sites with an `index.php`
   but no line for PHP, scripts are refused with status 403, so that nobody sees their source.
-- **Rules for some methods:** `<Limit>`, `<LimitExcept>`, `AllowMethods` and `SSLRequireSSL` are read, also in `.htaccess` files. If a
-  `<Limit>` keeps nobody out because a line beside it admits everybody, a note says how to change it.
+- **Rules for specific methods:** jetgate reads `<Limit>`, `<LimitExcept>`, `AllowMethods` and `SSLRequireSSL`, including in `.htaccess` files.
+  If another directive grants everyone access and makes a `<Limit>` ineffective, jetgate explains how to correct it.
 - **Patterns and shared settings:** `ProxyPassMatch` with a pattern about beginnings, such as `^/(app|api)/(.*)$`, `ProxySet`, and the
   rules and settings in `<Proxy>` count for the addresses that lead to the application. A pattern about endings needs lines of its own.
 - **Health checks:** `hcmethod`, `hcuri`, `hcinterval`, `hcpasses`, `hcfails` and `hcexpr` behind `BalancerMember`, also from a
@@ -221,19 +221,19 @@ visitor with one server. [Migrating from HAProxy](applications.md#migrating-from
 
 - **Limits:** `http_req_rate(10s)` above 100 becomes a limit of 10 requests per second that lets 100 pass at once. Nobody is refused who was
   let in before.
-- **Logins:** `http-request auth` with a `userlist` becomes `login` with the same names. A line above it still answers everybody, and a line
-  below it only those who have signed in.
-- **Same server for a visitor:** `stick on src` becomes `pick by {client}`. The server follows from the address, and no table is needed.
-- **Choice of a server:** `use-server` becomes an `if` with a group of its own, in which the chosen server comes first and the others are
-  `backup`. If the chosen server is down, the others answer.
-- **Changes to an answer:** `http-response set-status` and `http-response deny` are reported as mistakes. The application itself has to send
-  the status.
+- **Logins:** `http-request auth` with a `userlist` becomes `login` with the same usernames. Rules above it still apply to every visitor.
+  Rules below it apply only to visitors who have signed in.
+- **Same server for a visitor:** `stick on src` becomes `pick by {client}`. jetgate selects a server by client address without a table.
+- **Choice of a server:** `use-server` becomes an `if` with a separate group. The selected server comes first and the others use
+  `backup`. If the selected server is down, the other servers take over.
+- **Changes to a response:** jetgate reports `http-response set-status` and `http-response deny` as errors. The application must send
+  the required status code.
 - **Runtime socket:** `jetgate pause`, `jetgate resume` and `jetgate apps` take the place of `set server` and `show stat`.
 
 ## Caddy
 
-jetgate reads the `Caddyfile` with its snippets, imports and global options. Caddy sorts the directives in an order of its own, and in jetgate
-the longest path decides. The translation gives each path the answer that it has with Caddy:
+jetgate reads the `Caddyfile`, including snippets, imports and global options. Caddy applies directives in a predefined order.
+jetgate uses the longest matching path. The conversion preserves the response that Caddy gives for each path.
 
 | Caddyfile | jetgate |
 | --- | --- |
@@ -257,8 +257,8 @@ the longest path decides. The translation gives each path the answer that it has
 - **Certificates:** jetgate obtains new ones for the same names. It does not read the storage of Caddy.
 - **Changed paths:** `uri strip_suffix` and `uri path_regexp` are read for a whole site without lines for single paths. The check names every other `uri` line and says what to do about it. With
   `handle_path` and `uri strip_prefix`, `%2F` in an address reaches the application as a slash, and capitals count in the prefix.
-- **Upper and lower case:** Caddy treats `/Admin` and `/admin` as the same path. A path with a login keeps this, so that nobody gets around
-  it. Other paths apply as they are written, and a note names them.
+- **Upper and lower case:** Caddy treats `/Admin` and `/admin` as the same path. jetgate preserves this behavior on paths that require
+  a login so changing the case cannot bypass it. Other paths match the case you specify. A note lists those paths.
 - **Values that are read:** `{host}`, `{uri}`, `{path}`, `{query}`, `{?query}`, `{method}`, `{scheme}`, `{orig_uri}`, `{remote_host}`,
   `{remote_port}`, `{client_ip}`, `{system.hostname}`, headers, cookies, and the names of `vars` and `map`.
   The name of a cookie has to be written with the same capital letters as in the browser.
@@ -272,7 +272,7 @@ Modules that are not part of Caddy itself, and the JSON configuration, are not r
 
 ## Convert the files
 
-The previous files work as they are. To go on in jetgate's own language, let it write them anew:
+You can keep using the original files. To edit the configuration in jetgate's own language, convert the files with this command.
 
 ```text
 $ jetgate convert /etc/nginx/nginx.conf > jetgate.conf

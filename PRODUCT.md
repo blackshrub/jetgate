@@ -1,40 +1,38 @@
 # jetgate
 
-Web server, load balancer, cache, firewall and certificate manager in one free program, made to be the fastest there is and complete from
-the first start.
+jetgate combines a web server, load balancer, cache, firewall and certificate manager in one program for Linux.
 
 ## Who it is for
 
-People who run websites and applications on their own servers. Today they combine up to five programs for it, and the check for
-attacks is often missing, because it is a separate module and slows every request down.
+You run a website or an application on servers you manage. A single change, such as adding a domain,
+can mean editing several configuration files and checking that the certificate, firewall and application still work together.
 
 ## The job
 
-One program takes the requests from the internet, refuses attacks, and answers the rest from the application, the
-disk or the cache.
+You describe the site once. jetgate checks each incoming request, blocks attacks and serves the response from
+the application, a file or the cache. Our goal is to make this the fastest way to serve a site, even with the firewall on.
 
 ## What it must have
 
 - TLS, HTTP/1.1, HTTP/2 and HTTP/3
-- Encryption that holds against a quantum computer, on by default and for every visitor whose browser can do it
+- Hybrid post-quantum key exchange by default for clients that support it
 - Uploads and WebSocket
-- Static files, PHP through FastCGI, and a cache for files and pages that is the fastest of all
-- To stand in front of any other web server, and to keep a service up when parts of it fail: many applications behind one name, health
-  checks, waiting lines, moving a member out without an error, and two machines that share one address
-- A configuration that is short enough to read at a glance. It also reads the files of nginx, Angie, Caddy, Apache and HAProxy
-- Certificates that come and renew themselves, from Let's Encrypt or any other ACME service
-- Security that is complete without another program:
-  - a check for attacks that is always on, reads the OWASP Core Rule Set unchanged, and costs so little that nobody turns it off
-  - rules that keep themselves up to date
-  - a refusal of requests that two programs could read differently
-  - automatic certificates and safe TLS settings without a choice to make
-  - limits for each client on requests, connections and sizes, and time limits for slow ones
-  - access by address, password or client certificate, for a whole site or a part of it
-  - an audit log that leaves out personal data unless you ask for it
-  - a process that gives up its rights after the start and runs in a sandbox
+- Static files, PHP through FastCGI and a high-performance cache for files and pages
+- A reverse proxy that can distribute traffic across applications, check their health, queue requests,
+  drain connections before removing a server and let two machines share one address
+- Short configuration files and support for existing nginx, Angie, Caddy, Apache and HAProxy configurations
+- Automatic certificate issuance and renewal through Let's Encrypt or another ACME service
+- Built-in protection
+  - A firewall that runs the OWASP Core Rule Set unchanged and keeps the rules up to date
+  - Rejection of requests that two programs could interpret differently
+  - Secure TLS defaults
+  - Per-client limits on request rates, connections and sizes, with timeouts for slow clients
+  - Access controls by address, password or client certificate for a site or a single path
+  - An audit log that omits personal data by default
+  - A process that drops privileges after startup and runs in a sandbox
 - The open source core includes health checks, cache purging, metrics, session persistence,
   logins with JSON Web Tokens and OpenID Connect, and limits, blocks and purges that several machines share
-- Packages, so that `apt install` or its equal on any common Linux distribution is all it takes
+- Packages that users can install with their Linux distribution’s package manager
 
 ## Out of scope
 
@@ -92,20 +90,18 @@ disk or the cache.
 - 2026-12-26: io_uring where the system allows it, epoll where it does not. Red Hat Enterprise Linux and Docker switch io_uring
   off by default, because attacks on the kernel have often used it. The server has to start there too, and it never asks anyone
   to switch that protection off.
-- 2026-12-26: small files are answered from memory, and the system sends large ones by itself. A change on the disk shows within a
-  second, without a restart. Our own website runs on it.
+- 2026-12-26: small files are answered from memory, and the system sends large ones by itself. File changes take effect within a
+  second without a restart.
 - 2026-12-26: the OWASP rules are a part of the program, so there is nothing to download, and nobody starts without them by accident.
-- 2026-12-26: whoever comes to jetgate comes from another web server, so moving has to be easy. There is one model of sites inside
-  and several languages that fill it: our own short one, and those of the servers people come from. A line that is not understood
-  is named with its file and number. It is never skipped in silence.
-- 2026-12-26: jetgate takes nothing from the system it runs on: one file with its own cryptography, rules and tables, for any Linux.
-  What a kernel or a container does not allow, it does in another way.
-- 2026-12-26: what is good for everyone is on without a line in the configuration: HTTP/2, HTTP/3, certificates, compression, the
-  check for attacks and sensible limits. The configuration says only what is special about a site.
+- 2026-12-26: make migration easy. Each configuration reader translates settings into the same internal model of a site.
+  If jetgate cannot interpret a line, it reports the file and line number.
+- 2026-12-26: bundle cryptography, rules and tables in the Linux binary. Provide a fallback for features a kernel or container disables.
+- 2026-12-26: enable HTTP/2, HTTP/3, certificates, compression, request inspection and sensible limits by default.
+  Users should only need to describe what is specific to their site.
 - 2026-12-26: the words on GitHub and on the website are as strong as the numbers allow. The claim comes first and the proof
   right below it.
-- 2026-12-26: post-quantum encryption is on for everyone and costs nothing. The key exchange always has two locks, a curve and
-  ML-KEM, and no line of an old configuration takes the second one away without a word. Whoever wants can refuse visitors without it.
+- 2026-12-26: prefer hybrid key exchange that combines an elliptic curve with ML-KEM. Warn if an older configuration would
+  disable it. Operators can require clients to support it.
 - 2026-12-26: the first release waits until one jetgate has replaced nginx, Angie, H2O, HAProxy and Envoy on a server in production,
   and is faster there than each of them and than the best combination of them. Until then the code is public and the packages wait.
 - 2026-12-29: the public repository contains the open source core under LGPL-3.0-only. All current server features and
