@@ -291,19 +291,14 @@ impl Screen {
     }
 
     fn pick_many(&self, mut keys: &File, rows: &mut [Row], twins: impl Fn(usize) -> Vec<usize>) -> bool {
-        let width = rows
-            .iter()
-            .filter(|row| row.tick != Tick::Title)
-            .map(|row| row.what.chars().count())
-            .max()
-            .unwrap_or(0)
-            .min(44)
-            .min(self.size().1 / 2);
+        let longest = rows.iter().filter(|row| row.tick != Tick::Title).map(|row| row.what.chars().count()).max().unwrap_or(0).min(44);
         let can = |row: &Row| matches!(row.tick, Tick::On | Tick::Off);
         let (mut at, mut top) = (rows.iter().position(can).unwrap_or(0), 0);
         loop {
             // A list that is longer than the terminal moves with the cursor.
-            let (columns, height) = (self.columns(), self.height().saturating_sub(7).clamp(3, rows.len().max(3)));
+            let (columns, lines) = self.size();
+            let width = longest.min((columns / 2).max(1));
+            let height = lines.saturating_sub(7).clamp(3, rows.len().max(3));
             top = if at < top + 2 { at.saturating_sub(2) } else { top.max((at + 2).saturating_sub(height)) }
                 .min(rows.len().saturating_sub(height));
             for (number, row) in rows.iter().enumerate().skip(top).take(height) {
@@ -343,11 +338,17 @@ impl Screen {
                 Key::Down => at = step(at, true),
                 Key::Space => turn(rows, at, &twins),
                 Key::All => {
-                    let to = if on == all { Tick::Off } else { Tick::On };
-                    for number in (0..rows.len()).filter(|&number| can(&rows[number])).collect::<Vec<_>>() {
-                        // Of two with one name, the first one stays.
-                        if rows[number].tick != to && (to == Tick::Off || twins(number).iter().all(|&twin| rows[twin].tick != Tick::On)) {
-                            rows[number].tick = to;
+                    // Names shared by two servers cannot both be ticked. Keep the chosen one.
+                    let mut added = false;
+                    for number in 0..rows.len() {
+                        if rows[number].tick == Tick::Off && twins(number).iter().all(|&twin| rows[twin].tick != Tick::On) {
+                            rows[number].tick = Tick::On;
+                            added = true;
+                        }
+                    }
+                    if !added {
+                        for row in rows.iter_mut().filter(|row| row.tick == Tick::On) {
+                            row.tick = Tick::Off;
                         }
                     }
                 }
@@ -474,10 +475,6 @@ impl Screen {
         self.size().0
     }
 
-    fn height(&self) -> usize {
-        self.size().1
-    }
-
     /// How many signs fit into a line, and how many lines there are.
     pub fn size(&self) -> (usize, usize) {
         // SAFETY: the call only writes what belongs to us, and nothing if it does not work.
@@ -530,11 +527,14 @@ impl Screen {
 }
 
 fn turn(rows: &mut [Row], at: usize, twins: &impl Fn(usize) -> Vec<usize>) {
-    if rows[at].tick == Tick::On {
-        rows[at].tick = Tick::Off;
-        return;
+    match rows[at].tick {
+        Tick::Title | Tick::Never => return,
+        Tick::On => {
+            rows[at].tick = Tick::Off;
+            return;
+        }
+        Tick::Off => rows[at].tick = Tick::On,
     }
-    rows[at].tick = Tick::On;
     for twin in twins(at) {
         if rows[twin].tick == Tick::On {
             rows[twin].tick = Tick::Off;
@@ -561,5 +561,46 @@ fn key(keys: &mut &File) -> Key {
         // Ctrl+C and Ctrl+D
         Some(3 | 4 | b'q') | None => Key::End,
         Some(_) => Key::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::OwnedFd;
+
+    fn row(what: &str, tick: Tick) -> Row {
+        Row { what: what.to_owned(), more: String::new(), tick }
+    }
+
+    fn pick(rows: &mut [Row], keys: &[u8], twins: impl Fn(usize) -> Vec<usize>) {
+        let (input, mut output) = io::pipe().unwrap();
+        output.write_all(keys).unwrap();
+        drop(output);
+        let screen = Screen { keys: None, has_colors: false, is_able: false, signs: &FEW };
+        assert!(screen.pick_many(&File::from(OwnedFd::from(input)), rows, twins));
+    }
+
+    #[test]
+    fn all_can_be_cleared_when_two_servers_share_a_name() {
+        let mut rows = [row("shared.example", Tick::Off), row("shared.example", Tick::On), row("shop.example", Tick::Off)];
+        let twins = |at| match at {
+            0 => vec![1],
+            1 => vec![0],
+            _ => Vec::new(),
+        };
+        pick(&mut rows, b"a\n", twins);
+        assert!(rows[0].tick == Tick::Off && rows[1].tick == Tick::On && rows[2].tick == Tick::On);
+        pick(&mut rows, b"A\n", twins);
+        assert!(rows.iter().all(|row| row.tick == Tick::Off));
+        pick(&mut rows, b"a\n", twins);
+        assert!(rows[0].tick == Tick::On && rows[1].tick == Tick::Off && rows[2].tick == Tick::On);
+    }
+
+    #[test]
+    fn space_leaves_the_title_alone_when_no_site_can_move() {
+        let mut rows = [row("Server", Tick::Title), row("shop.example", Tick::Never)];
+        pick(&mut rows, b" \n", |_| Vec::new());
+        assert!(rows[0].tick == Tick::Title && rows[1].tick == Tick::Never);
     }
 }
