@@ -1,0 +1,479 @@
+
+1 connections                 requests/s    99% within   CPU/request       memory
+Angie                                460       2.20 ms     2163.0 us      65.0 MB  not the limit, used 50% of its cores
+
+4 connections                 requests/s    99% within   CPU/request       memory
+Angie                                882       4.50 ms     2215.0 us      67.7 MB
+
+16 connections                requests/s    99% within   CPU/request       memory
+Angie                                899      20.38 ms     2225.8 us      68.3 MB
+
+64 connections                requests/s    99% within   CPU/request       memory
+Angie                                871     588.04 ms     2301.8 us      70.5 MB
+
+256 connections               requests/s    99% within   CPU/request       memory
+Angie                                850    1500.00 ms     2381.0 us      74.9 MB
+
+1024 connections              requests/s    99% within   CPU/request       memory
+Angie                                847    2430.00 ms     2368.8 us     121.7 MB
+
+4096 connections              requests/s    99% within   CPU/request       memory
+Angie                                867    4540.00 ms     2425.1 us     121.8 MB
+
+10240 connections             requests/s    99% within   CPU/request       memory
+Angie                                595    5360.00 ms     6834.7 us     121.8 MB
+
+1 connections                 requests/s    99% within   CPU/request       memory
+nginx                                454       2.27 ms     2191.6 us      61.7 MB  not the limit, used 50% of its cores
+
+4 connections                 requests/s    99% within   CPU/request       memory
+nginx                                858       6.93 ms     2264.2 us      64.4 MB
+
+16 connections                requests/s    99% within   CPU/request       memory
+nginx                                879      20.55 ms     2276.4 us      64.9 MB
+
+64 connections                requests/s    99% within   CPU/request       memory
+nginx                                851     509.69 ms     2357.2 us      66.7 MB
+
+256 connections               requests/s    99% within   CPU/request       memory
+nginx                                845    1470.00 ms     2400.0 us      70.7 MB
+
+1024 connections              requests/s    99% within   CPU/request       memory
+nginx                                824    2290.00 ms     2441.1 us     113.3 MB
+
+4096 connections              requests/s    99% within   CPU/request       memory
+nginx                              1,489    4940.00 ms     2539.8 us     249.3 MB
+
+10240 connections             requests/s    99% within   CPU/request       memory
+nginx                                770    5150.00 ms     5104.0 us     249.3 MB
+
+1 connections                 requests/s    99% within   CPU/request       memory
+OpenResty                            460       2.21 ms     2158.4 us      63.9 MB  not the limit, used 50% of its cores
+
+4 connections                 requests/s    99% within   CPU/request       memory
+OpenResty                            888       6.78 ms     2241.6 us      66.6 MB
+
+16 connections                requests/s    99% within   CPU/request       memory
+OpenResty                            900      22.33 ms     2224.6 us      67.2 MB
+
+64 connections                requests/s    99% within   CPU/request       memory
+OpenResty                            860     411.05 ms     2333.7 us      68.8 MB
+
+256 connections               requests/s    99% within   CPU/request       memory
+OpenResty                            870    1520.00 ms     2320.7 us      73.2 MB
+
+1024 connections              requests/s    99% within   CPU/request       memory
+OpenResty                            844    2460.00 ms     2377.0 us     116.5 MB
+
+4096 connections              requests/s    99% within   CPU/request       memory
+OpenResty                          1,187    5080.00 ms     2533.0 us     209.8 MB
+
+10240 connections             requests/s    99% within   CPU/request       memory
+OpenResty                            800    5120.00 ms     5004.0 us     209.8 MB
+
+1 connections                 requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                        396       2.59 ms     2500.0 us      42.6 MB  not the limit, used 50% of its cores
+
+4 connections                 requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                        728       5.68 ms     2752.2 us      46.3 MB
+
+16 connections                requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                        769      21.24 ms     2600.6 us      47.0 MB
+
+64 connections                requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                        752     131.24 ms     2667.9 us      49.8 MB
+
+256 connections               requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                        696     573.88 ms     2895.5 us      60.9 MB
+
+1024 connections              requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                        767    2410.00 ms     3130.2 us      97.0 MB
+
+4096 connections              requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                        451    5070.00 ms     8807.8 us     274.4 MB
+OpenLiteSpeed fails with 10240 connections in 3 seconds: port 38081 completed no requests. Check the load and the server log.
+Running 3s test @ http://127.0.0.1:38081/1k
+  8 threads and 10240 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     0.00us    0.00us   0.00us    -nan%
+    Req/Sec     0.00      0.00     0.00      -nan%
+  Latency Distribution
+     50%    0.00us
+     75%    0.00us
+     90%    0.00us
+     99%    0.00us
+   99.9%    0.00us
+  Warm-up: 0 requests
+  0 requests in 3.09s, 0.00B read
+Requests/sec:      0.00
+Transfer/sec:       0.00B
+
+OpenLiteSpeed fails with 10240 connections in 12 seconds: port 38081 completed no requests. Check the load and the server log.
+Running 12s test @ http://127.0.0.1:38081/1k
+  8 threads and 10240 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     0.00us    0.00us   0.00us    -nan%
+    Req/Sec     0.00      0.00     0.00      -nan%
+  Latency Distribution
+     50%    0.00us
+     75%    0.00us
+     90%    0.00us
+     99%    0.00us
+   99.9%    0.00us
+  Warm-up: 0 requests
+  0 requests in 12.10s, 0.00B read
+Requests/sec:      0.00
+Transfer/sec:       0.00B
+
+
+1 connections                 requests/s    99% within   CPU/request       memory
+Apache                               276       4.45 ms     3508.1 us      60.2 MB  not the limit, used 48% of its cores
+
+4 connections                 requests/s    99% within   CPU/request       memory
+Apache                               530      14.69 ms     3662.9 us      75.0 MB
+
+16 connections                requests/s    99% within   CPU/request       memory
+Apache                               500     120.18 ms     3899.0 us      80.0 MB
+
+64 connections                requests/s    99% within   CPU/request       memory
+Apache                               511     670.65 ms     3926.1 us      89.1 MB
+Apache fails with 256 connections in 2 seconds: port 38081 did not answer every request. Check the load and the server log.
+Running 2s test @ http://127.0.0.1:38081/1k
+  8 threads and 256 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency   442.71ms  458.96ms   2.01s    82.40%
+    Req/Sec    55.40     34.44   170.00     57.23%
+  Latency Distribution
+     50%  209.15ms
+     75%  702.99ms
+     90%    1.17s 
+     99%    1.91s 
+   99.9%    2.01s 
+  886 requests in 2.09s, 1.05MB read
+  Socket errors: connect 0, read 1, write 0, timeout 0
+Requests/sec:    423.09
+Transfer/sec:    512.34KB
+
+Apache fails with 256 connections in 8 seconds: port 38081 did not answer every request. Check the load and the server log.
+Running 8s test @ http://127.0.0.1:38081/1k
+  8 threads and 256 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency   523.82ms  401.64ms   3.77s    62.33%
+    Req/Sec    63.51     29.45   171.00     67.95%
+  Latency Distribution
+     50%  492.31ms
+     75%  718.86ms
+     90%    1.05s 
+     99%    1.80s 
+   99.9%    2.69s 
+  3976 requests in 8.10s, 4.70MB read
+  Socket errors: connect 0, read 3, write 0, timeout 0
+Requests/sec:    490.87
+Transfer/sec:    594.42KB
+
+Apache fails with 1024 connections in 3 seconds: port 38081 did not answer every request. Check the load and the server log.
+Running 3s test @ http://127.0.0.1:38081/1k
+  8 threads and 1024 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     2.00s     1.69s    5.95s    60.29%
+    Req/Sec    60.91     28.15   161.00     66.26%
+  Latency Distribution
+     50%    1.44s 
+     75%    3.31s 
+     90%    4.67s 
+     99%    5.84s 
+   99.9%    5.95s 
+  Warm-up: 854 requests
+  1496 requests in 3.03s, 1.77MB read
+  Socket errors: connect 0, read 1, write 0, timeout 0
+Requests/sec:    494.04
+Transfer/sec:    598.25KB
+
+
+1024 connections              requests/s    99% within   CPU/request       memory
+Apache                               501    7610.00 ms     4441.2 us     515.0 MB
+
+4096 connections              requests/s    99% within   CPU/request       memory
+Apache                               244    5940.00 ms    16997.6 us     934.7 MB
+Apache fails with 10240 connections in 3 seconds: port 38081 did not answer every request. Check the load and the server log.
+Running 3s test @ http://127.0.0.1:38081/1k
+  8 threads and 10240 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     3.88s     1.26s    5.90s    64.12%
+    Req/Sec    25.02     16.34    90.00     86.24%
+  Latency Distribution
+     50%    4.01s 
+     75%    4.92s 
+     90%    5.48s 
+     99%    5.85s 
+   99.9%    5.90s 
+  Warm-up: 95 requests
+  588 requests in 3.01s, 712.03KB read
+  Socket errors: connect 0, read 1, write 0, timeout 0
+Requests/sec:    195.16
+Transfer/sec:    236.33KB
+
+Apache fails with 10240 connections in 12 seconds: port 38081 did not answer every request. Check the load and the server log.
+Running 12s test @ http://127.0.0.1:38081/1k
+  8 threads and 10240 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     8.43s     3.71s   14.90s    61.35%
+    Req/Sec    23.13     14.30    90.00     75.90%
+  Latency Distribution
+     50%    8.63s 
+     75%   11.49s 
+     90%   13.42s 
+     99%   14.71s 
+   99.9%   14.88s 
+  Warm-up: 132 requests
+  2013 requests in 12.02s, 2.38MB read
+  Socket errors: connect 0, read 3, write 0, timeout 0
+Requests/sec:    167.41
+Transfer/sec:    202.72KB
+
+
+1 connections                 requests/s    99% within   CPU/request       memory
+HAProxy                              357       6.15 ms     2955.2 us      95.7 MB  not the limit, used 53% of its cores
+
+4 connections                 requests/s    99% within   CPU/request       memory
+HAProxy                              627      17.01 ms     3060.0 us     102.5 MB
+
+16 connections                requests/s    99% within   CPU/request       memory
+HAProxy                              634      91.32 ms     3115.6 us     103.5 MB
+
+64 connections                requests/s    99% within   CPU/request       memory
+HAProxy                              622     271.37 ms     3175.2 us     106.6 MB
+
+256 connections               requests/s    99% within   CPU/request       memory
+HAProxy                              625     821.18 ms     3186.0 us     110.0 MB
+
+1024 connections              requests/s    99% within   CPU/request       memory
+HAProxy                              666    3670.00 ms     3041.4 us     200.0 MB
+HAProxy fails with 4096 connections in 3 seconds: port 38081 did not answer every request. Check the load and the server log.
+Running 3s test @ http://127.0.0.1:38081/1k
+  8 threads and 4096 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     4.59s   722.10ms   5.18s    79.94%
+    Req/Sec   129.24    240.85     1.51k    93.52%
+  Latency Distribution
+     50%    5.00s 
+     75%    5.09s 
+     90%    5.15s 
+     99%    5.17s 
+   99.9%    5.18s 
+  Warm-up: 1413 requests
+  3186 requests in 3.07s, 1.97MB read
+  Non-2xx or 3xx responses: 1826
+Requests/sec:   1036.91
+Transfer/sec:    654.96KB
+
+HAProxy fails with 4096 connections in 12 seconds: port 38081 did not answer every request. Check the load and the server log.
+Running 12s test @ http://127.0.0.1:38081/1k
+  8 threads and 4096 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     4.85s   558.04ms   5.17s    89.72%
+    Req/Sec   104.20    316.77     2.76k    96.58%
+  Latency Distribution
+     50%    5.01s 
+     75%    5.04s 
+     90%    5.11s 
+     99%    5.17s 
+   99.9%    5.17s 
+  Warm-up: 640 requests
+  9345 requests in 12.08s, 3.31MB read
+  Non-2xx or 3xx responses: 7843
+Requests/sec:    773.88
+Transfer/sec:    280.65KB
+
+HAProxy fails with 10240 connections in 3 seconds: port 38081 did not answer every request. Check the load and the server log.
+Running 3s test @ http://127.0.0.1:38081/1k
+  8 threads and 10240 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     5.04s   769.37ms   5.65s    90.69%
+    Req/Sec   398.91    720.90     3.68k    87.18%
+  Latency Distribution
+     50%    5.17s 
+     75%    5.41s 
+     90%    5.54s 
+     99%    5.65s 
+   99.9%    5.65s 
+  Warm-up: 1127 requests
+  9294 requests in 3.08s, 3.15MB read
+  Non-2xx or 3xx responses: 7939
+Requests/sec:   3014.02
+Transfer/sec:      1.02MB
+
+HAProxy fails with 10240 connections in 12 seconds: port 38081 did not answer every request. Check the load and the server log.
+Running 12s test @ http://127.0.0.1:38081/1k
+  8 threads and 10240 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     5.22s   468.38ms   6.01s    86.58%
+    Req/Sec     1.00k   663.56     2.38k    61.11%
+  Latency Distribution
+     50%    5.12s 
+     75%    5.30s 
+     90%    5.83s 
+     99%    5.98s 
+   99.9%    6.01s 
+  Warm-up: 50 requests
+  20596 requests in 12.10s, 4.14MB read
+  Non-2xx or 3xx responses: 20480
+Requests/sec:   1702.22
+Transfer/sec:    350.47KB
+
+
+1 connections                 requests/s    99% within   CPU/request       memory
+Envoy                                481       4.57 ms     2180.7 us     138.4 MB  not the limit, used 52% of its cores
+
+4 connections                 requests/s    99% within   CPU/request       memory
+Envoy                                817      12.38 ms     2349.9 us     145.6 MB
+
+16 connections                requests/s    99% within   CPU/request       memory
+Envoy                                849      41.81 ms     2300.8 us     149.5 MB
+
+64 connections                requests/s    99% within   CPU/request       memory
+Envoy                                847     123.74 ms     2311.6 us     161.8 MB
+
+256 connections               requests/s    99% within   CPU/request       memory
+Envoy                                752     606.85 ms     2623.9 us     211.0 MB
+
+1024 connections              requests/s    99% within   CPU/request       memory
+Envoy                                753    1320.00 ms     2938.8 us     469.1 MB
+Envoy fails with 4096 connections in 3 seconds: port 38081 completed no requests. Check the load and the server log.
+Running 3s test @ http://127.0.0.1:38081/1k
+  8 threads and 4096 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     0.00us    0.00us   0.00us    -nan%
+    Req/Sec     0.00      0.00     0.00      -nan%
+  Latency Distribution
+     50%    0.00us
+     75%    0.00us
+     90%    0.00us
+     99%    0.00us
+   99.9%    0.00us
+  Warm-up: 0 requests
+  0 requests in 3.06s, 0.00B read
+Requests/sec:      0.00
+Transfer/sec:       0.00B
+
+
+4096 connections              requests/s    99% within   CPU/request       memory
+Envoy                                679    9190.00 ms     3627.9 us    1484.7 MB
+Envoy fails with 10240 connections in 3 seconds: port 38081 completed no requests. Check the load and the server log.
+Running 3s test @ http://127.0.0.1:38081/1k
+  8 threads and 10240 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     0.00us    0.00us   0.00us    -nan%
+    Req/Sec     0.00      0.00     0.00      -nan%
+  Latency Distribution
+     50%    0.00us
+     75%    0.00us
+     90%    0.00us
+     99%    0.00us
+   99.9%    0.00us
+  Warm-up: 0 requests
+  0 requests in 3.10s, 0.00B read
+Requests/sec:      0.00
+Transfer/sec:       0.00B
+
+Envoy fails with 10240 connections in 12 seconds: port 38081 completed no requests. Check the load and the server log.
+Running 12s test @ http://127.0.0.1:38081/1k
+  8 threads and 10240 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     0.00us    0.00us   0.00us    -nan%
+    Req/Sec     0.00      0.00     0.00      -nan%
+  Latency Distribution
+     50%    0.00us
+     75%    0.00us
+     90%    0.00us
+     99%    0.00us
+   99.9%    0.00us
+  Warm-up: 0 requests
+  0 requests in 12.02s, 0.00B read
+Requests/sec:      0.00
+Transfer/sec:       0.00B
+
+
+1 connections                 requests/s    99% within   CPU/request       memory
+Zentinel                           1,384      90.57 ms      827.3 us      58.5 MB  not the limit, used 57% of its cores
+
+4 connections                 requests/s    99% within   CPU/request       memory
+Zentinel                           2,562       3.23 ms      721.1 us      59.2 MB  not the limit, used 92% of its cores
+
+16 connections                requests/s    99% within   CPU/request       memory
+Zentinel                           3,269       9.40 ms      600.1 us      60.8 MB
+
+64 connections                requests/s    99% within   CPU/request       memory
+Zentinel                           3,659      31.31 ms      546.8 us      67.3 MB
+
+256 connections               requests/s    99% within   CPU/request       memory
+Zentinel                           3,760      89.49 ms      532.0 us      85.1 MB
+
+1024 connections              requests/s    99% within   CPU/request       memory
+Zentinel                           3,757     303.47 ms      539.3 us     135.1 MB
+
+4096 connections              requests/s    99% within   CPU/request       memory
+Zentinel                           3,785    1110.00 ms      544.0 us     458.0 MB
+
+10240 connections             requests/s    99% within   CPU/request       memory
+Zentinel                           3,640    3020.00 ms      694.5 us    1056.4 MB
+
+1 connections                 requests/s    99% within   CPU/request       memory
+Caddy                                362       7.34 ms     2914.4 us     105.1 MB  not the limit, used 53% of its cores
+
+4 connections                 requests/s    99% within   CPU/request       memory
+Caddy                                664      17.53 ms     2955.5 us     109.8 MB
+
+16 connections                requests/s    99% within   CPU/request       memory
+Caddy                                667      57.99 ms     2992.9 us     114.5 MB
+
+64 connections                requests/s    99% within   CPU/request       memory
+Caddy                                635     212.98 ms     3140.9 us     125.5 MB
+
+256 connections               requests/s    99% within   CPU/request       memory
+Caddy                                602     956.64 ms     3343.9 us     143.4 MB
+
+1024 connections              requests/s    99% within   CPU/request       memory
+Caddy                                626    1900.00 ms     3883.0 us     414.1 MB
+
+4096 connections              requests/s    99% within   CPU/request       memory
+Caddy                                565    5810.00 ms     7106.6 us     604.6 MB
+
+10240 connections             requests/s    99% within   CPU/request       memory
+Caddy                                 82    5110.00 ms    49212.6 us     697.3 MB
+
+1 connections                 requests/s    99% within   CPU/request       memory
+Traefik                              163      10.37 ms     6116.2 us     850.4 MB  not the limit, used 50% of its cores
+
+4 connections                 requests/s    99% within   CPU/request       memory
+Traefik                              316      25.67 ms     6334.8 us    1387.2 MB
+
+16 connections                requests/s    99% within   CPU/request       memory
+Traefik                              300      85.38 ms     6656.1 us    4675.0 MB
+
+64 connections                requests/s    99% within   CPU/request       memory
+Traefik                                5    1970.00 ms   360909.1 us   10358.5 MB
+
+1 connections                 requests/s    99% within   CPU/request       memory
+jetgate                           10,341       0.10 ms       62.2 us      17.1 MB  not the limit, used 32% of its cores
+
+4 connections                 requests/s    99% within   CPU/request       memory
+jetgate                           32,720       0.13 ms       58.4 us      17.1 MB
+
+16 connections                requests/s    99% within   CPU/request       memory
+jetgate                           37,591       0.55 ms       53.3 us      17.4 MB
+
+64 connections                requests/s    99% within   CPU/request       memory
+jetgate                           38,309       1.96 ms       52.2 us      18.1 MB
+
+256 connections               requests/s    99% within   CPU/request       memory
+jetgate                           37,302       7.35 ms       54.0 us      20.1 MB
+
+1024 connections              requests/s    99% within   CPU/request       memory
+jetgate                           35,702      29.25 ms       56.3 us      35.1 MB
+
+4096 connections              requests/s    99% within   CPU/request       memory
+jetgate                           34,513     128.75 ms       58.6 us      42.7 MB
+
+10240 connections             requests/s    99% within   CPU/request       memory
+jetgate                           29,354     372.71 ms       69.4 us      46.1 MB

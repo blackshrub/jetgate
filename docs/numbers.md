@@ -6,9 +6,9 @@ If you know a faster configuration or want us to include another server, [open a
 We will test it and publish the result here.
 
 <!-- places -->
-jetgate leads in **1022 of 1033** comparisons. We recorded 7 ties. Other servers led in 4 comparisons. With the firewall on, jetgate leads
+jetgate leads in **1005 of 1033** comparisons. We recorded 26 ties. Other servers led in 2 comparisons. With the firewall on, jetgate leads
 in **334 of 334**. For each workload, metric and core count (2, 4, 8, 16, 32), we compare jetgate
-with the best result from any other server. For single runs, differences below 3% count as ties.
+with the best result from any other server. With at least three clean passes per server, overlapping ranges count as ties. Otherwise, differences below 3% count as ties.
 <!-- end -->
 
 - Throughput is in requests per second. Higher is better.
@@ -25,14 +25,14 @@ the range of those ratios. Below 1×, another server handled more requests per s
 | --- | ---: | ---: | --- |
 | Firewall on | 1,157,129 | 10 to 49× | Every request different, 4 cores (Zentinel) |
 | Firewall on, by connections | 520,685 | 7.0 to 43× | 1 connection, 32 cores (Zentinel) |
-| Firewall on, HTTPS | 472,824 | 4.7 to 40× | 64 KB, 4 cores (Zentinel) |
-| Reverse proxy | 1,737,396 | 1.17 to 2.2× | Few connections, 32 cores (Angie) |
-| Reverse proxy, by connections | 1,761,307 | 0.91 to 1.65× | 4 connections, 2 cores (Angie) |
-| Files | 3,973,632 | 1.09 to 2.5× | 1 KB, few connections, 4 cores (lighttpd) |
-| Cache | 4,050,979 | 1.70 to 4.5× | 64 KB, 2 cores (OpenResty) |
-| HTTPS | 1,479,119 | 1.06 to 1.88× | 64 KB, 2 cores (H2O) |
+| Firewall on, HTTPS | 472,824 | 4.7 to 41× | 64 KB, 4 cores (Zentinel) |
+| Reverse proxy | 1,737,396 | 1.19 to 2.2× | Few connections, 32 cores (Angie) |
+| Reverse proxy, by connections | 1,712,549 | 0.99 to 1.70× | 4 connections, 2 cores (H2O) |
+| Files | 3,973,632 | 1.10 to 2.5× | 1 KB, few connections, 2 cores (lighttpd) |
+| Cache | 4,037,978 | 1.71 to 4.6× | 64 KB, 2 cores (OpenResty) |
+| HTTPS | 1,479,119 | 1.07 to 1.88× | 64 KB, 2 cores (H2O) |
 | HTTP/2 | 1,762,150 | 1.29 to 2.1× | 1 KB, few connections, 2 cores (H2O) |
-| HTTP/3 | 1,617,787 | 1.45 to 2.2× | 1 KB, few connections, 2 cores (H2O) |
+| HTTP/3 | 1,585,149 | 1.46 to 2.2× | 1 KB, few connections, 2 cores (H2O) |
 <!-- end -->
 
 ## With a web application firewall
@@ -45,19 +45,19 @@ On 32 cores, the client used 1,015 of 1,024 requested connections, except for Tr
 |  | Every request different | Remaining throughput | Same request | 99% within | Processor time | Memory | Firewall |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | **jetgate** | **520,178** | **30.2%** | **1,157,129** | **2&nbsp;ms** | **63&nbsp;µs** | **64&nbsp;MB** | **built in** |
-| Zentinel | 13,107 | 60.1% | 13,635 | 82&nbsp;ms | 1,053&nbsp;µs | 281&nbsp;MB | ZentinelSec, a separate program |
-| OpenResty | 12,684 | 1.3% | 21,332 | 515&nbsp;ms | 2,589&nbsp;µs | 393&nbsp;MB | ModSecurity 3 |
-| nginx | 12,476 | 1.3% | 21,075 | 506&nbsp;ms | 2,641&nbsp;µs | 393&nbsp;MB | ModSecurity 3 |
-| Angie | 12,216 | 1.0% | 21,851 | 569&nbsp;ms | 2,683&nbsp;µs | 399&nbsp;MB | ModSecurity 3 |
-| Envoy | 9,335 | 3.9% | 15,678 | 202&nbsp;ms | 3,138&nbsp;µs | 412&nbsp;MB | Coraza |
-| HAProxy | 7,968 | 1.3% | 23,643 | 321&nbsp;ms | 3,935&nbsp;µs | 305&nbsp;MB | Coraza, a separate program |
-| Caddy | 7,124 | 8.7% | 21,049 | 723&nbsp;ms | 4,411&nbsp;µs | 535&nbsp;MB | Coraza |
-| Apache | 6,057 | 1.3% | 9,713 | 877&nbsp;ms | 5,455&nbsp;µs | 435&nbsp;MB | ModSecurity 2 |
-| OpenLiteSpeed | 5,595 | 1.2% | 9,379 | 320&nbsp;ms | 2,959&nbsp;µs | 160&nbsp;MB | ModSecurity 3 |
-| Traefik | 3,687 | 1.3%* | 5,246 | 176&nbsp;ms | 8,110&nbsp;µs | 33,868&nbsp;MB* | Coraza, as WebAssembly |
+| Zentinel | 12,989 | 59.6% | 13,577 | 83&nbsp;ms | 1,053&nbsp;µs | 281&nbsp;MB | ZentinelSec, a separate program |
+| OpenResty | 12,613 | 1.0% | 21,332 | 515&nbsp;ms | 2,598&nbsp;µs | 394&nbsp;MB | ModSecurity 3 |
+| nginx | 12,476 | 1.1% | 21,075 | 506&nbsp;ms | 2,642&nbsp;µs | 393&nbsp;MB | ModSecurity 3 |
+| Angie | 12,216 | 1.0% | 21,696 | 569&nbsp;ms | 2,683&nbsp;µs | 400&nbsp;MB | ModSecurity 3 |
+| Envoy | 9,335 | 4.4% | 15,580 | 213&nbsp;ms | 3,138&nbsp;µs | 416&nbsp;MB | Coraza |
+| HAProxy | 7,968 | 1.3% | 23,643 | 332&nbsp;ms | 3,935&nbsp;µs | 325&nbsp;MB | Coraza, a separate program |
+| Caddy | 7,124 | 9.8% | 19,909 | 827&nbsp;ms | 4,411&nbsp;µs | 535&nbsp;MB | Coraza |
+| Apache | 6,057 | 1.3% | 9,679 | 864&nbsp;ms | 5,429&nbsp;µs | 435&nbsp;MB | ModSecurity 2 |
+| OpenLiteSpeed | 5,521 | 1.2% | 9,379 | 305&nbsp;ms | 2,971&nbsp;µs | 163&nbsp;MB | ModSecurity 3 |
+| Traefik | 3,806 | 1.4%* | 5,444 | 154&nbsp;ms | 8,110&nbsp;µs | 33,868&nbsp;MB* | Coraza, as WebAssembly |
 
 \* The memory of Traefik is no error. Its plugin loads one copy of the firewall, a WebAssembly module, for every request that is checked at
-the same time, and each copy takes about 0.3 GB. Memory use grew with the number of connections (2.3 GB with 8, 4.1 GB with 16, 8.4 GB with
+the same time, and each copy takes about 0.3 GB. Memory use grew with the number of connections (2.3 GB with 8, 4.8 GB with 16, 8.4 GB with
 30, 18.9 GB with 63, 33.9 GB with 116). We requested 4 connections per core for Traefik and 32 for the other servers. [Other users report
 similar memory use](https://github.com/jcchavezs/coraza-http-wasm-traefik/issues/9). For Traefik’s remaining throughput, we compared runs
 with the same connection count. With the firewall on, every request used a different URL. With it off, the client repeated one URL. The
@@ -68,8 +68,8 @@ percentage reflects both changes.
 
 <!-- why -->
 With the same rules enabled, jetgate used 0.063 ms of CPU time per request. OpenResty with ModSecurity 3 used 2.6 ms. At full CPU use, 32
-cores provide 32 seconds of CPU time each second. That gives an estimate of 512,000 requests per second for jetgate and 12,400 for
-OpenResty. We measured 520,178 and 12,684, respectively.
+cores provide 32 seconds of CPU time each second. That gives an estimate of 512,000 requests per second for jetgate and 12,300 for
+OpenResty. We measured 520,178 and 12,613, respectively.
 <!-- end -->
 
 jetgate reads each value once and finds out in this one pass which rules could match it. It skips the others. Rules that always have the
@@ -82,17 +82,17 @@ The table shows throughput at each core count. Every request used a different UR
 <!-- sizes-with -->
 |  | 2 cores | 4 cores | 8 cores | 16 cores | 32 cores |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **jetgate** | **37,692** | **68,764** | **133,737** | **262,460** | **520,178** |
-| Zentinel | 3,602 | 6,865 | 12,229 | 15,419 | 13,107 |
-| OpenResty | 855 | 1,660 | 3,321 | 6,246 | 12,684 |
+| **jetgate** | **37,692** | **68,438** | **133,737** | **262,460** | **520,178** |
+| Zentinel | 3,602 | 6,865 | 12,229 | 15,419 | 12,989 |
+| OpenResty | 855 | 1,646 | 3,301 | 6,240 | 12,613 |
 | nginx | 838 | 1,613 | 3,247 | 6,162 | 12,476 |
-| Angie | 854 | 1,634 | 3,303 | 6,252 | 12,216 |
-| Envoy | 838 | 1,570 | 2,909 | 5,088 | 9,335 |
-| HAProxy | 601 | 1,193 | 2,371 | 4,370 | 7,968 |
-| Caddy | 606 | 1,175 | 2,276 | 4,074 | 7,124 |
-| Apache | 494 | 905 | 1,762 | 3,096 | 6,057 |
-| OpenLiteSpeed | 746 | 1,437 | 2,872 | 5,513 | 5,595 |
-| Traefik | 309 | 597 | 1,168 | 2,122 | 3,687 |
+| Angie | 854 | 1,634 | 3,303 | 6,178 | 12,216 |
+| Envoy | 823 | 1,570 | 2,885 | 5,088 | 9,335 |
+| HAProxy | 594 | 1,213 | 2,356 | 4,370 | 7,968 |
+| Caddy | 606 | 1,175 | 2,274 | 4,043 | 7,124 |
+| Apache | 494 | 881 | 1,732 | 3,072 | 6,057 |
+| OpenLiteSpeed | 739 | 1,433 | 2,862 | 5,513 | 5,521 |
+| Traefik | 309 | 597 | 1,162 | 2,092 | 3,806 |
 <!-- end -->
 
 Four servers have no result here. No free firewall that reads these rules was found for H2O and lighttpd. The free
@@ -109,20 +109,20 @@ On 32 cores, the client used 1,015 of 1,024 requested connections. For the light
 |  | Every request different | Same request | 116 connections | 64 KB answer | 99% within | Processor time | Memory |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **1,720,114** | **1,737,396** | **1,233,606** | **731,471** | **0.9&nbsp;ms** | **18&nbsp;µs** | **11&nbsp;MB** |
-| Angie | 1,244,962 | 1,209,095 | 1,056,488 | 492,723 | 1.1&nbsp;ms | 26&nbsp;µs | 241&nbsp;MB |
-| nginx | 992,523 | 1,214,381 | 1,042,142 | 497,995 | 1.4&nbsp;ms | 33&nbsp;µs | 244&nbsp;MB |
-| OpenResty | 991,608 | 1,217,669 | 1,025,441 | 495,292 | 1.5&nbsp;ms | 33&nbsp;µs | 248&nbsp;MB |
-| HAProxy | 635,303 | 644,384 | 743,526 | 236,310 | 12.8&nbsp;ms | 50&nbsp;µs | 179&nbsp;MB |
-| H2O | 595,470 | 660,968 | 547,203 | 358,935 | 15.2&nbsp;ms | 50&nbsp;µs | 95&nbsp;MB |
-| lighttpd | 532,911 | 521,881 | 389,173 | 55,009 | 3.2&nbsp;ms | 60&nbsp;µs | 20&nbsp;MB |
-| Apache | 473,962 | 491,953 | 427,990 | 213,935 | 5.1&nbsp;ms | 70&nbsp;µs | 323&nbsp;MB |
-| OpenLiteSpeed | 468,073 | 504,933 | 503,901 | 145,436 | 3.8&nbsp;ms | 35&nbsp;µs | 45&nbsp;MB |
-| Pingora | 349,486 | 369,067 | 303,337 | 201,379 | 35.0&nbsp;ms | 89&nbsp;µs | 138&nbsp;MB |
-| Envoy | 238,489 | 227,205 | 209,598 | 198,689 | 8.7&nbsp;ms | 136&nbsp;µs | 169&nbsp;MB |
-| Traefik | 237,975 | 287,418 | 277,755 | 209,306 | 39.8&nbsp;ms | 122&nbsp;µs | 348&nbsp;MB |
-| Caddy | 82,083 | 87,590 | 65,442 | 105,497 | 70.8&nbsp;ms | 276&nbsp;µs | 205&nbsp;MB |
-| Varnish | 80,288 | 86,716 | 76,320 | 75,065 | 46.8&nbsp;ms | 170&nbsp;µs | 664&nbsp;MB |
-| Zentinel | 21,809 | 22,833 | 23,346 | 10,479 | 51.2&nbsp;ms | 165&nbsp;µs | 463&nbsp;MB |
+| Angie | 1,244,962 | 1,213,237 | 1,037,461 | 492,723 | 1.2&nbsp;ms | 26&nbsp;µs | 241&nbsp;MB |
+| OpenResty | 1,219,369 | 1,210,283 | 1,005,364 | 494,526 | 1.4&nbsp;ms | 26&nbsp;µs | 248&nbsp;MB |
+| nginx | 1,167,521 | 1,197,928 | 1,011,911 | 490,103 | 1.4&nbsp;ms | 28&nbsp;µs | 244&nbsp;MB |
+| HAProxy | 633,173 | 645,101 | 743,526 | 236,310 | 15.2&nbsp;ms | 50&nbsp;µs | 179&nbsp;MB |
+| H2O | 594,660 | 660,968 | 547,203 | 357,967 | 15.2&nbsp;ms | 51&nbsp;µs | 95&nbsp;MB |
+| lighttpd | 514,516 | 514,811 | 389,173 | 55,009 | 3.0&nbsp;ms | 62&nbsp;µs | 23&nbsp;MB |
+| Apache | 474,788 | 495,032 | 429,700 | 214,780 | 5.2&nbsp;ms | 69&nbsp;µs | 325&nbsp;MB |
+| OpenLiteSpeed | 468,073 | 524,126 | 527,159 | 145,436 | 3.8&nbsp;ms | 35&nbsp;µs | 45&nbsp;MB |
+| Pingora | 345,734 | 354,413 | 303,337 | 201,379 | 26.5&nbsp;ms | 89&nbsp;µs | 143&nbsp;MB |
+| Traefik | 237,975 | 283,605 | 273,743 | 209,219 | 34.2&nbsp;ms | 122&nbsp;µs | 369&nbsp;MB |
+| Envoy | 210,676 | 224,500 | 209,598 | 196,848 | 11.0&nbsp;ms | 153&nbsp;µs | 169&nbsp;MB |
+| Varnish | 79,717 | 86,510 | 76,320 | 74,843 | 46.8&nbsp;ms | 170&nbsp;µs | 678&nbsp;MB |
+| Caddy | 72,647 | 79,501 | 59,497 | 93,100 | 74.3&nbsp;ms | 309&nbsp;µs | 220&nbsp;MB |
+| Zentinel | 21,806 | 22,833 | 23,346 | 10,479 | 51.0&nbsp;ms | 165&nbsp;µs | 495&nbsp;MB |
 <!-- end -->
 
 Every server in this table asks the application for each request. Varnish is a cache, so here it is told to forward (`return (pass)`). What it
@@ -135,21 +135,21 @@ With the firewall off, the client requested 32 connections per core and used a d
 <!-- sizes -->
 |  | 2 cores | 4 cores | 8 cores | 16 cores | 32 cores |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **jetgate** | **89,580** | **208,435** | **406,024** | **800,358** | **1,720,114** |
-| Angie | 68,508 | 141,964 | 301,071 | 581,950 | 1,244,962 |
-| nginx | 68,426 | 142,601 | 299,894 | 553,011 | 992,523 |
-| OpenResty | 68,565 | 142,284 | 295,921 | 568,990 | 991,608 |
-| HAProxy | 57,060 | 96,484 | 185,854 | 343,957 | 635,303 |
-| H2O | 64,650 | 128,580 | 246,829 | 435,270 | 595,470 |
-| lighttpd | 38,293 | 68,237 | 137,713 | 264,545 | 532,911 |
-| Apache | 31,547 | 55,624 | 114,833 | 236,242 | 473,962 |
-| OpenLiteSpeed | 62,298 | 124,210 | 249,048 | 466,298 | 468,073 |
-| Pingora | 35,910 | 56,545 | 93,550 | 182,284 | 349,486 |
-| Envoy | 21,767 | 40,151 | 71,451 | 136,622 | 238,489 |
+| **jetgate** | **89,208** | **208,435** | **405,101** | **794,078** | **1,720,114** |
+| Angie | 68,418 | 141,417 | 291,165 | 581,950 | 1,244,962 |
+| OpenResty | 68,533 | 141,176 | 295,921 | 576,245 | 1,219,369 |
+| nginx | 68,426 | 142,601 | 299,894 | 553,011 | 1,167,521 |
+| HAProxy | 55,666 | 96,484 | 185,037 | 343,957 | 633,173 |
+| H2O | 64,650 | 128,201 | 246,829 | 434,695 | 594,660 |
+| lighttpd | 38,274 | 67,056 | 136,073 | 263,586 | 514,516 |
+| OpenLiteSpeed | 62,298 | 124,210 | 249,048 | 484,685 | 468,073 |
+| Apache | 31,004 | 52,463 | 114,664 | 233,864 | 474,788 |
+| Pingora | 35,699 | 55,771 | 92,748 | 177,803 | 345,734 |
 | Traefik | 27,035 | 48,065 | 84,085 | 168,439 | 237,975 |
-| Caddy | 15,699 | 28,034 | 46,172 | 87,158 | 82,083 |
-| Varnish | 19,111 | 32,221 | 46,958 | 74,435 | 80,288 |
-| Zentinel | 26,914 | 31,436 | 25,217 | 24,136 | 21,809 |
+| Envoy | 21,767 | 39,663 | 71,451 | 136,622 | 210,676 |
+| Caddy | 15,610 | 28,034 | 46,172 | 87,158 | 72,647 |
+| Varnish | 19,021 | 32,044 | 45,974 | 73,748 | 79,717 |
+| Zentinel | 26,773 | 31,436 | 25,217 | 23,829 | 21,806 |
 <!-- end -->
 
 ## Files, cache, HTTPS, HTTP/2 and HTTP/3
@@ -159,41 +159,41 @@ Each response contained 1 KB. An empty cell means the server lacks that feature 
 <!-- scenes -->
 | 32 cores | File | Cache | HTTPS | HTTP/2 | HTTP/3 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **jetgate** | **3,973,632** | **4,050,979** | **1,479,119** | **1,758,323** | **1,431,439** |
-| lighttpd | 1,780,991 |  | 356,702 | 459,718 |  |
-| nginx | 1,721,781 | 898,159 | 785,478 | 831,692 | 923,766 |
-| Angie | 1,710,215 | 651,089 | 683,842 | 815,666 | 878,638 |
-| OpenResty | 1,709,142 | 903,614 | 788,697 | 815,227 | 923,856 |
-| H2O | 1,056,003 |  | 460,111 | 576,603 | 332,025 |
-| OpenLiteSpeed | 1,009,024 | 317,893 | 356,338 | 424,917 | 309,072 |
-| HAProxy |  | 814,710 | 427,153 | 523,274 | 453,397 |
-| Apache | 574,272 | 688,795 | 292,617 | 141,733 |  |
-| Varnish |  | 581,465 | 51,512 | 46,154 |  |
+| **jetgate** | **3,973,632** | **4,037,978** | **1,479,119** | **1,753,475** | **1,431,439** |
+| lighttpd | 1,775,391 |  | 356,702 | 465,623 |  |
+| Angie | 1,710,215 | 681,287 | 732,249 | 799,633 | 878,638 |
+| nginx | 1,685,545 | 898,159 | 776,565 | 830,935 | 923,766 |
+| OpenResty | 1,679,285 | 903,614 | 788,697 | 815,227 | 923,856 |
+| H2O | 1,056,003 |  | 451,201 | 570,693 | 337,742 |
+| OpenLiteSpeed | 1,009,024 | 317,893 | 356,338 | 418,863 | 309,072 |
+| HAProxy |  | 788,540 | 418,032 | 500,054 | 453,397 |
+| Apache | 559,589 | 681,252 | 289,288 | 141,733 |  |
+| Varnish |  | 580,421 | 51,512 | 46,265 |  |
 | Pingora |  |  | 249,024 | 259,685 |  |
-| Traefik |  |  | 224,532 | 102,823 | 63,983 |
-| Envoy |  |  | 198,119 | 206,293 | 99,477 |
-| Caddy | 176,952 |  | 73,362 | 56,651 | 46,994 |
-| Zentinel |  |  | 18,945 | 43,334 |  |
+| Traefik |  |  | 224,532 | 112,299 | 59,605 |
+| Envoy |  |  | 187,482 | 210,576 | 99,477 |
+| Caddy | 176,952 |  | 73,362 | 55,053 | 46,994 |
+| Zentinel |  |  | 18,945 | 41,668 |  |
 <!-- end -->
 
 <!-- scenes-small -->
 | 2 cores | File | Cache | HTTPS | New HTTPS connections | HTTP/2 | HTTP/3 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **jetgate** | **221,779** | **224,367** | **78,838** | **9,064** | **120,502** | **112,086** |
-| lighttpd | 193,081 |  | 30,318 | 3,941 | 37,274 |  |
-| nginx | 151,632 | 116,943 | 52,535 | 3,725 | 57,520 | 62,510 |
-| OpenResty | 147,067 | 119,455 | 52,251 | 3,951 | 56,678 | 62,504 |
-| Angie | 146,449 | 114,820 | 52,081 | 3,701 | 55,294 | 61,941 |
-| OpenLiteSpeed | 136,180 | 56,594 | 52,213 | 2,716 | 74,144 | 56,691 |
-| H2O | 134,276 |  | 54,962 | 5,827 | 90,824 | 25,207 |
-| HAProxy |  | 108,146 | 46,046 | 3,267 | 50,133 | 36,270 |
-| Varnish |  | 63,781 | 16,313 | 2,860 | 7,415 |  |
-| Apache | 42,845 | 46,786 | 22,463 | 2,912 | 12,451 |  |
-| Pingora |  |  | 26,728 | 3,458 | 27,985 |  |
-| Traefik |  |  | 26,150 | 3,890 | 16,121 | 12,942 |
-| Caddy | 24,220 |  | 14,101 | 3,479 | 9,638 | 9,315 |
-| Zentinel |  |  | 24,102 | 2,350 | 21,617 |  |
-| Envoy |  |  | 20,496 | 2,439 | 20,980 | 10,175 |
+| **jetgate** | **221,779** | **223,586** | **78,783** | **9,064** | **119,012** | **112,086** |
+| lighttpd | 193,081 |  | 30,149 | 3,929 | 37,059 |  |
+| nginx | 148,278 | 116,943 | 51,501 | 3,732 | 56,363 | 62,510 |
+| Angie | 147,651 | 114,820 | 52,070 | 3,701 | 55,294 | 61,491 |
+| OpenResty | 147,067 | 119,317 | 52,251 | 3,951 | 56,678 | 62,504 |
+| OpenLiteSpeed | 136,180 | 56,594 | 52,213 | 2,724 | 73,903 | 56,504 |
+| H2O | 133,444 |  | 54,660 | 5,827 | 90,824 | 25,611 |
+| HAProxy |  | 107,576 | 46,046 | 3,267 | 49,927 | 36,270 |
+| Varnish |  | 63,781 | 16,313 | 2,824 | 7,415 |  |
+| Apache | 42,051 | 46,786 | 21,864 | 2,908 | 12,743 |  |
+| Pingora |  |  | 26,728 | 3,458 | 27,765 |  |
+| Traefik |  |  | 26,150 | 3,886 | 15,965 | 12,894 |
+| Caddy | 24,130 |  | 14,101 | 3,479 | 9,638 | 9,315 |
+| Zentinel |  |  | 24,102 | 2,313 | 21,617 |  |
+| Envoy |  |  | 20,496 | 2,434 | 20,570 | 10,175 |
 <!-- end -->
 
 ## From 1 to 10,240 connections
@@ -205,27 +205,27 @@ With the firewall on, each request used a different URL.
 
 | Requested | Used | jetgate (req/s) | 99% within | Memory | Fastest competitor (req/s) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 1 | 10,317 | 0.10&nbsp;ms | 42.8&nbsp;MB | 1,464 (Zentinel) |
+| 1 | 1 | 10,291 | 0.10&nbsp;ms | 42.8&nbsp;MB | 1,464 (Zentinel) |
 | 4 | 4 | 36,590 | 0.12&nbsp;ms | 42.9&nbsp;MB | 4,994 (Zentinel) |
-| 16 | 16 | 144,490 | 0.12&nbsp;ms | 43.3&nbsp;MB | 17,218 (Zentinel) |
+| 16 | 16 | 144,490 | 0.12&nbsp;ms | 43.4&nbsp;MB | 17,218 (Zentinel) |
 | 64 | 58 | 405,324 | 0.20&nbsp;ms | 44.2&nbsp;MB | 12,995 (Zentinel) |
-| 256 | 232 | 520,685 | 0.59&nbsp;ms | 47.6&nbsp;MB | 13,746 (Zentinel) |
-| 1,024 | 1,015 | 512,077 | 2.40&nbsp;ms | 60.2&nbsp;MB | 12,535 (OpenResty) |
-| 4,096 | 4,089 | 520,203 | 8.45&nbsp;ms | 96.6&nbsp;MB | 12,039 (OpenResty) |
-| 10,240 | 10,237 | 461,291 | 23.31&nbsp;ms | 177.9&nbsp;MB | 12,202 (OpenResty) |
+| 256 | 232 | 520,685 | 0.59&nbsp;ms | 47.7&nbsp;MB | 13,725 (Zentinel) |
+| 1,024 | 1,015 | 512,077 | 2.36&nbsp;ms | 60.2&nbsp;MB | 12,514 (OpenResty) |
+| 4,096 | 4,089 | 517,063 | 8.48&nbsp;ms | 96.6&nbsp;MB | 12,039 (OpenResty) |
+| 10,240 | 10,237 | 465,762 | 22.96&nbsp;ms | 177.9&nbsp;MB | 12,202 (OpenResty) |
 
 With the firewall off, the client repeated the same request.
 
 | Requested | Used | jetgate (req/s) | 99% within | Memory | Fastest competitor (req/s) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 1 | 17,796 | 0.06&nbsp;ms | 2.3&nbsp;MB | 16,554 (Angie) |
-| 4 | 4 | 60,251 | 0.08&nbsp;ms | 2.4&nbsp;MB | 56,125 (Angie) |
-| 16 | 16 | 233,269 | 0.08&nbsp;ms | 2.8&nbsp;MB | 223,052 (Angie) |
-| 64 | 58 | 854,170 | 0.09&nbsp;ms | 3.4&nbsp;MB | 726,513 (OpenResty) |
-| 256 | 232 | 1,761,307 | 0.21&nbsp;ms | 4.8&nbsp;MB | 1,218,216 (Angie) |
-| 1,024 | 1,015 | 1,745,506 | 0.78&nbsp;ms | 10.0&nbsp;MB | 1,214,733 (OpenResty) |
-| 4,096 | 4,089 | 1,753,848 | 2.71&nbsp;ms | 30.5&nbsp;MB | 1,261,657 (Angie) |
-| 10,240 | 10,237 | 1,341,254 | 8.11&nbsp;ms | 55.3&nbsp;MB | 1,028,124 (Angie) |
+| 1 | 1 | 17,762 | 0.06&nbsp;ms | 2.3&nbsp;MB | 16,373 (nginx) |
+| 4 | 4 | 58,966 | 0.08&nbsp;ms | 2.4&nbsp;MB | 56,135 (OpenResty) |
+| 16 | 16 | 232,349 | 0.08&nbsp;ms | 2.8&nbsp;MB | 221,230 (Angie) |
+| 64 | 58 | 855,259 | 0.09&nbsp;ms | 3.4&nbsp;MB | 726,513 (OpenResty) |
+| 256 | 232 | 1,712,549 | 0.22&nbsp;ms | 4.8&nbsp;MB | 1,212,813 (Angie) |
+| 1,024 | 1,015 | 1,669,857 | 0.86&nbsp;ms | 10.0&nbsp;MB | 1,211,605 (Angie) |
+| 4,096 | 4,089 | 1,675,271 | 2.89&nbsp;ms | 30.5&nbsp;MB | 1,257,220 (Angie) |
+| 10,240 | 10,237 | 1,334,534 | 8.17&nbsp;ms | 59.2&nbsp;MB | 1,024,985 (Angie) |
 <!-- end -->
 
 ## Where another server leads
@@ -233,10 +233,8 @@ With the firewall off, the client repeated the same request.
 <!-- behind -->
 |  | Measured | jetgate | Best | Difference | Server |
 | --- | --- | ---: | ---: | ---: | --- |
-| Reverse proxy, by connections, 4 connections, 2 cores | 99.9% of responses within | 0.089 ms | 0.072 ms | Angie 19.1% less | Angie |
-| Reverse proxy, by connections, 4 connections, 2 cores | 99% of responses within | 0.079 ms | 0.067 ms | Angie 15.2% less | Angie |
-| Reverse proxy, by connections, 4 connections, 2 cores | Requests per second | 62,280 | 68,470 | jetgate 9.0% fewer | Angie |
-| Reverse proxy, by connections, 4 connections, 4 cores | Processor time per request | 27.9 µs | 26.1 µs | Angie 6.4% less | Angie |
+| Files, 64 KB, 32 cores | Memory | 6.66 MB | 6.49 MB | H2O 2.7% less | H2O |
+| Files, 64 KB, 2 cores | Memory | 1.75 MB | 1.71 MB | lighttpd 2.3% less | lighttpd |
 <!-- end -->
 
 ## Zero-Loss Upgrades under load

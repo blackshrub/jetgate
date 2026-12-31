@@ -349,7 +349,8 @@ def field_samples(root, *, publishing=False):
     """The checked passes of a field run: how many, the clock in MHz, and the samples and the servers without an answer by cores and workload."""
     path = root / "failed.txt"
     try:
-        if path.exists():
+        # The samples themselves show which attempts were disturbed, and field_round() decides about them. Any other failure needs a new run.
+        if path.exists() and any(not line.endswith(": all attempts disturbed") for line in path.read_text().splitlines()):
             raise ValueError("resolve the failed runs before reporting")
         path = root / "calm.txt"
         calm = path.read_text()

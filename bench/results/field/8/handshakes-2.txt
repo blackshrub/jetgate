@@ -1,0 +1,76 @@
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+Angie                                    14,406       2.19 ms      538.8 us      70.0 MB  the wrk may be the limit, 98% busy
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+nginx                                    14,454       2.18 ms      532.8 us      76.4 MB  the wrk may be the limit, 98% busy
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+OpenResty                                15,763       2.01 ms      497.1 us      77.2 MB  the wrk may be the limit, 98% busy
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+H2O                                      21,361       7.61 ms      362.1 us      10.2 MB  the wrk may be the limit, 95% busy
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+HAProxy                                  10,618      13.86 ms      734.8 us      49.0 MB  the wrk may be the limit, 91% busy
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+Envoy                                     9,148      61.04 ms      826.6 us      74.0 MB  not the limit, used 95% of its cores
+Pingora fails with HTTPS, a new connection each time in 2 seconds: port 38081 did not answer every request. Check the load and the server log.
+Running 2s test @ https://127.0.0.1:38081/1k
+  64 threads and 256 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     9.06ms    3.82ms  26.22ms   68.68%
+    Req/Sec   184.38     13.98   232.00     66.64%
+  Latency Distribution
+     50%    8.57ms
+     75%   11.44ms
+     90%   14.25ms
+     99%   19.73ms
+   99.9%   23.33ms
+  23496 requests in 2.04s, 28.21MB read
+  Socket errors: connect 1, read 0, write 0, timeout 0
+Requests/sec:  11540.72
+Transfer/sec:     13.86MB
+
+Pingora fails with HTTPS, a new connection each time in 8 seconds: port 38081 did not answer every request. Check the load and the server log.
+Running 8s test @ https://127.0.0.1:38081/1k
+  64 threads and 256 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     9.57ms    3.95ms  31.21ms   67.14%
+    Req/Sec   185.52     14.18   232.00     52.40%
+  Latency Distribution
+     50%    9.14ms
+     75%   12.09ms
+     90%   14.88ms
+     99%   20.28ms
+   99.9%   24.37ms
+  94582 requests in 8.04s, 113.56MB read
+  Socket errors: connect 4, read 0, write 0, timeout 0
+Requests/sec:  11763.89
+Transfer/sec:     14.12MB
+
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+Zentinel                                  8,994      28.87 ms      869.0 us     115.5 MB
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+Caddy                                    11,152      29.36 ms      688.3 us      77.6 MB  the wrk may be the limit, 92% busy
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+Traefik                                  13,597      16.64 ms      572.9 us     150.5 MB  the wrk may be the limit, 96% busy
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+Apache                                   10,317     267.43 ms      766.3 us     232.3 MB
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+lighttpd                                 15,022      15.73 ms      521.3 us      24.6 MB
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                            10,522     109.73 ms      718.3 us      32.7 MB  not the limit, used 94% of its cores
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+Varnish                                   8,691     151.13 ms      900.0 us     276.6 MB  the wrk may be the limit, 95% busy
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+jetgate                                  34,692       0.55 ms      227.9 us       6.2 MB  the wrk may be the limit, 98% busy

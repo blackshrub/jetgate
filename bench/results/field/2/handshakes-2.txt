@@ -1,0 +1,45 @@
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+Angie                                     3,668       2.17 ms      528.3 us      22.8 MB  the wrk may be the limit, 98% busy
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+nginx                                     3,735       2.14 ms      522.9 us      28.1 MB  the wrk may be the limit, 97% busy
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+OpenResty                                 4,014       1.97 ms      486.4 us      28.9 MB  the wrk may be the limit, 98% busy
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+H2O                                       5,794       6.93 ms      337.0 us       5.9 MB  the wrk may be the limit, 96% busy
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+HAProxy                                   3,220      10.95 ms      604.8 us      35.9 MB
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+Envoy                                     2,434      35.88 ms      784.0 us      60.8 MB
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+Pingora                                   3,344      20.25 ms      572.8 us      20.8 MB
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+Zentinel                                  2,313      27.32 ms      839.7 us      38.8 MB
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+Caddy                                     3,407      20.70 ms      564.0 us      56.6 MB
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+Traefik                                   3,754      25.92 ms      512.1 us     130.7 MB
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+Apache                                    2,906      28.60 ms      671.5 us      67.1 MB
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+lighttpd                                  3,895      15.05 ms      499.6 us       8.9 MB
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                             2,725      38.26 ms      701.4 us      12.6 MB
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+Varnish                                   2,801      27.66 ms      700.1 us     135.5 MB
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+jetgate                                   8,912       0.53 ms      218.5 us       3.6 MB  the wrk may be the limit, 98% busy

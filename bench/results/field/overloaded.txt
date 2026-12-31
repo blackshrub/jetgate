@@ -1,0 +1,72 @@
+results/16/curve-1.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/16/curve-2.jsonl: Apache, 4096 connections: port 38081 did not answer every request. Check the load and the server log.
+results/16/curve-2.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/16/curve-3.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/16/guardedcurve-1.jsonl: Apache, 4096 connections: port 38081 did not answer every request. Check the load and the server log.
+results/16/guardedcurve-1.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/16/guardedcurve-1.jsonl: HAProxy, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/16/guardedcurve-2.jsonl: Apache, 4096 connections: port 38081 did not answer every request. Check the load and the server log.
+results/16/guardedcurve-2.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/16/guardedcurve-2.jsonl: HAProxy, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/16/guardedcurve-3.jsonl: Apache, 4096 connections: port 38081 did not answer every request. Check the load and the server log.
+results/16/guardedcurve-3.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/16/guardedcurve-3.jsonl: HAProxy, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/2/curve-1.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/2/curve-2.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/2/curve-3.jsonl: Apache, 4096 connections: port 38081 did not answer every request. Check the load and the server log.
+results/2/curve-3.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/2/guardedcurve-1.jsonl: OpenLiteSpeed, 10240 connections: port 38081 completed no requests. Check the load and the server log.
+results/2/guardedcurve-1.jsonl: Apache, 4096 connections: port 38081 did not answer every request. Check the load and the server log.
+results/2/guardedcurve-1.jsonl: HAProxy, 4096 connections: port 38081 did not answer every request. Check the load and the server log.
+results/2/guardedcurve-1.jsonl: HAProxy, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/2/guardedcurve-1.jsonl: Envoy, 10240 connections: port 38081 completed no requests. Check the load and the server log.
+results/2/guardedcurve-2.jsonl: OpenLiteSpeed, 10240 connections: port 38081 completed no requests. Check the load and the server log.
+results/2/guardedcurve-2.jsonl: Apache, 256 connections: port 38081 did not answer every request. Check the load and the server log.
+results/2/guardedcurve-2.jsonl: HAProxy, 4096 connections: port 38081 did not answer every request. Check the load and the server log.
+results/2/guardedcurve-2.jsonl: HAProxy, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/2/guardedcurve-2.jsonl: Envoy, 10240 connections: port 38081 completed no requests. Check the load and the server log.
+results/2/guardedcurve-3.jsonl: OpenLiteSpeed, 10240 connections: port 38081 completed no requests. Check the load and the server log.
+results/2/guardedcurve-3.jsonl: Apache, 256 connections: port 38081 did not answer every request. Check the load and the server log.
+results/2/guardedcurve-3.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/2/guardedcurve-3.jsonl: HAProxy, 4096 connections: port 38081 did not answer every request. Check the load and the server log.
+results/2/guardedcurve-3.jsonl: HAProxy, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/2/guardedcurve-3.jsonl: Envoy, 10240 connections: port 38081 completed no requests. Check the load and the server log.
+results/32/curve-1.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/32/curve-2.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/32/curve-3.jsonl: Apache, 4096 connections: port 38081 did not answer every request. Check the load and the server log.
+results/32/curve-3.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/32/guardedcurve-1.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/32/guardedcurve-1.jsonl: HAProxy, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/32/guardedcurve-2.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/32/guardedcurve-2.jsonl: HAProxy, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/32/guardedcurve-3.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/32/guardedcurve-3.jsonl: HAProxy, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/4/curve-1.jsonl: Apache, 4096 connections: port 38081 did not answer every request. Check the load and the server log.
+results/4/curve-1.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/4/curve-2.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/4/curve-3.jsonl: Apache, 4096 connections: port 38081 did not answer every request. Check the load and the server log.
+results/4/curve-3.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/4/guardedcurve-1.jsonl: Apache, 4096 connections: port 38081 did not answer every request. Check the load and the server log.
+results/4/guardedcurve-1.jsonl: HAProxy, 4096 connections: port 38081 did not answer every request. Check the load and the server log.
+results/4/guardedcurve-1.jsonl: HAProxy, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/4/guardedcurve-2.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/4/guardedcurve-2.jsonl: HAProxy, 4096 connections: port 38081 did not answer every request. Check the load and the server log.
+results/4/guardedcurve-2.jsonl: HAProxy, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/4/guardedcurve-3.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/4/guardedcurve-3.jsonl: HAProxy, 4096 connections: port 38081 did not answer every request. Check the load and the server log.
+results/4/guardedcurve-3.jsonl: HAProxy, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/8/curve-1.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/8/curve-2.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/8/curve-3.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/8/guardedcurve-1.jsonl: Apache, 4096 connections: port 38081 did not answer every request. Check the load and the server log.
+results/8/guardedcurve-1.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/8/guardedcurve-1.jsonl: HAProxy, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/8/guardedcurve-2.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/8/guardedcurve-2.jsonl: HAProxy, 4096 connections: port 38081 did not answer every request. Check the load and the server log.
+results/8/guardedcurve-2.jsonl: HAProxy, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/8/guardedcurve-3.jsonl: Apache, 4096 connections: port 38081 did not answer every request. Check the load and the server log.
+results/8/guardedcurve-3.jsonl: Apache, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/8/guardedcurve-3.jsonl: HAProxy, 10240 connections: port 38081 did not answer every request. Check the load and the server log.
+results/8/handshakes-1.jsonl: Pingora, HTTPS, a new connection each time: port 38081 did not answer every request. Check the load and the server log.
+results/8/handshakes-2.jsonl: Pingora, HTTPS, a new connection each time: port 38081 did not answer every request. Check the load and the server log.
+results/8/handshakes-3.jsonl: Pingora, HTTPS, a new connection each time: port 38081 did not answer every request. Check the load and the server log.

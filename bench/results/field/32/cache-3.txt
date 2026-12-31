@@ -1,0 +1,96 @@
+
+from the cache, 1 KB          requests/s    99% within   CPU/request       memory
+Angie                            688,851       2.36 ms       48.1 us     233.8 MB
+
+from the cache, 1 KB, 128 connections    requests/s    99% within   CPU/request       memory
+Angie                                       686,603       0.53 ms       42.6 us     233.8 MB  not the limit, used 91% of its cores
+
+from the cache, 1,000 pages    requests/s    99% within   CPU/request       memory
+Angie                             623,560       2.69 ms       53.5 us     240.8 MB
+
+from the cache, 64 KB         requests/s    99% within   CPU/request       memory
+Angie                            623,729       2.29 ms       52.2 us     240.9 MB
+
+from the cache, 1 KB          requests/s    99% within   CPU/request       memory
+nginx                            919,748       1.75 ms       36.0 us     236.7 MB
+
+from the cache, 1 KB, 128 connections    requests/s    99% within   CPU/request       memory
+nginx                                       904,075       0.40 ms       35.9 us     236.7 MB
+
+from the cache, 1,000 pages    requests/s    99% within   CPU/request       memory
+nginx                             783,293       2.13 ms       42.7 us     243.8 MB
+
+from the cache, 64 KB         requests/s    99% within   CPU/request       memory
+nginx                            557,782       2.40 ms       58.8 us     243.9 MB
+
+from the cache, 1 KB          requests/s    99% within   CPU/request       memory
+OpenResty                        905,029       1.72 ms       36.5 us     239.7 MB
+
+from the cache, 1 KB, 128 connections    requests/s    99% within   CPU/request       memory
+OpenResty                                   890,710       0.46 ms       35.8 us     239.7 MB
+
+from the cache, 1,000 pages    requests/s    99% within   CPU/request       memory
+OpenResty                         783,160       2.16 ms       42.5 us     246.9 MB
+
+from the cache, 64 KB         requests/s    99% within   CPU/request       memory
+OpenResty                        624,440       2.27 ms       52.2 us     246.9 MB
+
+from the cache, 1 KB          requests/s    99% within   CPU/request       memory
+HAProxy                          788,540      11.52 ms       40.4 us     325.5 MB
+
+from the cache, 1 KB, 128 connections    requests/s    99% within   CPU/request       memory
+HAProxy                                     809,619       2.99 ms       40.7 us     319.5 MB
+
+from the cache, 1,000 pages    requests/s    99% within   CPU/request       memory
+HAProxy                           764,997       6.35 ms       43.4 us     326.1 MB
+
+from the cache, 64 KB         requests/s    99% within   CPU/request       memory
+HAProxy                           25,439     166.71 ms       81.5 us     344.9 MB  not the limit, used 6% of its cores
+
+from the cache, 1 KB          requests/s    99% within   CPU/request       memory
+Apache                           681,252       8.87 ms       49.2 us     147.9 MB
+
+from the cache, 1 KB, 128 connections    requests/s    99% within   CPU/request       memory
+Apache                                      592,921       0.79 ms       55.7 us     169.0 MB
+
+from the cache, 1,000 pages    requests/s    99% within   CPU/request       memory
+Apache                            692,465       4.98 ms       48.9 us     179.6 MB
+
+from the cache, 64 KB         requests/s    99% within   CPU/request       memory
+Apache                           482,495      16.85 ms       69.1 us     203.7 MB
+
+from the cache, 1 KB          requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                    317,775       4.87 ms       51.5 us      27.0 MB  not the limit, used 51% of its cores
+
+from the cache, 1 KB, 128 connections    requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                               313,345       0.89 ms       51.0 us      27.0 MB  not the limit, used 50% of its cores
+
+from the cache, 1,000 pages    requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                     385,253       3.46 ms       40.6 us      33.7 MB  not the limit, used 49% of its cores
+
+from the cache, 64 KB         requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                    232,909       5.59 ms       70.8 us      34.2 MB  not the limit, used 52% of its cores
+
+from the cache, 1 KB          requests/s    99% within   CPU/request       memory
+Varnish                          580,421       8.26 ms       58.1 us     293.3 MB
+
+from the cache, 1 KB, 128 connections    requests/s    99% within   CPU/request       memory
+Varnish                                     596,345       0.68 ms       55.3 us     368.4 MB
+
+from the cache, 1,000 pages    requests/s    99% within   CPU/request       memory
+Varnish                           708,096       3.88 ms       47.0 us     388.1 MB
+
+from the cache, 64 KB         requests/s    99% within   CPU/request       memory
+Varnish                          487,564       3.42 ms       68.3 us     413.7 MB
+
+from the cache, 1 KB          requests/s    99% within   CPU/request       memory
+jetgate                        4,037,978       0.29 ms        8.1 us      12.6 MB
+
+from the cache, 1 KB, 128 connections    requests/s    99% within   CPU/request       memory
+jetgate                                   3,256,285       0.05 ms        9.9 us      12.6 MB
+
+from the cache, 1,000 pages    requests/s    99% within   CPU/request       memory
+jetgate                         3,607,310       0.33 ms        9.1 us      32.7 MB
+
+from the cache, 64 KB         requests/s    99% within   CPU/request       memory
+jetgate                        1,711,865       0.63 ms       19.0 us      33.9 MB

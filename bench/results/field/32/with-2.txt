@@ -1,0 +1,67 @@
+all 11 servers answered 403 to the 4 attacks
+
+every request different       requests/s    99% within   CPU/request       memory
+Angie                             12,104     613.91 ms     2713.5 us     398.0 MB
+
+every request different       requests/s    99% within   CPU/request       memory
+nginx                             12,014     552.46 ms     2742.5 us     389.1 MB
+
+every request different       requests/s    99% within   CPU/request       memory
+OpenResty                         12,271     534.68 ms     2679.1 us     393.1 MB
+
+every request different       requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                      5,455     304.53 ms     3016.8 us     158.6 MB  not the limit, used 51% of its cores
+
+every request different       requests/s    99% within   CPU/request       memory
+Apache                             6,032     863.72 ms     5429.4 us     403.6 MB
+
+every request different       requests/s    99% within   CPU/request       memory
+HAProxy                            7,887     340.31 ms     3946.7 us     325.2 MB
+
+every request different       requests/s    99% within   CPU/request       memory
+Envoy                              8,972     215.84 ms     3248.2 us     403.9 MB  not the limit, used 91% of its cores
+
+every request different       requests/s    99% within   CPU/request       memory
+Zentinel                          12,555      86.04 ms     1094.5 us     229.9 MB  not the limit, used 43% of its cores
+
+every request different       requests/s    99% within   CPU/request       memory
+Caddy                              7,051     827.49 ms     4527.3 us     533.2 MB
+
+every request different       requests/s    99% within   CPU/request       memory
+jetgate                          516,765       2.37 ms       62.9 us      63.9 MB
+
+same request                  requests/s    99% within   CPU/request       memory
+Angie                             21,568     245.29 ms     1518.0 us     399.7 MB
+
+same request                  requests/s    99% within   CPU/request       memory
+nginx                             21,128     243.78 ms     1549.5 us     389.9 MB
+
+same request                  requests/s    99% within   CPU/request       memory
+OpenResty                         21,127     229.58 ms     1553.2 us     394.4 MB
+
+same request                  requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                      9,438     198.58 ms     1744.9 us     159.4 MB  not the limit, used 51% of its cores
+
+same request                  requests/s    99% within   CPU/request       memory
+Apache                             8,745     605.72 ms     3724.1 us     430.8 MB
+
+same request                  requests/s    99% within   CPU/request       memory
+HAProxy                           23,181     115.31 ms     1295.3 us     324.2 MB  not the limit, used 94% of its cores
+
+same request                  requests/s    99% within   CPU/request       memory
+Envoy                             14,637      98.01 ms     2026.4 us     336.9 MB  not the limit, used 93% of its cores
+
+same request                  requests/s    99% within   CPU/request       memory
+Zentinel                          13,383      82.43 ms      812.5 us     268.3 MB  not the limit, used 34% of its cores
+
+same request                  requests/s    99% within   CPU/request       memory
+Caddy                             18,995     291.53 ms     1555.8 us     508.5 MB  not the limit, used 92% of its cores
+
+same request                  requests/s    99% within   CPU/request       memory
+jetgate                        1,141,241       1.04 ms       28.3 us      59.8 MB
+
+every request different       requests/s    99% within   CPU/request       memory
+Traefik                            3,806     144.30 ms     8199.4 us   33346.7 MB
+
+same request                  requests/s    99% within   CPU/request       memory
+Traefik                            5,604     178.34 ms     5329.0 us   33391.2 MB  not the limit, used 93% of its cores

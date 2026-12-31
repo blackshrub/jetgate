@@ -1,0 +1,110 @@
+Angie answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Angie                                836     102.09 ms     2342.7 us      74.3 MB
+
+HTTPS, 1 KB, 8 connections    requests/s    99% within   CPU/request       memory
+Angie                                847      11.73 ms     2309.5 us      74.3 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Angie                                797     107.34 ms     2457.2 us      74.8 MB
+nginx answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+nginx                                835      92.92 ms     2340.9 us      70.3 MB
+
+HTTPS, 1 KB, 8 connections    requests/s    99% within   CPU/request       memory
+nginx                                843      13.95 ms     2320.6 us      70.3 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+nginx                                810     104.71 ms     2415.9 us      71.4 MB
+OpenResty answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+OpenResty                            852      93.21 ms     2292.7 us      72.5 MB
+
+HTTPS, 1 KB, 8 connections    requests/s    99% within   CPU/request       memory
+OpenResty                            837      16.12 ms     2335.1 us      72.5 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+OpenResty                            803      82.06 ms     2431.8 us      72.8 MB
+OpenLiteSpeed answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                        731     146.65 ms     2673.3 us      51.7 MB
+
+HTTPS, 1 KB, 8 connections    requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                        723      11.00 ms     2704.5 us      43.9 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                        698     146.57 ms     2800.3 us      49.7 MB
+Apache answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Apache                               480    1000.00 ms     4142.1 us      80.9 MB
+
+HTTPS, 1 KB, 8 connections    requests/s    99% within   CPU/request       memory
+Apache                               474      47.99 ms     4010.3 us      87.9 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Apache                               428     672.49 ms     4618.9 us      95.2 MB
+HAProxy answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+HAProxy                              602     219.88 ms     3209.4 us     117.2 MB
+
+HTTPS, 1 KB, 8 connections    requests/s    99% within   CPU/request       memory
+HAProxy                              625      32.38 ms     3088.4 us     120.4 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+HAProxy                              588     250.46 ms     3297.4 us     126.4 MB
+Envoy answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Envoy                                794     132.09 ms     2400.2 us     163.6 MB
+
+HTTPS, 1 KB, 8 connections    requests/s    99% within   CPU/request       memory
+Envoy                                819      20.28 ms     2352.2 us     152.1 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Envoy                                760     133.20 ms     2532.1 us     171.4 MB
+Zentinel answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Zentinel                           3,487      36.78 ms      556.3 us      69.8 MB
+
+HTTPS, 1 KB, 8 connections    requests/s    99% within   CPU/request       memory
+Zentinel                           2,839       5.40 ms      667.8 us      70.4 MB  not the limit, used 95% of its cores
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Zentinel                           2,949      38.21 ms      657.6 us      77.2 MB
+Caddy answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Caddy                                600     168.78 ms     3244.1 us     127.6 MB
+
+HTTPS, 1 KB, 8 connections    requests/s    99% within   CPU/request       memory
+Caddy                                654      34.01 ms     2989.5 us     128.3 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Caddy                                578     230.00 ms     3381.1 us     133.9 MB
+Traefik answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Traefik                              303      50.50 ms     6451.6 us    2605.1 MB
+
+HTTPS, 1 KB, 8 connections    requests/s    99% within   CPU/request       memory
+Traefik                              305      48.42 ms     6420.5 us    2606.3 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Traefik                              297      52.12 ms     6589.8 us    2607.7 MB
+jetgate answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+jetgate                           35,398       2.08 ms       55.2 us      26.0 MB
+
+HTTPS, 1 KB, 8 connections    requests/s    99% within   CPU/request       memory
+jetgate                           34,295       0.24 ms       57.2 us      26.0 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+jetgate                           15,685       4.11 ms      124.1 us      27.7 MB

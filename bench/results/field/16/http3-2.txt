@@ -1,0 +1,60 @@
+
+HTTP/3, 1 KB                  requests/s    99% within   CPU/request       memory
+Angie                            413,052      65.44 ms       39.4 us     291.5 MB
+
+HTTP/3, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
+Angie                              346,099       3.53 ms       45.3 us     264.6 MB
+
+HTTP/3, 1 KB                  requests/s    99% within   CPU/request       memory
+nginx                            430,618      62.38 ms       37.8 us     294.2 MB
+
+HTTP/3, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
+nginx                              368,622       3.99 ms       42.0 us     264.7 MB
+
+HTTP/3, 1 KB                  requests/s    99% within   CPU/request       memory
+OpenResty                        437,628      65.28 ms       37.1 us     295.3 MB
+
+HTTP/3, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
+OpenResty                          371,665       3.89 ms       42.1 us     248.5 MB
+
+HTTP/3, 1 KB                  requests/s    99% within   CPU/request       memory
+H2O                              198,320      58.58 ms       37.2 us      99.3 MB  not the limit, used 46% of its cores
+
+HTTP/3, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
+H2O                                264,876      25.22 ms       35.7 us      99.3 MB  not the limit, used 59% of its cores
+
+HTTP/3, 1 KB                  requests/s    99% within   CPU/request       memory
+HAProxy                          172,792     104.25 ms       87.7 us     180.6 MB  not the limit, used 95% of its cores
+
+HTTP/3, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
+HAProxy                            236,479       8.99 ms       62.1 us     177.5 MB  not the limit, used 92% of its cores
+
+HTTP/3, 1 KB                  requests/s    99% within   CPU/request       memory
+Envoy                             55,354     203.54 ms      281.8 us     284.3 MB
+
+HTTP/3, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
+Envoy                               60,112      20.49 ms      250.7 us     284.6 MB  not the limit, used 94% of its cores
+
+HTTP/3, 1 KB                  requests/s    99% within   CPU/request       memory
+Caddy                             45,571     390.01 ms      322.8 us     523.2 MB  not the limit, used 92% of its cores
+
+HTTP/3, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
+Caddy                               56,861      32.22 ms      273.8 us     384.3 MB
+
+HTTP/3, 1 KB                  requests/s    99% within   CPU/request       memory
+Traefik                           67,295     223.09 ms      211.2 us     733.5 MB  not the limit, used 89% of its cores
+
+HTTP/3, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
+Traefik                            114,046      17.64 ms      139.1 us     768.0 MB
+
+HTTP/3, 1 KB                  requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                    332,904      29.14 ms       48.6 us     153.7 MB
+
+HTTP/3, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                      380,495       4.26 ms       39.4 us     148.4 MB  not the limit, used 94% of its cores
+
+HTTP/3, 1 KB                  requests/s    99% within   CPU/request       memory
+jetgate                          693,517      10.00 ms       23.5 us      67.2 MB
+
+HTTP/3, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
+jetgate                            752,379       1.68 ms       20.9 us      67.3 MB

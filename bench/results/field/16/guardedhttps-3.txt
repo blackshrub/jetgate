@@ -1,0 +1,127 @@
+Angie answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Angie                              5,703     104.44 ms     2736.1 us     242.8 MB
+
+HTTPS, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
+Angie                               5,607      23.23 ms     2612.7 us     242.8 MB  not the limit, used 92% of its cores
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Angie                              5,463     126.50 ms     2856.8 us     247.6 MB
+nginx answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+nginx                              5,724     120.61 ms     2720.2 us     240.0 MB
+
+HTTPS, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
+nginx                               5,911      16.69 ms     2644.0 us     240.0 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+nginx                              5,459     130.43 ms     2854.1 us     244.9 MB
+OpenResty answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+OpenResty                          5,777     105.27 ms     2698.0 us     241.8 MB
+
+HTTPS, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
+OpenResty                           6,078      23.64 ms     2569.4 us     241.8 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+OpenResty                          5,624     110.90 ms     2778.4 us     245.1 MB
+OpenLiteSpeed answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                      5,201     180.01 ms     2979.6 us     136.3 MB
+
+HTTPS, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                       5,361      20.60 ms     2919.6 us     136.4 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                      5,099     178.94 ms     3062.7 us     184.3 MB
+Apache answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Apache                             2,846     885.34 ms     5530.2 us     302.7 MB
+
+HTTPS, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
+Apache                              3,038      78.87 ms     4994.4 us     327.5 MB  not the limit, used 95% of its cores
+Apache fails with HTTPS, 64 KB in 2 seconds: port 38081 did not answer every request. Check the load and the server log.
+Running 2s test @ https://127.0.0.1:38081/64k
+  28 threads and 504 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency   191.07ms  208.10ms   1.75s    85.43%
+    Req/Sec   102.77     62.62   310.00     60.83%
+  Latency Distribution
+     50%  117.97ms
+     75%  286.77ms
+     90%  478.28ms
+     99%  891.15ms
+   99.9%    1.38s 
+  5692 requests in 2.07s, 357.02MB read
+  Socket errors: connect 0, read 3, write 0, timeout 0
+Requests/sec:   2744.27
+Transfer/sec:    172.13MB
+
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Apache                             2,892     956.79 ms     5382.5 us     466.5 MB
+HAProxy answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+HAProxy                            4,178     288.20 ms     3625.7 us     242.0 MB  not the limit, used 95% of its cores
+
+HTTPS, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
+HAProxy                             4,270      29.83 ms     3598.9 us     244.0 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+HAProxy                            4,178     297.50 ms     3661.8 us     300.1 MB
+Envoy answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Envoy                              4,849     180.08 ms     3027.6 us     287.4 MB  not the limit, used 92% of its cores
+
+HTTPS, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
+Envoy                               4,804      37.11 ms     2909.4 us     204.8 MB  not the limit, used 87% of its cores
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Envoy                              4,823     148.71 ms     3068.2 us     308.4 MB  not the limit, used 92% of its cores
+Zentinel answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Zentinel                          13,999      36.93 ms      859.3 us     160.9 MB  not the limit, used 75% of its cores
+
+HTTPS, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
+Zentinel                           14,384       5.91 ms      841.6 us     165.9 MB  not the limit, used 76% of its cores
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Zentinel                           7,709      75.97 ms     1166.7 us     384.4 MB  not the limit, used 56% of its cores
+Caddy answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Caddy                              3,873     293.51 ms     3949.7 us     320.9 MB
+
+HTTPS, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
+Caddy                               4,340      57.65 ms     3562.4 us     240.2 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Caddy                              3,670     458.44 ms     4210.2 us     349.0 MB
+Traefik answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Traefik                            2,009     113.11 ms     7674.4 us   16826.5 MB
+
+HTTPS, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
+Traefik                             2,014     122.11 ms     7680.9 us   16836.9 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Traefik                            1,529     217.52 ms     8055.5 us   17169.5 MB  not the limit, used 77% of its cores
+jetgate answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+jetgate                          237,128       2.43 ms       65.4 us      49.9 MB
+
+HTTPS, 1 KB, 64 connections    requests/s    99% within   CPU/request       memory
+jetgate                           239,587       0.33 ms       65.2 us      49.9 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+jetgate                          112,967       4.64 ms      137.0 us      70.2 MB

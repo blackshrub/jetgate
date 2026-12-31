@@ -1,0 +1,44 @@
+Angie answered 403 to the 4 attacks
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+Angie                                     2,156      78.06 ms     3637.8 us     142.6 MB  the wrk may be the limit, 97% busy
+nginx answered 403 to the 4 attacks
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+nginx                                     2,068      87.25 ms     3759.8 us     137.2 MB  the wrk may be the limit, 97% busy
+OpenResty answered 403 to the 4 attacks
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+OpenResty                                 2,159      65.60 ms     3629.7 us     140.0 MB  the wrk may be the limit, 97% busy
+OpenLiteSpeed answered 403 to the 4 attacks
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                             2,023     263.35 ms     3853.2 us      92.9 MB
+Apache answered 403 to the 4 attacks
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+Apache                                    1,253     762.12 ms     6431.4 us     221.1 MB
+HAProxy answered 403 to the 4 attacks
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+HAProxy                                   1,735     368.02 ms     4427.5 us     163.7 MB
+Envoy answered 403 to the 4 attacks
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+Envoy                                     2,018     228.27 ms     3726.3 us     211.2 MB  not the limit, used 94% of its cores
+Zentinel answered 403 to the 4 attacks
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+Zentinel                                  5,145      60.23 ms     1507.2 us     168.1 MB
+Caddy answered 403 to the 4 attacks
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+Caddy                                     1,869     191.70 ms     4158.4 us     185.0 MB
+Traefik answered 403 to the 4 attacks
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+Traefik                                     902     133.10 ms     8314.3 us   16490.4 MB  not the limit, used 94% of its cores
+jetgate answered 403 to the 4 attacks
+
+HTTPS, a new connection each time    requests/s    99% within   CPU/request       memory
+jetgate                                  28,857       0.69 ms      272.9 us      33.9 MB  the wrk may be the limit, 98% busy

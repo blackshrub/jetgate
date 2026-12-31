@@ -65,7 +65,7 @@ A developer running one site has another question. Who will keep that protection
 <p>
 <picture>
   <source media="(max-width: 600px)" srcset="docs/pictures/speed-phone.svg">
-  <img src="docs/pictures/speed.svg" width="100%" alt="Requests per second of eleven web servers with the firewall off and with the OWASP Core Rule Set. jetgate has the longest bar in both: 1,720,114 and 520,178. The second fastest are Angie with 1,244,962 without and Zentinel with 13,107 with the firewall. All values are in docs/numbers.md.">
+  <img src="docs/pictures/speed.svg" width="100%" alt="Requests per second of eleven web servers with the firewall off and with the OWASP Core Rule Set. jetgate has the longest bar in both: 1,720,114 and 520,178. The second fastest are Angie with 1,244,962 without and Zentinel with 12,989 with the firewall. All values are in docs/numbers.md.">
 </picture>
 </p>
 
@@ -73,15 +73,15 @@ A developer running one site has another question. Who will keep that protection
 | On 32 processor cores | jetgate | Second best |
 | --- | ---: | ---: |
 | Requests per second, firewall off | **1,720,114** | 1,244,962 (Angie) |
-| Requests per second, firewall on | **520,178** | 13,107 (Zentinel) |
+| Requests per second, firewall on | **520,178** | 12,989 (Zentinel) |
 | Extra CPU time per request with the firewall on | **0.044 ms** | 0.89 ms |
-| 99th percentile response time at full load, firewall on | **2.4 ms** | 82 ms |
+| 99th percentile response time at full load, firewall on | **2.4 ms** | 83 ms |
 
 We compare servers with the firewall off in one test and with the same OWASP rules enabled in another. The runner-up can differ by metric.
 
 **What explains the gap?** With the same rules enabled, jetgate used 0.063 ms of CPU time per request. OpenResty with ModSecurity 3
 used 2.6 ms. At full CPU use, 32 cores provide 32 seconds of CPU time each second. That gives an estimate of 512,000 requests per second for
-jetgate and 12,400 for OpenResty. We measured 520,178 and 12,684, respectively.
+jetgate and 12,300 for OpenResty. We measured 520,178 and 12,613, respectively.
 <!-- end -->
 
 ### How much CPU time would a billion requests take?
@@ -95,7 +95,7 @@ jetgate with the next fastest server by throughput in that test.
 | On | **17.37** | 292.61 (Zentinel) | 275.24 |
 | Off | **5.08** | 7.22 (Angie) | 2.14 |
 
-With the firewall on, peak memory was **63.6 MB** for jetgate and **227.0 MB** for Zentinel (proportional set size). We measured memory
+With the firewall on, peak memory was **63.9 MB** for jetgate and **229.9 MB** for Zentinel (proportional set size). We measured memory
 during the run. Only CPU time scales with request count in this estimate.
 <!-- end -->
 
@@ -122,14 +122,14 @@ Below 1×, the competitor handled more requests per second.
 | --- | ---: | ---: | --- |
 | Firewall on | 1,157,129 | 10 to 49× | Every request different, 4 cores (Zentinel) |
 | Firewall on, by connections | 520,685 | 7.0 to 43× | 1 connection, 32 cores (Zentinel) |
-| Firewall on, HTTPS | 472,824 | 4.7 to 40× | 64 KB, 4 cores (Zentinel) |
-| Reverse proxy | 1,737,396 | 1.17 to 2.2× | Few connections, 32 cores (Angie) |
-| Reverse proxy, by connections | 1,761,307 | 0.91 to 1.65× | 4 connections, 2 cores (Angie) |
-| Files | 3,973,632 | 1.09 to 2.5× | 1 KB, few connections, 4 cores (lighttpd) |
-| Cache | 4,050,979 | 1.70 to 4.5× | 64 KB, 2 cores (OpenResty) |
-| HTTPS | 1,479,119 | 1.06 to 1.88× | 64 KB, 2 cores (H2O) |
+| Firewall on, HTTPS | 472,824 | 4.7 to 41× | 64 KB, 4 cores (Zentinel) |
+| Reverse proxy | 1,737,396 | 1.19 to 2.2× | Few connections, 32 cores (Angie) |
+| Reverse proxy, by connections | 1,712,549 | 0.99 to 1.70× | 4 connections, 2 cores (H2O) |
+| Files | 3,973,632 | 1.10 to 2.5× | 1 KB, few connections, 2 cores (lighttpd) |
+| Cache | 4,037,978 | 1.71 to 4.6× | 64 KB, 2 cores (OpenResty) |
+| HTTPS | 1,479,119 | 1.07 to 1.88× | 64 KB, 2 cores (H2O) |
 | HTTP/2 | 1,762,150 | 1.29 to 2.1× | 1 KB, few connections, 2 cores (H2O) |
-| HTTP/3 | 1,617,787 | 1.45 to 2.2× | 1 KB, few connections, 2 cores (H2O) |
+| HTTP/3 | 1,585,149 | 1.46 to 2.2× | 1 KB, few connections, 2 cores (H2O) |
 <!-- end -->
 
 <p>
@@ -140,17 +140,15 @@ Below 1×, the competitor handled more requests per second.
 </p>
 
 <!-- every -->
-jetgate leads in **1,022 of 1,033** comparisons across 2 to 32 cores. We recorded 7 ties. We tested 1 to 10,240 connections.
+jetgate leads in **1,005 of 1,033** comparisons across 2 to 32 cores. We recorded 26 ties. We tested 1 to 10,240 connections.
 
 <details>
-<summary>The 4 comparisons in which another server leads</summary>
+<summary>The 2 comparisons in which another server leads</summary>
 
 | Load | Measured | jetgate | Best | Difference | Server |
 | --- | --- | ---: | ---: | ---: | --- |
-| Reverse proxy, by connections, 4 connections, 2 cores | 99.9% of responses within | 0.089 ms | 0.072 ms | Angie 19.1% less | Angie |
-| Reverse proxy, by connections, 4 connections, 2 cores | 99% of responses within | 0.079 ms | 0.067 ms | Angie 15.2% less | Angie |
-| Reverse proxy, by connections, 4 connections, 2 cores | Requests per second | 62,280 | 68,470 | jetgate 9.0% fewer | Angie |
-| Reverse proxy, by connections, 4 connections, 4 cores | Processor time per request | 27.9 µs | 26.1 µs | Angie 6.4% less | Angie |
+| Files, 64 KB, 32 cores | Memory | 6.66 MB | 6.49 MB | H2O 2.7% less | H2O |
+| Files, 64 KB, 2 cores | Memory | 1.75 MB | 1.71 MB | lighttpd 2.3% less | lighttpd |
 
 </details>
 <!-- end -->

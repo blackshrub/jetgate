@@ -1,0 +1,318 @@
+
+1 connections                 requests/s    99% within   CPU/request       memory
+Angie                                458       2.20 ms     2161.6 us     279.2 MB  not the limit, used 3% of its cores
+
+4 connections                 requests/s    99% within   CPU/request       memory
+Angie                              1,800       2.34 ms     2174.0 us     286.9 MB  not the limit, used 12% of its cores
+
+16 connections                requests/s    99% within   CPU/request       memory
+Angie                              3,830       7.29 ms     2289.2 us     305.4 MB  not the limit, used 27% of its cores
+
+64 connections                requests/s    99% within   CPU/request       memory
+Angie                              9,789      12.42 ms     2448.1 us     346.2 MB  not the limit, used 75% of its cores
+
+256 connections               requests/s    99% within   CPU/request       memory
+Angie                             12,815      36.22 ms     2540.7 us     367.8 MB
+
+1024 connections              requests/s    99% within   CPU/request       memory
+Angie                             12,232     112.94 ms     2613.9 us     399.0 MB
+
+4096 connections              requests/s    99% within   CPU/request       memory
+Angie                             11,915    5040.00 ms     2729.5 us     487.6 MB
+
+10240 connections             requests/s    99% within   CPU/request       memory
+Angie                             12,092    4490.00 ms     2749.0 us     561.5 MB
+
+1 connections                 requests/s    99% within   CPU/request       memory
+nginx                                451       2.27 ms     2195.1 us     274.7 MB  not the limit, used 3% of its cores
+
+4 connections                 requests/s    99% within   CPU/request       memory
+nginx                              1,315       4.35 ms     2194.9 us     282.5 MB  not the limit, used 9% of its cores
+
+16 connections                requests/s    99% within   CPU/request       memory
+nginx                              5,122      10.17 ms     2478.2 us     311.1 MB  not the limit, used 40% of its cores
+
+64 connections                requests/s    99% within   CPU/request       memory
+nginx                             10,845      14.88 ms     2564.2 us     349.0 MB  not the limit, used 87% of its cores
+
+256 connections               requests/s    99% within   CPU/request       memory
+nginx                             12,734      33.02 ms     2546.5 us     362.2 MB
+
+1024 connections              requests/s    99% within   CPU/request       memory
+nginx                             12,428     111.23 ms     2574.3 us     393.1 MB
+
+4096 connections              requests/s    99% within   CPU/request       memory
+nginx                             11,858    5020.00 ms     2738.1 us     471.7 MB
+
+10240 connections             requests/s    99% within   CPU/request       memory
+nginx                             12,016    4480.00 ms     2766.8 us     550.6 MB
+
+1 connections                 requests/s    99% within   CPU/request       memory
+OpenResty                            453       2.23 ms     2183.0 us     277.7 MB  not the limit, used 3% of its cores
+
+4 connections                 requests/s    99% within   CPU/request       memory
+OpenResty                          1,814       2.34 ms     2180.0 us     285.4 MB  not the limit, used 12% of its cores
+
+16 connections                requests/s    99% within   CPU/request       memory
+OpenResty                          5,500       7.16 ms     2464.7 us     313.7 MB  not the limit, used 42% of its cores
+
+64 connections                requests/s    99% within   CPU/request       memory
+OpenResty                         11,277      12.73 ms     2564.0 us     356.3 MB  not the limit, used 90% of its cores
+
+256 connections               requests/s    99% within   CPU/request       memory
+OpenResty                         12,969      33.15 ms     2509.3 us     364.1 MB
+
+1024 connections              requests/s    99% within   CPU/request       memory
+OpenResty                         12,514     104.61 ms     2554.0 us     393.8 MB
+
+4096 connections              requests/s    99% within   CPU/request       memory
+OpenResty                         12,061    5030.00 ms     2687.4 us     472.7 MB
+
+10240 connections             requests/s    99% within   CPU/request       memory
+OpenResty                         12,293    4480.00 ms     2723.5 us     532.3 MB
+
+1 connections                 requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                        394       2.67 ms     2509.5 us      51.9 MB  not the limit, used 3% of its cores
+
+4 connections                 requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                      1,519       2.82 ms     2547.8 us      66.4 MB  not the limit, used 12% of its cores
+
+16 connections                requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                      3,514       8.73 ms     2774.1 us      87.4 MB  not the limit, used 30% of its cores
+
+64 connections                requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                      5,582      14.73 ms     2880.5 us     103.8 MB  not the limit, used 50% of its cores
+
+256 connections               requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                      5,768      86.92 ms     2812.2 us     113.7 MB  not the limit, used 51% of its cores
+
+1024 connections              requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                      5,682     298.44 ms     2838.3 us     159.6 MB  not the limit, used 50% of its cores
+
+4096 connections              requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                      5,707    1300.00 ms     3027.6 us     336.9 MB  not the limit, used 51% of its cores
+
+10240 connections             requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                      4,923    3300.00 ms     3578.0 us     692.9 MB  not the limit, used 53% of its cores
+
+1 connections                 requests/s    99% within   CPU/request       memory
+Apache                               283       4.35 ms     3479.0 us     126.8 MB  not the limit, used 3% of its cores
+
+4 connections                 requests/s    99% within   CPU/request       memory
+Apache                               763       5.98 ms     5166.8 us     131.3 MB  not the limit, used 12% of its cores
+
+16 connections                requests/s    99% within   CPU/request       memory
+Apache                             1,148      24.08 ms    12692.9 us     137.2 MB  not the limit, used 46% of its cores
+
+64 connections                requests/s    99% within   CPU/request       memory
+Apache                             6,419      34.35 ms     4834.5 us     267.5 MB
+
+256 connections               requests/s    99% within   CPU/request       memory
+Apache                             6,406     171.13 ms     4968.0 us     341.3 MB
+
+1024 connections              requests/s    99% within   CPU/request       memory
+Apache                             6,255     810.75 ms     5096.3 us     818.8 MB
+
+4096 connections              requests/s    99% within   CPU/request       memory
+Apache                             6,071    2420.00 ms     5664.3 us    1077.3 MB
+Apache fails with 10240 connections in 3 seconds: port 38081 did not answer every request. Check the load and the server log.
+Running 3s test @ http://127.0.0.1:38081/1k
+  29 threads and 10237 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     1.71s   875.85ms   5.55s    68.03%
+    Req/Sec   212.80     48.52   373.00     67.50%
+  Latency Distribution
+     50%    1.67s 
+     75%    2.24s 
+     90%    2.89s 
+     99%    4.03s 
+   99.9%    4.96s 
+  Warm-up: 11320 requests
+  18688 requests in 3.10s, 22.10MB read
+  Socket errors: connect 0, read 5810, write 0, timeout 0
+Requests/sec:   6025.45
+Transfer/sec:      7.13MB
+
+Apache fails with 10240 connections in 12 seconds: port 38081 did not answer every request. Check the load and the server log.
+Running 12s test @ http://127.0.0.1:38081/1k
+  29 threads and 10237 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     1.70s   823.70ms   7.35s    69.07%
+    Req/Sec   211.65     44.58   424.00     69.55%
+  Latency Distribution
+     50%    1.69s 
+     75%    2.15s 
+     90%    2.77s 
+     99%    3.99s 
+   99.9%    5.12s 
+  Warm-up: 11053 requests
+  73527 requests in 12.09s, 86.95MB read
+  Socket errors: connect 0, read 20272, write 0, timeout 0
+Requests/sec:   6082.25
+Transfer/sec:      7.19MB
+
+
+1 connections                 requests/s    99% within   CPU/request       memory
+HAProxy                              363       4.18 ms     2961.4 us     122.0 MB  not the limit, used 3% of its cores
+
+4 connections                 requests/s    99% within   CPU/request       memory
+HAProxy                            1,381       5.52 ms     3085.0 us     135.7 MB  not the limit, used 13% of its cores
+
+16 connections                requests/s    99% within   CPU/request       memory
+HAProxy                            4,421       8.72 ms     3626.3 us     191.1 MB  not the limit, used 50% of its cores
+
+64 connections                requests/s    99% within   CPU/request       memory
+HAProxy                            7,490      17.24 ms     4127.5 us     243.9 MB
+
+256 connections               requests/s    99% within   CPU/request       memory
+HAProxy                            7,815      80.34 ms     3978.8 us     256.5 MB
+
+1024 connections              requests/s    99% within   CPU/request       memory
+HAProxy                            8,083     321.55 ms     3819.2 us     286.6 MB
+
+4096 connections              requests/s    99% within   CPU/request       memory
+HAProxy                            8,050    1250.00 ms     3865.0 us     350.1 MB
+HAProxy fails with 10240 connections in 3 seconds: port 38081 did not answer every request. Check the load and the server log.
+Running 3s test @ http://127.0.0.1:38081/1k
+  29 threads and 10237 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     1.45s     1.47s    5.11s    81.31%
+    Req/Sec   307.60    176.47     1.18k    68.95%
+  Latency Distribution
+     50%    1.14s 
+     75%    2.28s 
+     90%    3.49s 
+     99%    5.02s 
+   99.9%    5.08s 
+  Warm-up: 24769 requests
+  27349 requests in 3.10s, 30.47MB read
+  Non-2xx or 3xx responses: 1901
+Requests/sec:   8823.25
+Transfer/sec:      9.83MB
+
+HAProxy fails with 10240 connections in 12 seconds: port 38081 did not answer every request. Check the load and the server log.
+Running 12s test @ http://127.0.0.1:38081/1k
+  29 threads and 10237 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     1.42s     1.41s    5.03s    72.60%
+    Req/Sec   307.68    128.71     0.98k    76.38%
+  Latency Distribution
+     50%    1.06s 
+     75%    2.37s 
+     90%    3.76s 
+     99%    5.00s 
+   99.9%    5.01s 
+  Warm-up: 26289 requests
+  107184 requests in 12.10s, 122.31MB read
+  Non-2xx or 3xx responses: 4502
+Requests/sec:   8860.10
+Transfer/sec:     10.11MB
+
+
+1 connections                 requests/s    99% within   CPU/request       memory
+Envoy                                495       3.01 ms     2212.1 us     147.5 MB  not the limit, used 3% of its cores
+
+4 connections                 requests/s    99% within   CPU/request       memory
+Envoy                              1,797       3.45 ms     2321.1 us     152.0 MB  not the limit, used 13% of its cores
+
+16 connections                requests/s    99% within   CPU/request       memory
+Envoy                              4,433       7.01 ms     2993.9 us     163.6 MB  not the limit, used 41% of its cores
+
+64 connections                requests/s    99% within   CPU/request       memory
+Envoy                              7,435      18.86 ms     3233.4 us     188.2 MB  not the limit, used 75% of its cores
+
+256 connections               requests/s    99% within   CPU/request       memory
+Envoy                              8,656      56.36 ms     3207.5 us     256.1 MB  not the limit, used 87% of its cores
+
+1024 connections              requests/s    99% within   CPU/request       memory
+Envoy                             10,050     158.48 ms     2968.5 us     410.9 MB  not the limit, used 92% of its cores
+
+4096 connections              requests/s    99% within   CPU/request       memory
+Envoy                             10,198     465.40 ms     3153.4 us    1300.0 MB  not the limit, used 94% of its cores
+
+10240 connections             requests/s    99% within   CPU/request       memory
+Envoy                              9,389    1290.00 ms     3722.4 us    3206.3 MB  not the limit, used 92% of its cores
+
+1 connections                 requests/s    99% within   CPU/request       memory
+Zentinel                           1,467      89.53 ms      824.5 us      70.1 MB  not the limit, used 4% of its cores
+
+4 connections                 requests/s    99% within   CPU/request       memory
+Zentinel                           5,028       1.13 ms      935.0 us      82.3 MB  not the limit, used 15% of its cores
+
+16 connections                requests/s    99% within   CPU/request       memory
+Zentinel                          17,694       1.44 ms      963.3 us     118.0 MB  not the limit, used 53% of its cores
+
+64 connections                requests/s    99% within   CPU/request       memory
+Zentinel                          13,168       5.14 ms     1010.8 us     134.6 MB  not the limit, used 42% of its cores
+
+256 connections               requests/s    99% within   CPU/request       memory
+Zentinel                          13,725      18.64 ms     1013.0 us     169.5 MB  not the limit, used 43% of its cores
+
+1024 connections              requests/s    99% within   CPU/request       memory
+Zentinel                          12,542      82.26 ms     1026.5 us     224.4 MB  not the limit, used 40% of its cores
+
+4096 connections              requests/s    99% within   CPU/request       memory
+Zentinel                          11,651     349.50 ms     1060.9 us     550.1 MB  not the limit, used 40% of its cores
+
+10240 connections             requests/s    99% within   CPU/request       memory
+Zentinel                          10,882     933.78 ms     1142.0 us    1253.5 MB  not the limit, used 42% of its cores
+
+1 connections                 requests/s    99% within   CPU/request       memory
+Caddy                                364       3.74 ms     3022.0 us     114.3 MB  not the limit, used 3% of its cores
+
+4 connections                 requests/s    99% within   CPU/request       memory
+Caddy                              1,348       5.94 ms     3144.9 us     134.2 MB  not the limit, used 13% of its cores
+
+16 connections                requests/s    99% within   CPU/request       memory
+Caddy                              4,434       8.40 ms     3716.0 us     181.1 MB  not the limit, used 51% of its cores
+
+64 connections                requests/s    99% within   CPU/request       memory
+Caddy                              8,121      38.40 ms     3762.4 us     219.6 MB
+
+256 connections               requests/s    99% within   CPU/request       memory
+Caddy                              8,203     150.03 ms     3822.8 us     254.5 MB
+
+1024 connections              requests/s    99% within   CPU/request       memory
+Caddy                              7,990    1290.00 ms     3977.9 us     513.2 MB
+
+4096 connections              requests/s    99% within   CPU/request       memory
+Caddy                              7,220    2650.00 ms     4613.2 us    1705.7 MB
+
+10240 connections             requests/s    99% within   CPU/request       memory
+Caddy                              5,892    4970.00 ms     5177.7 us    2023.6 MB
+
+1 connections                 requests/s    99% within   CPU/request       memory
+Traefik                              163      10.64 ms     6135.0 us    1605.3 MB  not the limit, used 3% of its cores
+
+4 connections                 requests/s    99% within   CPU/request       memory
+Traefik                              604      11.56 ms     6446.0 us    3079.8 MB  not the limit, used 12% of its cores
+
+16 connections                requests/s    99% within   CPU/request       memory
+Traefik                            2,143      59.13 ms     7118.4 us    7401.3 MB  not the limit, used 48% of its cores
+
+64 connections                requests/s    99% within   CPU/request       memory
+Traefik                            3,894      96.95 ms     7679.8 us   19844.2 MB  not the limit, used 93% of its cores
+
+1 connections                 requests/s    99% within   CPU/request       memory
+jetgate                           10,291       0.10 ms       62.5 us      42.8 MB  not the limit, used 2% of its cores
+
+4 connections                 requests/s    99% within   CPU/request       memory
+jetgate                           36,920       0.12 ms       68.5 us      42.9 MB  not the limit, used 8% of its cores
+
+16 connections                requests/s    99% within   CPU/request       memory
+jetgate                          145,213       0.12 ms       70.0 us      43.3 MB  not the limit, used 32% of its cores
+
+64 connections                requests/s    99% within   CPU/request       memory
+jetgate                          413,340       0.19 ms       68.4 us      44.1 MB  not the limit, used 88% of its cores
+
+256 connections               requests/s    99% within   CPU/request       memory
+jetgate                          524,147       0.59 ms       61.8 us      47.7 MB
+
+1024 connections              requests/s    99% within   CPU/request       memory
+jetgate                          515,245       2.34 ms       62.2 us      60.1 MB
+
+4096 connections              requests/s    99% within   CPU/request       memory
+jetgate                          517,063       8.48 ms       62.0 us      93.6 MB
+
+10240 connections             requests/s    99% within   CPU/request       memory
+jetgate                          467,436      22.90 ms       68.7 us     173.9 MB

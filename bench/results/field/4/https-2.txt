@@ -1,0 +1,135 @@
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Angie                             91,018       1.61 ms       41.3 us      40.1 MB  not the limit, used 94% of its cores
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+Angie                              96,036       0.18 ms       39.7 us      40.2 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Angie                             22,904       6.25 ms      164.2 us      40.7 MB  not the limit, used 94% of its cores
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+nginx                             93,653       1.67 ms       40.4 us      45.5 MB  not the limit, used 95% of its cores
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+nginx                              81,848       0.25 ms       41.4 us      45.5 MB  not the limit, used 85% of its cores
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+nginx                             23,831       6.07 ms      159.9 us      46.3 MB
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+OpenResty                         98,592       1.69 ms       38.3 us      47.5 MB  not the limit, used 94% of its cores
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+OpenResty                          94,644       0.24 ms       40.1 us      47.5 MB  not the limit, used 95% of its cores
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+OpenResty                         24,359       5.62 ms      155.3 us      48.1 MB  not the limit, used 95% of its cores
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+H2O                               97,919       1.93 ms       38.2 us       8.2 MB  not the limit, used 93% of its cores
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+H2O                                95,296       0.50 ms       39.2 us       8.2 MB  not the limit, used 93% of its cores
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+H2O                               32,980       7.25 ms      114.7 us      17.7 MB  not the limit, used 95% of its cores
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+HAProxy                           78,543       2.86 ms       47.7 us      41.0 MB  not the limit, used 94% of its cores
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+HAProxy                            76,463       0.23 ms       50.0 us      40.5 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+HAProxy                           24,675       7.78 ms      153.3 us      50.4 MB  not the limit, used 95% of its cores
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Envoy                             35,606      21.56 ms      105.6 us      64.1 MB  not the limit, used 94% of its cores
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+Envoy                              35,971       0.57 ms      106.6 us      64.2 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Envoy                             17,709      10.33 ms      215.0 us      73.8 MB
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Pingora                           44,029       4.91 ms       84.4 us      24.2 MB  not the limit, used 93% of its cores
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+Pingora                            45,999       0.52 ms       81.7 us      24.8 MB  not the limit, used 94% of its cores
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Pingora                           16,768      13.12 ms      225.5 us      29.7 MB  not the limit, used 95% of its cores
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Zentinel                          26,701       9.49 ms      109.3 us      36.8 MB  not the limit, used 73% of its cores
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+Zentinel                           29,767       0.58 ms      100.5 us      38.5 MB  not the limit, used 75% of its cores
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Zentinel                          19,641       7.83 ms      192.8 us      52.7 MB  not the limit, used 95% of its cores
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Caddy                             24,913      22.36 ms      147.0 us      70.3 MB  not the limit, used 92% of its cores
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+Caddy                              28,577       2.51 ms      132.4 us      59.6 MB  not the limit, used 95% of its cores
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Caddy                             13,929      24.69 ms      270.0 us      72.8 MB  not the limit, used 94% of its cores
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Traefik                           46,125       9.65 ms       81.1 us     139.9 MB  not the limit, used 94% of its cores
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+Traefik                            49,548       1.31 ms       76.9 us     135.7 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Traefik                           19,019      20.71 ms      199.7 us     150.0 MB  not the limit, used 95% of its cores
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Apache                            37,700      11.44 ms      100.6 us      67.6 MB  not the limit, used 95% of its cores
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+Apache                             40,097       0.74 ms       95.3 us      70.4 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Apache                            13,851     136.46 ms      274.3 us      93.2 MB  not the limit, used 95% of its cores
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+lighttpd                          52,573       2.68 ms       71.5 us      11.7 MB  not the limit, used 94% of its cores
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+lighttpd                           48,577       0.39 ms       78.5 us      11.7 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+lighttpd                          15,435       8.42 ms      244.5 us      13.9 MB  not the limit, used 94% of its cores
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                     95,868       3.02 ms       39.4 us      13.8 MB  not the limit, used 94% of its cores
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                      95,727       0.26 ms       39.9 us      13.7 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                     33,364       6.64 ms      113.5 us      25.0 MB  not the limit, used 95% of its cores
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Varnish                           26,564      16.66 ms      141.7 us     163.2 MB  not the limit, used 94% of its cores
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+Varnish                            31,085       0.89 ms      122.3 us     176.5 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Varnish                           15,083      28.42 ms      249.9 us     204.4 MB  not the limit, used 94% of its cores
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+jetgate                          168,999       0.79 ms       22.4 us       4.9 MB  not the limit, used 95% of its cores
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+jetgate                           153,167       0.11 ms       25.0 us       4.9 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+jetgate                           37,087       3.47 ms      101.9 us      10.1 MB  not the limit, used 95% of its cores

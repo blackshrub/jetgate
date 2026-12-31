@@ -61,6 +61,15 @@ class Field(unittest.TestCase):
         self.assertIn("Angie (in 1 of 3 passes)", table)
         self.assertIn("Only disturbed attempts in some passes: Angie", table)
 
+    def test_only_disturbed_attempts_may_stand_among_the_failures(self):
+        self.write(1)
+        failures = self.root / "failed.txt"
+        failures.write_text("results/2/files-1.jsonl: Angie, file, 1 KB, round 1: all attempts disturbed\n")
+        self.assertEqual(self.passes(), ["1"])
+        failures.write_text(failures.read_text() + "FAILED: files, 2 cores, round 1: exit status 1\n")
+        with self.assertRaisesRegex(SystemExit, "resolve the failed runs"):
+            self.passes()
+
     def test_a_pass_cannot_both_succeed_and_fail(self):
         self.rows.append(self.failed)
         self.write(1)

@@ -1,0 +1,180 @@
+
+every request different       requests/s    99% within   CPU/request       memory
+Angie                             68,418       1.22 ms       29.0 us      18.9 MB
+
+every request different       requests/s    99% within   CPU/request       memory
+nginx                             69,266       1.03 ms       28.7 us      23.5 MB
+
+every request different       requests/s    99% within   CPU/request       memory
+OpenResty                         68,533       1.05 ms       28.9 us      25.9 MB
+
+every request different       requests/s    99% within   CPU/request       memory
+H2O                               65,208       1.58 ms       30.4 us       4.6 MB
+
+every request different       requests/s    99% within   CPU/request       memory
+HAProxy                           55,666       6.18 ms       35.1 us      28.2 MB
+
+every request different       requests/s    99% within   CPU/request       memory
+Envoy                             22,010      18.65 ms       88.8 us      58.5 MB
+
+every request different       requests/s    99% within   CPU/request       memory
+Pingora                           35,699      11.27 ms       54.5 us      15.1 MB
+
+every request different       requests/s    99% within   CPU/request       memory
+Zentinel                          26,773      11.49 ms       73.4 us      26.9 MB
+
+every request different       requests/s    99% within   CPU/request       memory
+Caddy                             15,610      19.11 ms      124.7 us      56.7 MB
+
+every request different       requests/s    99% within   CPU/request       memory
+Traefik                           27,036      13.19 ms       72.3 us     128.3 MB
+
+every request different       requests/s    99% within   CPU/request       memory
+Apache                            31,004       4.48 ms       63.9 us      15.9 MB
+
+every request different       requests/s    99% within   CPU/request       memory
+lighttpd                          38,274       2.01 ms       51.3 us       2.1 MB
+
+every request different       requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                     62,595       1.58 ms       31.8 us       9.3 MB
+
+every request different       requests/s    99% within   CPU/request       memory
+Varnish                           19,021      12.68 ms      104.2 us     119.7 MB
+
+every request different       requests/s    99% within   CPU/request       memory
+jetgate                           89,208       0.81 ms       22.3 us       1.8 MB
+
+same request                  requests/s    99% within   CPU/request       memory
+Angie                             71,624       1.01 ms       28.1 us      18.9 MB
+
+same request                  requests/s    99% within   CPU/request       memory
+nginx                             71,863       1.03 ms       27.7 us      23.6 MB
+
+same request                  requests/s    99% within   CPU/request       memory
+OpenResty                         71,509       1.09 ms       28.1 us      25.9 MB
+
+same request                  requests/s    99% within   CPU/request       memory
+H2O                               70,732       1.32 ms       28.3 us       4.7 MB
+
+same request                  requests/s    99% within   CPU/request       memory
+HAProxy                           61,011       1.47 ms       32.8 us      28.3 MB
+
+same request                  requests/s    99% within   CPU/request       memory
+Envoy                             23,946       3.94 ms       83.5 us      58.6 MB
+
+same request                  requests/s    99% within   CPU/request       memory
+Pingora                           36,236       2.57 ms       54.4 us      18.5 MB
+
+same request                  requests/s    99% within   CPU/request       memory
+Zentinel                          27,835       2.54 ms       71.9 us      30.3 MB
+
+same request                  requests/s    99% within   CPU/request       memory
+Caddy                             16,850      10.30 ms      118.1 us      56.7 MB
+
+same request                  requests/s    99% within   CPU/request       memory
+Traefik                           30,381       7.68 ms       65.9 us     129.4 MB
+
+same request                  requests/s    99% within   CPU/request       memory
+Apache                            31,955       4.72 ms       62.0 us      18.3 MB
+
+same request                  requests/s    99% within   CPU/request       memory
+lighttpd                          38,659       2.04 ms       51.5 us       2.1 MB
+
+same request                  requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                     65,529       1.54 ms       30.5 us       9.4 MB
+
+same request                  requests/s    99% within   CPU/request       memory
+Varnish                           19,613       9.80 ms      102.0 us     125.4 MB
+
+same request                  requests/s    99% within   CPU/request       memory
+jetgate                           98,598       0.76 ms       20.2 us       1.7 MB
+
+same request, 8 connections    requests/s    99% within   CPU/request       memory
+Angie                              65,582       0.18 ms       29.1 us      18.9 MB
+
+same request, 8 connections    requests/s    99% within   CPU/request       memory
+nginx                              71,003       0.15 ms       28.2 us      23.6 MB
+
+same request, 8 connections    requests/s    99% within   CPU/request       memory
+OpenResty                          69,944       0.16 ms       28.5 us      25.9 MB
+
+same request, 8 connections    requests/s    99% within   CPU/request       memory
+H2O                                63,894       0.22 ms       31.0 us       4.7 MB
+
+same request, 8 connections    requests/s    99% within   CPU/request       memory
+HAProxy                            60,787       0.16 ms       32.9 us      28.1 MB
+
+same request, 8 connections    requests/s    99% within   CPU/request       memory
+Envoy                              21,259       0.52 ms       93.7 us      58.6 MB
+
+same request, 8 connections    requests/s    99% within   CPU/request       memory
+Pingora                            36,394       0.34 ms       54.2 us      18.3 MB
+
+same request, 8 connections    requests/s    99% within   CPU/request       memory
+Zentinel                           27,429       0.45 ms       72.6 us      27.6 MB
+
+same request, 8 connections    requests/s    99% within   CPU/request       memory
+Caddy                              17,013       2.11 ms      113.8 us      53.9 MB
+
+same request, 8 connections    requests/s    99% within   CPU/request       memory
+Traefik                            28,468       1.96 ms       65.2 us     128.0 MB  not the limit, used 93% of its cores
+
+same request, 8 connections    requests/s    99% within   CPU/request       memory
+Apache                             30,859       0.47 ms       64.8 us      18.6 MB
+
+same request, 8 connections    requests/s    99% within   CPU/request       memory
+lighttpd                           35,212       0.29 ms       56.6 us       2.1 MB
+
+same request, 8 connections    requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                      52,702       0.26 ms       30.4 us       9.4 MB  not the limit, used 80% of its cores
+
+same request, 8 connections    requests/s    99% within   CPU/request       memory
+Varnish                            21,264       0.56 ms       94.1 us     126.7 MB
+
+same request, 8 connections    requests/s    99% within   CPU/request       memory
+jetgate                            87,115       0.11 ms       23.0 us       1.6 MB
+
+same request, 64 KB answer    requests/s    99% within   CPU/request       memory
+Angie                             30,585       2.31 ms       65.1 us      19.0 MB
+
+same request, 64 KB answer    requests/s    99% within   CPU/request       memory
+nginx                             30,499       2.47 ms       65.6 us      23.7 MB
+
+same request, 64 KB answer    requests/s    99% within   CPU/request       memory
+OpenResty                         30,449       2.34 ms       65.7 us      26.0 MB
+
+same request, 64 KB answer    requests/s    99% within   CPU/request       memory
+H2O                               24,361       4.32 ms       81.4 us       9.0 MB
+
+same request, 64 KB answer    requests/s    99% within   CPU/request       memory
+HAProxy                           20,769       4.21 ms       95.9 us      35.2 MB
+
+same request, 64 KB answer    requests/s    99% within   CPU/request       memory
+Envoy                             14,792       5.94 ms      135.2 us      62.9 MB
+
+same request, 64 KB answer    requests/s    99% within   CPU/request       memory
+Pingora                           16,605       5.74 ms      119.4 us      18.8 MB
+
+same request, 64 KB answer    requests/s    99% within   CPU/request       memory
+Zentinel                          15,331       5.22 ms      129.9 us      33.5 MB
+
+same request, 64 KB answer    requests/s    99% within   CPU/request       memory
+Caddy                             11,806      14.48 ms      167.8 us      56.9 MB
+
+same request, 64 KB answer    requests/s    99% within   CPU/request       memory
+Traefik                           15,929      11.41 ms      125.6 us     132.9 MB
+
+same request, 64 KB answer    requests/s    99% within   CPU/request       memory
+Apache                            16,677       8.30 ms      120.5 us      22.7 MB
+
+same request, 64 KB answer    requests/s    99% within   CPU/request       memory
+lighttpd                          12,121       6.37 ms      164.2 us       2.2 MB
+
+same request, 64 KB answer    requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                     19,525       5.41 ms      103.0 us      10.7 MB
+
+same request, 64 KB answer    requests/s    99% within   CPU/request       memory
+Varnish                           13,065      16.45 ms      152.5 us     128.2 MB
+
+same request, 64 KB answer    requests/s    99% within   CPU/request       memory
+jetgate                           53,798       1.37 ms       37.2 us       1.9 MB
