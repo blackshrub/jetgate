@@ -467,6 +467,16 @@ name = "grpcweb"
 version = "1.0.0"
 
 [[package]]
+name = "handshake"
+version = "1.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "rcgen",
+ "rustls",
+ "zeroize",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -499,6 +509,8 @@ version = "1.0.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
+ "handshake",
+ "quic",
  "quinn-proto",
  "rcgen",
  "rustls",
@@ -864,6 +876,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "quic"
+version = "1.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "bytes",
+ "handshake",
+ "quinn-proto",
+ "rcgen",
+ "rustls",
+ "zeroize",
 ]
 
 [[package]]
@@ -1296,6 +1321,7 @@ name = "tls"
 version = "1.0.0"
 dependencies = [
  "aws-lc-rs",
+ "handshake",
  "rcgen",
  "rustls",
  "webpki-roots",

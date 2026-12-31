@@ -1,5 +1,6 @@
 //! A small server to try HTTP/3 with other clients: `cargo run --example http3 -- 127.0.0.1:4433 cert.pem key.pem`.
 use bytes::{Buf, Bytes, BytesMut};
+use handshake::{Identity, Key, One, Site};
 use http::{
     Fields,
     http3::{Arrival, Body, Endpoint, Handler, Home, Limits, Stream},
@@ -73,13 +74,14 @@ impl Handler for App {
 fn main() -> Result<(), Box<dyn Error>> {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
     let [address, certificates, key] = &arguments[..] else { return Err("give an address, a certificate and its key".into()) };
-    let certificates = CertificateDer::pem_file_iter(certificates)?.collect::<Result<_, _>>()?;
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13])?;
-    let tls = tls.with_no_client_auth().with_single_cert(certificates, PrivateKeyDer::from_pem_file(key)?)?;
+    let certificates = CertificateDer::pem_file_iter(certificates)?.collect::<Result<Vec<_>, _>>()?;
+    let key = Key::from_der(PrivateKeyDer::from_pem_file(key)?.secret_der()).ok_or("this kind of key is not known")?;
+    let identity = Identity::new(&certificates, key, &[]).ok_or("the file has no certificate")?;
+    let site = Site::new(vec![Arc::new(identity)], b"h3");
     let mut secret = [0; 32];
     aws_lc_rs::rand::fill(&mut secret)?;
-    let mut endpoint = Endpoint::new(Arc::new(tls), Limits::default(), Home { worker: 0, generation: 0 }, secret)?;
+    let mut endpoint = Endpoint::new(Arc::new(One(Arc::new(site))), Limits::default(), Home { worker: 0, generation: 0 }, secret)
+        .ok_or("the cipher for the first packets is missing")?;
     // A server on a real network also has to set "do not fragment" here.
     let socket = UdpSocket::bind(address)?;
     println!("listening on {}", socket.local_addr()?);

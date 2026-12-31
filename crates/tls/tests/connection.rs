@@ -1,4 +1,5 @@
 //! A rustls client talks to the crate in memory. The certificates are made with openssl for each run.
+use handshake::{Alert, Group, Level, Server, Step};
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateRevocationListParams, CertifiedIssuer, DnType, IsCa, KeyIdMethod, KeyPair,
     RevokedCertParams, SerialNumber, date_time_ymd,
@@ -26,6 +27,19 @@ fn folder() -> PathBuf {
 
 /// A certificate that signs itself, and its key, both as PEM.
 fn made(kind: &str) -> (Vec<u8>, Vec<u8>) {
+    // The openssl of this system may be too old for a key against quantum computers.
+    if kind == "ML-DSA-65" {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
+        let made = CertificateParams::new(vec!["example.com".to_owned()]).unwrap().self_signed(&key).unwrap();
+        let pem = |kind: &str, bytes: &[u8]| {
+            let file = folder().join("bytes");
+            fs::write(&file, bytes).unwrap();
+            let text = process::Command::new("openssl").args(["base64", "-in"]).arg(&file).output().unwrap().stdout;
+            fs::remove_dir_all(file.parent().unwrap()).unwrap();
+            format!("-----BEGIN {kind}-----\n{}-----END {kind}-----\n", String::from_utf8(text).unwrap()).into_bytes()
+        };
+        return (pem("CERTIFICATE", made.der()), pem("PRIVATE KEY", &key.serialize_der()));
+    }
     let folder = folder();
     fs::write(folder.join("conf"), "[req]\ndistinguished_name=dn\n[dn]\n").unwrap();
     let mut command = process::Command::new("openssl");
@@ -210,12 +224,12 @@ fn der(pem: &[u8]) -> Vec<u8> {
 fn every_key_version_and_cipher_carries_a_megabyte_both_ways() {
     let text: Vec<u8> = (0..1_000_000u32).map(|number| ((number * 7) >> 3) as u8).collect();
     let (mut tried, all) = (0, rustls::crypto::aws_lc_rs::ALL_CIPHER_SUITES);
-    for kind in ["P-256", "P-384", "rsa:2048", "ed25519"] {
+    for kind in ["P-256", "P-384", "rsa:2048", "ed25519", "ML-DSA-65"] {
         let certificate = certificate(kind);
         for suite in all {
             let name = format!("{:?}", suite.suite()).replace("TLS13_", "TLS_");
             let newest = if suite.tls13().is_some() { Version::Tls13 } else { Version::Tls12 };
-            if newest == Version::Tls12 && name.contains("RSA") != kind.starts_with("rsa") {
+            if newest == Version::Tls12 && (name.contains("RSA") != kind.starts_with("rsa") || kind == "ML-DSA-65") {
                 continue;
             }
             let rules = Rules { oldest: newest, newest, ciphers: vec![name], ..Rules::default() };
@@ -239,7 +253,7 @@ fn every_key_version_and_cipher_carries_a_megabyte_both_ways() {
             tried += 1;
         }
     }
-    assert_eq!(tried, 4 * 3 + 4 * 3);
+    assert_eq!(tried, 5 * 3 + 4 * 3);
 }
 
 #[test]
@@ -321,33 +335,127 @@ fn a_name_chooses_certificate_and_rules() {
     old.run().unwrap();
     assert!(old.received == b"still here" && old.shown() == der(&made[0].0) && new.shown() == der(&made[2].0));
 
-    // The same goes for a new certificate of one site, also where HTTP/3 already has its configuration.
+    // The same goes for a new certificate of one site, also where HTTP/3 has shown the one before.
     let quic = tls.quic();
+    let shown = |quic: &Arc<dyn QuicSites>| shake(quic, "other.example", &client(&[], None, &["h3"])).unwrap().certificate;
+    assert!(shown(&quic) == der(&made[2].0));
     tls.renew(0, vec![one(0)]);
     let mut newest = Link::new(&Arc::new(client(&[], None, &[])), "other.example", &tls);
     newest.run().unwrap();
     new.client.writer().write_all(b"still here").unwrap();
     new.run().unwrap();
-    assert!(new.received == b"still here" && newest.shown() == der(&made[0].0));
-    let name = rustls::pki_types::ServerName::try_from("other.example").unwrap();
-    let mut visitor = rustls::ClientConnection::new(Arc::new(client(&[], None, &["h3"])), name).unwrap();
-    let mut server = rustls::ServerConnection::new(quic).unwrap();
-    while visitor.is_handshaking() {
-        let mut sent = Vec::new();
-        visitor.write_tls(&mut sent).unwrap();
-        server.read_tls(&mut &sent[..]).unwrap();
-        server.process_new_packets().unwrap();
-        sent.clear();
-        while server.wants_write() {
-            server.write_tls(&mut sent).unwrap();
+    assert!(new.received == b"still here" && newest.shown() == der(&made[0].0) && shown(&quic) == der(&made[0].0));
+}
+
+struct Shaken {
+    certificate: Vec<u8>,
+    kind: HandshakeKind,
+    found: handshake::Found,
+}
+
+/// A handshake as in HTTP/3: only the messages, without records.
+fn shake(sites: &Arc<dyn QuicSites>, name: &str, config: &ClientConfig) -> Result<Shaken, handshake::Alert> {
+    use rustls::quic::{ClientConnection, KeyChange, Space, Version};
+    let mut config = config.clone();
+    config.enable_sni = name != "-";
+    let to = ServerName::try_from(if name == "-" { "nobody.example" } else { name }.to_owned()).unwrap();
+    let mut client = ClientConnection::new(Arc::new(config), Version::V1, to, Vec::new()).unwrap();
+    let mut server = Server::new(sites.clone(), Some(Box::default()), 1_000_000);
+    let mut level = Level::Initial;
+    // Two rounds are enough, and the third brings the ticket.
+    for _ in 0..3 {
+        let mut said = Vec::new();
+        let mut heard = |client: &mut ClientConnection, said: &mut Vec<_>| {
+            let mut bytes = Vec::new();
+            let next = client.write_hs(&mut bytes);
+            said.push((level, bytes));
+            match next {
+                Some(KeyChange::Handshake { .. }) => level = Level::Handshake,
+                Some(KeyChange::OneRtt { .. }) => level = Level::Application,
+                None => {}
+            }
+        };
+        heard(&mut client, &mut said);
+        while let Some(step) = server.step()? {
+            if let Step::Send(at, bytes) = step {
+                client.read_hs_in_space(&bytes, [Space::Initial, Space::Handshake, Space::ApplicationData][at as usize]).unwrap();
+                // Its keys have to be fetched before it reads what they open.
+                heard(&mut client, &mut said);
+            }
         }
-        let mut rest = &sent[..];
-        while !rest.is_empty() {
-            visitor.read_tls(&mut rest).unwrap();
-            visitor.process_new_packets().unwrap();
+        for (level, bytes) in said.into_iter().filter(|(_, bytes)| !bytes.is_empty()) {
+            server.read(level, &bytes)?;
         }
     }
-    assert!(visitor.peer_certificates().unwrap()[0].to_vec() == der(&made[0].0));
+    assert!(server.is_over() && !client.is_handshaking());
+    let certificate = client.peer_certificates().unwrap()[0].to_vec();
+    Ok(Shaken { certificate, kind: client.handshake_kind().unwrap(), found: server.into_found() })
+}
+
+#[test]
+fn http3_shows_the_same_certificates_as_tcp() {
+    let made: Vec<_> = ["P-256", "P-384", "rsa:2048", "ed25519", "ML-DSA-65"].into_iter().map(made).collect();
+    let one = |index: usize| Certificate::from_pem(&made[index].0, &made[index].1).unwrap();
+    let strict = Rules { quantum_safe: true, ..Rules::default() };
+    let closed = [
+        Rules { newest: Version::Tls12, ..Rules::default() },
+        Rules { protocols: vec!["h2".into()], ..Rules::default() },
+        Rules { ciphers: vec!["TLS_AES_256_GCM_SHA384".into()], ..Rules::default() },
+        Rules { clients: Clients::Required(vec![der(&made[0].0).into()]), ..Rules::default() },
+    ];
+    let mut list = vec![
+        site(&["first.example"], one(0), Rules::default()),
+        site(&["*.example.net"], one(1), Rules::default()),
+        site(&["rsa.example"], one(2), Rules::default()),
+        site(&["strict.example"], one(3), strict),
+        site(&["quantum.example"], one(4), Rules::default()),
+    ];
+    let names = ["old.example", "h2.example", "cipher.example", "asks.example"];
+    list.extend(names.iter().zip(closed).map(|(name, rules)| site(&[name], one(0), rules)));
+    let tls = server(list);
+    let (quic, usual) = (tls.quic(), client(&[], None, &["h3"]));
+    let first = [("first.example", 0), ("other.example", 0), ("-", 0)];
+    let others = [("a.example.net", 1), ("rsa.example", 2), ("strict.example", 3), ("quantum.example", 4)];
+    for (name, index) in first.into_iter().chain(others) {
+        let shaken = shake(&quic, name, &usual).unwrap();
+        assert!(shaken.certificate == der(&made[index].0), "{name}");
+        assert_eq!((shaken.found.name.as_deref(), tls.quic_site(shaken.found.name.as_deref())), ((name != "-").then_some(name), index));
+        assert_eq!(shaken.found.group, Some(Group::X25519MlKem768));
+        assert!(tls.has_quic(index));
+    }
+    for (name, index) in names.into_iter().zip(5..) {
+        assert_eq!(shake(&quic, name, &usual).err(), Some(Alert::UnrecognizedName), "{name}");
+        assert!(!tls.has_quic(index));
+    }
+    // A client without a group that is safe from quantum computers gets in, except where that is not allowed.
+    for (group, number) in [(X25519, Group::X25519), (SECP384R1, Group::P384)] {
+        let simple = client(&[group], None, &["h3"]);
+        assert_eq!(shake(&quic, "first.example", &simple).unwrap().found.group, Some(number));
+        assert_eq!(shake(&quic, "strict.example", &simple).err(), Some(Alert::HandshakeFailure));
+    }
+}
+
+#[test]
+fn a_visitor_with_http3_resumes_too() {
+    let (first, second) = (certificate("P-256"), certificate("P-256"));
+    let new =
+        || server(vec![site(&["a.example"], first.clone(), Rules::default()), site(&["b.example"], second.clone(), Rules::default())]);
+    let (usual, one, two) = (client(&[], None, &["h3"]), new().quic(), new().quic());
+    // The keys are those of the whole process, so another set of the same sites knows the ticket too.
+    for (name, sites, expected) in [
+        ("a.example", &one, HandshakeKind::Full),
+        ("a.example", &two, HandshakeKind::Resumed),
+        ("b.example", &one, HandshakeKind::Full),
+        ("b.example", &one, HandshakeKind::Resumed),
+    ] {
+        let shaken = shake(sites, name, &usual).unwrap();
+        assert_eq!((shaken.kind, shaken.found.is_resumed), (expected, expected == HandshakeKind::Resumed), "{name}");
+    }
+    // One from a visit over TCP does not count here, and brings nobody down.
+    let (tls, mut both) = (new(), client(&[], None, &["http/1.1"]));
+    Link::new(&Arc::new(both.clone()), "a.example", &tls).run().unwrap();
+    both.alpn_protocols = vec![b"h3".to_vec()];
+    assert_eq!(shake(&tls.quic(), "a.example", &both).unwrap().kind, HandshakeKind::Full);
 }
 
 #[test]

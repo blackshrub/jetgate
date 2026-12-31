@@ -189,8 +189,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   missing visits. A failure in one worker could previously leave the build running with incomplete counts.
 - The [source archive](docs/install.md#build-from-source) now includes the exact dependencies of the client used to train the release build.
   Packaging from the extracted archive preserves the commit time without Git.
-- [Fuzz targets](docs/security-testing.md#fuzzing) for cargo-fuzz are in `fuzz/`: HTTP/2 connections, HPACK, QPACK, gRPC-Web, FastCGI
-  responses, cluster messages, the first message of a TLS handshake, compressed bodies, WebDAV, signed tokens and the archive of a rule update.
+- [Fuzz targets](docs/security-testing.md#fuzzing) for cargo-fuzz are in `fuzz/`: HTTP/2, HTTP/3 and QUIC connections, HPACK, QPACK,
+  gRPC-Web, FastCGI responses, cluster messages, the first message of a TLS handshake, compressed bodies, WebDAV, signed tokens and the
+  archive of a rule update.
 
 ### Measurements
 
@@ -332,6 +333,12 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Reliability and HTTP
 
+- **HTTP/3 with a QUIC implementation of our own:** the server needs 67% less processor time for a new connection, 25% less for a response of
+  1 MB, 19% less for an upload of 1 MB and 11% to 15% less for a response of 1 KB. A quiet connection takes 7.4 KB of memory, before it was
+  24.7 KB. On a line that loses 1% of the packets, downloads are 35% faster. Your configuration stays as it is.
+  [The measurement](docs/numbers.md#http3-in-version-11) shows how to repeat this.
+- **HTTP/3 on many cores:** new clients are spread evenly over all workers. Before, some workers of a server with 96 cores received almost half
+  as many again as others.
 - A client that connects to an HTTPS port and sends something other than TLS is refused at once, even if its bytes arrive in pieces. Before,
   jetgate could wait for more until the time for the handshake was over.
 - A request in chunks whose last lines contain one without a name and a colon now receives 400. Before, jetgate ignored such a line. If an

@@ -2,17 +2,14 @@
 use super::{
     Code, Fault, Limits,
     connection::{Body, Connection, Handler, Item, Stream},
-    pace::{Pace, datagrams},
-    session::{Tls, VERSION},
 };
-use aws_lc_rs::{hkdf, hmac, rand};
-use bytes::{Bytes, BytesMut};
-use quinn_proto::{
-    ConnectionHandle, ConnectionId, ConnectionIdGenerator, DatagramEvent, EcnCodepoint, EndpointConfig, EndpointEvent, Incoming,
-    InvalidCid, ServerConfig, TransportConfig, VarInt, crypto::rustls::NoInitialCipherSuite,
-};
+use aws_lc_rs::rand;
+use bytes::BytesMut;
+use handshake::Sites;
+use quic::{Arrived, Incoming, Scratch, Settings, Transmit};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque, hash_map::Entry},
+    hash::{BuildHasher, RandomState},
     net::{IpAddr, Ipv6Addr, SocketAddr},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
@@ -23,6 +20,10 @@ use std::{
 const ID: usize = 12;
 /// Answers to clients without a connection that may wait to be sent. More are dropped, as the network would do.
 const REPLIES: usize = 256;
+/// So many of them go to one address block in this time. Other blocks that share its place among these count with it.
+const REPLIES_FOR_ONE: u32 = 32;
+const REPLIES_TIME: Duration = Duration::from_millis(100);
+const PLACES: usize = 256;
 
 /// Where a connection is at home. All its ids say so, and so its datagrams get there from every address and through every process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -54,55 +55,61 @@ fn check(id: &[u8; ID]) -> [u8; 2] {
 
 struct Ids(Home);
 
-impl ConnectionIdGenerator for Ids {
-    fn generate_cid(&mut self) -> ConnectionId {
+impl quic::Ids for Ids {
+    fn make(&mut self) -> [u8; ID] {
         let mut id = [0; ID];
         // It fails only if the system has no random numbers, and then no handshake works either.
         let _ = rand::fill(&mut id[4..]);
         (id[0], id[1]) = (self.0.worker, self.0.generation);
         let check = check(&id);
         id[2..4].copy_from_slice(&check);
-        ConnectionId::new(&id)
+        id
     }
 
     /// Those of a server that has ended since then are fine too: only so does their client hear that the connection is gone.
-    fn validate(&self, id: &ConnectionId) -> Result<(), InvalidCid> {
-        let id: Option<&[u8; ID]> = id.first_chunk().filter(|_| id.len() == ID);
-        if id.is_some_and(|id| id[0] == self.0.worker && id[2..4] == check(id)) { Ok(()) } else { Err(InvalidCid) }
-    }
-
-    fn cid_len(&self) -> usize {
-        ID
-    }
-
-    fn cid_lifetime(&self) -> Option<Duration> {
-        None
+    fn is_ours(&self, id: &[u8; ID]) -> bool {
+        id[0] == self.0.worker && id[2..4] == check(id)
     }
 }
 
-/// Where the datagrams in the buffer go. All have `segment` bytes, only the last one may have less.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Transmit {
-    pub to: SocketAddr,
-    pub from: Option<IpAddr>,
-    pub segment: Option<usize>,
-    pub ecn: Option<u8>,
+/// How many answers have gone to clients without a connection, by the place of their address.
+struct Replies {
+    waiting: VecDeque<(Transmit, Vec<u8>)>,
+    places: RandomState,
+    sent: [u32; PLACES],
+    since: Instant,
 }
 
-impl From<quinn_proto::Transmit> for Transmit {
-    fn from(transmit: quinn_proto::Transmit) -> Self {
-        Self { to: transmit.destination, from: transmit.src_ip, segment: transmit.segment_size, ecn: transmit.ecn.map(|ecn| ecn as u8) }
+impl Replies {
+    fn new() -> Self {
+        Self { waiting: VecDeque::new(), places: RandomState::new(), sent: [0; PLACES], since: Instant::now() }
+    }
+
+    /// Whether one more may go there. Without this limit, a single client could use up what all others need.
+    fn allow(&mut self, now: Instant, to: SocketAddr) -> bool {
+        if now.saturating_duration_since(self.since) >= REPLIES_TIME {
+            (self.sent, self.since) = ([0; PLACES], now);
+        }
+        let sent = &mut self.sent[self.places.hash_one(block(to.ip())) as usize % PLACES];
+        *sent += 1;
+        *sent <= REPLIES_FOR_ONE && self.waiting.len() < REPLIES
+    }
+
+    fn add(&mut self, to: SocketAddr, from: Option<IpAddr>, datagram: Vec<u8>) {
+        if self.waiting.len() < REPLIES {
+            self.waiting.push_back((Transmit { to, from, segment: None, ecn: None }, datagram));
+        }
     }
 }
 
 /// The server hands in datagrams and the time. After each round it calls `transmit` until there is nothing left. `V` is what the
 /// server keeps for each connection.
 pub struct Endpoint<V> {
-    quic: quinn_proto::Endpoint,
+    quic: quic::Endpoint<Ids>,
     limits: Limits,
-    secret: [u8; 32],
-    /// The place of each is the number that quinn gave it.
     connections: Vec<Option<Box<Connection<V>>>>,
+    /// Places between them that nobody has.
+    vacant: Vec<usize>,
     serial: u32,
     open: usize,
     /// How many of them each address has. With IPv6, everybody has a whole network of them.
@@ -116,7 +123,8 @@ pub struct Endpoint<V> {
     broken: Vec<(Stream, Code)>,
     /// Those that a fault of ours has left in pieces.
     faulty: Vec<usize>,
-    replies: VecDeque<(Transmit, Vec<u8>)>,
+    replies: Replies,
+    scratch: Scratch,
     /// The last time that the server gave.
     now: Instant,
     leaving: bool,
@@ -141,18 +149,15 @@ fn leave(blocks: &mut HashMap<IpAddr, usize>, block: IpAddr) {
 
 impl<V> Endpoint<V> {
     /// `secret` is the same for all workers, and best also after a restart: clients then hear at once that their connection is gone.
-    /// The socket may not let the network split datagrams.
-    pub fn new(tls: Arc<rustls::ServerConfig>, limits: Limits, home: Home, secret: [u8; 32]) -> Result<Self, NoInitialCipherSuite> {
+    /// Each address of the server needs another one. The socket may not let the network split datagrams. None: the system has no
+    /// random numbers.
+    pub fn new(sites: Arc<dyn Sites>, limits: Limits, home: Home, secret: [u8; 32]) -> Option<Self> {
         let limits = limits.widened();
-        let reset = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &secret), b"stateless reset");
-        let mut config = EndpointConfig::new(Arc::new(hmac::Key::new(hmac::HMAC_SHA256, reset.as_ref())));
-        config.supported_versions(vec![VERSION]).cid_generator(move || Box::new(Ids(home)));
-        let server = server_config(&tls, &limits, &secret)?;
-        Ok(Self {
-            quic: quinn_proto::Endpoint::new(Arc::new(config), Some(server), true, None),
+        Some(Self {
+            quic: quic::Endpoint::new(&secret, Ids(home), limits.settings(), sites)?,
             limits,
-            secret,
             connections: Vec::new(),
+            vacant: Vec::new(),
             serial: 0,
             open: 0,
             blocks: HashMap::new(),
@@ -161,18 +166,18 @@ impl<V> Endpoint<V> {
             due: BTreeSet::new(),
             broken: Vec::new(),
             faulty: Vec::new(),
-            replies: VecDeque::new(),
+            replies: Replies::new(),
+            scratch: Scratch::default(),
             now: Instant::now(),
             leaving: false,
         })
     }
 
-    /// New connections get this configuration, also after `shutdown`. The old one stays if this one does not work.
-    pub fn reload(&mut self, tls: Arc<rustls::ServerConfig>, limits: Limits) -> Result<(), NoInitialCipherSuite> {
-        let limits = limits.widened();
-        self.quic.set_server_config(Some(server_config(&tls, &limits, &self.secret)?));
-        (self.limits, self.leaving) = (limits, false);
-        Ok(())
+    /// New connections get this configuration, also after `shutdown`.
+    pub fn reload(&mut self, sites: Arc<dyn Sites>, limits: Limits) {
+        self.limits = limits.widened();
+        self.quic.set(self.limits.settings(), sites);
+        self.leaving = false;
     }
 
     pub fn receive(
@@ -181,68 +186,68 @@ impl<V> Endpoint<V> {
         from: SocketAddr,
         to: Option<IpAddr>,
         ecn: Option<u8>,
-        datagram: BytesMut,
+        mut datagram: BytesMut,
         handler: &mut impl Handler<Visitor = V>,
     ) {
         self.now = now;
-        let (mut reply, size) = (Vec::new(), datagram.len());
-        match self.quic.handle(now, from, to, ecn.and_then(EcnCodepoint::from_bits), datagram, &mut reply) {
-            Some(DatagramEvent::ConnectionEvent(handle, event)) => {
-                self.guard(handle.0, |endpoint| {
-                    if let Some(Some(connection)) = endpoint.connections.get_mut(handle.0) {
-                        connection.take(now, from, size, event);
-                        endpoint.settle(handle.0, handler);
+        let mut reply = Vec::new();
+        match self.quic.find(from, &datagram, &mut reply) {
+            Arrived::At(number) => {
+                self.guard(number, |endpoint| {
+                    if let Some(Some(connection)) = endpoint.connections.get_mut(number) {
+                        connection.quic.receive(now, from, to, ecn, &mut datagram);
+                        endpoint.quic.settle(number, &mut connection.quic);
+                        endpoint.settle(number, handler);
                     }
                 });
             }
-            Some(DatagramEvent::NewConnection(incoming)) => self.admit(incoming, handler),
-            Some(DatagramEvent::Response(transmit)) => self.reply(transmit, reply),
-            None => {}
+            Arrived::New(incoming) => self.admit(incoming, to, ecn, &mut datagram, handler),
+            Arrived::Answered if self.replies.allow(now, from) => self.replies.add(from, to, reply),
+            Arrived::Answered | Arrived::Nobody => {}
         }
     }
 
-    fn admit(&mut self, incoming: Incoming, handler: &mut impl Handler<Visitor = V>) {
-        let mut reply = Vec::new();
-        let block = block(incoming.remote_address().ip());
+    fn admit(
+        &mut self,
+        incoming: Incoming,
+        to: Option<IpAddr>,
+        ecn: Option<u8>,
+        datagram: &mut [u8],
+        handler: &mut impl Handler<Visitor = V>,
+    ) {
+        let (mut reply, from) = (Vec::new(), incoming.from());
+        let block = block(from.ip());
         // Nobody takes the places of all others. Whoever gets none comes with TCP.
         let share = (self.limits.connections / 8).max(16);
         let has_enough = self.blocks.get(&block).is_some_and(|&open| open >= share);
         if self.leaving || self.open >= self.limits.connections || has_enough {
-            let transmit = self.quic.refuse(incoming, &mut reply);
-            return self.reply(transmit, reply);
-        }
-        // From here on a flood costs the sender a round trip with its true address.
-        if self.handshakes >= self.limits.handshakes && !incoming.remote_address_validated() {
-            if let Ok(transmit) = self.quic.retry(incoming, &mut reply) {
-                self.reply(transmit, reply);
+            if self.quic.refuse(&incoming, &mut reply) {
+                self.replies.add(from, to, reply);
             }
             return;
         }
-        match self.quic.accept(incoming, self.now, &mut reply, None) {
-            Ok((ConnectionHandle(number), quic)) => {
-                self.serial = self.serial.wrapping_add(1);
-                self.open += 1;
-                *self.blocks.entry(block).or_default() += 1;
-                self.handshakes += 1;
-                if number >= self.connections.len() {
-                    self.connections.resize_with(number + 1, || None);
-                }
-                self.connections[number] = Some(Box::new(Connection::new(quic, block, number as u32, self.serial, &self.limits)));
-                self.guard(number, |endpoint| endpoint.settle(number, handler));
+        // From here on a flood costs the sender a round trip with its true address.
+        if self.handshakes >= self.limits.handshakes && !incoming.is_proven() {
+            if self.quic.retry(&incoming, &mut reply) {
+                self.replies.add(from, to, reply);
             }
-            Err(error) => {
-                if let Some(transmit) = error.response {
-                    self.reply(transmit, reply);
-                }
-            }
+            return;
         }
-    }
-
-    fn reply(&mut self, transmit: quinn_proto::Transmit, mut datagram: Vec<u8>) {
-        if self.replies.len() < REPLIES {
-            datagram.truncate(transmit.size);
-            self.replies.push_back((transmit.into(), datagram));
+        let number = self.vacant.pop().unwrap_or(self.connections.len());
+        if number == self.connections.len() {
+            self.connections.push(None);
         }
+        self.guard(number, |endpoint| {
+            let Some(quic) = endpoint.quic.accept(incoming, number, endpoint.now, to, ecn, datagram) else {
+                return endpoint.vacant.push(number);
+            };
+            endpoint.serial = endpoint.serial.wrapping_add(1);
+            endpoint.open += 1;
+            *endpoint.blocks.entry(block).or_default() += 1;
+            endpoint.handshakes += 1;
+            endpoint.connections[number] = Some(Box::new(Connection::new(quic, block, number as u32, endpoint.serial, &endpoint.limits)));
+            endpoint.settle(number, handler);
+        });
     }
 
     /// Works on a connection. A fault that nobody thought of ends this one alone, with the next `tick`, and the others never hear of it.
@@ -266,7 +271,8 @@ impl<V> Endpoint<V> {
         let mut blocks = HashMap::new();
         left().filter(|one| !one.closed).for_each(|one| *blocks.entry(one.block).or_default() += 1);
         (self.open, self.handshakes, self.blocks) = (open, handshakes, blocks);
-        self.quic.handle_event(ConnectionHandle(number), EndpointEvent::drained());
+        self.quic.forget(&mut connection.quic);
+        self.vacant.push(number);
     }
 
     /// Tells the server what happened on a connection, and puts it where it is found again.
@@ -274,10 +280,10 @@ impl<V> Endpoint<V> {
         let Some(Some(connection)) = self.connections.get_mut(number) else { return };
         let (was_closed, was_handshaking) = (connection.closed, connection.handshaking);
         if let Err(code) = connection.settle(self.now, &self.limits, handler) {
-            connection.quic.close(self.now, code.into(), Bytes::new());
+            connection.quic.close(self.now, code as u64, &[]);
             connection.close(handler);
         } else if !connection.closed && connection.has_left() {
-            connection.quic.close(self.now, Code::NoError.into(), Bytes::new());
+            connection.quic.close(self.now, Code::NoError as u64, &[]);
             connection.closed = true;
         }
         if connection.closed && !was_closed {
@@ -298,26 +304,28 @@ impl<V> Endpoint<V> {
         }
     }
 
-    /// Hands on what quinn's connection has for its endpoint, and sees to it that `tick` comes back in time.
+    /// Sees to it that `tick` comes back in time.
     fn look_later(&mut self, number: usize) {
         let Some(Some(connection)) = self.connections.get_mut(number) else { return };
-        while let Some(event) = connection.quic.poll_endpoint_events() {
-            if let Some(event) = self.quic.handle_event(ConnectionHandle(number), event) {
-                connection.quic.handle_event(event);
-            }
-        }
-        let ours = connection.heads.into_iter().chain(connection.leaves_at()).chain(connection.stops_at());
-        let next = ours.chain(connection.quic.poll_timeout()).min();
-        if connection.quic.is_drained() {
-            // quinn has forgotten it and gives its number to the next one.
+        if connection.quic.is_over() && connection.closed {
             if let Some(due) = connection.due {
                 self.due.remove(&(due, number));
             }
             if connection.queued {
                 self.queued.retain(|&queued| queued != number);
             }
+            self.quic.forget(&mut connection.quic);
             self.connections[number] = None;
-        } else if let Some(next) = next
+            return self.vacant.push(number);
+        }
+        let next = if connection.quic.is_open() || connection.closed {
+            let ours = connection.heads.into_iter().chain(connection.leaves_at()).chain(connection.stops_at());
+            ours.chain(connection.quic.timeout()).min()
+        } else {
+            // It has failed while it was sending, and nobody knows yet.
+            Some(self.now)
+        };
+        if let Some(next) = next
             && connection.due.is_none_or(|due| next < due)
         {
             // A time that moved back is left alone. Most do with every packet, and one look too early costs less.
@@ -342,7 +350,7 @@ impl<V> Endpoint<V> {
                 if let Some(connection) = endpoint.connection(stream)
                     && !connection.closed
                 {
-                    connection.quic.close(now, code.into(), Bytes::new());
+                    connection.quic.close(now, code as u64, &[]);
                     connection.close(handler);
                     let block = connection.block;
                     endpoint.open -= 1;
@@ -363,8 +371,8 @@ impl<V> Endpoint<V> {
         let Some(Some(connection)) = self.connections.get_mut(number) else { return };
         let now = self.now;
         connection.due = None;
-        if connection.quic.poll_timeout().is_some_and(|at| at <= now) {
-            connection.quic.handle_timeout(now);
+        if connection.quic.timeout().is_some_and(|at| at <= now) {
+            connection.quic.on_timeout(now);
         }
         if connection.heads.is_some_and(|at| at <= now) {
             connection.end_slow_heads(now, &self.limits);
@@ -380,7 +388,7 @@ impl<V> Endpoint<V> {
     pub fn transmit(&mut self, now: Instant, most: usize, buffer: &mut Vec<u8>) -> Option<Transmit> {
         self.now = now;
         buffer.clear();
-        if let Some((transmit, datagram)) = self.replies.pop_front() {
+        if let Some((transmit, datagram)) = self.replies.waiting.pop_front() {
             buffer.extend_from_slice(&datagram);
             return Some(transmit);
         }
@@ -397,13 +405,10 @@ impl<V> Endpoint<V> {
     fn transmit_for(&mut self, number: usize, most: usize, buffer: &mut Vec<u8>) -> Option<Transmit> {
         let Some(Some(connection)) = self.connections.get_mut(number) else { return None };
         connection.flush(self.now);
-        while let Some(transmit) = connection.quic.poll_transmit(self.now, datagrams(&connection.quic, most), buffer) {
-            if connection.may_send(self.now, &transmit) {
-                // The others come first now, so that a large answer does not hold them up.
-                self.queued.push_back(number);
-                return Some(transmit.into());
-            }
-            buffer.clear();
+        if let Some(transmit) = connection.quic.transmit(self.now, most, buffer, &mut self.scratch) {
+            // The others come first now, so that a large answer does not hold them up.
+            self.queued.push_back(number);
+            return Some(transmit);
         }
         connection.queued = false;
         connection.spare = Vec::new();
@@ -506,12 +511,17 @@ impl<V> Endpoint<V> {
 
     /// Whether all connections are closed and nothing waits to be sent.
     pub fn is_idle(&self) -> bool {
-        self.open == 0 && self.queued.is_empty() && self.replies.is_empty()
+        self.open == 0 && self.queued.is_empty() && self.replies.waiting.is_empty()
     }
 
     /// Forgets everybody at once. Otherwise closed connections stay a little, for what is still on its way, until `tick` lets them go.
     pub fn clear(&mut self) {
+        for connection in self.connections.iter_mut().flatten() {
+            self.quic.forget(&mut connection.quic);
+        }
         self.connections.clear();
+        self.vacant.clear();
+        self.queued.clear();
         self.due.clear();
         self.faulty.clear();
         (self.open, self.handshakes) = (0, 0);
@@ -525,27 +535,17 @@ impl Limits {
         self.connection_window = self.connection_window.max(self.fields);
         self
     }
-}
 
-fn server_config(tls: &rustls::ServerConfig, limits: &Limits, secret: &[u8]) -> Result<Arc<ServerConfig>, NoInitialCipherSuite> {
-    let mut transport = TransportConfig::default();
-    let idle = u32::try_from(limits.idle.as_millis()).unwrap_or(u32::MAX);
-    transport
-        .max_concurrent_bidi_streams(limits.streams.into())
-        // Three are for HTTP/3, the others for what clients make up to keep servers tolerant.
-        .max_concurrent_uni_streams(8u32.into())
-        .stream_receive_window(limits.stream_window.into())
-        .receive_window(limits.connection_window.into())
-        .send_window(limits.send_window.into())
-        .congestion_controller_factory(Arc::new(Pace::default()))
-        .max_idle_timeout(Some(VarInt::from_u32(idle).into()))
-        .datagram_receive_buffer_size(None);
-    let mut tls = tls.clone();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
-    // What comes with the first datagram could be a copy that somebody else sends again.
-    tls.max_early_data_size = 0;
-    let token = hkdf::Salt::new(hkdf::HKDF_SHA256, b"retry token").extract(secret);
-    let mut config = ServerConfig::new(Arc::new(Tls::new(Arc::new(tls))?), Arc::new(token));
-    config.transport_config(Arc::new(transport));
-    Ok(Arc::new(config))
+    fn settings(&self) -> Settings {
+        let limits = quic::Limits {
+            data: self.connection_window.into(),
+            stream_data_bidi_local: self.stream_window.into(),
+            stream_data_bidi_remote: self.stream_window.into(),
+            stream_data_uni: self.stream_window.into(),
+            streams_bidi: self.streams.into(),
+            // Three are for HTTP/3, the others for what clients make up to keep servers tolerant.
+            streams_uni: 8,
+        };
+        Settings { limits, send_window: self.send_window as usize, idle: self.idle }
+    }
 }

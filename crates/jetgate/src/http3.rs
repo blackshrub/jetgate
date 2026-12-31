@@ -28,7 +28,7 @@ use std::{
     task::Poll,
     time::{Duration, Instant},
 };
-use tls::rustls::ServerConfig;
+use tls::QuicSites;
 
 /// So many messages may be on their way, and so many datagrams go into one of them.
 const MESSAGES: usize = 32;
@@ -74,7 +74,7 @@ pub fn start(
     socket: Arc<OwnedFd>,
     ways: Ways,
     door: usize,
-    tls: Arc<ServerConfig>,
+    sites: Arc<dyn QuicSites>,
     times: &Times,
     home: Home,
     secret: [u8; 32],
@@ -84,7 +84,7 @@ pub fn start(
         return None;
     }
     // It only fails without the cipher that the first packets need, and ours always has that one.
-    let http = Endpoint::new(tls, limits(times), home, secret).ok()?;
+    let http = Endpoint::new(sites, limits(times), home, secret)?;
     let shared = Rc::new(Shared {
         http: RefCell::new(http),
         streams: RefCell::default(),
@@ -309,11 +309,9 @@ impl Sender {
 
 impl Shared {
     /// Those who come from now on get these certificates and times.
-    pub fn renew(&self, tls: Arc<ServerConfig>, times: &Times) {
-        // It fails for the same reason as above, and so never.
-        if self.http.borrow_mut().reload(tls, limits(times)).is_ok() {
-            self.state.set(State::Open);
-        }
+    pub fn renew(&self, sites: Arc<dyn QuicSites>, times: &Times) {
+        self.http.borrow_mut().reload(sites, limits(times));
+        self.state.set(State::Open);
     }
 
     /// Another server has taken over. If it takes the datagrams too, those for this one come on this way.

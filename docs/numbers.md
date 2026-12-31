@@ -368,6 +368,39 @@ The same rule across all six rounds determines whether the change blocks the rel
 Run `python3 bench/against.py --read against` to review the saved results. A failed or missing pass, a missing measurement
 or different loads stop the comparison. Check the logs in `against/old/results` and `against/new/results` before starting a new run.
 
+### HTTP/3 in version 1.1
+
+Version 1.1 has a QUIC implementation of its own. Before, jetgate used a library. We compared the two on 31 December 2026 on a Xeon 6731E,
+in turns on the same cores, nine rounds for each workload. The new one was faster in all nine rounds of every workload.
+
+| Workload | Server time with the library | Server time in 1.1 | Difference |
+| --- | ---: | ---: | ---: |
+| 1 KB, 100 requests at once | 3.72 µs | 3.30 µs | -11.4% |
+| 1 KB, one request at a time | 6.66 µs | 5.69 µs | -14.6% |
+| Response of 1 MB | 992 µs | 741 µs | -25.3% |
+| Upload of 1 MB | 1,025 µs | 831 µs | -18.9% |
+| New connection | 1,089 µs | 355 µs | -67.4% |
+
+Downloads over a simulated line with a round trip of 50 ms, as the mean speed of one connection:
+
+| Line | Downloads | With the library | In 1.1 | Difference | 95% interval |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1% of the packets lost, 2 MB each | 192 | 6.3 Mbit/s | 8.6 Mbit/s | +35% | +13% to +63% |
+| 0.1% of the packets lost, 4 MB each | 192 | 45.3 Mbit/s | 48.8 Mbit/s | +8% | -1% to +17% |
+| 100 Mbit/s for 8 connections, 10 MB each | 48 | 12.7 Mbit/s | 13.5 Mbit/s | +6% | +1% to +12% |
+
+With 0.1% loss, the difference can be chance. On the full line, 3,517 packets were lost instead of 9,067, about 1% of all instead of 2.7%.
+
+In the first table, the client and the server exchange their packets in memory, so these times do not include the network functions of the
+operating system.
+Throughput over a network improves by less. To repeat that comparison, run this in the source of version 1.1
+and at commit `3ecaaf8`, the last one we measured with the library:
+
+```sh
+cargo run --release -p http --example http3_speed
+cargo run --release -p http --example http3_memory
+```
+
 ## What these results do not show
 
 - **The project measured its own server.** For this reason the scripts, the configuration of every server and all samples are public.

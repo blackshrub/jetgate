@@ -1,5 +1,9 @@
 //! What the targets have in common.
 
+/// A client of QUIC that keeps no rule, and the line between it and the server.
+#[path = "../../crates/quic/tests/common/mod.rs"]
+pub mod quic_client;
+
 /// Cuts an input into pieces. Its first byte says how many cuts there are, and the next ones how long the piece before each cut is, so that
 /// the fuzzer can move them. The last piece is the rest. The second value is everything in one piece.
 pub fn pieces(input: &[u8]) -> (Vec<&[u8]>, &[u8]) {

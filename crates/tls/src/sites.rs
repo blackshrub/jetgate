@@ -1,6 +1,7 @@
 use crate::certificate::{Certificate, Problem};
 use crate::client::unusable;
 use crate::connection::Connection;
+use crate::quic::{self, ByName};
 use crate::tickets::ticketer;
 use rustls::compress::CompressionCache;
 use rustls::crypto::aws_lc_rs::{ALL_CIPHER_SUITES, default_provider, kx_group};
@@ -13,7 +14,7 @@ use rustls::{CipherSuite, NamedGroup, ProtocolVersion, RootCertStore, SupportedC
 use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 
 const CHALLENGE: &str = "acme-tls/1";
 
@@ -40,6 +41,7 @@ pub fn group_name(group: NamedGroup) -> &'static str {
         NamedGroup::secp256r1MLKEM768 => "SecP256r1MLKEM768",
         NamedGroup::X25519 => "X25519",
         NamedGroup::secp256r1 => "prime256v1",
+        NamedGroup::secp384r1 => "secp384r1",
         _ => "",
     }
 }
@@ -103,7 +105,7 @@ struct Config {
 }
 
 /// Which site belongs to a name, or to the address that a visitor without a name has reached.
-type Find = dyn Fn(&str) -> Option<usize> + Send + Sync;
+pub(crate) type Find = dyn Fn(&str) -> Option<usize> + Send + Sync;
 
 /// The certificate that answers a challenge for a name.
 type Answer = dyn Fn(&str) -> Option<Arc<CertifiedKey>> + Send + Sync;
@@ -114,9 +116,8 @@ pub struct Sites {
     configs: Vec<Config>,
     keys: Vec<Arc<Keys>>,
     answer: Option<Box<Answer>>,
-    quic: Arc<ServerConfig>,
     /// Those that HTTP/3 can serve.
-    in_quic: Vec<bool>,
+    quic: Arc<ByName>,
 }
 
 impl fmt::Debug for Sites {
@@ -160,10 +161,8 @@ impl Sites {
             Arc::make_mut(&mut config.theirs).cert_resolver = keys;
             configs.push(config);
         }
-        let in_quic = open.iter().map(Option::is_some).collect();
-        let quic = Rules { oldest: Version::Tls13, protocols: vec!["h3".into()], ..Rules::default() };
-        let quic = build(&quic, Arc::new(ByName { find: find.clone(), open }), &compressed).map_err(|problem| (0, problem))?;
-        Ok(Self { find, configs, keys: all, answer: None, quic, in_quic })
+        let quic = Arc::new(ByName { find: find.clone(), open });
+        Ok(Self { find, configs, keys: all, answer: None, quic })
     }
 
     /// Visitors with `acme-tls/1` get the certificate that this has for their name, before any site.
@@ -174,11 +173,11 @@ impl Sites {
     fn answer(&self, name: &str) -> Option<Arc<ServerConfig>> {
         let key = self.answer.as_ref()?(name)?;
         let rules = Rules { protocols: vec![CHALLENGE.into()], ..Rules::default() };
-        build(&rules, Arc::new(Keys(RwLock::new(vec![key]))), &Arc::new(CompressionCache::Disabled)).ok()
+        build(&rules, Arc::new(Keys::of(vec![key])), &Arc::new(CompressionCache::Disabled)).ok()
     }
 }
 
-/// HTTP/3 has one configuration for all sites. A site with stricter rules must not be reachable through it.
+/// HTTP/3 has the same rules for all sites. A site with stricter ones must not be reachable through it.
 fn fits_quic(rules: &Rules) -> Result<bool, Problem> {
     let own = ciphers(&rules.ciphers)?;
     let all = ALL_CIPHER_SUITES.iter().filter(|suite| suite.tls13().is_some()).all(|suite| own.contains(suite));
@@ -266,45 +265,48 @@ fn ciphers(names: &[String]) -> Result<Vec<SupportedCipherSuite>, Problem> {
 
 /// The certificates of one site. TCP and HTTP/3 have the same ones, so a new one is in use everywhere at once.
 #[derive(Debug)]
-struct Keys(RwLock<Vec<Arc<CertifiedKey>>>);
+pub(crate) struct Keys(RwLock<Shown>);
+
+struct Shown {
+    keys: Vec<Arc<CertifiedKey>>,
+    /// The same for HTTP/3, made when the first visitor asks for it.
+    quic: OnceLock<Arc<handshake::Site>>,
+}
+
+impl fmt::Debug for Shown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.keys.fmt(f)
+    }
+}
 
 impl Keys {
     fn new(certificates: Vec<Certificate>) -> Self {
-        Self(RwLock::new(certificates.into_iter().map(|certificate| certificate.key).collect()))
+        Self::of(certificates.into_iter().map(|certificate| certificate.key).collect())
+    }
+
+    fn of(keys: Vec<Arc<CertifiedKey>>) -> Self {
+        Self(RwLock::new(Shown { keys, quic: OnceLock::new() }))
+    }
+
+    fn shown(&self) -> RwLockReadGuard<'_, Shown> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn for_quic(&self, is_quantum_safe: bool) -> Arc<handshake::Site> {
+        let shown = self.shown();
+        shown.quic.get_or_init(|| quic::site(&shown.keys, is_quantum_safe)).clone()
     }
 }
 
 impl ResolvesServerCert for Keys {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let fits = |key: &&Arc<CertifiedKey>| key.key.choose_scheme(hello.signature_schemes()).is_some();
-        let keys = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        let keys = &self.shown().keys;
         // With one certificate the handshake itself chooses the signature scheme.
         match keys.as_slice() {
             [only] => Some(only.clone()),
             _ => keys.iter().find(fits).or(keys.first()).cloned(),
         }
-    }
-}
-
-/// Those of all sites that HTTP/3 can serve, and whether a site only lets in visitors who are safe from quantum computers.
-struct ByName {
-    find: Arc<Find>,
-    open: Vec<Option<(Arc<Keys>, bool)>>,
-}
-
-impl fmt::Debug for ByName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} sites", self.open.len())
-    }
-}
-
-impl ResolvesServerCert for ByName {
-    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        let number = hello.server_name().and_then(|name| (self.find)(name)).unwrap_or(0);
-        let (keys, quantum_safe) = self.open.get(number)?.as_ref()?;
-        // One of these groups is always taken when the visitor knows one.
-        let knows_one = || hello.named_groups().is_some_and(|groups| groups.iter().any(|group| is_quantum_safe(*group)));
-        if *quantum_safe && !knows_one() { None } else { keys.resolve(hello) }
     }
 }
 
@@ -358,15 +360,14 @@ impl Tls {
     pub fn shows(&self, site: usize, certificates: &[Certificate]) -> bool {
         let current = self.current.read().unwrap_or_else(PoisonError::into_inner);
         let Some(keys) = current.sites.keys.get(site) else { return false };
-        let keys = keys.0.read().unwrap_or_else(PoisonError::into_inner);
-        keys.iter().map(|key| key.cert.as_slice()).eq(certificates.iter().map(Certificate::chain))
+        keys.shown().keys.iter().map(|key| key.cert.as_slice()).eq(certificates.iter().map(Certificate::chain))
     }
 
     /// The certificates that new visitors of this site get, without those of their authorities.
     pub fn shown(&self, site: usize) -> Vec<CertificateDer<'static>> {
         let current = self.current.read().unwrap_or_else(PoisonError::into_inner);
-        let keys = current.sites.keys.get(site).map(|keys| keys.0.read().unwrap_or_else(PoisonError::into_inner));
-        keys.iter().flat_map(|keys| keys.iter()).filter_map(|key| key.cert.first().cloned()).collect()
+        let keys = current.sites.keys.get(site).map(|keys| keys.shown());
+        keys.iter().flat_map(|shown| &shown.keys).filter_map(|key| key.cert.first().cloned()).collect()
     }
 
     /// Answers `acme-tls/1` for this name with a certificate and key in DER, before any site, until `end_challenge`.
@@ -393,22 +394,22 @@ impl Tls {
         Connection::new(self.current.read().unwrap_or_else(PoisonError::into_inner).clone(), address)
     }
 
-    /// The configuration for HTTP/3: TLS 1.3 with the protocol `h3` and the certificates of all sites. The handshake
-    /// fails for a site that asks for certificates of visitors, ends at TLS 1.2 or leaves out a cipher of TLS 1.3,
-    /// because one configuration cannot keep those rules. Browsers then use TCP. Ask again after `replace`.
-    pub fn quic(&self) -> Arc<ServerConfig> {
+    /// The sites for HTTP/3: TLS 1.3 with the protocol `h3` and the certificates of all sites. The handshake fails for a
+    /// site that asks for certificates of visitors, ends at TLS 1.2 or leaves out a cipher of TLS 1.3, because these rules
+    /// do not hold there. Browsers then use TCP. Ask again after `replace`.
+    pub fn quic(&self) -> Arc<dyn handshake::Sites> {
         self.current.read().unwrap_or_else(PoisonError::into_inner).sites.quic.clone()
     }
 
     /// The site whose certificate a visitor with HTTP/3 gets who asks for this name.
     pub fn quic_site(&self, name: Option<&str>) -> usize {
         let current = self.current.read().unwrap_or_else(PoisonError::into_inner);
-        name.and_then(|name| (current.sites.find)(name)).unwrap_or(0)
+        current.sites.quic.number(name)
     }
 
     /// Whether HTTP/3 can serve this site.
     pub fn has_quic(&self, site: usize) -> bool {
-        self.current.read().unwrap_or_else(PoisonError::into_inner).sites.in_quic.get(site) == Some(&true)
+        self.current.read().unwrap_or_else(PoisonError::into_inner).sites.quic.open.get(site).is_some_and(Option::is_some)
     }
 
     fn change(&self, change: impl FnOnce(&mut Current)) {

@@ -106,17 +106,21 @@ Read the [custom rule limits](firewall.md#custom-rule-limits) before moving an e
 
 ## Fuzzing
 
-A fuzzer changes inputs at random and keeps those that reach new code. The folder [`fuzz/`](../fuzz) contains twelve targets for
+A fuzzer changes inputs at random and keeps those that reach new code. The folder [`fuzz/`](../fuzz) contains fifteen targets for
 [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz). They cover parts of the server that read data from clients, applications, other servers and rule updates.
 Most of them also check the result, for example by reading the same input in several pieces.
 
-On 31 December 2026, each target ran for about a minute with AddressSanitizer, the TLS target for two minutes.
+On 31 December 2026, each target ran for about a minute with AddressSanitizer. The TLS target ran for two minutes, and the three targets
+for HTTP/3 and QUIC connections in two processes each.
 
 | Target | What it reads | Inputs tried |
 | --- | --- | ---: |
 | `http2_connection` | A connection with HTTP/2, with an application that answers, waits or cancels | 107,373 |
 | `hpack` | Compressed headers of HTTP/2 | 176,164 |
 | `qpack` | Compressed headers of HTTP/3 | 538,922 |
+| `http3_connection` | Requests and control streams of HTTP/3, with an application that answers, waits or cancels | 21,053 |
+| `quic_first_packets` | The first packets of a QUIC connection, in part with valid encryption | 68,940 |
+| `quic_frames` | Frames of an established QUIC connection, also from another address | 21,099 |
 | `client_hello` | The first message of a TLS handshake | 376,917 |
 | `grpcweb` | Requests of browsers with gRPC-Web, and the responses to them | 433,544 |
 | `fastcgi` | Responses from applications over FastCGI, SCGI and uwsgi | 1,450,091 |
@@ -134,7 +138,7 @@ The runs found three mistakes, which are corrected:
   in Brotli or Zstandard.
 - A file in a drive lost its WebDAV properties when it had 128 or more.
 
-The final runs ended without a crash or a difference. They are short and do not cover HTTP/3 frames yet.
+The final runs ended without a crash or a difference. They are short. Longer runs follow every week.
 
 To repeat a run, install a nightly Rust and cargo-fuzz:
 

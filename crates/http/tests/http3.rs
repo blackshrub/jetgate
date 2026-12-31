@@ -1,5 +1,6 @@
 //! A client on quinn-proto talks to the endpoint in memory. The network between them can lose, double and swap datagrams.
 use bytes::{Bytes, BytesMut};
+use handshake::{Identity, Key, One, Site};
 use http::{
     Fields,
     http3::{Arrival, Body, Endpoint, Handler, Home, Limits, Stream, home},
@@ -9,6 +10,8 @@ use quinn_proto::{
     TransportErrorCode, VarInt, WriteError,
 };
 use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
     collections::HashMap,
     net::SocketAddr,
     sync::{Arc, LazyLock, Mutex},
@@ -22,6 +25,34 @@ const POST: &[u8] = b"\x01\x13\0\0\xd4\xd7\x50\x09localhost\xc1\x54\x019";
 const NONE: std::iter::Empty<(&[u8], &[u8])> = std::iter::empty();
 /// The length of a body with which `App` fails.
 const FAULT: u64 = 7;
+
+thread_local! {
+    /// What this thread holds in memory.
+    static HELD: Cell<isize> = const { Cell::new(0) };
+}
+
+struct Counting;
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn count(bytes: isize) {
+    let _ = HELD.try_with(|held| held.set(held.get() + bytes));
+}
+
+// SAFETY: the allocator of the system does everything.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count(layout.size() as isize);
+        // SAFETY: as the caller promises.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        count(-(layout.size() as isize));
+        // SAFETY: as the caller promises.
+        unsafe { System.dealloc(at, layout) }
+    }
+}
 
 #[derive(Debug, PartialEq)]
 enum Heard {
@@ -56,20 +87,20 @@ impl Handler for App {
 }
 
 /// The same certificate for all tests, so that a client can go to the server of another one.
-static TLS: LazyLock<(Arc<rustls::ServerConfig>, ClientConfig)> = LazyLock::new(|| {
+static TLS: LazyLock<(Arc<One>, ClientConfig)> = LazyLock::new(|| {
     let made = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
-    let key = made.signing_key.serialize_der().try_into().unwrap();
+    let key = Key::from_der(&made.signing_key.serialize_der()).unwrap();
+    let identity = Identity::new(&[made.cert.der()], key, &[]).unwrap();
+    let site = One(Arc::new(Site::new(vec![Arc::new(identity)], b"h3")));
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let versions = &[&rustls::version::TLS13];
-    let tls = rustls::ServerConfig::builder_with_provider(provider.clone()).with_protocol_versions(versions).unwrap();
-    let tls = tls.with_no_client_auth().with_single_cert(vec![made.cert.der().clone()], key).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(made.cert.der().clone()).unwrap();
     let trust = rustls::ClientConfig::builder_with_provider(provider).with_protocol_versions(versions).unwrap();
     let mut trust = trust.with_root_certificates(roots).with_no_client_auth();
     trust.alpn_protocols = vec![b"h3".to_vec()];
     let trust = quinn_proto::crypto::rustls::QuicClientConfig::try_from(trust).unwrap();
-    (Arc::new(tls), ClientConfig::new(Arc::new(trust)))
+    (Arc::new(site), ClientConfig::new(Arc::new(trust)))
 });
 
 struct Pair {
@@ -658,10 +689,10 @@ fn a_page_leaves_at_once() {
     let mut pair = Pair::new(Limits::default(), 0);
     let sent = at_once(&mut pair, 36_000);
     assert!(sent > 36_000, "only {sent}");
-    // Never more than a first window, whatever there is.
+    // Never more than a first window, whatever there is, and one try whether longer datagrams get through.
     let mut pair = Pair::new(Limits::default(), 0);
     let sent = at_once(&mut pair, 300_000);
-    assert!((37_000..=38_400).contains(&sent), "{sent}");
+    assert!((37_000..=38_400 + 1452).contains(&sent), "{sent}");
 }
 
 #[test]
@@ -781,6 +812,91 @@ fn many_handshakes_need_a_retry() {
     large_answer(Limits { handshakes: 0, ..Limits::default() }, 0);
 }
 
+/// Everything that the server sends now: how many datagrams, how many bytes.
+fn drain(server: &mut Endpoint<Arrival>, now: Instant) -> (usize, usize) {
+    let (mut buffer, mut count, mut bytes) = (Vec::new(), 0, 0);
+    while let Some(transmit) = server.transmit(now, 10, &mut buffer) {
+        count += buffer.len().div_ceil(transmit.segment.unwrap_or(buffer.len()));
+        bytes += buffer.len();
+    }
+    (count, bytes)
+}
+
+/// Whether it comes from one address or from thousands, a flood of first datagrams takes little memory, and others get in meanwhile.
+#[test]
+fn a_flood_of_hellos_keeps_nobody_out() {
+    // Each is the first datagram of a client that never says anything else.
+    let hello = |_| {
+        let (mut pair, mut buffer) = (Pair::connect(Limits::default(), 0), Vec::new());
+        assert!(pair.quic.poll_transmit(pair.now, 1, &mut buffer).is_some());
+        buffer
+    };
+    let flood: Vec<_> = (0..5000).map(hello).collect();
+    for addresses in [1, 5000] {
+        let mut host = Pair::new(Limits::default(), 0);
+        let (before, mut most, mut sent, mut got) = (HELD.get(), 0, 0, 0);
+        for (number, hello) in flood.iter().enumerate() {
+            let [high, low] = ((number % addresses) as u16).to_be_bytes();
+            let from = ([10, 3, high, low], 5000).into();
+            host.server.receive(host.now, from, None, None, BytesMut::from(&hello[..]), &mut host.app);
+            sent += hello.len();
+            if number % 50 == 0 {
+                got += drain(&mut host.server, host.now).1;
+                host.now += Duration::from_millis(1);
+                host.server.tick(host.now, &mut host.app);
+            }
+            most = most.max(HELD.get() - before);
+            if number % 1000 == 999 {
+                let mut honest = Pair::connect(Limits::default(), 0);
+                (honest.from, honest.now) = (([10, 4, 0, 1], 5000).into(), host.now);
+                std::mem::swap(&mut honest.server, &mut host.server);
+                let rounds = (0..10).take_while(|_| honest.quic.is_handshaking() && honest.round(1)).count();
+                std::mem::swap(&mut honest.server, &mut host.server);
+                // One round more than without a flood, because it has to show its address first.
+                assert!(honest.is_connected() && rounds <= 3, "{addresses} addresses, after {number}: {rounds} rounds, {:?}", honest.lost);
+                honest.quic.close(honest.now, VarInt::from_u32(0x100), Bytes::new());
+                honest.visit(&mut host);
+            }
+        }
+        assert!(most < 2_000_000 && got * 10 < sent, "{addresses} addresses: {most} bytes held, {sent} came and {got} went");
+        // They are given up in time, and nothing of them is left.
+        for _ in 0..60 {
+            host.now += Duration::from_secs(1);
+            host.server.tick(host.now, &mut host.app);
+            drain(&mut host.server, host.now);
+        }
+        let left = HELD.get() - before;
+        assert!(left < 50_000, "{left} bytes are left");
+    }
+}
+
+/// Many answers may be needed at once after a restart, when all clients hear that their connections are gone. One address that asks for
+/// them without end does not use up what the others need.
+#[test]
+fn one_address_does_not_get_all_answers() {
+    let mut pair = Pair::new(Limits::default(), 0);
+    let mut buffer = Vec::new();
+    pair.quic.ping();
+    assert!(pair.quic.poll_transmit(pair.now, 1, &mut buffer).is_some());
+    buffer.resize(200, 0);
+    // The same server after a restart.
+    pair.server = Endpoint::new(TLS.0.clone(), Limits::default(), HOME, [1; 32]).unwrap();
+    let ask = |pair: &mut Pair, from: [u8; 4], times: usize| {
+        for _ in 0..times {
+            pair.server.receive(pair.now, (from, 5000).into(), None, None, BytesMut::from(&buffer[..]), &mut pair.app);
+        }
+        drain(&mut pair.server, pair.now).0
+    };
+    for _ in 0..3 {
+        assert_eq!(ask(&mut pair, [10, 5, 0, 1], 1000), 32);
+        assert_eq!(ask(&mut pair, [10, 5, 0, 1], 1000), 0);
+        // Only those hear nothing that share its place by chance, one in 256.
+        let heard = (0..200).filter(|&other| ask(&mut pair, [10, 6, 0, other], 1) == 1).count();
+        assert!(heard > 180, "{heard} of 200");
+        pair.now += Duration::from_millis(100);
+    }
+}
+
 #[test]
 fn resets() {
     let mut pair = Pair::new(Limits::default(), 0);
@@ -861,19 +977,27 @@ fn a_fault_ends_one_connection_only() {
 #[test]
 fn clients_that_do_anything() {
     let faults = Arc::new(Mutex::new(Vec::new()));
-    let (hook, seen, own) = (std::panic::take_hook(), faults.clone(), std::thread::current().id());
+    let (hook, seen) = (std::panic::take_hook(), faults.clone());
     std::panic::set_hook(Box::new(move |fault| {
-        if std::thread::current().id() == own {
+        // The other tests have threads with names.
+        if std::thread::current().name().is_none() {
             seen.lock().unwrap().push(fault.to_string());
         }
         hook(fault);
     }));
-    for seed in 1..=3000 {
-        Anybody::new(seed).live();
-        // Taken out first: the hook wants the list too when this fails.
-        let seen = std::mem::take(&mut *faults.lock().unwrap());
-        assert!(seen.is_empty(), "client {seed}: {seen:?}");
-    }
+    std::thread::scope(|scope| {
+        for part in 0..6 {
+            let faults = &faults;
+            scope.spawn(move || {
+                for seed in (1..=3000).filter(|seed| seed % 6 == part) {
+                    Anybody::new(seed).live();
+                    // Taken out first: the hook wants the list too when this fails.
+                    let seen = std::mem::take(&mut *faults.lock().unwrap());
+                    assert!(seen.is_empty(), "client {seed} or one beside it: {seen:?}");
+                }
+            });
+        }
+    });
 }
 
 struct Anybody {
@@ -1041,6 +1165,14 @@ fn broken_rules() {
     for (bytes, code) in [(&b"\0\x01a"[..], 0x105), (b"\x02\0", 0x105), (b"\x01\x03\0\0\x80", 0x200)] {
         let mut pair = Pair::new(Limits::default(), 0);
         pair.ask(bytes, false);
+        pair.run();
+        assert_eq!((pair.code(), pair.heard()), (Some(code), vec![]));
+    }
+    // The stream for the table of fields: a wrong instruction, and one that is cut off by the end.
+    for (end, code) in [(false, 0x201), (true, 0x104)] {
+        let mut pair = Pair::new(Limits::default(), 0);
+        let id = pair.quic.streams().open(Dir::Uni).unwrap();
+        pair.say(id, &[2, 0x3f], end);
         pair.run();
         assert_eq!((pair.code(), pair.heard()), (Some(code), vec![]));
     }

@@ -1,16 +1,14 @@
 //! One client: its requests, and the frames of their streams.
 use super::{
     Code, Fault, Limits,
-    addresses::Addresses,
     frame::{self, DATA, HEADERS, Incoming, Reader},
     qpack,
-    session::Handshake,
 };
 use crate::{Fields, Priority, Row, check_request, check_trailers};
 use bytes::{Buf, Bytes};
-use quinn_proto::{ConnectionEvent, Dir, Event, ReadError, StreamEvent, StreamId, Transmit, VarInt};
+use handshake::Found;
+use quic::{Event, Piece, StreamEvent, StreamId};
 use std::{
-    cmp::Reverse,
     collections::{HashMap, VecDeque},
     hash::{BuildHasherDefault, Hasher},
     net::{IpAddr, SocketAddr},
@@ -28,15 +26,13 @@ pub struct Stream {
 
 impl From<Stream> for u128 {
     fn from(stream: Stream) -> Self {
-        u128::from(stream.connection) << 96 | u128::from(stream.serial) << 64 | u128::from(VarInt::from(stream.id).into_inner())
+        u128::from(stream.connection) << 96 | u128::from(stream.serial) << 64 | u128::from(stream.id.0)
     }
 }
 
 impl From<u128> for Stream {
     fn from(number: u128) -> Self {
-        // An id has at most 62 bits, so none is lost.
-        let id = VarInt::from_u64(number as u64).unwrap_or(VarInt::MAX);
-        Self { connection: (number >> 96) as u32, serial: (number >> 64) as u32, id: id.into() }
+        Self { connection: (number >> 96) as u32, serial: (number >> 64) as u32, id: StreamId(number as u64) }
     }
 }
 
@@ -46,7 +42,7 @@ pub struct Arrival {
     pub from: SocketAddr,
     /// Which of our addresses it has reached, if the server knows.
     pub to: Option<IpAddr>,
-    pub handshake: Handshake,
+    pub handshake: Found,
 }
 
 /// What the server hears of its clients.
@@ -135,7 +131,7 @@ struct Request {
     since: Option<Instant>,
     /// The server has seen that there is nothing, and waits for `readable`.
     pub reads: bool,
-    /// Heads of the answer and of frames that quinn did not take yet.
+    /// Heads of the answer and of frames that had no room yet.
     unsent: Vec<u8>,
     /// Bytes missing in the DATA frame that was started.
     owed: u64,
@@ -167,14 +163,14 @@ const UNWANTED: Duration = Duration::from_secs(30);
 const MOST: u64 = (1 << 62) - 4;
 
 pub struct Connection<V> {
-    pub quic: quinn_proto::Connection,
+    pub quic: quic::Connection,
     /// What the server keeps, and the address of the client that it is about.
     visitor: Option<(SocketAddr, V)>,
     pub number: u32,
     pub serial: u32,
     pub handshaking: bool,
     requests: Map<StreamId, Request>,
-    /// What the client may send before we take it, less the blocks of all requests. quinn does not know that we keep them.
+    /// What the client may send before we take it, less the blocks of all requests, which QUIC does not know of.
     window: i64,
     /// Streams with heads that have to leave although nothing more was sent.
     unflushed: Vec<StreamId>,
@@ -191,14 +187,12 @@ pub struct Connection<V> {
     cancelled: u32,
     /// Whose it was when it began.
     pub block: IpAddr,
-    /// From the first datagram on that comes from another address.
-    addresses: Option<Box<Addresses>>,
     /// The one after the last request that came.
     next: u64,
     leaving: Leaving,
     /// When the oldest head has to be complete.
     pub heads: Option<Instant>,
-    /// Closed by us or by the client. quinn keeps it for a while to answer what is still on the way.
+    /// Closed by us or by the client. It stays for a while to answer what is still on the way.
     pub closed: bool,
     /// When the endpoint looks at the timers next.
     pub due: Option<Instant>,
@@ -206,7 +200,7 @@ pub struct Connection<V> {
 }
 
 impl<V> Connection<V> {
-    pub fn new(quic: quinn_proto::Connection, block: IpAddr, number: u32, serial: u32, limits: &Limits) -> Self {
+    pub fn new(quic: quic::Connection, block: IpAddr, number: u32, serial: u32, limits: &Limits) -> Self {
         Self {
             quic,
             visitor: None,
@@ -225,7 +219,6 @@ impl<V> Connection<V> {
             unsent: Vec::new(),
             cancelled: 0,
             block,
-            addresses: None,
             next: 0,
             leaving: Leaving::No,
             heads: None,
@@ -235,28 +228,9 @@ impl<V> Connection<V> {
         }
     }
 
-    /// Takes a datagram of so many bytes from there.
-    pub fn take(&mut self, now: Instant, from: SocketAddr, size: usize, event: ConnectionEvent) {
-        let before = self.quic.remote_address();
-        self.quic.handle_event(event);
-        if from != before && self.addresses.is_none() {
-            self.addresses = Some(Box::new(Addresses::new(before, now, self.quic.stats().path.sent_plpmtud_probes)));
-        }
-        if let Some(addresses) = &mut self.addresses {
-            addresses.note(from, size, self.quic.remote_address());
-        }
-    }
-
-    /// Whether this may go to its address. The client may never have been there.
-    pub fn may_send(&mut self, now: Instant, transmit: &Transmit) -> bool {
-        let Some(addresses) = &mut self.addresses else { return true };
-        let (at, probes) = (self.quic.remote_address(), self.quic.stats().path.sent_plpmtud_probes);
-        addresses.allow(now, at, transmit.destination, transmit.size, transmit.segment_size, probes)
-    }
-
     /// Opens our control stream.
     fn greet(&mut self, limits: &Limits) {
-        self.control = self.quic.streams().open(Dir::Uni);
+        self.control = self.quic.streams().open();
         let mut settings = vec![0x06];
         frame::write_varint(limits.fields.into(), &mut settings);
         if limits.extended_connect {
@@ -276,7 +250,7 @@ impl<V> Connection<V> {
 
     /// When everything has come that the client had sent before it knew.
     fn last_call(&self, now: Instant) -> Instant {
-        now + self.quic.rtt() * 2 + Duration::from_millis(1)
+        now + self.quic.round_trip() * 2 + Duration::from_millis(1)
     }
 
     /// When the client hears which of its requests is the last.
@@ -307,7 +281,7 @@ impl<V> Connection<V> {
             && at <= now
         {
             self.unwanted.pop_front();
-            let _ = self.quic.recv_stream(id).stop(Code::NoError.into());
+            self.quic.streams().stop(id, Code::NoError as u64);
         }
     }
 
@@ -315,7 +289,7 @@ impl<V> Connection<V> {
     fn throw_away(&mut self, id: StreamId) {
         let Some(at) = self.unwanted.iter().position(|(unwanted, _)| *unwanted == id) else { return };
         loop {
-            match pull(&mut self.quic, id) {
+            match self.quic.streams().read(id, PIECE) {
                 Piece::Bytes(_) => {}
                 Piece::Nothing => return,
                 Piece::End | Piece::Reset => break,
@@ -326,7 +300,7 @@ impl<V> Connection<V> {
 
     pub fn flush(&mut self, now: Instant) {
         if let Some(control) = self.control.filter(|_| !self.unsent.is_empty()) {
-            let taken = self.quic.send_stream(control).write(&self.unsent).unwrap_or(0);
+            let taken = self.quic.streams().write_copy(control, &self.unsent);
             self.unsent.drain(..taken);
         }
         while let Some(id) = self.unflushed.pop() {
@@ -336,7 +310,6 @@ impl<V> Connection<V> {
 
     /// Tells the server what came. An error ends the connection.
     pub fn settle(&mut self, now: Instant, limits: &Limits, handler: &mut impl Handler<Visitor = V>) -> Result<(), Code> {
-        let mut writable = Vec::new();
         while let Some(event) = self.quic.poll() {
             match event {
                 Event::Connected => {
@@ -346,32 +319,28 @@ impl<V> Connection<V> {
                         self.leaving = Leaving::Soon(self.last_call(now));
                     }
                 }
-                Event::ConnectionLost { .. } => self.close(handler),
-                Event::Stream(StreamEvent::Opened { dir }) => {
-                    while let Some(id) = self.quic.streams().accept(dir) {
-                        if dir == Dir::Uni {
-                            self.readers.push((id, Reader::default()));
-                            self.read_one_way(id)?;
-                        } else if self.leaving == Leaving::Yes {
-                            // The client knows from this code that it can ask again on another connection.
-                            self.abort(id, Code::RequestRejected);
-                        } else {
-                            self.next = VarInt::from(id).into_inner() + 4;
-                            self.requests.insert(id, Request { since: Some(now), ..Request::default() });
-                            self.read_head(id, limits, handler)?;
-                            if self.requests.get(&id).is_some_and(|request| request.phase == Phase::Head) {
-                                self.heads.get_or_insert(now + limits.head);
-                            }
-                        }
+                Event::Closed => self.close(handler),
+                Event::Stream(StreamEvent::Opened(id)) if id.is_one_way() => {
+                    self.readers.push((id, Reader::default()));
+                    self.read_one_way(id)?;
+                }
+                // The client knows from this code that it can ask again on another connection.
+                Event::Stream(StreamEvent::Opened(id)) if self.leaving == Leaving::Yes => _ = self.abort(id, Code::RequestRejected),
+                Event::Stream(StreamEvent::Opened(id)) => {
+                    self.next = id.0 + 4;
+                    self.requests.insert(id, Request { since: Some(now), ..Request::default() });
+                    self.read_head(id, limits, handler)?;
+                    if self.requests.get(&id).is_some_and(|request| request.phase == Phase::Head) {
+                        self.heads.get_or_insert(now + limits.head);
                     }
                 }
-                Event::Stream(StreamEvent::Readable { id }) if id.dir() == Dir::Uni => self.read_one_way(id)?,
-                Event::Stream(StreamEvent::Readable { id }) => {
+                Event::Stream(StreamEvent::Readable(id)) if id.is_one_way() => self.read_one_way(id)?,
+                Event::Stream(StreamEvent::Readable(id)) => {
                     let Some(request) = self.requests.get_mut(&id) else {
                         self.throw_away(id);
                         continue;
                     };
-                    if let Ok(Some(_)) = self.quic.recv_stream(id).received_reset() {
+                    if self.quic.streams().has_given_up(id) {
                         self.cancel(id, limits, handler)?;
                     } else if request.phase == Phase::Head {
                         // After 431 the rest has no meaning.
@@ -382,23 +351,18 @@ impl<V> Connection<V> {
                         handler.readable(self.stream(id));
                     }
                 }
-                Event::Stream(StreamEvent::Writable { id }) => {
+                // Whoever hears it first gets the room, and that is the one whose turn it is.
+                Event::Stream(StreamEvent::Writable(id)) => {
                     self.write(now, id, &[]);
                     if self.requests.get_mut(&id).is_some_and(|request| std::mem::take(&mut request.writes)) {
-                        writable.push(id);
+                        handler.writable(self.stream(id));
                     }
                 }
                 // The only stream of this kind that we have opened is our control stream, which nobody may stop.
-                Event::Stream(StreamEvent::Stopped { id, .. }) if id.dir() == Dir::Uni => return Err(Code::ClosedCriticalStream),
-                Event::Stream(StreamEvent::Stopped { id, .. }) => self.cancel(id, limits, handler)?,
-                _ => {}
+                Event::Stream(StreamEvent::Stopped(id)) if id.is_one_way() => return Err(Code::ClosedCriticalStream),
+                Event::Stream(StreamEvent::Stopped(id)) => self.cancel(id, limits, handler)?,
             }
         }
-        // Whoever hears it first gets the room.
-        if writable.len() > 1 {
-            writable.sort_by_cached_key(|&id| Reverse(self.quic.send_stream(id).priority().unwrap_or_default()));
-        }
-        writable.into_iter().for_each(|id| handler.writable(self.stream(id)));
         Ok(())
     }
 
@@ -416,11 +380,10 @@ impl<V> Connection<V> {
                     request.reads = false;
                 }
                 self.prioritize(id, fields.priority);
-                let (from, stream) = (self.quic.remote_address(), self.stream(id));
+                let (from, stream) = (self.quic.remote(), self.stream(id));
                 if self.visitor.as_ref().is_none_or(|(known, _)| *known != from) {
-                    let handshake = self.quic.crypto_session().handshake_data().and_then(|data| data.downcast().ok());
-                    let arrival =
-                        Arrival { from, to: self.quic.local_ip(), handshake: handshake.map_or_else(Handshake::default, |it| *it) };
+                    let handshake = self.quic.found().cloned().unwrap_or_default();
+                    let arrival = Arrival { from, to: self.quic.local(), handshake };
                     self.visitor = Some((from, handler.visitor(arrival)));
                 }
                 if let Some((_, visitor)) = &self.visitor {
@@ -441,8 +404,8 @@ impl<V> Connection<V> {
     }
 
     fn prioritize(&mut self, id: StreamId, priority: Option<Priority>) {
-        // quinn starts with the highest number. A new one counts from the next turn of the stream on, so pictures move up at once.
-        let _ = self.quic.send_stream(id).set_priority(-(self.row.place(id.index(), priority) as i32));
+        let place = self.row.place(id.index(), priority);
+        self.quic.streams().set_place(id, place);
     }
 
     /// The client gave up a request. One that does little else only wants to make work.
@@ -490,7 +453,7 @@ impl<V> Connection<V> {
     /// Whether the client got all answers after it heard that it should leave. Our control stream stays open to the end.
     pub fn has_left(&mut self) -> bool {
         let is_quiet = self.unsent.is_empty() && self.requests.is_empty() && self.unwanted.is_empty();
-        self.leaving == Leaving::Yes && is_quiet && self.quic.streams().send_streams() <= 1
+        self.leaving == Leaving::Yes && is_quiet && self.quic.streams().sending() <= 1
     }
 
     /// Reads a stream on which only the client sends.
@@ -498,15 +461,20 @@ impl<V> Connection<V> {
         let Some(at) = self.readers.iter().position(|(reader, _)| *reader == id) else { return Ok(()) };
         loop {
             let reader = &mut self.readers[at].1;
-            match pull(&mut self.quic, id) {
+            match self.quic.streams().read(id, PIECE) {
                 Piece::Bytes(bytes) => {
-                    if !self.incoming.read(reader, &bytes)? {
-                        let _ = self.quic.recv_stream(id).stop(Code::StreamCreation.into());
+                    let result = self.incoming.read(reader, &bytes);
+                    // What is wrong at the very end may only be cut off.
+                    if result.is_err() && Incoming::is_critical(reader) && self.quic.streams().read(id, PIECE) == Piece::End {
+                        return Err(Code::ClosedCriticalStream);
+                    }
+                    if !result? {
+                        self.quic.streams().stop(id, Code::StreamCreation as u64);
                         break;
                     }
                     for (number, priority) in std::mem::take(&mut self.incoming.changed) {
-                        // The answer may be with quinn already. A request that has not come yet says it by itself.
-                        self.prioritize(StreamId::from(VarInt::from_u64(number).unwrap_or(VarInt::MAX)), Some(priority));
+                        // The answer may be under way already. A request that has not come yet says it by itself.
+                        self.prioritize(StreamId(number), Some(priority));
                     }
                 }
                 Piece::Nothing => return Ok(()),
@@ -523,7 +491,7 @@ impl<V> Connection<V> {
         let Some(request) = self.requests.get_mut(&id) else { return Ok(Item::Body(Body::Reset)) };
         loop {
             if request.rest.is_empty() && !request.ended {
-                match pull(&mut self.quic, id) {
+                match self.quic.streams().read(id, PIECE) {
                     Piece::Bytes(bytes) => request.rest = bytes,
                     Piece::Nothing => {
                         request.reads = true;
@@ -582,7 +550,7 @@ impl<V> Connection<V> {
     fn has_ended(&mut self, id: StreamId) -> bool {
         let Some(request) = self.requests.get_mut(&id) else { return true };
         if request.rest.is_empty() && !request.ended {
-            match pull(&mut self.quic, id) {
+            match self.quic.streams().read(id, PIECE) {
                 Piece::Bytes(bytes) => request.rest = bytes,
                 Piece::End => request.ended = true,
                 Piece::Nothing | Piece::Reset => {}
@@ -645,25 +613,15 @@ impl<V> Connection<V> {
         }
     }
 
-    /// Writes what waits and then this. Together if it is little, so that quinn has one piece less to keep.
+    /// Writes what waits and then this. Together if it is little, so that there is one piece less to keep.
     fn write(&mut self, now: Instant, id: StreamId, bytes: &[u8]) -> usize {
         let Some(request) = self.requests.get_mut(&id) else { return 0 };
-        let mut stream = self.quic.send_stream(id);
-        // quinn tells that there is room again only after it took nothing at all.
-        let mut write = |mut rest: &[u8]| {
-            let whole = rest.len();
-            while !rest.is_empty()
-                && let Ok(taken) = stream.write(rest)
-            {
-                rest = &rest[taken..];
-            }
-            whole - rest.len()
-        };
+        let streams = self.quic.streams();
         let mut taken = 0;
         let head = request.unsent.len();
         if head > 0 {
             request.unsent.extend_from_slice(if bytes.len() <= 4096 { bytes } else { &[] });
-            let written = write(&request.unsent);
+            let written = streams.write_copy(id, &request.unsent);
             request.unsent.truncate(head);
             request.unsent.drain(..written.min(head));
             taken = written.saturating_sub(head);
@@ -671,16 +629,16 @@ impl<V> Connection<V> {
                 self.spare = std::mem::take(&mut request.unsent);
             }
         }
-        if request.unsent.is_empty() {
-            taken += write(&bytes[taken..]);
+        if request.unsent.is_empty() && taken < bytes.len() {
+            taken += streams.write_copy(id, &bytes[taken..]);
         }
         request.owed -= taken as u64;
         if request.finishing && request.unsent.is_empty() {
             // A frame that is not full would make the client wait for ever.
             if request.owed > 0 {
-                let _ = stream.reset(Code::InternalError.into());
+                streams.reset(id, Code::InternalError as u64);
             } else {
-                let _ = stream.finish();
+                streams.finish(id);
                 // A 431 does not pay for a request that was given up.
                 self.cancelled = self.cancelled.saturating_sub(u32::from(request.told));
             }
@@ -696,8 +654,8 @@ impl<V> Connection<V> {
 
     /// Ends a stream in both directions. Whether the server knew the request.
     pub fn abort(&mut self, id: StreamId, code: Code) -> bool {
-        let _ = self.quic.send_stream(id).reset(code.into());
-        let _ = self.quic.recv_stream(id).stop(code.into());
+        self.quic.streams().reset(id, code as u64);
+        self.quic.streams().stop(id, code as u64);
         self.unwanted.retain(|(unwanted, _)| *unwanted != id);
         self.forget(id).is_some_and(|request| request.told)
     }
@@ -762,29 +720,11 @@ impl Request {
     }
 }
 
-fn resize(quic: &mut quinn_proto::Connection, window: &mut i64, by: i64) {
+fn resize(quic: &mut quic::Connection, window: &mut i64, by: i64) {
     *window += by;
     // The last piece can be larger than the room that was left.
-    quic.set_receive_window(VarInt::from_u32((*window).max(0) as u32));
+    quic.streams().set_window((*window).max(0) as u64);
 }
 
-/// The most that is taken from quinn at once. It joins small pieces to large ones, and what waits here is no longer in its window.
+/// The most that is taken from a stream at once. What waits here is no longer in its window.
 const PIECE: usize = 4096;
-
-enum Piece {
-    Bytes(Bytes),
-    Nothing,
-    End,
-    Reset,
-}
-
-fn pull(quic: &mut quinn_proto::Connection, id: StreamId) -> Piece {
-    let mut stream = quic.recv_stream(id);
-    let Ok(mut chunks) = stream.read(true) else { return Piece::Reset };
-    match chunks.next(PIECE) {
-        Ok(Some(chunk)) => Piece::Bytes(chunk.bytes),
-        Ok(None) => Piece::End,
-        Err(ReadError::Blocked) => Piece::Nothing,
-        Err(ReadError::Reset(_)) => Piece::Reset,
-    }
-}

@@ -9,7 +9,7 @@ use config::{
     model::{self, Config, Listener},
     tree::At,
 };
-use protocols::http3::Handshake;
+use protocols::http3::Found;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write,
@@ -392,14 +392,14 @@ impl Port {
 
 impl Secure {
     /// The same for a visitor who speaks HTTP/3, which always has the newest TLS and asks nobody for a certificate.
-    pub fn with_quic(handshake: Handshake, port: &Port) -> Self {
+    pub fn with_quic(found: Found, port: &Port) -> Self {
         Self {
-            rules: port.rules[port.tls.quic_site(handshake.name.as_deref())].clone(),
-            name: handshake.name,
+            rules: port.rules[port.tls.quic_site(found.name.as_deref())].clone(),
+            name: found.name,
             version: "TLSv1.3",
-            cipher: handshake.cipher.map_or("", tls::cipher_name),
-            group: handshake.group,
-            is_resumed: handshake.is_resumed,
+            cipher: found.suite.map_or("", |suite| tls::cipher_name((suite as u16).into())),
+            group: found.group.map(|group| (group as u16).into()),
+            is_resumed: found.is_resumed,
             identity: None,
         }
     }

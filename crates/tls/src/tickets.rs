@@ -162,6 +162,25 @@ impl ProducesTickets for Tickets {
     }
 }
 
+/// The tickets for HTTP/3. What they hold is written in another way than in those of rustls, so neither can read the other.
+pub(crate) struct ForQuic;
+
+const QUIC: &[u8] = b"QUIC";
+
+impl handshake::Tickets for ForQuic {
+    fn seal(&self, text: &[u8]) -> Option<Vec<u8>> {
+        with_keys(|keys| keys.seal(QUIC, text)).flatten()
+    }
+
+    fn open(&self, ticket: &[u8]) -> Option<Vec<u8>> {
+        with_keys(|keys| keys.open(QUIC, ticket)).flatten()
+    }
+
+    fn lifetime(&self) -> u32 {
+        2 * TIME as u32
+    }
+}
+
 /// None if the system has no random numbers.
 pub(crate) fn ticketer(rules: &Rules) -> Option<impl ProducesTickets + use<>> {
     ticket_seed()?;

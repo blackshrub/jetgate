@@ -369,17 +369,22 @@ fn datagram_socket(address: SocketAddr, is_shared: bool, is_quic: bool) -> io::R
     Ok(socket)
 }
 
-/// Has the kernel give each datagram to the worker that knows its connection, also when the client has a new address. The
-/// connection ids that we give out begin with the number of the worker, and those of new clients with any number.
+/// Has the kernel give each datagram to the worker that knows its connection, also when the client has a new address. The connection ids
+/// that we give out begin with the number of the worker and have 12 bytes. New clients make up ids, mostly of another length, and four
+/// random bytes spread them evenly: with one byte, some of 96 workers would get half as many again as the others.
 fn steer(socket: &OwnedFd, count: u32) -> io::Result<()> {
-    let load = |at| (libc::BPF_LD | libc::BPF_B | libc::BPF_ABS, 0, 0, at);
+    let load = |size, at| (libc::BPF_LD | size | libc::BPF_ABS, 0, 0, at);
     let program = [
-        load(0),
+        load(libc::BPF_B, 0),
         // The first packets of a connection say how long the id is, the others have nothing between it and the first byte.
-        (libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K, 0, 2, 0x80),
-        load(6),
+        (libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K, 0, 4, 0x80),
+        load(libc::BPF_B, 5),
+        (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 0, 4, 12),
+        load(libc::BPF_B, 6),
+        (libc::BPF_JMP | libc::BPF_JA, 0, 0, 3),
+        load(libc::BPF_B, 1),
         (libc::BPF_JMP | libc::BPF_JA, 0, 0, 1),
-        load(1),
+        load(libc::BPF_W, 6),
         (libc::BPF_ALU | libc::BPF_MOD | libc::BPF_K, 0, 0, count),
         (libc::BPF_RET | libc::BPF_A, 0, 0, 0),
     ];
@@ -656,7 +661,43 @@ fn splice(from: RawFd, to: RawFd, most: usize, flags: u32) -> io::Result<usize> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{fs, net::UdpSocket};
+
+    #[test]
+    fn datagrams_go_where_their_connection_is_and_new_clients_everywhere() {
+        const WORKERS: usize = 96;
+        let free = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = free.local_addr().unwrap();
+        drop(free);
+        let sockets = datagrams(address, WORKERS, false).unwrap();
+        let sockets: Vec<UdpSocket> = sockets.into_iter().map(UdpSocket::from).collect();
+        sockets.iter().for_each(|socket| socket.set_nonblocking(true).unwrap());
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let count = |socket: &UdpSocket| std::iter::from_fn(|| socket.recv(&mut [0; 64]).ok()).count();
+        let came = || -> Vec<usize> { sockets.iter().map(count).collect() };
+        for worker in 0..WORKERS as u8 {
+            let long = [&[0xc0, 0, 0, 0, 1, 12, worker][..], &[9; 40]].concat();
+            let short = [&[0x40, worker][..], &[9; 40]].concat();
+            client.send_to(&long, address).unwrap();
+            client.send_to(&short, address).unwrap();
+        }
+        assert_eq!(came(), [2; WORKERS]);
+        let mut random = 0x9e37_79b9_7f4a_7c15_u64;
+        for number in 0..WORKERS * 100 {
+            random = random.wrapping_mul(0xd134_2543_de82_ef95).wrapping_add(1);
+            let id = (random ^ random >> 32).to_be_bytes();
+            client.send_to(&[&[0xc0, 0, 0, 0, 1, 8][..], &id, &[9; 40]].concat(), address).unwrap();
+            if number % 100 == 0 {
+                // Too short for any id. It harms nobody.
+                client.send_to(&[0xc0; 3], address).unwrap();
+            }
+        }
+        let came = came();
+        // Up to 64 workers got 3 of 256 new clients once, and the others 2.
+        let (first, others) = came[1..].split_at(63);
+        let mean = |some: &[usize]| some.iter().sum::<usize>() / some.len();
+        assert!((95..=105).contains(&mean(first)) && (95..=105).contains(&mean(others)), "{came:?}");
+    }
 
     #[test]
     fn the_smallest_limit_around_a_group_counts() {

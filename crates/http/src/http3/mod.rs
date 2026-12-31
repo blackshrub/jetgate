@@ -1,16 +1,14 @@
-//! HTTP/3 for one worker, RFC 9114 and RFC 9204 on quinn-proto.
-mod addresses;
+//! HTTP/3 for one worker, RFC 9114 and RFC 9204.
 mod connection;
 mod endpoint;
 mod frame;
-mod pace;
 pub mod qpack;
-mod session;
 mod table;
 
 pub use connection::{Arrival, Body, Handler, Map, Stream};
-pub use endpoint::{Endpoint, Home, Transmit, home};
-pub use session::Handshake;
+pub use endpoint::{Endpoint, Home, home};
+pub use handshake::Found;
+pub use quic::Transmit;
 
 use std::time::Duration;
 
@@ -54,7 +52,7 @@ impl Default for Limits {
 
 /// RFC 9114 section 8.1 and RFC 9204 section 6.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[repr(u32)]
+#[repr(u64)]
 pub enum Code {
     NoError = 0x100,
     InternalError = 0x102,
@@ -74,12 +72,6 @@ pub enum Code {
     Decompression = 0x200,
     EncoderStream = 0x201,
     DecoderStream = 0x202,
-}
-
-impl From<Code> for quinn_proto::VarInt {
-    fn from(code: Code) -> Self {
-        Self::from_u32(code as u32)
-    }
 }
 
 /// What a broken rule ends.

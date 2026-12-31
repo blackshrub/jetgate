@@ -16,7 +16,7 @@ const START: usize = LENGTHS + NAME + NOTES;
 /// A note begins with its length, and with what it is about.
 const NOTE: usize = size_of::<libc::cmsghdr>();
 
-/// The mark for a path without queues, which quinn puts on all it sends unless the network swallows it.
+/// The mark for a path without queues, which stands on all that HTTP/3 sends unless the network swallows it.
 pub const USUAL_MARK: u8 = 2;
 
 /// The message for `Ask::Datagrams`. It only says how much room there is for the address and the notes.
