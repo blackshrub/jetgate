@@ -59,8 +59,9 @@ $ sudo jetgate switch
 
 Before anything changes, the command says which server stops and which one goes on, and asks for your consent. It requests the first page
 of each site before and after the move. For sites that answered with a 2xx, 3xx or 4xx status, it compares the final status class over
-HTTP and HTTPS where configured. It skips interim responses such as 103 Early Hints. If a site stops answering or changes status class,
-jetgate retries for a few seconds and then reverses the move if the difference persists.
+HTTP and HTTPS where configured. On a nonstandard port it includes the port in the Host header, as in `shop.example.com:8443`.
+It skips interim responses such as 103 Early Hints. If a site stops answering or changes status class, jetgate retries for a few
+seconds and then reverses the move if the difference persists. Raw TCP, TLS and UDP services and local sockets receive no page request.
 
 - **The files of the other servers stay as they are.** jetgate writes a file for each site to `/etc/jetgate/sites`.
   It saves the list needed by `jetgate switch back` before it stops any service. A failed move restores the previous list.

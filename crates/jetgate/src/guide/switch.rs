@@ -219,17 +219,33 @@ fn json(sources: &[Source]) -> String {
     format!("[{}]", all.collect::<Vec<_>>().join(","))
 }
 
-/// The ports that a site needs here.
+/// The network listeners in the site report. A local socket has no port.
+fn listeners(site: &One) -> Vec<(&str, u16)> {
+    let mut all = Vec::new();
+    let parts = site.piece.iter().flat_map(|piece| &piece.parts);
+    for word in parts.flat_map(|(ports, _)| ports.split_whitespace()) {
+        let pair = match word {
+            "https" => ("https", 443),
+            "http" => ("http", 80),
+            _ => {
+                let Some((kind, port)) = word.split_once(':') else { continue };
+                let Ok(port) = port.parse() else { continue };
+                (kind, port)
+            }
+        };
+        if !all.contains(&pair) {
+            all.push(pair);
+        }
+    }
+    // Visitors who come without encryption are sent on from port 80.
+    if all.contains(&("https", 443)) && !all.contains(&("http", 80)) {
+        all.push(("http", 80));
+    }
+    all
+}
+
 fn ports(site: &One) -> Vec<u16> {
-    let parts = site.piece.iter().flat_map(|piece| &piece.parts).flat_map(|(ports, _)| ports.split(' '));
-    parts
-        .flat_map(|port| match port.rsplit_once(':') {
-            Some((_, number)) => number.parse().ok().into_iter().collect(),
-            // Visitors who come without encryption are sent on from port 80.
-            None if port == "https" => vec![443, 80],
-            None => vec![80],
-        })
-        .collect()
+    listeners(site).into_iter().map(|(_, port)| port).collect()
 }
 
 /// What happens to a server whose ports are needed.
@@ -491,28 +507,33 @@ struct Asked<'a> {
     before: Option<u16>,
 }
 
+fn web_ports(site: &One) -> Vec<(bool, u16)> {
+    // A site left with its previous server may have no details in the report.
+    if site.piece.is_none() {
+        return vec![(false, 80), (true, 443)];
+    }
+    listeners(site)
+        .into_iter()
+        .filter_map(|(kind, port)| match kind {
+            "http" => Some((false, port)),
+            "https" => Some((true, port)),
+            _ => None,
+        })
+        .collect()
+}
+
 impl<'a> Asked<'a> {
     /// Each port of a site, asked now.
     fn all(source: &'a Source, site: &'a One) -> Vec<Self> {
         let first = names(&site.names).find(|name| !name.starts_with('~')).unwrap_or("localhost");
         let host = first.split(':').next().unwrap_or(first).replace('*', "www");
         let host = host.strip_prefix('.').map_or_else(|| host.clone(), str::to_owned);
-        let mut ports: Vec<&str> = match &site.piece {
-            Some(piece) => piece.parts.iter().flat_map(|(ports, _)| ports.split(' ')).collect(),
-            None => vec!["http", "https"],
-        };
-        if ports.contains(&"https") && !ports.contains(&"http") {
-            ports.push("http");
-        }
-        let ask = |port: &str| {
-            let (kind, number) = port.split_once(':').map_or((port, None), |(kind, number)| (kind, number.parse().ok()));
-            let is_encrypted = kind == "https";
-            let port = number.unwrap_or(if is_encrypted { 443 } else { 80 });
+        let ask = |(is_encrypted, port)| {
             let mut one = Self { server: &source.name, site: &site.names, host: host.clone(), port, is_encrypted, before: None };
             one.before = one.look();
             one
         };
-        ports.into_iter().map(ask).collect()
+        web_ports(site).into_iter().map(ask).collect()
     }
 
     fn is_fine_before(&self) -> bool {
@@ -523,7 +544,11 @@ impl<'a> Asked<'a> {
     fn look(&self) -> Option<u16> {
         let mut stream = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, self.port).into(), Duration::from_secs(1)).ok()?;
         stream.set_read_timeout(Some(PATIENCE)).ok()?;
-        let request = format!("GET / HTTP/1.1\r\nHost: {}\r\nUser-Agent: jetgate switch\r\nConnection: close\r\n\r\n", self.host);
+        let authority = match (self.is_encrypted, self.port) {
+            (false, 80) | (true, 443) => self.host.clone(),
+            _ => format!("{}:{}", self.host, self.port),
+        };
+        let request = format!("GET / HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: jetgate switch\r\nConnection: close\r\n\r\n");
         if self.is_encrypted {
             return ask_encrypted(&mut stream, &self.host, request.as_bytes());
         }
@@ -776,21 +801,26 @@ mod tests {
         sync::Arc,
     };
 
-    fn answer(mut stream: impl Read + Write, reply: &[u8]) {
+    fn answer(mut stream: impl Read + Write, reply: &[u8]) -> String {
         let mut input = BufReader::new(&mut stream);
         let mut line = String::new();
+        let mut host = String::new();
         loop {
             line.clear();
             assert_ne!(input.read_line(&mut line).unwrap(), 0);
+            if let Some(name) = line.strip_prefix("Host: ") {
+                host = name.trim_end().to_owned();
+            }
             if line == "\r\n" {
                 break;
             }
         }
         stream.write_all(reply).unwrap();
         stream.flush().unwrap();
+        host
     }
 
-    fn asked(is_encrypted: bool, reply: &'static [u8]) -> Option<u16> {
+    fn asked(is_encrypted: bool, reply: &'static [u8]) -> (Option<u16>, String, u16) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
@@ -810,27 +840,67 @@ mod tests {
                     .with_single_cert(leaf.chain, leaf.key)
                     .unwrap();
                 let session = rustls::ServerConnection::new(Arc::new(config)).unwrap();
-                answer(rustls::StreamOwned::new(session, stream), reply);
+                answer(rustls::StreamOwned::new(session, stream), reply)
             } else {
-                answer(stream, reply);
+                answer(stream, reply)
             }
         });
         let site = Asked { server: "old", site: "shop.test", host: "shop.test".to_owned(), port, is_encrypted, before: None };
         let status = site.look();
-        server.join().unwrap();
-        status
+        (status, server.join().unwrap(), port)
+    }
+
+    fn on(listeners: &str) -> One {
+        let name = "shop.test".to_owned();
+        let piece = config::apart::Piece {
+            name: name.clone(),
+            names: name.clone(),
+            parts: vec![(listeners.to_owned(), String::new())],
+            at: String::new(),
+            lines: Vec::new(),
+        };
+        One { names: name, does: String::new(), piece: Some(piece), why: None }
+    }
+
+    #[test]
+    fn a_local_socket_does_not_take_port_80_away_from_another_server() {
+        assert!(ports(&on("socket")).is_empty());
+        assert!(ports(&on("")).is_empty());
+        assert_eq!(ports(&on("tcp:9000 tls:9443 udp:5353")), [9000, 9443, 5353]);
+        assert_eq!(ports(&on("https")), [443, 80]);
+    }
+
+    #[test]
+    fn only_web_ports_receive_a_page_request_during_a_move() {
+        assert!(web_ports(&on("tcp:9000 tls:9443 udp:5353 socket")).is_empty());
+        assert!(web_ports(&on("")).is_empty());
+        assert_eq!(web_ports(&on("https")), [(true, 443), (false, 80)]);
+        assert_eq!(web_ports(&on("https http https")), [(true, 443), (false, 80)]);
+        assert_eq!(web_ports(&on("http:8080 https:8443")), [(false, 8080), (true, 8443)]);
+        let mut left = on("");
+        left.piece = None;
+        assert_eq!(web_ports(&left), [(false, 80), (true, 443)]);
+    }
+
+    #[test]
+    fn the_request_during_a_move_names_the_nonstandard_port() {
+        for encrypted in [false, true] {
+            let (status, host, port) = asked(encrypted, b"HTTP/1.1 204 No Content\r\n\r\n");
+            assert_eq!(status, Some(204));
+            assert_eq!(host, format!("shop.test:{port}"));
+        }
     }
 
     #[test]
     fn a_move_compares_the_page_after_early_hints() {
         let response = b"HTTP/1.1 103 Early Hints\r\nLink: </site.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
-        assert_eq!(asked(false, response), Some(200));
+        assert_eq!(asked(false, response).0, Some(200));
     }
 
     #[test]
     fn a_move_sees_the_final_status_over_tls() {
         let response = b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n";
-        assert_eq!(asked(true, response), Some(503));
+        assert_eq!(asked(true, response).0, Some(503));
     }
 
     #[test]
