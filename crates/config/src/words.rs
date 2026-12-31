@@ -423,6 +423,7 @@ lines! {
     ("match", Site, "match like nginx", "Chooses among the blocks as nginx does."),
     // The server.
     ("workers", Top, "workers 8\nworkers auto", "How many cores to use."),
+    ("memory", Top, "memory 2G", "The most memory for visitors. When most of it is used, those who accept nothing of their response have to go."),
     (
         "cluster",
         Top,
@@ -524,8 +525,8 @@ pub fn most(name: &str, first: &str) -> usize {
         "expires" if first == "at" => 2,
         "files" | "file" | "metrics" | "list" | "guard-files" | "default-type" | "errors-from-app" | "app-underscore" | "expires"
         | "ready-made" | "compress-learn" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "cache-parts"
-        | "workers" | "http3" | "pid-file" | "temporary-files" | "finish-within" | "messages" | "app-finishes" | "early-hints"
-        | "app-proxy" | "app-from" | "idle" | "answers" | "docker" => 1,
+        | "workers" | "memory" | "http3" | "pid-file" | "temporary-files" | "finish-within" | "messages" | "app-finishes"
+        | "early-hints" | "app-proxy" | "app-from" | "idle" | "answers" | "docker" => 1,
         "login"
         | "app-redirect"
         | "timeout"

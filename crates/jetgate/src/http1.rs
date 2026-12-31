@@ -119,7 +119,9 @@ pub fn serve(socket: Socket, visitor: Visitor, held: Part, counted: Counted) -> 
         while client.keep_alive {
             if seen || client.held.is_empty() {
                 match poll_fn(|_| client.poll_next(&visitor)).await {
-                    Ok(part) if part.is_empty() => return,
+                    Ok(part) if part.is_empty() && !client.socket.is_sending() => return,
+                    // It sends nothing more, but has not taken everything yet.
+                    Ok(part) if part.is_empty() => break,
                     Ok(part) if client.held.is_empty() => client.held = part,
                     Ok(part) => client.held.append(&part),
                     Err(_) => break,
@@ -260,7 +262,7 @@ impl Client {
         self.frame(&mut head, &mut first, last);
         self.sent = ((head.len() + first.len()) as u64, length);
         let step = self.step(first.len()).await;
-        limit(self.times.send);
+        self.socket.limit_client(self.patience());
         if first.len() <= step {
             return self.socket.send_both(head, first, false).await;
         }
@@ -320,7 +322,7 @@ impl Client {
     async fn push(&mut self, mut part: Part) -> io::Result<()> {
         loop {
             let step = self.step(part.len()).await;
-            limit(self.times.send);
+            self.socket.limit_client(self.patience());
             if part.len() <= step {
                 return self.socket.send(part, false).await;
             }
@@ -396,7 +398,7 @@ impl Client {
             // The next piece is read while the last one leaves.
             let part = socket::read(file, at..range.end).await?;
             at += part.len() as u64;
-            limit(self.times.send);
+            self.socket.limit_client(self.patience());
             match head.take() {
                 Some(head) => self.socket.send_both(head, part, at < range.end).await?,
                 None => self.socket.send(part, at < range.end).await?,
@@ -471,7 +473,7 @@ impl Client {
 
     /// Ends the connection, after the client had time to read the answer. Whoever still sends would otherwise lose it.
     async fn leave(&mut self) -> io::Result<()> {
-        limit(self.times.send);
+        self.socket.limit_client(self.patience());
         self.socket.finish().await?;
         if !self.lingers {
             return Ok(());

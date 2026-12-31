@@ -17,6 +17,9 @@ use std::{
 };
 use tokens::issuer::is_safe;
 
+/// With less, the server would turn visitors away as soon as it has begun.
+const LEAST_MEMORY: u64 = 64 << 20;
+
 /// Reads the size of something: `512KB`, `50m`, `1GB` or bytes.
 pub fn size(text: &str) -> Option<u64> {
     let (number, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len()));
@@ -283,6 +286,8 @@ struct Loader {
     ports: HashMap<(Address, bool), usize>,
     /// The addresses that a line with `listen` names.
     chosen: HashSet<Address>,
+    /// Where the line about the most memory stands.
+    memory: At,
     /// The websites that others reach only without TLS.
     open: Vec<usize>,
     /// The site that is being read sends connections on, with no HTTP in them.
@@ -445,6 +450,7 @@ impl Loader {
         loader.stay_inside();
         loader.ask_nobody_in_vain();
         loader.know_places();
+        loader.leave_memory();
         for &(at, _) in loader.profiles.iter().filter(|(_, is_used)| !is_used) {
             let text = "this line does nothing, because the rules of the firewall are off here. Write \"rules on\", or take it out";
             loader.notes.push(Problem::note(at, text));
@@ -910,6 +916,10 @@ impl Loader {
                 _ if word.text == "auto" => self.config.workers = None,
                 _ => self.needs(line, Some(word), "a number").unwrap_or_default(),
             },
+            ("memory", Some(word)) => match size(&word.text) {
+                Some(most @ LEAST_MEMORY..) => (self.config.memory, self.memory) = (Some(most), word.at),
+                _ => self.needs(line, Some(word), "a size of at least 64M").unwrap_or_default(),
+            },
             ("user", Some(word)) => self.config.user = Some((word.text.clone(), words.get(1).map(|word| word.text.clone()))),
             ("pid-file", Some(word)) => self.config.pid_file = Some(self.file(word)),
             ("temporary-files", Some(word)) => self.config.temporary = Some(self.file(word)),
@@ -961,8 +971,8 @@ impl Loader {
             ("certificates", Some(_)) => self.certificates(line),
             ("cluster", _) => self.cluster(line),
             (
-                "workers" | "user" | "pid-file" | "temporary-files" | "finish-within" | "messages" | "dns" | "group" | "map" | "log-format"
-                | "cache-store" | "certificates" | "countries",
+                "workers" | "memory" | "user" | "pid-file" | "temporary-files" | "finish-within" | "messages" | "dns" | "group" | "map"
+                | "log-format" | "cache-store" | "certificates" | "countries",
                 None,
             ) => self.needs(line, None, "more words").unwrap_or_default(),
             (name, _) if words::place(name) == Some(Place::Site) => {
@@ -4257,11 +4267,23 @@ impl Loader {
 
     /// The store of all who name none. It is there once somebody wants it.
     fn usual_store(&mut self) -> usize {
+        let size = self.config.memory.map_or(u64::MAX, |most| most / 4).min(256 << 20);
         let caches = &mut self.config.caches;
         caches.iter().position(|known| known.name == USUAL_STORE).unwrap_or_else(|| {
-            caches.push(CacheStore { name: USUAL_STORE.to_owned(), size: 256 << 20, idle: USUAL_IDLE, disk: None, has_forms: false });
+            caches.push(CacheStore { name: USUAL_STORE.to_owned(), size, idle: USUAL_IDLE, disk: None, has_forms: false });
             caches.len() - 1
         })
+    }
+
+    /// The caches are full most of the time. If nothing were left beside them, nobody would get in.
+    fn leave_memory(&mut self) {
+        let megabytes = |size: u64| size.div_ceil(1 << 20);
+        let caches = self.config.caches.iter().fold(0_u64, |sum, store| sum.saturating_add(store.size));
+        let needed = caches.saturating_add(LEAST_MEMORY);
+        if self.config.memory.is_some_and(|most| most < needed) {
+            let text = format!("the caches may use {} MB, and at least 64 MB more are needed for visitors", megabytes(caches));
+            self.wrong(self.memory, text, Fix::Line(format!("memory {}M", megabytes(needed.saturating_add(caches / 4)))));
+        }
     }
 
     /// `purge STORE KEY or 404`

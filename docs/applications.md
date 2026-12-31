@@ -237,7 +237,7 @@ jetgate buffers requests and responses so a slow client does not tie up a proces
   released within 250 milliseconds. A fast client receives the response directly.
 - **Responses that a client does not accept** end after `timeout send`, which is 60 seconds by default. Over HTTP/2 and HTTP/3, a client has to
   accept at least 100 bytes per second on average from then on. A response that waits behind others of the same connection keeps its time as
-  long as those move.
+  long as those move. They end sooner when the [memory](running.md#memory-limit) of the server runs short.
 
 Larger requests and responses can be buffered in temporary files:
 

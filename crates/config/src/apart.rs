@@ -137,7 +137,7 @@ impl Checked {
 }
 
 /// They speak of the process of the other server, which goes on or is gone. Two programs with one pid-file would lose each other.
-const OF_THE_PROCESS: &[&str] = &["pid-file", "workers", "finish-within", "temporary-files"];
+const OF_THE_PROCESS: &[&str] = &["pid-file", "workers", "memory", "finish-within", "temporary-files"];
 
 /// A configuration, taken apart.
 pub struct Pieces {

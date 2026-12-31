@@ -3,6 +3,7 @@ use crate::{
     exchange::{self, Crawl, Plan},
     http::{self, Body},
     known::Visitor,
+    memory,
     pace::Pace,
     part::{Part, Text},
     reuse::Reused,
@@ -30,16 +31,18 @@ use std::{
 const MOST_WAITING: usize = 32 * 1024;
 /// It can take as long to judge a head with more bytes than this as to answer many requests.
 const LONG: usize = 4 * 1024;
-/// So many bytes of files may wait in memory for a client before it has taken anything, and so few more for each further answer.
+/// So many bytes of answers may wait in memory for a client before it has taken anything, and so few more of each further file.
 const TRUST: u64 = 256 * 1024;
 const LITTLE: u64 = 4 * 1024;
+/// So many requests of one connection at the same time are nothing special.
+const FEW: usize = 8;
 
 /// Shared by all the streams of one HTTP/2 or HTTP/3 connection.
 pub struct Connection {
     pub visitor: Visitor,
     active: Cell<u32>,
     line: Line,
-    /// The bytes that the client has taken of all bodies, and those of files that wait in memory until it does.
+    /// The bytes that the client has taken of all bodies, and those that wait in memory until it does.
     moved: Cell<u64>,
     held: Cell<u64>,
 }
@@ -49,23 +52,52 @@ impl Connection {
         Rc::new(Self { visitor, active: Cell::new(0), line: Line::default(), moved: Cell::new(0), held: Cell::new(0) })
     }
 
-    /// Takes memory for the next piece of a file. A client can ask for many files at once and take none of them, so all of them together get no more
-    /// than it has taken before.
-    fn hold(&self, wanted: u64) -> Piece<'_> {
-        let held = self.held.get();
-        let size = wanted.min(if held < self.moved.get().max(TRUST) { PIECE } else { LITTLE });
-        self.held.set(held + size);
-        Piece { connection: self, size }
+    /// Whether more may wait for the client. It can ask for much at once and take none of it, so all its answers together get no more memory than it
+    /// has taken bytes before.
+    fn has_room(&self) -> bool {
+        !memory::is_short() && !self.is_behind()
+    }
+
+    /// Whether as much waits for the client as may do so.
+    fn is_behind(&self) -> bool {
+        self.held.get() >= self.moved.get().max(TRUST)
+    }
+
+    /// Whether it needs much more memory than others.
+    fn is_large(self: &Rc<Self>) -> bool {
+        Rc::strong_count(self) > FEW || self.is_behind()
+    }
+
+    /// Takes memory for the next piece of a file.
+    fn hold(&self, wanted: u64) -> Waiting<'_> {
+        self.count(wanted.min(if self.has_room() { PIECE } else { LITTLE }))
+    }
+
+    fn count(&self, size: u64) -> Waiting<'_> {
+        self.held.set(self.held.get() + size);
+        Waiting { connection: self, size }
     }
 }
 
-/// A piece of a file that is in memory until the client has taken it.
-struct Piece<'a> {
+/// What is in memory until the client has taken it.
+pub struct Waiting<'a> {
     connection: &'a Connection,
     size: u64,
 }
 
-impl Drop for Piece<'_> {
+impl Waiting<'_> {
+    pub fn grow(&mut self, bytes: usize) {
+        self.connection.held.set(self.connection.held.get() + bytes as u64);
+        self.size += bytes as u64;
+    }
+
+    /// Whether the connection has room for more than this.
+    pub fn has_room(&self) -> bool {
+        self.connection.has_room()
+    }
+}
+
+impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         self.connection.held.set(self.connection.held.get() - self.size);
     }
@@ -262,6 +294,7 @@ fn answer(client: Client, request: Incoming) -> impl Future<Output = ()> {
         if size > LONG { Turn::to_begin_long() } else { Turn::to_begin() }.await;
         drop(place);
         let Some(setup) = server::current() else { return };
+        memory::watch();
         // Every request of a connection that is not done yet has the visitor.
         client.may_stay.set(Rc::strong_count(&client.connection) <= MOST_RUNNING);
         let visitor = &connection.visitor;
@@ -274,6 +307,7 @@ fn answer(client: Client, request: Incoming) -> impl Future<Output = ()> {
             };
             let (key, mut room) = (LazyCell::new(websocket_key), http::Fields::new());
             match http::request_of(request.fields.iter(), request.fields.has_odd, request.version, body, || &*key, &mut room) {
+                Ok(_) if memory::is_used_up() && client.connection.is_large() => Plan::refuse(&setup, visitor, 503),
                 Ok(r) => {
                     client.expects.set(r.expects);
                     exchange::prepare(&setup, visitor, &r)
@@ -367,9 +401,15 @@ impl Client {
         Ok(())
     }
 
+    /// The place of what is gathered for this answer before it is sent.
+    pub fn place(&self) -> Waiting<'_> {
+        self.connection.count(0)
+    }
+
     /// Sends more of the answer's body.
     pub async fn send(&self, mut part: Part, is_last: bool) -> io::Result<()> {
         let unfinished = Unfinished(self);
+        let _held = self.connection.count(if part.is_shared() { 0 } else { part.len() as u64 });
         let mut open = self.step(part.len()).await;
         let (mut wait, mut is_late) = (Wait::default(), false);
         loop {
@@ -426,6 +466,8 @@ impl Client {
             let piece = self.connection.hold(range.end - at);
             let part = socket::read(file, at..at + piece.size).await?;
             at += part.len() as u64;
+            // From now on it counts as a part that is sent.
+            drop(piece);
             match head.take() {
                 Some(head) => self.answer(head, part, at == range.end).await?,
                 None => self.send(part, at == range.end).await?,
@@ -502,7 +544,7 @@ impl Wait {
     /// Begins to wait, or goes on with the time that is left. A ring may bring no room, and then it gives no time either.
     fn begin(&mut self, client: &Client) {
         if self.since.is_none() {
-            here().limit(client.patience.get());
+            here().limit_client(client.patience.get(), None, client.connection.is_large());
             self.since = Some((here().now(), client.connection.moved.get()));
         }
     }
@@ -512,7 +554,7 @@ impl Wait {
         let Some((from, moved)) = self.since else { return Ok(()) };
         // Another answer may go first, for as long as it leaves.
         let is_behind =
-            client.connection.moved.get() - moved > exchange::least(here().now() - from) && !client.carrier.is_shut(client.number);
+            client.connection.moved.get() - moved > memory::least(here().now() - from) && !client.carrier.is_shut(client.number);
         if !is_behind && taken > 0 {
             self.crawl.note(from, taken, client.patience.get())?;
         } else if !is_behind {

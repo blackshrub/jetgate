@@ -426,6 +426,11 @@ impl Socket {
         Ok(())
     }
 
+    /// Whatever this task waits for fails when this client takes nothing for so long, or less long if others need the memory.
+    pub fn limit_client(&self, time: Duration) {
+        here().limit_client(time, Some(self.descriptor), false);
+    }
+
     /// Waits until everything has left. An error says that it could not, or not completely.
     pub async fn flush(&self) -> io::Result<()> {
         poll_fn(|_| self.poll_flush()).await
@@ -435,7 +440,12 @@ impl Socket {
         let mut sending = self.sending.borrow_mut();
         let Some((asked, length)) = &*sending else { return Poll::Ready(Ok(())) };
         let Some((result, _)) = asked.next() else {
-            return if here().is_late() { Poll::Ready(Err(ErrorKind::TimedOut.into())) } else { Poll::Pending };
+            if !here().is_late() {
+                return Poll::Pending;
+            }
+            // Otherwise the kernel would keep for minutes what the other side has not taken in all this time.
+            net::reset(self.descriptor);
+            return Poll::Ready(Err(ErrorKind::TimedOut.into()));
         };
         let whole = result == *length as i32;
         *sending = None;
@@ -456,6 +466,15 @@ impl Socket {
 
     async fn ready(&self, events: i16) -> io::Result<()> {
         here().ask(Ask::Ready { descriptor: self.descriptor, events }, Keep::Nothing).once().await.map(|_| ())
+    }
+
+    /// Waits until the other side takes more. If it does not, the kernel will not keep what waits for it either.
+    async fn has_room(&self) -> io::Result<()> {
+        let result = self.ready(libc::POLLOUT).await;
+        if result.is_err() {
+            net::reset(self.descriptor);
+        }
+        result
     }
 
     /// Waits until everything has left, and says that nothing follows if that has to be said.
@@ -598,7 +617,7 @@ pub async fn pump(
     times: (Duration, Duration),
     mut patience: Option<&mut Patience>,
 ) -> io::Result<Option<Text>> {
-    here().limit(times.1);
+    to.limit_client(times.1);
     if !wait_for(to.flush(), &mut patience, *left).await? {
         return Ok(Some(Text::new()));
     }
@@ -630,8 +649,8 @@ pub async fn pump(
             Ok(0) => return Err(ErrorKind::BrokenPipe.into()),
             Ok(went) => (inside, moved) = (inside - went, moved + went),
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                here().limit(times.1);
-                if !wait_for(to.ready(libc::POLLOUT), &mut patience, *left + inside as u64).await? {
+                to.limit_client(times.1);
+                if !wait_for(to.has_room(), &mut patience, *left + inside as u64).await? {
                     let mut text = Text::new();
                     pipe.take(inside, &mut text)?;
                     (rest, inside) = (Some(text), 0);
@@ -658,7 +677,7 @@ pub async fn pump(
 
 /// Sends a part of a file, once everything before it has left. The client may be silent for so long.
 pub async fn send_file(file: &File, range: Range<u64>, to: &Socket, silence: Duration) -> io::Result<()> {
-    here().limit(silence);
+    to.limit_client(silence);
     to.flush().await?;
     let (mut at, mut moved) = (range.start, 0);
     while at < range.end {
@@ -666,8 +685,8 @@ pub async fn send_file(file: &File, range: Range<u64>, to: &Socket, silence: Dur
             Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
             Ok(went) => (at, moved) = (at + went as u64, moved + went),
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                here().limit(silence);
-                to.ready(libc::POLLOUT).await?;
+                to.limit_client(silence);
+                to.has_room().await?;
             }
             Err(e) => return Err(e),
         }

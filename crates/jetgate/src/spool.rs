@@ -41,12 +41,12 @@ static TOGETHER: AtomicUsize = AtomicUsize::new(0);
 pub struct Share(usize);
 
 impl Share {
-    /// Takes so much more, and says whether that still fits: a quarter of what was free at first, and never less than 256 MB.
+    /// Takes so much more, and says whether that still fits: a quarter of what was free at first or 256 MB, and only if there is room now.
     pub fn grows(&mut self, bytes: usize) -> bool {
         static MOST: OnceLock<usize> = OnceLock::new();
         let most = MOST.get_or_init(|| usize::try_from(memory::spare() / 4).unwrap_or(usize::MAX).max(256 << 20));
         self.0 += bytes;
-        TOGETHER.fetch_add(bytes, Relaxed) + bytes <= *most
+        TOGETHER.fetch_add(bytes, Relaxed) + bytes <= *most && bytes as u64 <= memory::room()
     }
 }
 
@@ -77,7 +77,7 @@ impl Weight {
 
     /// Whether all of them together hold as much as they may.
     pub fn is_too_much() -> bool {
-        ALL.get() >= MOST
+        ALL.get() >= MOST.min(memory::room_here())
     }
 }
 

@@ -6,8 +6,8 @@ use rustls::{ClientConnection, StreamOwned};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
-    os::unix::fs::PermissionsExt,
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    os::{fd::FromRawFd, unix::fs::PermissionsExt},
     sync::mpsc,
     thread,
     time::Duration,
@@ -189,6 +189,49 @@ fn without_a_folder_it_goes_on_as_the_visitor_wants() {
             "for a slow visitor: No such file or directory (os error 2). Applications wait instead. Another folder: temporary-files FOLDER{part}"
         );
         assert!(server.logged(&line), "somebody has to know");
+    }
+}
+
+/// A connection on which little is on its way at any time, as over a slow line.
+fn narrow(server: &Server) -> TcpStream {
+    // SAFETY: the calls only read what is passed, and nobody else has this socket.
+    let stream = unsafe {
+        let socket = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        let bytes = 536;
+        assert_eq!(libc::setsockopt(socket, libc::IPPROTO_TCP, libc::TCP_MAXSEG, (&raw const bytes).cast(), 4), 0);
+        let SocketAddr::V4(to) = server.address else { panic!("{}", server.address) };
+        let place = libc::sockaddr_in {
+            sin_family: libc::AF_INET as u16,
+            sin_port: to.port().to_be(),
+            sin_addr: libc::in_addr { s_addr: u32::from(*to.ip()).to_be() },
+            sin_zero: [0; 8],
+        };
+        assert_eq!(libc::connect(socket, (&raw const place).cast(), size_of_val(&place) as u32), 0);
+        TcpStream::from_raw_fd(socket)
+    };
+    hold_little(&stream, libc::SO_RCVBUF);
+    stream
+}
+
+/// Some programs say after their request that they send nothing more, and mean only that.
+#[test]
+fn whoever_sends_nothing_more_gets_the_whole_answer() {
+    let origin = Origin::new(|_, _, stream| reply(stream, 200, "", &body(1_000_000)));
+    for has_ring in [true, false] {
+        let config = format!("workers 1\nexample.org {{\nlisten 127.0.0.1:0\nrules off\napp http://{}\n}}", origin.address);
+        let server = Server::begin(&config, &[], has_ring);
+        for _ in 0..3 {
+            let mut stream = narrow(&server);
+            stream.write_all(request("/", "").as_bytes()).unwrap();
+            stream.shutdown(Shutdown::Write).unwrap();
+            wait();
+            let (mut answer, mut piece) = (Vec::new(), [0; 16384]);
+            while let Ok(length @ 1..) = stream.read(&mut piece) {
+                answer.extend_from_slice(&piece[..length]);
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(parts(&answer).1.len(), 1_000_000, "{has_ring}");
+        }
     }
 }
 

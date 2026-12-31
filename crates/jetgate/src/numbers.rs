@@ -6,7 +6,7 @@ use crate::{
     depot, faults,
     known::Known,
     later::Later,
-    log,
+    log, net,
     rules::Told,
     runtime::{self, here},
     secure::Secure,
@@ -969,8 +969,7 @@ fn cpu_seconds() -> f64 {
 fn memory() -> Option<(u64, u64)> {
     let text = fs::read_to_string("/proc/self/statm").ok()?;
     let mut pages = text.split(' ').map_while(|word| word.parse::<u64>().ok());
-    // SAFETY: the call takes no pointer.
-    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+    let size = net::page_size() as u64;
     Some((pages.next()? * size, pages.next()? * size))
 }
 

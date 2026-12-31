@@ -200,6 +200,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     faults::serve();
     let Start { place, files: read, own, base, mut live, shown, program, messages, caller, .. } = start;
     say::as_json(live.config.messages_json);
+    memory::allow(live.config.memory);
     let signals = Signals::catch().unwrap_or_else(|e| fail(format_args!("the system does not hand over signals: {e}")));
     let cores = net::cores();
     let workers = live.config.workers.unwrap_or_else(net::usual_workers).clamp(1, MOST_WORKERS);
@@ -799,6 +800,7 @@ impl Keeper {
             .map_err(|why| format!("{why}\nThe server goes on as before.\n"))?;
         // Nothing can go wrong any more.
         say::as_json(live.config.messages_json);
+        memory::allow(live.config.memory);
         self.doors.sweep();
         let closed = complain(self.rights.as_ref(), &live, &base);
         live.notes().chain(&closed).for_each(|note| _ = writeln!(said, "{note}"));

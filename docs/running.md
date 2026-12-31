@@ -409,6 +409,30 @@ User=jetgate
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 ```
 
+## Memory limit
+
+jetgate checks how much memory is available: on the machine, and in its container or control group if that has a limit. No configuration is
+required. If jetgate shares the machine with other programs, for example a database, set a limit of its own:
+
+```jetgate
+memory 2G
+```
+
+The limit includes the memory of the [caches](cache.md) and what the system keeps for the connections. It has to leave at least 64 MB for
+visitors. jetgate compares what is still available with what it uses without the caches:
+
+| Available memory | Measure |
+| --- | --- |
+| Less than half of it | A response ends if its client has accepted less than 1 KB per second for 5 seconds, or for 2 seconds if its connection has more than 8 requests in progress. New responses are not compressed. They are buffered on disk if [`temporary-files`](applications.md#slow-clients) is set, and otherwise the application waits for the client. |
+| Less than a quarter of it | The same applies after 2 seconds, or after half a second if the connection has more than 8 requests in progress. Such a connection receives the status 503 for further requests, and jetgate closes new connections. All other clients that are already connected are still served. |
+
+Both measures end as soon as enough memory is available again. The log reports the beginning and the end. If ordinary visitors need more
+memory than this, increase the limit or the memory of the machine. If a few addresses cause the shortage, limit how many requests each of
+them can have in progress, for example with [`limit 50 connections per client`](access.md#rate-limits).
+
+Regardless of the available memory, the responses of one connection wait in memory only for as many bytes as the client has accepted before,
+and at least 256 KB.
+
 ## Backup and move to another machine
 
 | Folder | Content |
@@ -477,6 +501,7 @@ These lines are valid above the sites.
 | Line | Description | Default |
 | --- | --- | --- |
 | `workers 4` | Sets the number of cores to use. | all of them, or as many as the container or service may use (`--cpus`, `CPUQuota=`) |
+| `memory 2G` | Limits the [memory](#memory-limit) of the server, including its caches. | as much as the machine or the container provides |
 | `user www-data` | Sets the user of the server after its ports are open, if root has started it. | the first of `jetgate`, `www-data` and `nobody` that exists |
 | `messages json` | Writes each message as [a JSON object](#messages-as-json). | `messages text` |
 | `pid-file /run/jetgate.pid` | Sets the file in which scripts find the process ID. | none |

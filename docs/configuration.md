@@ -234,7 +234,7 @@ requests to the group. See [Applications](applications.md) for request distribut
 
 | Place | Lines |
 | --- | --- |
-| Only outside of sites | `include`, `group`, `map`, `log-format`, `cache-store`, `countries`, `docker`, `dns`, `workers`, `user`, `cluster`, `messages`, `pid-file`, `temporary-files`, `finish-within` |
+| Only outside of sites | `include`, `group`, `map`, `log-format`, `cache-store`, `countries`, `docker`, `dns`, `workers`, `memory`, `user`, `cluster`, `messages`, `pid-file`, `temporary-files`, `finish-within` |
 | Only in a site | `listen`, `certificate`, `tls`, `tls-ciphers`, `http3`, `client-certificates`, `idle` for `tcp://` and `tls://`, and `answers` for `udp://` |
 | In a site or in a block | `files`, `file`, `app`, `php`, `fastcgi`, `uwsgi`, `scgi`, `memcached`, `redirect`, `respond`, `metrics`, `purge`, `set`, `rewrite`, `if`, `else`, `break` |
 | Everywhere | All others, for example `header`, `compress` and `log`. Outside of sites they apply to all sites |

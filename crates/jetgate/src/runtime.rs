@@ -75,6 +75,13 @@ const HEAR: u32 = 1;
 const TICK: u64 = 250;
 const SLOTS: u64 = 256;
 const NEVER: u64 = u64::MAX;
+/// The wheel looks this often at a task that waits for a client to take something, in ticks.
+const LOOK: u64 = 1000 / TICK;
+/// A client who has taken nothing for so many ticks has to go when others need what the answer holds, when nearly nothing is left, and when the
+/// connection waits for much more than others at that time.
+const HURRY: u64 = 5 * LOOK;
+const RUSH: u64 = 2 * LOOK;
+const DASH: u64 = LOOK / 2;
 /// `IORING_RECVSEND_POLL_FIRST`: nothing can be there yet, so wait without looking.
 const WAIT_FIRST: u16 = 1;
 
@@ -251,6 +258,12 @@ struct Task {
     future: Option<Reused<dyn Future<Output = ()>>>,
     /// The tick at which its time is up.
     due: u64,
+    /// The tick from which on a client has taken nothing, if it waits for one, and what the client had taken by then.
+    since: u64,
+    client: Option<RawFd>,
+    taken: u64,
+    /// Whether the connection waits for much more than this.
+    is_large: bool,
     /// The tick at which the wheel looks at it, and those before and after it that are looked at then too.
     looked: u64,
     before: u32,
@@ -258,6 +271,8 @@ struct Task {
     expired: bool,
     /// Whether it is called then in any case.
     is_reminded: bool,
+    /// Whether it makes an answer smaller. Only some can do that at the same time.
+    has_encoder: bool,
 }
 
 struct Operation {
@@ -348,6 +363,8 @@ pub struct Runtime {
     /// How often bytes have come in, and whether what is kept for the next ones can go.
     received: Cell<u64>,
     has_to_rest: Cell<bool>,
+    /// The last tick at which an answer stayed as it was because all encoders were in use.
+    lacked: Cell<u64>,
     /// Milliseconds since the system started, and since 1970.
     now: Cell<u64>,
     time: Cell<u64>,
@@ -396,6 +413,7 @@ fn begin(buffers: Buffers, jobs: Option<&'static RefCell<Vec<Job>>>, listen: Lis
         rooms: RefCell::new([Rooms::NONE; STEPS]),
         received: Cell::new(0),
         has_to_rest: Cell::new(false),
+        lacked: Cell::new(0),
         now: Cell::new(0),
         time: Cell::new(0),
         wheel: RefCell::new(Wheel { slots: [NOBODY; SLOTS as usize], seen: 0, calls: Vec::new() }),
@@ -524,11 +542,16 @@ pub fn clock(which: libc::clockid_t) -> libc::timespec {
     time
 }
 
+/// The milliseconds of such a clock.
+pub fn millis(which: libc::clockid_t) -> u64 {
+    let time = clock(which);
+    time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000
+}
+
 impl Runtime {
     fn look_at_clocks(&self) {
-        let millis = |time: libc::timespec| time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000;
-        self.now.set(millis(clock(libc::CLOCK_MONOTONIC_COARSE)));
-        self.time.set(millis(clock(libc::CLOCK_REALTIME_COARSE)));
+        self.now.set(millis(libc::CLOCK_MONOTONIC_COARSE));
+        self.time.set(millis(libc::CLOCK_REALTIME_COARSE));
     }
 
     /// Milliseconds since some fixed time. Exact to a few of them.
@@ -649,7 +672,20 @@ impl Runtime {
     /// Starts a task. It runs for the first time when the present one waits.
     pub fn spawn(&self, future: impl Future<Output = ()> + 'static) -> u32 {
         let future = Some(Reused::room().fill(future).into_task());
-        let task = Task { future, due: NEVER, looked: NEVER, before: NOBODY, after: NOBODY, expired: false, is_reminded: false };
+        let task = Task {
+            future,
+            due: NEVER,
+            since: NEVER,
+            client: None,
+            taken: 0,
+            is_large: false,
+            looked: NEVER,
+            before: NOBODY,
+            after: NOBODY,
+            expired: false,
+            is_reminded: false,
+            has_encoder: false,
+        };
         let number = self.tasks.borrow_mut().insert(task);
         self.ready.borrow_mut().push(number);
         number
@@ -692,14 +728,38 @@ impl Runtime {
 
     /// From now on, whatever this task waits for fails once this much time has passed.
     pub fn limit(&self, time: Duration) {
+        self.wait_until(time, NEVER, None, false);
+    }
+
+    /// The same for a wait until a client takes something, over this connection if it has that for itself. It ends earlier if others need what this
+    /// task holds, and the first to go are large connections.
+    pub fn limit_client(&self, time: Duration, client: Option<RawFd>, is_large: bool) {
+        self.wait_until(time, self.now.get() / TICK + 1, client, is_large);
+        memory::watch();
+    }
+
+    fn wait_until(&self, time: Duration, since: u64, client: Option<RawFd>, is_large: bool) {
         let due = (self.now.get() + time.as_millis() as u64) / TICK + 1;
         let mut tasks = self.tasks.borrow_mut();
         let number = self.current.get();
         let Some(task) = tasks.get_mut(number) else { return };
-        (task.due, task.expired) = (due, false);
-        if due < task.looked {
-            self.look_later(&mut tasks, number, due);
+        (task.due, task.since, task.client, task.taken, task.is_large, task.expired) = (due, since, client, 0, is_large, false);
+        let next = due.min(since.saturating_add(if memory::is_used_up() { DASH } else { LOOK }));
+        if next < task.looked {
+            self.look_later(&mut tasks, number, next);
         }
+    }
+
+    /// Whether the current task makes an answer smaller.
+    pub fn has_encoder(&self, has: bool) {
+        if let Some(task) = self.tasks.borrow_mut().get_mut(self.current.get()) {
+            task.has_encoder = has;
+        }
+    }
+
+    /// Somebody would make an answer smaller now, but others have all the encoders.
+    pub fn lacks_encoders(&self) {
+        self.lacked.set(self.now.get() / TICK);
     }
 
     /// Has the current task called again after this time at the latest, whatever it waits for then.
@@ -717,7 +777,7 @@ impl Runtime {
     /// From now on, this task waits as long as it takes.
     pub fn unlimited(&self) {
         if let Some(task) = self.tasks.borrow_mut().get_mut(self.current.get()) {
-            (task.due, task.expired) = (NEVER, false);
+            (task.due, task.since, task.expired) = (NEVER, NEVER, false);
         }
     }
 
@@ -748,9 +808,36 @@ impl Runtime {
         }
     }
 
+    /// Whether this task waits for a client who takes next to nothing, while others need what the task holds.
+    fn has_to_go(&self, task: &mut Task, tick: u64) -> bool {
+        let lacks_encoders = task.has_encoder && self.lacked.get() + HURRY > tick;
+        let patience = match task.is_large {
+            _ if task.since == NEVER => return false,
+            true if memory::is_used_up() => DASH,
+            is_large if memory::is_used_up() || is_large && memory::is_short() => RUSH,
+            _ if memory::is_short() || lacks_encoders => HURRY,
+            _ => return false,
+        };
+        // A large piece may leave for a long time, and only the kernel knows that it does.
+        let taken = task.client.map_or(0, net::taken);
+        if taken - task.taken.min(taken) > memory::least(patience * TICK) {
+            (task.since, task.taken) = (tick, taken);
+        }
+        tick.saturating_sub(task.since) >= patience
+    }
+
+    /// Has the wheel look at all who wait for a client as soon as possible.
+    pub fn hurry(&self) {
+        let next = self.now.get() / TICK + 1;
+        let mut tasks = self.tasks.borrow_mut();
+        let waiting: Vec<_> = tasks.numbers().filter(|&number| tasks[number].since != NEVER && tasks[number].looked > next).collect();
+        waiting.into_iter().for_each(|number| self.look_later(&mut tasks, number, next));
+    }
+
     /// Looks at the tasks whose time may be up.
     fn turn(&self) {
         let now = self.now.get() / TICK;
+        let mut has_clients = false;
         loop {
             let mut tasks = self.tasks.borrow_mut();
             let mut wheel = self.wheel.borrow_mut();
@@ -768,19 +855,28 @@ impl Runtime {
             wheel.leave(&mut tasks, number);
             drop(wheel);
             let task = &mut tasks[number];
-            let due = task.due;
-            let is_late = due <= tick;
+            let is_late = task.due <= tick || self.has_to_go(task, tick);
             if is_late {
-                (task.due, task.expired) = (NEVER, true);
+                (task.due, task.since, task.expired) = (NEVER, NEVER, true);
             }
+            let waits_for_client = task.since != NEVER;
+            has_clients |= waits_for_client;
+            let next = task.due.min(match waits_for_client {
+                true if memory::is_used_up() => tick + 1,
+                true => tick + LOOK,
+                false => NEVER,
+            });
             let is_called = mem::take(&mut task.is_reminded) || is_late;
-            if !is_late && due != NEVER {
-                self.look_later(&mut tasks, number, due);
+            if next != NEVER {
+                self.look_later(&mut tasks, number, next);
             }
             drop(tasks);
             if is_called {
                 self.poll(number);
             }
+        }
+        if has_clients {
+            memory::watch();
         }
         let mut wheel = self.wheel.borrow_mut();
         wheel.calls.pop();

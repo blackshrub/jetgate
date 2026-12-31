@@ -87,6 +87,14 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   connection, accept nothing, and keep 8 MB of memory occupied for as long as it liked. Such a response now ends
   [after `timeout send`](docs/applications.md#slow-clients), also if the client accepts a byte now and then. For files, one connection holds
   as much in memory as its client has accepted before, and at least 256 KB.
+- **Memory of the server:** responses that jetgate compresses while it sends them had no such limit. A client could request 100 of them over one
+  connection, accept nothing, and keep 23 MB of memory occupied. The limit of a connection now applies to them as well. Up to 64
+  clients that accepted nothing could also prevent a worker from compressing the responses for everybody else. They now lose their place after
+  5 seconds. When the [memory of the server](docs/running.md#memory-limit) or of its container runs short, jetgate ends the responses that
+  nobody accepts sooner, compresses less, and closes new connections until there is enough again. A container with 512 MB, which 100 such
+  connections could stop within two seconds, now continues to serve its visitors. The new line `memory 2G` sets a limit below that of the machine.
+- **Connections that jetgate gives up:** the system kept what the client had not accepted for some minutes, up to several megabytes for each
+  connection. It now discards this data at once.
 - **HTTP/2 and HTTP/3:** a client can repeat a long header field with one byte, and the firewall read all of it each time. With 48 KB, eight
   connections could make other visitors wait for more than three seconds. Only a few long requests of one connection now wait for a worker at
   a time. Requests with short header fields go first, also those that arrive meanwhile.
@@ -294,6 +302,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   identical contents.
 - Certificate renewal checks calendar dates and time zone offsets. Request duration totals in metrics and `jetgate top` stay accurate on
   busy servers that run for weeks.
+- **HTTP/1.1:** some clients close their sending direction right after the request. On systems without io_uring, a slow client of this kind could
+  lose the end of a response. It now receives the whole response.
 - When an HTTP/2 client accepts data again after a pause, the response with the highest priority goes first. Before, a picture could go before
   a style sheet.
 - A request over HTTP/2 or HTTP/3 for a protocol other than WebSocket receives status 501. Before, the application received a `GET` request that

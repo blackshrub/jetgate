@@ -72,7 +72,12 @@ pub async fn serve(socket: Socket, visitor: Visitor, came: Part, _counted: Count
     shared.unwatched.take();
     // The others end by themselves, and write down that nobody has waited for them.
     shared.streams.take().iter().for_each(|(_, stream)| stream.give_up());
-    if result.is_ok() || result.is_err_and(|e| matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::InvalidData)) {
+    let says_why = result.map_or_else(
+        // Somebody who takes nothing would not hear it.
+        |e| e.kind() == ErrorKind::InvalidData || e.kind() == ErrorKind::TimedOut && !socket.is_sending(),
+        |()| true,
+    );
+    if says_why {
         let _ = shared.leave(&socket, times.send).await;
     }
 }
@@ -141,7 +146,7 @@ impl Shared {
         if is_full != self.is_full.replace(is_full) || is_idle != self.is_idle.replace(is_idle) || has_to_leave {
             // The requests have limits of their own.
             match (is_full, is_idle, self.is_leaving.get()) {
-                (true, ..) => here().limit(times.send),
+                (true, ..) => socket.limit_client(times.send),
                 (_, true, false) => here().limit(times.idle),
                 (_, true, true) => here().limit(LINGER),
                 (_, false, _) => here().unlimited(),

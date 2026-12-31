@@ -10,7 +10,7 @@ use crate::{
     later::Later,
     learned,
     limits::{self, Counter},
-    list, login, net,
+    list, login, memory, net,
     numbers::{self, Counting, Reason},
     pace::Pace,
     part::{Part, Pieces, Text},
@@ -24,7 +24,8 @@ use crate::{
     smaller::{Press, TextKind, Whole},
     socket::{self, Either, Patience, Socket, first_of, pump_both},
     spool::{Share, Weight},
-    streams, tags,
+    streams::{self, Waiting},
+    tags,
     why::{self, Finding, Why},
 };
 use cache::{Fill, Stale, Stored};
@@ -926,7 +927,7 @@ pub enum Client<'a> {
     Aside(&'a mut Aside),
 }
 
-impl Client<'_> {
+impl<'a> Client<'a> {
     async fn body(&mut self) -> io::Result<Part> {
         match self {
             Self::One(client) => client.body().await,
@@ -951,6 +952,11 @@ impl Client<'_> {
             Self::Nobody => Ok(()),
             Self::Aside(aside) => aside.send(&part),
         }
+    }
+
+    /// The place of what is gathered for one of many answers. An answer that has a connection for itself needs none.
+    fn place(&self) -> Option<Waiting<'a>> {
+        if let &Self::Many(client) = self { Some(client.place()) } else { None }
     }
 
     /// The answer gets so many bytes in a second, and the first ones as fast as they can leave. Zero: no limit.
@@ -1758,14 +1764,6 @@ async fn take_body<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, limit: usiz
     Ok(Ok(()))
 }
 
-/// So many bytes have to pass in each second for which somebody waits, on average.
-const CRAWLS: u64 = 100;
-
-/// What has to pass in so many thousandths of a second.
-pub fn least(time: u64) -> u64 {
-    time * CRAWLS / 1000
-}
-
 /// Notices somebody who sends or takes a byte now and then, only to keep the connection and whoever waits.
 #[derive(Default)]
 pub struct Crawl {
@@ -1788,7 +1786,7 @@ impl Crawl {
     pub fn note(&mut self, from: u64, size: usize, time: Duration) -> io::Result<()> {
         self.waited += here().now().saturating_sub(from);
         self.came += size as u64;
-        let is_crawling = size > 0 && u128::from(self.waited) > time.as_millis() && self.came < least(self.waited);
+        let is_crawling = size > 0 && u128::from(self.waited) > time.as_millis() && self.came < memory::least(self.waited);
         if is_crawling { Err(ErrorKind::TimedOut.into()) } else { Ok(()) }
     }
 }
@@ -2884,9 +2882,11 @@ async fn deliver<'s>(
     }
     if !sender.codings.is_empty() {
         source.link.kind.set(Kind::Long);
-        while !last && part.len() < TOGETHER {
+        let mut place = client.place();
+        while !last && part.len() < TOGETHER && place.as_ref().is_none_or(Waiting::has_room) {
             match source.soon(true).await {
                 Some(Ok((more, is_last))) => {
+                    place.iter_mut().for_each(|place| place.grow(more.len()));
                     part.append(&more);
                     last = is_last;
                 }
@@ -2988,7 +2988,8 @@ async fn deliver<'s>(
         if last {
             feed.note(&mut plan.known);
         }
-        let next = if last || sender.codings.is_empty() { None } else { feed.soon().await };
+        let has_room = client.place().is_none_or(|place| place.has_room());
+        let next = if last || sender.codings.is_empty() || !has_room { None } else { feed.soon().await };
         let then = match next {
             _ if last => Then::Nothing,
             Some(Ok(_)) => Then::More,

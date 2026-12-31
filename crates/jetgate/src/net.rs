@@ -478,6 +478,23 @@ pub fn forget_start() {
     forget_code();
 }
 
+/// So many bytes the other end has taken since this connection began, as far as the kernel says that.
+pub fn taken(descriptor: RawFd) -> u64 {
+    /// The place of `tcpi_bytes_acked` in `tcp_info`, in pieces of eight bytes.
+    const PLACE: usize = 15;
+    let mut info = [0_u64; PLACE + 1];
+    let mut size = size_of_val(&info) as libc::socklen_t;
+    // SAFETY: the kernel writes no more than this size into it.
+    unsafe { libc::getsockopt(descriptor, libc::IPPROTO_TCP, libc::TCP_INFO, (&raw mut info).cast(), &raw mut size) };
+    info[PLACE]
+}
+
+/// How many bytes a page of memory has. Zero if the system does not say.
+pub fn page_size() -> usize {
+    // SAFETY: the call takes no pointers.
+    usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(0)
+}
+
 /// The stack of a worker. Said here, because a variable of the environment changes the usual size.
 pub const STACK: usize = 2 << 20;
 
@@ -488,8 +505,7 @@ pub fn forget_stack() {
     /// More than anything here ever needs, and far less than `STACK`. The kernel keeps far more free below that of the first thread.
     const DEEPEST: usize = 256 * 1024;
     let here = 0_u8;
-    // SAFETY: the call takes no pointers.
-    if let Ok(page @ 1..) = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }) {
+    if let page @ 1.. = page_size() {
         // One page stays, for the call itself.
         let end = (&raw const here).map_addr(|address| (address & !(page - 1)) - page);
         // SAFETY: everything that is in use on this stack lies above. What was never used there makes the call fail in the end, but the

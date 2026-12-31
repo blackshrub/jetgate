@@ -25,7 +25,7 @@ syn match jetgateEnding contained /\S\@1<!\*\%({[^[:blank:]{}]*}\|[^[:blank:]{}]
 syn match jetgateSeparator /[,;]\S\@!/
 
 " Directives: for the whole server, for a site, for requests, and conditions.
-syn keyword jetgateServer nextgroup=jetgateLine skipwhite cache-store cluster countries dns docker finish-within group include log-format map messages pid-file temporary-files user workers
+syn keyword jetgateServer nextgroup=jetgateLine skipwhite cache-store cluster countries dns docker finish-within group include log-format map memory messages pid-file temporary-files user workers
 syn keyword jetgateSite nextgroup=jetgateLine skipwhite answers certificate client-certificates http3 idle listen match tls tls-ciphers
 syn keyword jetgateRequest nextgroup=jetgateLine skipwhite allow app app-certificate app-client-certificate app-cookie app-finishes app-from app-header app-proxy app-redirect app-underscore ask buffer cache cache-ignore cache-key cache-leave-out cache-parts cache-private cache-purge cache-skip cache-stale cache-together cache-uses certificates charset compress compress-learn copy default-type deny early-hints errors errors-from-app except expires fastcgi file files guard-files header hide includes index internal limit limit-status links list log login memcached metrics need php profile purge ready-made redirect replace respond retry rewrite rules scgi set signed speed timeout token trust try type upload uwsgi webdav
 syn keyword jetgateControl nextgroup=jetgateCondition skipwhite break else if

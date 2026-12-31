@@ -54,7 +54,7 @@
       ]
     },
     "server": {
-      "begin": "(?:cache-store|cluster|countries|dns|docker|finish-within|group|include|log-format|map|messages|pid-file|temporary-files|user|workers)(?=[,;}]?(?:\\s|$))",
+      "begin": "(?:cache-store|cluster|countries|dns|docker|finish-within|group|include|log-format|map|memory|messages|pid-file|temporary-files|user|workers)(?=[,;}]?(?:\\s|$))",
       "beginCaptures": { "0": { "name": "keyword.other.server.jetgate" } },
       "end": "(?=;(?:\\s|$)|\\}(?:[\\s;]|$)|\\{(?:[\\s;}]|$))|$",
       "patterns": [

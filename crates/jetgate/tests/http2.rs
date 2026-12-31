@@ -2,6 +2,7 @@
 mod common;
 
 use common::{
+    forms::noise,
     origin::*,
     provider::{HOST, House},
     *,
@@ -407,6 +408,49 @@ fn answers_that_nobody_takes_hold_little_memory() {
         .collect();
     let held = server.memory() - before;
     assert!(held < 16_000, "{held} KB for {} clients", all.len());
+}
+
+/// An application with a long text that gets only a little smaller.
+fn long_text(memory: &str, lines: &str) -> (Origin, Server) {
+    let text: Vec<u8> = noise(1 << 19).iter().flat_map(|byte| format!("{byte:02x}").into_bytes()).collect();
+    let origin = Origin::new(move |_, _, stream| reply(stream, 200, "Content-Type: text/plain\r\n", &text));
+    let site = format!("listen 127.0.0.1:0\nrules off\ntimeout send 10m\n{lines}\napp http://{}", origin.address);
+    let server = Server::with(&format!("workers 1\n{memory}\nexample.org {{\n{site}\n}}"), &[]);
+    (origin, server)
+}
+
+/// So many clients that ask for a hundred texts and take nothing of them.
+fn ask_in_vain(server: &Server, count: usize) -> Vec<(Client, Vec<u32>)> {
+    let begin = |_| {
+        let mut client = Client::with_window(server, 0);
+        let asked = (0..100).map(|_| client.ask("GET", "/", &[("accept-encoding", "gzip")], true)).collect();
+        (client, asked)
+    };
+    (0..count).map(begin).collect()
+}
+
+/// What makes an answer smaller waits for the client too, with everything that it holds.
+#[test]
+fn smaller_answers_that_nobody_takes_hold_little_memory() {
+    let (_origin, server) = long_text("", "buffer off");
+    let mut ready = Client::new(&server);
+    let text = ready.ask("GET", "/", &[("accept-encoding", "gzip")], true);
+    ready.answer(text);
+    let before = server.memory();
+    let mut all = ask_in_vain(&server, 3);
+    for (client, asked) in &mut all {
+        client.until(|client| asked.iter().all(|stream| !client.answers[stream].head.is_empty()));
+    }
+    thread::sleep(Duration::from_secs(1));
+    let held = server.memory() - before;
+    assert!(held < 45_000, "{held} KB for {} clients", all.len());
+}
+
+#[test]
+fn answers_that_nobody_takes_end_sooner_when_memory_runs_short() {
+    let (_origin, server) = long_text("memory 64M", "");
+    let _all = ask_in_vain(&server, 12);
+    assert!(server.logged("Memory runs short: this server uses ") && server.logged("There is enough memory again: "));
 }
 
 /// A few bytes of HTTP/2 can say a head of 28 kB, which takes long to judge. Whoever sends many of them has to wait, and nobody else.

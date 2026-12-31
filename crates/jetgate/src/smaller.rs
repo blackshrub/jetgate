@@ -6,6 +6,7 @@ use crate::{
     known::Known,
     later::{Job, Later},
     learned::{Learned, Learner, Sample},
+    memory,
     own::Own,
     part::{Part, Shared, Text},
     runtime::{give_way, here},
@@ -29,8 +30,9 @@ pub const LONGEST: u64 = 16 << 20;
 const SLICE: u64 = 32 * 1024;
 /// What goes to one visitor alone gets up to three times as many bytes longer, on top of the least there is.
 const PADDING: u16 = 33;
-/// So many answers a worker makes smaller at the same time. Each needs memory for as long as it lasts.
+/// So many answers a worker makes smaller at the same time. Each needs memory for as long as it lasts, about so much.
 const MANY: usize = 64;
+const SIZE: usize = 256 * 1024;
 /// The encoders wait so many seconds for the next answer.
 const PATIENCE: u32 = 5;
 /// One of so many answers is looked at, to see how much of it was new.
@@ -197,9 +199,11 @@ pub struct Encoders {
 
 impl Encoders {
     fn take(&self, coding: Coding, level: u8, number: u32, learned: Option<&Arc<Learned>>) -> Option<Taught> {
-        if self.busy.get() >= MANY {
+        if self.busy.get() >= MANY.min(memory::room_here() / SIZE) {
+            here().lacks_encoders();
             return None;
         }
+        here().has_encoder(true);
         self.busy.set(self.busy.get() + 1);
         self.most.set(self.most.get().max(self.busy.get()));
         let mut spare = self.spare.borrow_mut();
@@ -216,9 +220,12 @@ impl Encoders {
     }
 
     fn keep(&self, taught: Taught) {
+        here().has_encoder(false);
         self.busy.set(self.busy.get() - 1);
         self.idle.set(0);
-        self.spare.borrow_mut().push(taught);
+        if !memory::is_short() {
+            self.spare.borrow_mut().push(taught);
+        }
     }
 
     /// What is to be learned from an answer.

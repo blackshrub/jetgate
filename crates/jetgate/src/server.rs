@@ -6,7 +6,7 @@ use crate::{
     faults, http1, http2, http3,
     known::Visitor,
     mail::Mailbox,
-    net,
+    memory, net,
     numbers::Handshakes,
     part::Part,
     rights::Rights,
@@ -522,6 +522,10 @@ impl Worker {
         let counted = Counted(&self.shared.loads[self.number]);
         let socket = Socket::accepted(descriptor);
         let live = &self.setup.live;
+        memory::watch();
+        if memory::is_used_up() {
+            return;
+        }
         let (peer, server) = match live.door_at(door) {
             // Whoever may open a local socket is on this machine.
             Some(Door { address: None, .. }) => (SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),

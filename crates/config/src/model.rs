@@ -18,6 +18,8 @@ use std::{
 #[derive(Clone, Default)]
 pub struct Config {
     pub workers: Option<usize>,
+    /// The most memory for visitors. Otherwise it is as much as the system can give.
+    pub memory: Option<u64>,
     /// The words that name a file from the folder of the configuration.
     pub relative: Vec<(At, String)>,
     /// The files with keys, passwords and other secrets, as the configuration names them.
