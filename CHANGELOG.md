@@ -122,6 +122,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Measurements
 
+- [Benchmark exports](docs/numbers.md#rebuild-the-tables-and-charts) keep the original pass numbers when a server misses a pass.
+  The publisher checks every load and percentile before replacing tables and distinguishes disturbed runs from missing responses.
 - [Throughput by workload](docs/numbers.md#throughput-by-workload) now labels the lowest ratio even when another server leads.
   The connection tables identify the fastest competitor and show both rates in requests per second.
 - The [benchmark tables](docs/numbers.md#throughput-by-core-count) and charts now use the core count from the current samples.

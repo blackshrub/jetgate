@@ -59,6 +59,12 @@ GROUPS = (
 )
 
 
+def cases_for(field, cores):
+    """The exact load names used by both the tables and the charts."""
+    return {case.replace("FEW", f"{4 * cores} connections")
+            for _, _, loads in GROUPS for test, case, _ in loads if test == field}
+
+
 def compared(field, measure):
     """The clock of a new connection starts after its handshake, and a steady load sets the rate itself."""
     return not (field.endswith("handshakes") and measure in ("p99", "p999")) and (field, measure) != ("steady", "rate")
@@ -83,7 +89,10 @@ def verdict(cell, measure):
     best = (max if more else min)(passes, key=lambda name: middle(passes[name], measure))
     mine, its = middle(own, measure), middle(passes[best], measure)
     times = mine / its if more else its / mine
-    near = min(own) <= max(passes[best]) and min(passes[best]) <= max(own) if len(own) > 2 else abs(times - 1) < 0.03
+    if min(len(own), len(passes[best])) >= 3:
+        near = min(own) <= max(passes[best]) and min(passes[best]) <= max(own)
+    else:
+        near = abs(times - 1) < 0.03
     return best, times, "level" if near else "ahead" if times > 1 else "behind"
 
 
@@ -126,7 +135,7 @@ def evidence(measured):
                         servers[server].append([round(100 * min(row["busy"] for row in rows)), round(100 * max(max(row["application_busy"], row["wrk_busy"]) for row in rows))])
                 if servers:
                     counts = {row["connections"] for (which, _), rows in samples.items() if which == real for row in rows}
-                    cell = {"connections": max(counts), "servers": servers, "silent": sorted(server for which, server in silent if which == real)}
+                    cell = {"connections": max(counts), "servers": servers, "silent": sorted(server for which, server in silent if which == real and server not in servers)}
                     cells[cores] = cell | {"said": {measure: [best, float(f"{times:.4g}"), how] for measure, *_ in MEASURES for best, times, how in [verdict(cell, measure) or ("", 0, "")] if best}}
             if cells:
                 found.append({"id": re.sub(r"[^a-z0-9]+", "-", f"{field} {case}".lower()).strip("-"), "title": name, "field": field, "case": case, "guarded": guarded(field), "absent": not_there(field), "cells": cells})
@@ -161,8 +170,8 @@ def every_sample(measured, out):
     lines.writerow(["cores", "firewall", "workload", "load", "server", "pass", *keys])
     for (cores, field), (samples, _) in sorted(measured.items()):
         for (case, server), rows in sorted(samples.items()):
-            for number, row in enumerate(rows, 1):
-                lines.writerow([cores, "on" if guarded(field) else "off", field, case, server, number, *(row.get(key, "") for key in keys)])
+            for row in rows:
+                lines.writerow([cores, "on" if guarded(field) else "off", field, case, server, row["pass"], *(row.get(key, "") for key in keys)])
 
 
 def shown(value, measure):

@@ -20,7 +20,7 @@ from pathlib import Path
 from statistics import median
 
 import lanes
-from evidence import GROUPS, MEASURES, compared, held
+from evidence import MEASURES, cases_for, compared, held
 from report import check_load
 
 LEVEL = 0.03
@@ -40,8 +40,7 @@ def measure(programs, folder, numbers, tests):
 
 def samples(path, cores, test):
     """One clean reading for each expected load, including retries after interference."""
-    missing = {case.replace("FEW", f"{4 * cores} connections")
-               for _, _, loads in GROUPS for field, case, _ in loads if field == test}
+    missing = cases_for(test, cores)
     with path.open() as source:
         head = json.loads(source.readline())
         if head["cores"] != cores or not missing:

@@ -18,6 +18,7 @@ from statistics import median
 
 import pictures
 from common import ATTACKS, guarded, split
+from evidence import cases_for
 from servers import FEWER, FIREWALLS, SERVERS
 
 HERE = Path(__file__).resolve().parent
@@ -206,7 +207,7 @@ FIELDS = {
 
 
 def field_round(path, cores, field, clock, topology, reserved):
-    """Check CPU placement and the clean sample that follows any interrupted attempts. Also returns the servers that gave no answer."""
+    """Check CPU placement and separate clean readings, missing responses and disturbed attempts for each load."""
     with path.open() as source:
         head = json.loads(next(source))
         cpus = head["cpus"]
@@ -218,22 +219,25 @@ def field_round(path, cores, field, clock, topology, reserved):
                 or len(sockets["server"]) != 1 or sockets != head["sockets"]):
             raise ValueError("check the core count, socket and CPU assignments")
         samples, pending, overloaded = {}, set(), set()
+        expected = cases_for(field, cores)
+        names = (FIREWALLS if guarded(field) else SERVERS).keys() | {OURS}
         for line in source:
             row = json.loads(line)
+            key = case, name = row["case"], row["failed"] if "failed" in row else row["server"]
+            if case not in expected or name not in names:
+                raise ValueError(f"unexpected load or server for {field} on {cores} cores: {key}")
+            if key in samples or key in overloaded or ("failed" in row and "server" in row):
+                raise ValueError(f"duplicate result for {key}")
             if "failed" in row:
                 # A server that starts but cannot carry the load even with more time has a result too. Ours may not have this one.
-                if row["failed"] == OURS or True not in (row.get("no_responses"), row.get("refused")) or "seconds" not in row:
+                if name == OURS or True not in (row.get("no_responses"), row.get("refused")) or "seconds" not in row:
                     raise ValueError(f'{row["failed"]} failed on {row["case"]}. Review the run log.')
-                overloaded.add((row["case"], row["failed"]))
+                pending.discard(key)
+                overloaded.add(key)
                 continue
-            key = case, name = row["case"], row["server"]
-            if name not in (FIREWALLS if guarded(field) else SERVERS) and name != OURS:
-                raise ValueError(f"unexpected server {name}")
-            if not re.fullmatch(r"[\w ,/.-]+", case):
-                raise ValueError("check the case name")
-            if (key in samples or row["round"] != 1 or row["cores"] != cores
+            if (row["round"] != 1 or row["cores"] != cores
                     or row["cpus"] != cpus["server"] or row["sockets"] != sockets["server"]):
-                raise ValueError(f"duplicate or misplaced sample for {key}")
+                raise ValueError(f"misplaced sample for {key}")
             if row.get("disturbed"):
                 pending.add(key)
                 continue
@@ -244,15 +248,16 @@ def field_round(path, cores, field, clock, topology, reserved):
             # A new connection each time costs the client so much that it uses the second thread of its cores too.
             loaders = {topology[c] for c in cpus["wrk"]}
             check_load(row, cores, field, sum(place in loaders for place in topology.values()) if field.endswith("handshakes") else len(cpus["wrk"]))
-            metrics = [row[k] for k in ("requests_s", "p99_ms", "cpu_us", "pss_mb", "mhz")]
-            if field in ("http2", "http3") or "p999_ms" in row:
-                times = [row[k] for k in ("p50_ms", "p90_ms", "p99_ms", "p999_ms") if k in row]
-                metrics += times
-                if times != sorted(times):
-                    raise ValueError(f"inconsistent latency for {key}")
+            try:
+                times = [row[k] for k in ("p50_ms", "p90_ms", "p99_ms", "p999_ms")]
+            except KeyError as error:
+                raise ValueError(f"missing {error} for {key}. Check the latency data in the run log.") from error
+            metrics = [*times, row["requests_s"], row["cpu_us"], row["pss_mb"], row["mhz"]]
             if ((field in ("http2", "http3")) != ("streams" in row)
                     or not all(type(x) in (int, float) and math.isfinite(x) and x > 0 for x in metrics)):
                 raise ValueError(f"invalid measurement for {key}")
+            if times != sorted(times):
+                raise ValueError(f"inconsistent latency for {key}")
             # Only thousands of connections are opened before the count starts, see connections.py.
             if ("warm_s" in row) != ("warm_requests" in row) or ("warm_s" in row) != (field.endswith("curve") and int(case.split()[0]) >= 1024):
                 raise ValueError(f"a warm-up that does not belong to {key}")
@@ -267,45 +272,26 @@ def field_round(path, cores, field, clock, topology, reserved):
                 raise ValueError(f"check CPU use and frequency for {key}")
             samples[key] = row
     # A competitor whose attempts were all disturbed has no result at this load, and the table says so. Ours needs a clean one.
-    if any(name == OURS for _, name in pending) or not samples:
-        raise ValueError(f"no clean measurement for {sorted(pending) or path.name}")
+    missing = sorted(case for case in expected if (case, OURS) not in samples)
+    if missing:
+        raise ValueError(f"missing clean {OURS} measurements for {field} on {cores} cores. Check the run log for {missing}")
     if guarded(field) and field != "guardedcurve":
         said = path.with_suffix(".txt").read_text().splitlines()
         who = [f"all {len(FIREWALLS) + 1} servers"] if field == "with" else {name for _, name in samples}
         if not all(f"{name} answered 403 to the {len(ATTACKS)} attacks" in said for name in who):
             raise ValueError("missing firewall check")
-    return samples, overloaded
+    return samples, overloaded, pending
 
 
 def field_tables(cores, field, samples, overloaded):
     """Keep the actual load separate from the requested number of connections. `overloaded` counts the passes without an answer."""
     names = (FIREWALLS if guarded(field) else SERVERS).keys() | {OURS}
-    cases = {case for case, _ in samples}
-    if field in ("curve", "guardedcurve"):
-        expected = {f"{n} connections" for n in (1, 4, 16, 64, 256, 1024, 4096, 10240)}
-    elif field in ("without", "with"):
-        expected = {DIFFERENT, SAME} if guarded(field) else {DIFFERENT, SAME, LARGE, f"same request, {4 * cores} connections"}
-    else:
-        prefix, count = {
-            "files": ("file,", 3), "cache": ("from the cache,", 4), "https": ("HTTPS,", 3),
-            "http2": ("HTTP/2,", 2), "http3": ("HTTP/3,", 2), "handshakes": ("HTTPS, a new connection", 1),
-            "guardedhttps": ("HTTPS,", 3), "guardedhandshakes": ("HTTPS, a new connection", 1),
-            "steady": ("steady,", 2),
-        }[field]
-        if len(cases) != count or not all(case.startswith(prefix) for case in cases):
-            raise ValueError(f"expected {count} cases for {field} on {cores} cores")
-        expected = cases
-    if cases != expected:
-        raise ValueError(f"check the cases for {field} on {cores} cores: {sorted(cases ^ expected)}")
-    missing = sorted(case for case in cases if (case, OURS) not in samples)
-    if missing:
-        raise ValueError(f"missing {OURS} measurements for {field} on {cores} cores. Check the run log for {missing}")
     tables = defaultdict(dict)
     for (case, name), rows in samples.items():
-        settings = {(r["connections"], r.get("streams", 1), r["threads"], "p999_ms" in r) for r in rows}
+        settings = {(r["connections"], r.get("streams", 1), r["threads"]) for r in rows}
         if len(settings) != 1:
-            raise ValueError(f"inconsistent load or latency measurements for {case}, {name}")
-        connections, streams, threads, _ = settings.pop()
+            raise ValueError(f"inconsistent load for {case}, {name}")
+        connections, streams, threads = settings.pop()
         tables[case, connections, streams, threads][name] = rows
     title = f"## {cores} cores · {FIELDS[field]} · firewall {'on' if guarded(field) else 'off'}"
     out = [title]
@@ -313,16 +299,16 @@ def field_tables(cores, field, samples, overloaded):
         load = f"Connections used {connections:,} · Load threads {threads}"
         if streams > 1:
             load += f" · {streams} streams per connection"
+        passes = len(samples[case, OURS])
         silent = {name: count for (which, name), count in overloaded.items() if which == case}
+        disturbed = {name: passes - len(rows) - silent.get(name, 0) for name, rows in entries.items()}
         slow = sorted(name for name, rows in entries.items() if any("second_try_s" in r for r in rows))
         if field in ("curve", "guardedcurve"):
             case = f"Connections requested {int(case.split()[0]):,}"
         out.append(f"### {case} · {load}")
         metrics = {"requests_s": "Requests/s"}
         if not field.endswith("handshakes"):
-            for name, words in (("p50_ms", "p50 (ms)"), ("p90_ms", "p90 (ms)"), ("p99_ms", "p99 (ms)"), ("p999_ms", "p99.9 (ms)")):
-                if all(name in row for rows in entries.values() for row in rows):
-                    metrics[name] = words
+            metrics.update(p50_ms="p50 (ms)", p90_ms="p90 (ms)", p99_ms="p99 (ms)", p999_ms="p99.9 (ms)")
         metrics.update(cpu_us="CPU (µs/request)", pss_mb="Peak PSS (MB)")
         body = []
         for name, rows in sorted(entries.items(), key=lambda pair: -median(r["requests_s"] for r in pair[1])):
@@ -333,7 +319,10 @@ def field_tables(cores, field, samples, overloaded):
         out.append(table([":Server", *metrics.values(), "Min server CPU", "Max helper CPU"], body))
         if silent:
             out.append("No answer, or connections closed and errors, in two attempts, the second four times as long: "
-                       + ", ".join(f"{name} (in {n} of {n + len(entries.get(name, []))} passes)" for name, n in sorted(silent.items())) + ".")
+                       + ", ".join(f"{name} (in {n} of {passes} passes)" for name, n in sorted(silent.items())) + ".")
+        if any(disturbed.values()):
+            out.append("Only disturbed attempts in some passes: "
+                       + ", ".join(f"{name} (in {n} of {passes} passes)" for name, n in sorted(disturbed.items()) if n) + ".")
         if slow:
             out.append("Measured four times as long, after an attempt without a usable answer: " + ", ".join(slow) + ".")
         if absent := sorted(names - entries.keys() - silent.keys()):
@@ -389,13 +378,15 @@ def field_samples(root):
                 if len(paths) != most[field]:
                     raise ValueError(f"check the pass numbers for {field} on {cores} cores")
                 samples, overloaded, tested = defaultdict(list), Counter(), None
-                for _, path in sorted(paths.items()):
-                    current, silent = field_round(path, cores, field, clock, topology, reserved)
-                    if tested not in (None, current.keys() | silent):
+                for number, path in sorted(paths.items()):
+                    current, silent, disturbed = field_round(path, cores, field, clock, topology, reserved)
+                    attempted = current.keys() | silent | disturbed
+                    if tested is not None and tested != attempted:
                         raise ValueError("the servers or cases differ between passes")
-                    tested = current.keys() | silent
+                    tested = attempted
                     overloaded.update(silent)
                     for key, row in current.items():
+                        row["pass"] = number
                         samples[key].append(row)
                 measured[cores, field] = samples, overloaded
         return passes, clock, measured
@@ -403,9 +394,9 @@ def field_samples(root):
         raise SystemExit(f"Check the field results in {path}. {error}") from error
 
 
-def field_results(root, only=None):
+def field_results(root, only=None, *, checked=None):
     """All tables of a field run, or those for one number of cores. It leaves the published comparison as it is."""
-    passes, clock, measured = field_samples(root)
+    passes, clock, measured = checked if checked is not None else field_samples(root)
     result = [
         "# Field measurements" + (f" on {only} cores" if only else ""),
         f"Passes per workload {passes} · CPU frequency limit {clock:g} MHz",

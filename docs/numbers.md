@@ -263,6 +263,11 @@ From the repository root, run `python3 bench/report.py --check` to compare the p
 If a table or chart differs, run `python3 bench/publish.py bench/results/field` to rebuild it. This keeps the original samples
 and measurement date. Run the check again to confirm the result.
 
+Before replacing any table, the publisher checks the load names, the server results and all four latency percentiles
+(p50, p90, p99 and p99.9) in each clean sample. The `pass` column in `all.csv` keeps the number from the sample file.
+If a server first responds on pass 2, its first row for that load is numbered 2. Run `python3 bench/test_report.py`
+to check these cases without running a benchmark.
+
 ## Test method
 
 [`bench/field.sh`](../bench/field.sh) runs the tests. [`bench/publish.py`](../bench/publish.py) turns the output into the tables and charts on this page.
@@ -310,8 +315,10 @@ To repeat the tests, use a machine with no other workloads.
   connections than requested. The charts group tests by the requested load. The complete tables give the actual count for each test.
 - **Samples.** Every server starts afresh for each pass and a sample takes between one and five seconds. It counts only if other programs
   used at most 1% of the cores meanwhile. Otherwise it is repeated up to four times. If all attempts of another server are
-  disturbed, the complete table says that it has no result. With more than one pass, throughput, 99th percentile and processor time
-  are the median. Memory is the highest value (proportional set size). It is compared only between servers that sent at least as many
+  disturbed, the complete table says that it has no result. With more than one pass, we report median throughput, latency and
+  processor time across the clean passes. When both servers have at least three clean passes, overlapping ranges count as a tie.
+  With fewer passes for either server, differences below 3% count as a tie.
+  Memory is the highest value (proportional set size). It is compared only between servers that sent at least as many
   responses as there were connections, because a server needs no memory for connections it has not accepted yet.
 - **Attacks.** Before each test with a firewall every server has to answer four attacks with 403, over HTTPS too.
 - **Servers that give no answer.** A server without a single response in a sample gets a second one with four times the time. If there is none

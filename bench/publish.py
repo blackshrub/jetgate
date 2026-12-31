@@ -304,11 +304,14 @@ def main():
         output = target.resolve()
         if root in output.parents or output in root.parents or (target == raw and root == output):
             sys.exit(f"Publishing would overwrite the input in {root}. Copy the samples to a separate folder and use that folder instead.")
-    passes, clock, measured = field_samples(root)
+    checked_runs = field_samples(root)
+    passes, clock, measured = checked_runs
     running = still_running(FIELDS.keys() - {field for _, field in measured})
     repeated = more_passes(measured, passes)
     machine = the_machine(root)
     sizes = sorted({cores for cores, _ in measured})
+    # Finish checking all loads before replacing any of the published files.
+    reports = {cores: field_results(root, cores, checked=checked_runs) + "\n" for cores in sizes}
     small, large = sizes[0], pictures.headline_cores(sizes)
     (without, memory), (guarded, more_memory) = pair(measured, large, "without"), pair(measured, large, "with")
     samples = measured[large, "without"][0]
@@ -326,19 +329,24 @@ def main():
     everything = evidence(measured)
     ahead, level, behind = tally(everything)
     guarded_ahead, guarded_level, guarded_behind = tally(everything, True)
+    ties = ("For single runs, differences below 3% count as ties." if passes == 1 and not repeated else
+            "With at least three clean passes per server, overlapping ranges count as ties. Otherwise, differences below 3% count as ties.")
     marks = {
         "without": plain, "with": load + ".\n\n" + checked,
         "sizes": growth(measured, "without"), "sizes-with": growth(measured, "with"),
         "scenes": scenes(measured, large), "scenes-small": scenes(measured, small) if small != large else "", "connections": few_to_many(measured, large),
         "places": f"jetgate leads in **{ahead} of {ahead + level + behind}** comparisons. {f'We recorded {level} ties. ' if level else ''}{f'Other servers led in {behind} comparisons.' if behind else 'No other server took the lead.'} With the firewall on, jetgate leads\n"
                   f"in **{guarded_ahead} of {guarded_ahead + guarded_level + guarded_behind}**. For each workload, metric and core count ({', '.join(map(str, sizes))}), we compare jetgate\n"
-                  f"with the best result from any other server. {'For single runs, differences below 3% count as ties' if passes == 1 else f'We report the median of {passes} runs and count overlapping ranges as ties'}."
-                  + (f"\n{repeated[:-1]}, and overlapping ranges count as ties." if repeated else "")
+                  f"with the best result from any other server. {ties}"
+                  + (f"\n{repeated}" if repeated else "")
                   + (f"\n\n{running}" if running else ""),
         "behind": table(["", ":Measured", "jetgate", "Best", "Difference", ":Server"], lost(everything)) if behind else "None.",
         "machine": f"- **Machine.** {machine['processor']} with {machine['cores']} cores at {clock / 1000:.1f} GHz, Linux {machine['kernel']}, rented for these tests, with nothing else running. The last\n"
                    f"  sample is of {machine['day']}.",
     }
+    whole = {"passes": passes, "running": running.replace("\n", " "), "repeated": repeated, "mhz": clock, "machine": machine, "places": placed(root, sizes), "measures": [[short, words_of, unit, more] for short, _, words_of, unit, more in MEASURES], **everything}
+    shown = numbers(without, guarded, memory, more_memory)
+    marks |= {"why": lines(why(json.loads(shown), large)), "leads": leads(everything)}
     missing = SERVERS.keys() - without[DIFFERENT].keys()
     if missing:
         print(f"without a result on {large} cores:", ", ".join(sorted(missing)))
@@ -357,17 +365,13 @@ def main():
     if raw.exists():
         shutil.rmtree(raw)
     raw.mkdir(parents=True)
-    for cores in sizes:
-        words_of = field_results(root, cores) + "\n"
+    for cores, words_of in reports.items():
         (KEPT / f"{cores}-cores.md").write_text(words_of)
         (raw / f"{cores}-cores.txt").write_text(words_of)
     with (raw / "all.csv").open("w") as out:
         every_sample(measured, out)
     # The website draws its map from this while it is built, and a reader who opens a comparison loads the same file.
-    whole = {"passes": passes, "running": running.replace("\n", " "), "repeated": repeated, "mhz": clock, "machine": machine, "places": placed(root, sizes), "measures": [[short, words_of, unit, more] for short, _, words_of, unit, more in MEASURES], **everything}
     (site / "src/all.json").write_text(json.dumps(whole, ensure_ascii=False, separators=(",", ":")) + "\n")
-    shown = numbers(without, guarded, memory, more_memory)
-    marks |= {"why": lines(why(json.loads(shown), large)), "leads": leads(everything)}
     filled(HERE.parent / "docs/numbers.md", marks)
     front(HERE.parent / "README.md", json.loads(shown), everything, lost(everything), running, large, measured)
     (site / "src/numbers.json").write_text(shown)
