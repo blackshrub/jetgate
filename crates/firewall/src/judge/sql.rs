@@ -203,7 +203,36 @@ pub fn runs(s: &[u8]) -> bool {
 /// Whether that is so without a doubt: it is a statement of its own, or has comments between its words, as no language for filters has them. This does
 /// not depend on what else stands in the text, so nobody can hide a statement between ordinary words.
 pub fn surely_runs(s: &[u8]) -> bool {
-    may_be_sure(s) && runs_somehow(s, true)
+    sets_columns(s) || may_be_sure(s) && runs_somehow(s, true)
+}
+
+/// Whether the text ends a value of an UPDATE and writes more columns, the last of which ends with the quote of the program: `ann',role='admin`
+fn sets_columns(s: &[u8]) -> bool {
+    let Some(first) = memchr2(b'\'', b'"', s) else { return false };
+    let quote = s[first];
+    let after = |s: &[u8]| -> usize {
+        let mut at = 0;
+        loop {
+            at += s[at..].iter().take_while(|c| c.is_ascii_whitespace()).count();
+            match s[at..].strip_prefix(b"/*").and_then(|rest| memmem::find(rest, b"*/")) {
+                Some(length) => at += length + 4,
+                None => return at,
+            }
+        }
+    };
+    let mut rest = &s[first + 1..];
+    loop {
+        rest = &rest[after(rest)..];
+        let Some(column) = rest.strip_prefix(b",") else { return false };
+        let column = &column[after(column)..];
+        let length = column.iter().take_while(|c| is_name(**c) || matches!(c, b'`' | b'.')).count();
+        let Some(value) = column[length..][after(&column[length..])..].strip_prefix(b"=").filter(|_| length > 0) else { return false };
+        let Some(value) = value[after(value)..].strip_prefix(&[quote]) else { return false };
+        match memchr(quote, value) {
+            Some(end) => rest = &value[end + 1..],
+            None => return true,
+        }
+    }
 }
 
 /// Whether there is a comment or one of the words without which nothing in `s` can be sure. Most texts have none, and are not read any further.
@@ -1474,6 +1503,8 @@ mod tests {
     #[test]
     fn finds_what_changes_a_statement() {
         let missed = [
+            "ann',password='x",
+            "ann', age = '5' /* a */ , `role`='admin",
             "select session_user;",
             "1; select current_user",
             "1 OR 1=1",
@@ -1526,6 +1557,15 @@ mod tests {
     }
 
     #[test]
+    fn knows_an_update_of_more_columns() {
+        let is = |text: &str| super::sets_columns(text.as_bytes());
+        assert!(["ann',password='x", "ann', age = '5' /* a */ , `role`='admin", "\",a.b=\""].into_iter().all(is));
+        let texts =
+            ["name='ann',role='admin'", "5', height=\"6", "it's a, b='c", "a',b", "a',='b", "a',b='c'", "a',b='c' or d", "',/*", "'"];
+        assert!(!texts.into_iter().any(is));
+    }
+
+    #[test]
     fn knows_what_no_database_would_run() {
         let found = [
             "",
@@ -1538,6 +1578,7 @@ mod tests {
             "1,2,3",
             "1---",
             "1YNN",
+            "name='ann',role='admin'",
             "Rock 'n' Roll",
             "It's 5 o'clock",
             "O'Neil",

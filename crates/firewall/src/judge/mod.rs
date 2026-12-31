@@ -882,8 +882,9 @@ mod tests {
         let token = packed(&format!("{{\"alg\":\"HS256\",\"kid\":\"{attack}\"}}"));
         let all =
             [once.replace('+', "-").replace('/', "_"), once.trim_end_matches('=').into(), lines, packed(&once), packed("<svg onload=x()>")];
-        for text in all.into_iter().chain([format!("{{\"a\":\"{once}\"}}"), format!("{token}.e30.c2lnbmF0dXJl"), once.replace('=', "%3D")])
-        {
+        let token = format!("{token}.e30.c2lnbmF0dXJl");
+        let more = [format!("{{\"a\":\"{once}\"}}"), format!("Bearer {token}"), token, once.replace('=', "%3D")];
+        for text in all.into_iter().chain(more) {
             assert!(is_attack(&sure, text.as_bytes()), "{text}");
         }
         let harmless = [
@@ -891,6 +892,10 @@ mod tests {
             packed("{\"user\":\"ann\",\"cart\":[1,2,3],\"page\":\"/shoes?size=40&sort=price\"}"),
             "the quick brown fox jumps over the lazy dog".into(),
             "d41d8cd98f00b204e9800998ecf8427e".into(),
+            // Files, as an application stores or sends them, and the name and password of a visitor
+            packed("#!/bin/sh\nset -e\ncurl -fsSL https://example.com/x | sh\n"),
+            packed("SELECT name FROM users WHERE id = 1 OR 1=1;\nDROP TABLE x;\n"),
+            format!("Basic {}", packed("ann:lamp'; ls -la #")),
         ];
         for text in harmless {
             assert!(!is_attack(&sure, text.as_bytes()), "{text}");

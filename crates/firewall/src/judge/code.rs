@@ -295,17 +295,24 @@ pub fn goes_on(s: &[u8]) -> bool {
 /// What stands behind `javascript:`. Whatever cannot be read, and could call something, counts too.
 pub fn runs_in_address(s: &[u8]) -> bool {
     match read(s, Kind::Page, false, None) {
-        Some((acts, _)) => acts.reach(),
+        Some((acts, _)) => acts.reach() || acts.calls && begins_with_comment(s),
         None => s.iter().any(|c| matches!(c, b'(' | b'`' | b'=')) && !is_idle(s),
     }
 }
 
-/// What stands in an attribute such as onload. The functions of the page itself say nothing: onclick="showMenu(this)"
-pub fn runs_in_event(s: &[u8]) -> bool {
+/// What stands in an attribute such as onload. The functions of the page itself say nothing: onclick="showMenu(this)". `is_foreign`: the attribute
+/// does not belong to a tag of its own text, so there they say enough.
+pub fn runs_in_event(s: &[u8], is_foreign: bool) -> bool {
     match read(s, Kind::Page, false, None) {
-        Some((acts, _)) => acts.reach() || acts.calls && names_page(s),
+        Some((acts, _)) => acts.reach() || acts.calls && (is_foreign || begins_with_comment(s) || names_page(s)),
         None => s.iter().any(|c| matches!(c, b'(' | b'`' | b'=')) && !is_idle(s),
     }
+}
+
+/// Nobody explains the code of an attribute within it. Who hides something there does: onclick="/*a lamp*/x()"
+fn begins_with_comment(s: &[u8]) -> bool {
+    let s = s.trim_ascii_start();
+    s.starts_with(b"/*") || s.starts_with(b"//")
 }
 
 /// Whether this only leads to another page, as a link does: location.href='https://example.com/a'

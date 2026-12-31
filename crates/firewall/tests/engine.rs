@@ -111,6 +111,14 @@ fn a_value_in_base64_is_opened() {
         &[("GET /items?filter=RGVhciBNcyBTbWl0aCwgeW91ciB0YWJsZSBpcyByZWFkeSBhdCA3Lg", "", b"")],
         &[(&query, "", b"", 202024), ("POST /items", JSON, json.as_bytes(), 202024), ("POST /items", "", value.as_bytes(), 202024)],
     );
+    // #!/bin/sh\nset -e\ncurl -fsSL https://example.com/x | sh\nrm -rf /tmp/x\n
+    let script = "IyEvYmluL3NoCnNldCAtZQpjdXJsIC1mc1NMIGh0dHBzOi8vZXhhbXBsZS5jb20veCB8IHNoCnJtIC1yZiAvdG1wL3gK";
+    let bodies = [
+        format!("{{\"message\":\"Add a script\",\"content\":\"{script}\"}}"),
+        format!("{{\"kind\":\"Secret\",\"data\":{{\"run.sh\":\"{script}\"}}}}"),
+        format!("{{\"attachments\":[{{\"content\":\"{script}\",\"filename\":\"run.sh\",\"type\":\"text/x-sh\"}}]}}"),
+    ];
+    check(&bodies.each_ref().map(|body| ("POST /api/files", JSON, body.as_bytes())), &[]);
 }
 
 /// Texts for a model, queries for a database and states of machines are free at the addresses that belong to them. Whoever sends a request chooses what
@@ -207,6 +215,27 @@ fn an_object_of_a_program_is_found_in_every_type_and_a_long_file_passes() {
             ("POST /cart", FORM, taken, 202030),
             ("PUT /a.php", "image/jpeg", &program, 200075),
         ],
+    );
+}
+
+#[test]
+fn the_name_of_a_file_stays_in_its_folder_and_is_no_program() {
+    let form =
+        |name: &str| format!("--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"{name}\"\r\n\r\nx\r\n--b--\r\n").into_bytes();
+    let (parts, right) =
+        ("multipart/form-data; boundary=b", ["a..b.txt", "photos/2026/a.jpg", "..a.jpg", "report...pdf", "index.php.pdf"].map(form));
+    let wrong = [
+        ("../../a.txt", 202012),
+        ("a/../../b.jpg", 202012),
+        ("..%2fa.jpg", 202012),
+        ("..", 202012),
+        ("a.php%00.jpg", 202010),
+        ("a.asp;.jpg", 202010),
+    ]
+    .map(|(name, rule)| (form(name), rule));
+    check(
+        &right.each_ref().map(|body| ("POST /upload", parts, &body[..])),
+        &wrong.each_ref().map(|(body, rule)| ("POST /upload", parts, &body[..], *rule)),
     );
 }
 

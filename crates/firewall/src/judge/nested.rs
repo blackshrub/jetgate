@@ -1,9 +1,9 @@
 //! Texts that hold other texts: GraphQL documents, JSON and base64.
 //!
 //! An application takes such a value apart before it does anything with it. So what counts is each text in it, not the signs around them.
-use std::borrow::Cow;
-
 use crate::transform::base64_decode;
+use memchr::{memchr, memchr_iter};
+use std::borrow::Cow;
 
 /// Selections within selections of GraphQL. Nobody asks for more.
 const DEEPEST: usize = 64;
@@ -145,12 +145,18 @@ pub fn of_base64(s: &[u8]) -> Vec<Vec<u8>> {
     if !may_be_base64(s) {
         return Vec::new();
     }
+    // Authorization: Bearer eyJhbGciOi….eyJzdWIiOi….…
+    let token = memchr(b' ', s).filter(|at| s[..*at].iter().all(u8::is_ascii_alphabetic)).map(|at| &s[at + 1..]);
+    let token = token.filter(|token| memchr_iter(b'.', token).count() >= 2 && memchr(b' ', token).is_none());
+    let s = token.unwrap_or(s);
+    let is_token = memchr(b'.', s).is_some();
     let decoded = s.split(|c| *c == b'.').filter(|part| part.len() >= SHORTEST).map(|part| {
         let mut text = Vec::with_capacity(part.len() / 4 * 3 + 3);
         base64_decode(part, true, &mut text);
         text
     });
-    decoded.filter(|text| is_text(text)).collect()
+    // Lines are a file that somebody stores or sends: a script for a repository, a Secret of Kubernetes, something attached to a mail.
+    decoded.filter(|text| is_text(text) && (is_token || memchr(b'\n', text).is_none())).collect()
 }
 
 fn is_text(s: &[u8]) -> bool {

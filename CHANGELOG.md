@@ -272,6 +272,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   inside.
 - **Forms in any body:** the engine also looks for a form in a body that starts like UTF-16 text and in one of the type `multipart/mixed`, because
   some applications read every body as a form.
+- **Names of uploaded files:** the engine refuses a file whose [name leads out of its folder](docs/firewall.md#what-is-checked), such as
+  `../../a.txt`, and a program behind a name such as `a.asp;.jpg`.
 - **Limit of work:** the engine spends a [limited number of steps](docs/firewall.md#how-the-engine-decides) on each value and each request.
 - **Large and binary bodies:** the limit of 8 MB no longer applies to a raw upload that is no text, with `rules owasp` either. Calls of Google Web
   Toolkit are checked text by text.

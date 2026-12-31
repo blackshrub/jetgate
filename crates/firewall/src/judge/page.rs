@@ -3,23 +3,31 @@ use super::{
     code::{self, Kind},
     effort,
 };
-use memchr::{memchr, memchr_iter, memchr2_iter, memmem};
-use std::{borrow::Cow, mem};
+use memchr::{memchr, memchr_iter, memchr2, memchr2_iter, memmem};
+use std::{borrow::Cow, cell::OnceCell, mem};
 
 /// Names of attributes with a script in them, without the `on` before them.
-const EVENTS: &str = " abort activate afterprint afterscriptexecute afterupdate animationcancel animationend animationiteration animationstart auxclick beforeactivate beforecopy beforecut \
-     beforedeactivate beforeeditfocus beforeinput beforematch beforepaste beforeprint beforescriptexecute beforetoggle beforeunload beforeupdate begin blur bounce cancel canplay canplaythrough \
-     cellchange change click close command contextlost contextmenu contextrestored controlselect copy cuechange cut dataavailable datasetchanged datasetcomplete dblclick deactivate drag dragdrop \
-     dragend dragenter dragexit dragleave dragover dragstart drop durationchange emptied end ended error errorupdate filterchange finish focus focusin focusout formchange formdata forminput \
-     fullscreenchange fullscreenerror gotpointercapture hashchange help input invalid keydown keypress keyup languagechange layoutcomplete load loadeddata loadedmetadata loadend loadstart \
-     losecapture lostpointercapture mediacomplete mediaerror message messageerror mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup mousewheel move moveend movestart offline \
-     online outofsync pagehide pagereveal pageshow pageswap paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerrawupdate \
-     pointerup popstate progress propertychange ratechange readystatechange redo rejectionhandled repeat reset resize resizeend resizestart resume reverse rowdelete rowenter rowexit rowinserted \
-     rowsdelete rowsenter rowsinserted scroll scrollend scrollsnapchange scrollsnapchanging search securitypolicyviolation seek seeked seeking select selectionchange selectstart show slotchange \
-     stalled start stop storage submit suspend syncrestored timeerror timeupdate toggle touchcancel touchend touchmove touchstart trackchange transitioncancel transitionend transitionrun \
-     transitionstart undo unhandledrejection unload urlflip volumechange waiting webkitanimationend webkitanimationiteration webkitanimationstart webkitfullscreenchange webkitfullscreenerror \
-     webkitmouseforcechanged webkitmouseforcedown webkitmouseforceup webkitmouseforcewillbegin webkitplaybacktargetavailabilitychanged webkitpresentationmodechanged webkittransitionend \
-     webkitwillrevealbottom wheel zoom ";
+const EVENTS: &str = " abort activate afterprint afterscriptexecute afterupdate animationcancel animationend animationiteration animationstart appinstalled \
+    auxclick beforeactivate beforecopy beforecut beforedeactivate beforeeditfocus beforeinput beforeinstallprompt beforematch beforepaste \
+    beforeprint beforescriptexecute beforetoggle beforeunload beforeupdate beforexrselect begin blur bounce cancel canplay canplaythrough \
+    cellchange change click close command contentvisibilityautostatechange contextlost contextmenu contextrestored controlselect copy \
+    cuechange cut dataavailable datasetchanged datasetcomplete dblclick deactivate devicelight devicemotion deviceorientation \
+    deviceorientationabsolute drag dragdrop dragend dragenter dragexit dragleave dragover dragstart drop durationchange emptied encrypted end \
+    ended error errorupdate filterchange finish focus focusin focusout formchange formdata forminput fullscreenchange fullscreenerror \
+    gamepadconnected gamepaddisconnected gesturechange gestureend gesturestart gotpointercapture hashchange help input interest invalid \
+    keydown keypress keyup languagechange layoutcomplete load loadeddata loadedmetadata loadend loadstart locationchange losecapture \
+    loseinterest lostpointercapture mediacomplete mediaerror message messageerror mousedown mouseenter mouseleave mousemove mouseout mouseover \
+    mouseup mousewheel move moveend movestart mozfullscreenchange mozfullscreenerror mozorientationchange offline online orientationchange \
+    outofsync pagehide pagereveal pageshow pageswap paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove \
+    pointerout pointerover pointerrawupdate pointerup popstate progress promptaction promptdismiss propertychange ratechange readystatechange \
+    redo rejectionhandled repeat reset resize resizeend resizestart resume reverse rowdelete rowenter rowexit rowinserted rowsdelete rowsenter \
+    rowsinserted scroll scrollend scrollsnapchange scrollsnapchanging search securitypolicyviolation seek seeked seeking select \
+    selectionchange selectstart show slotchange snapchanged snapchanging stalled start stop storage submit suspend syncrestored timeerror \
+    timeupdate toggle touchcancel touchend touchforcechange touchmove touchstart trackchange transitioncancel transitionend transitionrun \
+    transitionstart undo unhandledrejection unload urlflip userproximity validationstatuschange volumechange waiting waitingforkey \
+    webkitanimationend webkitanimationiteration webkitanimationstart webkitcurrentplaybacktargetiswirelesschanged webkitfullscreenchange \
+    webkitfullscreenerror webkitmouseforcechanged webkitmouseforcedown webkitmouseforceup webkitmouseforcewillbegin \
+    webkitplaybacktargetavailabilitychanged webkitpresentationmodechanged webkittransitionend webkitwillrevealbottom wheel zoom ";
 
 /// Whether a page with `s` in it would run something that comes from `s`.
 pub fn runs(s: &[u8]) -> bool {
@@ -49,7 +57,7 @@ pub fn surely_runs(s: &[u8]) -> bool {
         || memchr2_iter(b'<', b'"', &s).chain(memchr_iter(b'\'', &s)).next().is_some() && handles_event(&s)
         || in_address(&s, 1)
         || code::goes_on(&s)
-        || memchr(b'<', &s).is_some() && !is_whole(&s) && takes_password(&s)
+        || memchr(b'<', &s).is_some() && !is_whole(&s) && takes_fields(&s)
 }
 
 /// With every %41 as the sign that it stands for. Nothing: there is none.
@@ -75,26 +83,28 @@ fn in_page(s: &[u8]) -> bool {
         || without_tags(&plain).is_some_and(|text| has_tag(&text, false) || handles_event(&text) || code::runs(&text, Kind::Page))
 }
 
-/// A form that sends a password to another server.
-fn takes_password(s: &[u8]) -> bool {
-    contains(s, "password")
-        && effort::tries(memchr_iter(b'<', s)).any(|at| {
-            let tag = &s[at + 1..memchr(b'>', &s[at..]).map_or(s.len(), |n| at + n)];
-            let value = |tag: &[u8], name: &[u8]| {
-                let at = memmem::find(&tag.to_ascii_lowercase(), name)? + name.len();
-                let value = tag[at..].trim_ascii_start().strip_prefix(b"=")?.trim_ascii_start();
-                Some(value[value.iter().take_while(|c| matches!(c, b'\'' | b'"')).count()..].to_ascii_lowercase())
-            };
-            tag.len() > 4
-                && tag[..4].eq_ignore_ascii_case(b"form")
-                && value(tag, b"action").is_some_and(|to| [&b"//"[..], b"http://", b"https://"].iter().any(|front| to.starts_with(front)))
-                && value(&s[at..], b"type").is_some()
-                && memmem::find_iter(&s[at..].to_ascii_lowercase(), b"password").any(|n| {
-                    let before = s[at..at + n].trim_ascii_end();
-                    let before = before.strip_suffix(b"\"").or(before.strip_suffix(b"'")).unwrap_or(before).trim_ascii_end();
-                    before.strip_suffix(b"=").is_some_and(|before| before.trim_ascii_end().to_ascii_lowercase().ends_with(b"type"))
-                })
-        })
+/// A form that sends a password to another server, or one that does not end, so that the next fields of the page belong to it as well.
+fn takes_fields(s: &[u8]) -> bool {
+    if !contains(s, "<form") {
+        return false;
+    }
+    effort::spend(s.len() / 2);
+    let s = s.to_ascii_lowercase();
+    let last_password = memmem::rfind_iter(&s, b"password").find(|at| {
+        let before = s[..*at].trim_ascii_end();
+        let before = before.strip_suffix(b"\"").or(before.strip_suffix(b"'")).unwrap_or(before).trim_ascii_end();
+        before.strip_suffix(b"=").is_some_and(|before| before.trim_ascii_end().ends_with(b"type"))
+    });
+    let last_end = memmem::rfind(&s, b"</form");
+    effort::tries(memmem::find_iter(&s, b"<form")).any(|at| {
+        let tag = &s[at..memchr(b'>', &s[at..]).map_or(s.len(), |n| at + n)];
+        effort::spend(tag.len() / 8);
+        let action = memmem::find(tag, b"action").and_then(|n| tag[n + 6..].trim_ascii_start().strip_prefix(b"="));
+        let action =
+            action.map(|value| &value[value.iter().take_while(|c| c.is_ascii_whitespace() || matches!(c, b'\'' | b'"')).count()..]);
+        action.is_some_and(|to| [&b"//"[..], b"http://", b"https://"].iter().any(|front| to.starts_with(front)))
+            && (last_end.is_none_or(|end| end < at) || last_password.is_some_and(|password| password > at))
+    })
 }
 
 /// A tag with a script for one of the libraries that read pages, written without quotes: ng-click=$event.view.alert(1)
@@ -120,7 +130,7 @@ fn acts(s: &[u8], depth: u8) -> bool {
         || in_address(s, depth)
         || in_style(s)
         || contains(s, "+adw") && contains(s, "utf-7")
-        || !is_whole(s) && (takes_password(s) || binds(s))
+        || !is_whole(s) && (takes_fields(s) || binds(s))
 }
 
 /// Without the signs that browsers go over within words, and with the plain letters that programs make of some others:
@@ -282,6 +292,7 @@ fn is_active(rest: &[u8], inside: &[u8], is_whole: bool, has_data: bool) -> bool
             || is(&["base"]) && is_own()
             || is(&["iframe"]) && !has(&["srcdoc"])
             || is(&["meta"]) && !has(&["refresh", "cookie"]))
+        || is(&["iframe"]) && is_embedded(inside)
     {
         return false;
     }
@@ -295,6 +306,20 @@ fn is_active(rest: &[u8], inside: &[u8], is_whole: bool, has_data: bool) -> bool
         || is(&["use"]) && has(&["data:"])
         || has_data && has(&["datasrc", "dataformatas"])
         || is_split(rest, b"script")
+}
+
+/// A video or a map as every editor puts it into a text: an address on another server with a path, in quotes, and a size or the right to fill the
+/// screen. That page has no way into this one.
+fn is_embedded(inside: &[u8]) -> bool {
+    let address = |quote: u8| -> Option<&[u8]> {
+        let at = memmem::find(&inside.to_ascii_lowercase(), &[b" src=", &[quote][..]].concat())? + 6;
+        inside[at..].split(|c| *c == quote).next()
+    };
+    let Some(address) = address(b'"').or_else(|| address(b'\'')) else { return false };
+    let path = address.strip_prefix(b"https:").unwrap_or(address).strip_prefix(b"//");
+    path.and_then(|rest| rest.splitn(2, |c| *c == b'/').nth(1)).is_some_and(|path| !path.is_empty())
+        && ["width", "height", "allowfullscreen"].iter().any(|word| contains(inside, word))
+        && !["srcdoc", "opacity", "fixed", "<"].iter().any(|word| contains(inside, word))
 }
 
 /// `s`: begins with this word, and there are signs between its letters: s/cript, scr\ipt
@@ -413,6 +438,7 @@ fn handles_event(s: &[u8]) -> bool {
         return false;
     }
     let markup = s.iter().position(|c| matches!(c, b'<' | b'"' | b'\'' | b'`'));
+    let (first_tag, end) = (memchr2(b'<', b'>', s), OnceCell::new());
     effort::tries(memchr2_iter(b'o', b'O', s)).any(|at| {
         if !matches!(s.get(at + 1), Some(b'n' | b'N'))
             || at > 0 && (s[at - 1].is_ascii_alphanumeric() || matches!(s[at - 1], b'_' | b'-' | b'.' | b'$'))
@@ -433,6 +459,7 @@ fn handles_event(s: &[u8]) -> bool {
             return false;
         }
         let in_markup = markup.is_some_and(|m| m < at);
+        let in_tag = first_tag.is_some_and(|tag| tag < at);
         // onload="yes", or onload=1; in a list that is not a tag
         let is_word = {
             let value = value.strip_prefix(b"\\").unwrap_or(value);
@@ -475,10 +502,36 @@ fn handles_event(s: &[u8]) -> bool {
         }
         // Nobody knows an event with another name, so there the code has to be whole.
         if known {
-            !value.is_empty() && !is_word && does(&code::runs_in_event)
+            !value.is_empty() && !is_word && {
+                let is_foreign = !in_tag && ends_value(&s[..at]) || end.get_or_init(|| end_of_text(s)).is_some_and(|end| end < at);
+                does(&|code| code::runs_in_event(code, is_foreign))
+            }
         } else {
             word.len() >= 3 && in_markup && !is_word && does(&|code| code::runs(code, Kind::Page))
         }
+    })
+}
+
+/// Whether the text ends the value of an attribute that the page has begun: `lamp" title="`. A quote is left over.
+fn ends_value(before: &[u8]) -> bool {
+    effort::spend(before.len() / 8);
+    memchr2(b'"', b'\'', before).is_some_and(|first| memchr_iter(before[first], before).count() % 2 == 1)
+}
+
+/// Where the text ends a part of the page that holds no tags, and that it has not begun itself: `</textarea><img `
+fn end_of_text(s: &[u8]) -> Option<usize> {
+    let names = ["textarea", "title", "style", "script", "noscript", "xmp"];
+    let mut is_seen = [false; 6];
+    effort::spend(s.len() / 4);
+    memmem::find_iter(s, b"</").find(|at| {
+        let rest = &s[at + 2..];
+        let is = |name: &str| rest.len() > name.len() && rest[..name.len()].eq_ignore_ascii_case(name.as_bytes());
+        let name = names.iter().zip(&mut is_seen).find(|(name, is_seen)| !**is_seen && is(name));
+        name.is_some_and(|(name, is_seen)| {
+            *is_seen = true;
+            effort::spend(at / 4);
+            !contains(&s[..*at], &format!("<{name}"))
+        })
     })
 }
 
@@ -725,6 +778,16 @@ mod tests {
             "<input type=\"button\" action=\"confirm(1)\">",
             "<b/%25%36%66%25%36%65mouseover=alert(1)>",
             "<img src=\"livescript:[code]\">",
+            "lamp\" title=\"red\" onclick=\"//\nx()//",
+            "lamp' onclick='x(1)' title='",
+            "<iframe src=\"https://example.com/a\" width=\"1\" onload=\"alert(1)\"></iframe>",
+            "<iframe src=\"https://example.com/a\" style=\"opacity:0;width:100%\"></iframe>",
+            "<iframe src=\"https://example.com/\" width=\"9\"></iframe>",
+            "</textarea><img title=\"a\" src=\"b\" onerror=\"x()\">",
+            "<b class='a' onclick='// a lamp\nx`red`//'>b</b>",
+            "<b oncontentvisibilityautostatechange=\"/*a*/x()//b\" style=\"content-visibility:auto\">c</b>",
+            "<math title='a'><a href='javascript:/*b*/x()//c'>d</a></math>",
+            "a<form action=//example.com>b<input name=\"c\">",
         ]
         .into_iter()
         .filter(|text| !runs(text.as_bytes()));
@@ -768,6 +831,12 @@ mod tests {
             "data:font/woff;charset=utf-8;base64,d09GRgABAAAAAEpQABQAAAAAhjA",
             "javascript:(void)",
             "javascript: void(*);",
+            "class=\"a\" onclick=\"help()\"",
+            "<iframe width=\"560\" src=\"https://video.example.com/embed/a?b=c\" title=\"A film\" allowfullscreen></iframe>",
+            "<div><iframe src='//maps.example.com/a' style='position:absolute;width:100%;height:100%'></iframe></div>",
+            "<title>a</title><b onclick=\"help()\">b</b>",
+            "<a href=\"javascript:// nothing to do\">a</a>",
+            "<form action=\"https://example.com/subscribe\"><input name=\"mail\"></form>",
             "<button onclick=\"checkValidation(this)\">",
             "<body onload=\"document._l();\">",
             "'`484Dw,[JL8jE),;&lw(zM b1#4>ONXMM=*U(",

@@ -52,7 +52,8 @@ Most requests contain nothing that resembles an attack, so the engine spends its
 
 The readers also examine what is packed inside a value: JSON, forms, GraphQL and several layers of URL encoding. A value of 16 or more
 characters that is entirely Base64 is decoded, and so are the parts of a login token (JWT) between its dots. The readers then examine the text
-inside. If the decoded bytes are not text, or only a part of the value is Base64, the value is examined as it was sent.
+inside. If the decoded bytes are not text, or only a part of the value is Base64, the value is examined as it was sent. A decoded text of several
+lines is a file and is not examined, so an API can receive a script for a repository, a Secret of Kubernetes or something attached to a mail.
 
 The source code of the readers and the rules is available under the license of jetgate. The model is a file with
 [a license of its own](../licenses/firewall-model.txt): it is free on any number of servers, also in a business and with a jetgate that you
@@ -102,7 +103,8 @@ and the values of a JSON or XML document.
   with one exception: some applications read any body as a form, so parts such as `&name=value` are checked if somebody could have written
   the value. A few such bytes in a text do not make it a file.
 - **Programs for the server:** a `PUT` that would store a program where the server runs it, such as `/shell.jsp`, receives status 403. So does
-  an object of Java or .NET in a body, which runs when an application opens it.
+  an object of Java or .NET in a body, which runs when an application opens it. The engine also refuses an upload if the name of the file is that
+  of a program, such as `shell.php`, or leads out of its folder, such as `../../a.txt`.
 - **Files left behind:** addresses under which people look for dumps, databases, logs, settings and keys receive status 403, for example
   `/backup/shop.sql`, `/storage/logs/app.log`, `/nginx.conf` and `/ssl/server.key`. Downloads such as `/install.sh`, and the files of a
   repository such as `/raw/main/db/schema.sql`, pass.
@@ -115,8 +117,8 @@ and the values of a JSON or XML document.
 - **GraphQL:** a query in the field `query` is recognized by its form. The rules that mistake its brackets and dollar signs for commands or
   code are not applied to it. All other rules check it, and every rule checks its variables.
 - **User submissions:** people can mention a system file in a sentence. The firewall accepts HTML from editors and email when its
-  tags and attributes cannot run code. It rejects scripts. If your users write about commands and programs, use
-  [`profile markdown`](#interfaces-and-kinds-of-text).
+  tags and attributes cannot run code. It rejects scripts. With the engine, an embedded video passes, and a form that sends a password to another
+  server does not. If your users write about commands and programs, use [`profile markdown`](#interfaces-and-kinds-of-text).
 - **Language models:** people ask them about code, commands and SQL. The texts of a call to `/v1/chat/completions`, `/v1/completions`,
   `/v1/embeddings` and the interfaces of Azure, Gemini, Vertex AI and Bedrock are therefore not taken for attacks. Neither are the arguments of
   a tool that is called over MCP at `/mcp` or `/messages`. Everything else in such a call is checked. Other addresses, such as `/api/chat`,
