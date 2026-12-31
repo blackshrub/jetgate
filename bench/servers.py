@@ -15,6 +15,12 @@ from pathlib import Path
 IMAGES = Path(os.environ.get("IMAGES", "/nowhere"))
 #: How many idle connections to the application a server keeps for each worker, if it counts them for all workers together.
 KEPT = 128
+JETGATE_ONLY = "--jetgate-only"
+
+
+def competitors(chosen, field):
+    """Keep the application and rule sources available even when comparing only jetgate."""
+    return () if chosen == [JETGATE_ONLY] else chosen or field
 
 
 def kept(s):

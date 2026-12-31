@@ -33,7 +33,7 @@ from common import (
     tried,
     wrk,
 )
-from servers import FEWER, FIREWALLS, SERVERS, WARM, program
+from servers import FEWER, FIREWALLS, SERVERS, WARM, competitors, program
 
 APPLICATION, PORT = 38080, 38081
 STEPS = {0: (1, 4, 16, 64, 256), 10240: (1024, 4096, 10240)}
@@ -83,7 +83,7 @@ def main():
             return configure(found, what)
         return None
 
-    for name in [*(chosen or field), "jetgate"]:
+    for name in [*competitors(chosen, field), "jetgate"]:
         for room, steps in STEPS.items():
             # On two cores Apache closed connections when it had exactly as many threads as there were.
             room = int(os.getenv("BENCH_ROOM", room)) or 512 * (name == "Apache")

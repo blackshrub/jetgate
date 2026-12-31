@@ -83,14 +83,24 @@ ATTACKS = [
 ]
 
 
+def enter_namespaces():
+    """Re-execute this process once and check both namespaces before changing anything."""
+    here = [os.readlink(f"/proc/self/ns/{kind}") for kind in ("net", "mnt")]
+    pid = str(os.getpid())
+    parent = os.environ.pop("BENCH_PARENT_NS", "").split()
+    if not parent:
+        env = os.environ | {"BENCH_PARENT_NS": " ".join([pid, *here])}
+        os.execvpe("unshare", ["unshare", "--net", "--mount", "--propagation", "private", sys.executable, *sys.argv], env)
+    if len(parent) != 3 or parent[0] != pid or any(ns in parent for ns in here):
+        sys.exit("The network or mount namespace did not change. Check unshare and restart the benchmark.")
+
+
 def isolate():
     """Starts the script again in a network and a file system view of its own.
 
     There no packet filter of this machine slows a server down, and nothing the servers write stays behind.
     """
-    if "ISOLATED" not in os.environ:
-        os.environ["ISOLATED"] = "1"
-        os.execvp("unshare", ["unshare", "--net", "--mount", sys.executable, *sys.argv])
+    enter_namespaces()
     if APART:
         os.sched_setaffinity(0, map(int, APART))
 

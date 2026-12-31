@@ -13,7 +13,8 @@ within version 1.
   original samples. Previously, the command deleted its input and stopped.
 - All [benchmark results](docs/numbers.md) now come from the released version 1.0.0. They include the reverse proxy with 1 to 10,240 connections
   and the firewall off, and the page lists the four comparisons in which another server leads.
-- [`bench/against.py`](bench/against.py) compares two versions of jetgate in every test of the benchmark.
+- [Comparing two versions](docs/numbers.md#comparing-two-versions) now runs only jetgate as the server under test, checks
+  p99.9 latency and rejects incomplete or mismatched runs. The workloads verify network and mount isolation before setup.
 
 ### Moving from another web server
 
@@ -64,6 +65,8 @@ within version 1.
 - [`jetgate explain`](docs/help.md#try-it-as-this-visitor) tries the request of one visitor and shows which line decides.
 
 ### Changes of the configuration
+
+- The [configuration guide](docs/configuration.md) explains how to name a file such as `access` where a keyword is also valid.
 
 - [`jetgate changes`](docs/running.md#returning-to-an-earlier-configuration) lists saved configurations and backups. After a rejected
   reload, `jetgate back` gives separate commands to inspect the rejected edits and restore the previous running configuration.

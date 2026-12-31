@@ -1,90 +1,130 @@
 #!/usr/bin/env python3
-"""Shows whether a new version of jetgate is nowhere slower than an older one. Every release has to pass this.
+"""Check a new version of jetgate for performance regressions before release.
 
-usage: bench/calm.sh python3 bench/against.py OLD NEW          (as root, on a machine that has nothing else to do)
+usage: IMAGES=FOLDER bench/calm.sh python3 bench/against.py OLD NEW          (as root, on a machine that has nothing else to do)
        python3 bench/against.py --read FOLDER                  (reads the results of such a run again)
 
 Both programs do every test of field.sh, by themselves and in turn. The results go to ./against. A value counts as worse when the median of
 the new version is more than 3% behind and all of its rounds are behind all rounds of the old one. Among hundreds of values this also
 happens by chance, so the tests with such a value are done again in as many rounds, and only what is still behind in all of them counts.
-ROUNDS=3 and CORES="2 8 32" are what it takes without other wishes, ONLY="with https" takes these tests. It ends with 1 if anything is worse.
+The defaults are ROUNDS=3 and CORES="2 8 32". ONLY="with https" selects two workloads. A regression or an incomplete run exits with 1.
 """
 
+import fcntl
 import json
+import math
 import os
-import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
 from statistics import median
 
-HERE = Path(__file__).resolve().parent
-#: What is compared, its name, and whether more is better.
-MEASURES = {
-    "requests_s": ("requests per second", True),
-    "p99_ms": ("99% answered within", False),
-    "cpu_us": ("CPU time per request", False),
-    "pss_mb": ("memory", False),
-}
+import lanes
+from evidence import GROUPS, MEASURES, compared, held
+from report import check_load
+
 LEVEL = 0.03
-#: Runs a test without the other servers.
-ALONE = f"import runpy, sys; sys.path.insert(0, {str(HERE)!r}); import servers; servers.SERVERS.clear(); servers.FIREWALLS.clear(); " \
-    "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
 
 
-def prepare():
-    sys.path.insert(0, str(HERE))
-    import lanes
-
-    real = subprocess.Popen
-    lanes.subprocess.Popen = lambda command, **how: real([command[0], "-c", ALONE, *command[1:]], **how)
-    return lanes
-
-
-def measure(lanes, programs, folder, numbers, cores):
+def measure(programs, folder, numbers, tests):
+    # Save the plan first. Even when both runs stop at the same point, --read must see what is missing.
+    with (folder / "runs.txt").open("a") as plan:
+        for number in numbers:
+            for test, cores in tests:
+                print(f"{cores}/{test}-{number}.jsonl", file=plan)
     for number in numbers:
-        # Neither of them is always the first one.
         for name in ("old", "new") if number % 2 else ("new", "old"):
-            place = folder / name
-            place.mkdir(parents=True, exist_ok=True)
-            os.chdir(place)
             print(f"{name}:", flush=True)
-            sys.argv = ["lanes.py", str(programs[name]), str(number), str(number), *cores]
-            lanes.main()
+            lanes.run(programs[name], number, number, tests, folder / name / "results", jetgate_only=True)
 
 
-def results(place):
-    """The values of each round for each case."""
-    if (failed := place / "results/failed.txt").exists():
-        sys.exit(f"{failed}:\n{failed.read_text()}")
-    found = defaultdict(list)
-    for path in sorted(place.glob("results/*/*.jsonl")):
-        test = path.stem.rsplit("-", 1)[0]
-        for line in path.read_text().splitlines():
-            row = json.loads(line)
-            if row.get("server") == "jetgate" and not row.get("disturbed"):
-                for measure in MEASURES.keys() & row.keys():
-                    found[int(path.parent.name), test, row["case"], measure].append(row[measure])
-    return found
+def samples(path, cores, test):
+    """One clean reading for each expected load, including retries after interference."""
+    missing = {case.replace("FEW", f"{4 * cores} connections")
+               for _, _, loads in GROUPS for field, case, _ in loads if field == test}
+    with path.open() as source:
+        head = json.loads(source.readline())
+        if head["cores"] != cores or not missing:
+            raise ValueError("unexpected workload or core count")
+        cpus = head["cpus"]
+        if len(cpus["server"]) != cores or not cpus["wrk"]:
+            raise ValueError("check the CPU assignments")
+        for row in map(json.loads, source):
+            if row.get("failed") == "jetgate":
+                raise ValueError(f"jetgate failed on {row['case']}: {row['reason']}")
+            if row.get("server") != "jetgate":
+                continue
+            case = row["case"]
+            if case not in missing or row["round"] != 1 or row["cores"] != cores or row["cpus"] != cpus["server"]:
+                raise ValueError(f"duplicate or misplaced reading for {case}")
+            if row.get("disturbed"):
+                continue
+            missing.remove(case)
+            counts = row["connections"], row["threads"], row.get("streams", 1)
+            if not all(type(n) is int and n > 0 for n in (*counts, row["requests"])) or not held(row, "memory"):
+                raise ValueError(f"invalid count or too few responses for {case}")
+            # Handshakes use sibling threads as well, which the core list does not include.
+            check_load(row, cores, test, row["threads"] if test.endswith("handshakes") else len(cpus["wrk"]))
+            yield case, (*counts, row.get("second_try_s")), row
+    if missing:
+        raise ValueError(f"no clean reading for {sorted(missing)}")
+
+
+def results(place, expected):
+    """Keep pass numbers and actual load alongside the values so neither can silently change."""
+    if (failed := place / "failed.txt").exists():
+        sys.exit(f"Check the failed runs in {failed} and repeat the comparison.\n{failed.read_text()}")
+    paths = {path.relative_to(place) for path in place.glob("*/*.jsonl")}
+    if not paths or expected is not None and paths != expected:
+        sys.exit(f"Incomplete results in {place}. Check runs.txt and repeat the comparison.")
+    found, loads, passes = defaultdict(list), {}, defaultdict(set)
+    path = place
+    try:
+        for relative in sorted(paths):
+            path = place / relative
+            cores = int(relative.parent.name)
+            test, _, number = path.stem.rpartition("-")
+            if cores < 1 or str(cores) != relative.parent.name or int(number) < 1 or str(int(number)) != number:
+                raise ValueError("invalid core count or pass number")
+            passes[cores, test].add(int(number))
+            for case, counts, row in samples(path, cores, test):
+                loads[cores, test, case, number] = counts
+                for short, key, *_ in MEASURES:
+                    if compared(test, short):
+                        value = row[key]
+                        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                            raise ValueError(f"invalid {key} for {case}")
+                        found[cores, test, case, key].append(value)
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError, OSError) as error:
+        sys.exit(f"Check {path} and repeat the comparison. {error}")
+    for (cores, test), numbers in passes.items():
+        if max(numbers) != len(numbers):
+            sys.exit(f"Missing pass for {test} on {cores} cores in {place}. Repeat the comparison.")
+    return loads, found
 
 
 def judge(folder):
-    old, new = results(folder / "old"), results(folder / "new")
-    if not old or old.keys() != new.keys():
-        sys.exit(f"The two versions do not have the same results: {sorted(map(str, old.keys() ^ new.keys()))[:5]}")
+    plan = folder / "runs.txt"
+    expected = set(map(Path, plan.read_text().splitlines())) if plan.exists() else None
+    first, old = results(folder / "old/results", expected)
+    second, new = results(folder / "new/results", expected)
+    if first != second:
+        sys.exit("The versions used different loads or passes. Repeat the comparison with the same settings.")
+    measures = {key: (label, more) for _, key, label, _, more in MEASURES}
     worse, better = [], []
     for key in sorted(old):
-        (name, is_more), before, after = MEASURES[key[3]], old[key], new[key]
-        if not median(before):
+        (name, is_more), before, after = measures[key[3]], old[key], new[key]
+        start, end = median(before), median(after)
+        gain = (end - start) / start
+        if abs(gain) < LEVEL or math.isclose(abs(gain), LEVEL, rel_tol=1e-12):
             continue
-        gain = median(after) / median(before) - 1
         gain = gain if is_more else -gain
         is_behind = max(after) < min(before) if is_more else min(after) > max(before)
         is_ahead = min(after) > max(before) if is_more else max(after) < min(before)
-        line = f"{key[0]:3} cores, {key[1]}, {key[2]}: {name} {median(before):,.4g} -> {median(after):,.4g} ({gain:+.1%})"
-        if gain < -LEVEL and is_behind:
+        line = f"{key[0]:3} cores, {key[1]}, {key[2]}: {name} {start:,.4g} -> {end:,.4g} ({gain:+.1%})"
+        if is_behind:
             worse.append((gain, line, key[:2]))
-        elif gain > LEVEL and is_ahead:
+        elif is_ahead:
             better.append((gain, line))
     print(f"{len(old)} values: {len(worse)} worse, {len(better)} better, {len(old) - len(worse) - len(better)} the same.")
     for title, lines in (("Worse", sorted(worse)), ("Better", sorted(better, reverse=True)[:10])):
@@ -97,22 +137,39 @@ def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
     if sys.argv[1] == "--read":
-        folder = Path(sys.argv[2]).resolve()
-    else:
-        folder = Path("against").resolve()
-        if folder.exists():
-            sys.exit(f"{folder} is there already. Move it away first.")
-        programs = {"old": Path(sys.argv[1]).resolve(), "new": Path(sys.argv[2]).resolve()}
-        lanes, rounds = prepare(), int(os.getenv("ROUNDS", "3"))
-        measure(lanes, programs, folder, range(1, rounds + 1), os.getenv("CORES", "2 8 32").split())
+        sys.exit(bool(judge(Path(sys.argv[2]).resolve())))
+    folder = Path("against").resolve()
+    if folder.exists():
+        sys.exit(f"{folder} is there already. Move it away first.")
+    programs = {"old": Path(sys.argv[1]).resolve(), "new": Path(sys.argv[2]).resolve()}
+    if not os.getenv("IMAGES") or not lanes.APART:
+        sys.exit("Use IMAGES=FOLDER bench/calm.sh python3 bench/against.py OLD NEW on a dedicated machine.")
+    try:
+        rounds = int(os.getenv("ROUNDS", "3"))
+        cores = list(map(int, os.getenv("CORES", "2 8 32").split()))
+    except ValueError:
+        sys.exit("Use positive integers for ROUNDS and CORES.")
+    tests = lanes.workloads(cores)
+    if not tests or rounds < 1 or min(cores) < 1 or len(set(tests)) != len(tests):
+        sys.exit("Choose positive ROUNDS and a nonempty set of workloads and core counts without duplicates.")
+    images = Path(os.environ["IMAGES"]).resolve()
+    os.environ.update(IMAGES=str(images), PATH=f"{images}/bin:{os.environ['PATH']}", BENCH_ROUNDS="1", BENCH_PLACED="1",
+                      LC_ALL="C.UTF-8", PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1")
+    if not os.environ.setdefault("JETGATE_WITHOUT_IO_URING", "1"):
+        del os.environ["JETGATE_WITHOUT_IO_URING"]
+    with open("/run/lock/jetgate-field", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("Another benchmark is running. Wait for it to finish before comparing versions.")
+        folder.mkdir()
+        measure(programs, folder, range(1, rounds + 1), tests)
         again = judge(folder)
-        for cores in sorted({cores for cores, _ in again}):
-            os.environ["ONLY"] = " ".join(sorted(test for number, test in again if number == cores))
-            print(f"Once more with {cores} cores: {os.environ['ONLY']}", flush=True)
-            measure(lanes, programs, folder, range(rounds + 1, 2 * rounds + 1), [str(cores)])
-        if not again:
-            return
-    sys.exit(bool(judge(folder)))
+        if again:
+            repeat = [(test, count) for count, test in sorted(again)]
+            print(f"Testing again: {repeat}", flush=True)
+            measure(programs, folder, range(rounds + 1, 2 * rounds + 1), repeat)
+            sys.exit(bool(judge(folder)))
 
 
 if __name__ == "__main__":

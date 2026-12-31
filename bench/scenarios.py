@@ -51,7 +51,7 @@ from common import (
     tried,
     wrk,
 )
-from servers import CACHES, FEWER, FIREWALLS, QUIC, SERVERS, WARM, program
+from servers import CACHES, FEWER, FIREWALLS, QUIC, SERVERS, WARM, competitors, program
 
 APPLICATION, PORT = 38080, 38081
 #: Streams on one connection at the same time, for HTTP/2 and HTTP/3.
@@ -192,7 +192,7 @@ def main():
         found = able and program(image, path)
         return configure(found, setup(name, PORT, APPLICATION, www, CORES, quic=scene == "http3", **options)) if found else None
 
-    for name in [*(chosen or field), "jetgate"]:
+    for name in [*competitors(chosen, field), "jetgate"]:
         if not (start := command(name)):
             continue
         # The settings of the load are not for the servers.

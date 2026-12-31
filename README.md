@@ -99,7 +99,8 @@ With the firewall on, peak memory was **63.6 MB** for jetgate and **227.0 MB** f
 during the run. Only CPU time scales with request count in this estimate.
 <!-- end -->
 
-Each server ran at its own maximum rate. Multiply the measured microseconds per request by your request count and divide by
+We used the same connection count for each pair. The application or the load generator can limit throughput.
+Multiply the measured microseconds per request by your request count and divide by
 3.6 billion to get CPU core-hours. A lower total can leave room for peak traffic on the same machines. Your bill falls only if
 you can reduce paid capacity or avoid adding more. Repeat the test at your target traffic and response time before you budget.
 

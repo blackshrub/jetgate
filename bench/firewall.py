@@ -30,7 +30,7 @@ from common import (
     stops_attacks,
     wrk,
 )
-from servers import FEWER, FIREWALLS, WARM, program
+from servers import FEWER, FIREWALLS, WARM, competitors, program
 
 APPLICATION, FIRST, OURS = 38080, 38081, 38180
 
@@ -44,7 +44,7 @@ def main():
     www = content({"1k": 1024})
     setups = {base: rules(base) for base in {base for *_, base, _ in FIREWALLS.values()}}
     names, commands = {}, {}
-    for port, name in enumerate(chosen or FIREWALLS, FIRST):
+    for port, name in enumerate(competitors(chosen, FIREWALLS), FIRST):
         image, path, configure, _, base, module = FIREWALLS[name]
         if command := program(image, path):
             what = setup(name, port, APPLICATION, www, CORES, rules=setups[base], module=module)

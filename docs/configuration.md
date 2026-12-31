@@ -58,8 +58,8 @@ Start a line with the directive name. Separate its arguments with spaces. These 
 | `\` | Continues the line in the next row, if it stands at the end |
 | `{path}` | A name in braces is a [value](#values). `\{` is an ordinary brace |
 
-Some directives accept either a keyword or a file name, as in `log off` and `log access.log`. If a file name matches a keyword,
-jetgate treats the bare name as the keyword. Include the folder to refer to the file, for example `./access`.
+Some directives accept either a keyword or a file name, as in `log off` and `log access.log`. jetgate reserves unquoted
+bare words for current and future keywords. For a file named `access`, write `log ./access`.
 
 jetgate ignores indentation and blank lines. A block for a path needs no braces if it contains a single line, such as `/images/* expires 30d`
 in the example above.

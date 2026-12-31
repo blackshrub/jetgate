@@ -268,10 +268,8 @@ To repeat the tests, use a machine with no other workloads.
 
 1. Install the servers with `bench/images.sh`, `bench/sources.sh` and `bench/loads.sh`.
 2. Install the firewalls with `bench/firewalls.sh`.
-3. Run `bench/calm.sh bench/field.sh JETGATE`. See [`bench/servers.py`](../bench/servers.py) for each server’s configuration.
-
-[`bench/against.py`](../bench/against.py) compares two versions of jetgate in all of these tests. We run it before each release. A new
-version that is slower than the one before in any test does not go out.
+3. Set `IMAGES` to the folder from steps 1 and 2 and run `IMAGES=/path/to/images bench/calm.sh bench/field.sh JETGATE`.
+   See [`bench/servers.py`](../bench/servers.py) for each server’s configuration.
 
 - **The tested program.** This is the released version 1.0.0 for x86-64 (SHA-256 `60968c46c826abe9…`). It was built with
   [`bench/learn.py`](../bench/learn.py), which builds it twice and lets the compiler learn from a run of the server in between
@@ -331,6 +329,22 @@ version that is slower than the one before in any test does not go out.
 - **Traefik.** With 64 connections and the firewall on it used more than 12 GB of memory. It is therefore tested by itself, with 4
   connections for each core, after 6 seconds of requests with 2 cores and up to 36 with 32. The developers of its plugin describe it as
   an early version.
+
+### Comparing two versions
+
+Before a release, [`bench/against.py`](../bench/against.py) runs the workloads above with just the two versions of jetgate.
+On a dedicated test machine with the same tools and images, run
+`IMAGES=/path/to/images bench/calm.sh python3 bench/against.py OLD NEW` as root. Use the paths to the two programs.
+`bench/calm.sh` stops timers and changes CPU settings on the machine. Each workload checks that it has its own network
+and mount namespaces before it changes TCP settings or mounts temporary storage.
+
+The programs alternate starting order over three rounds on 2, 8 and 32 cores. We compare throughput, p99 and p99.9 latency,
+CPU time per request and memory. We omit the fixed request rate at steady load and the response timers that start after a handshake.
+If the median gets more than 3% worse and every new reading is worse than every old one, the tool repeats that workload.
+The same rule across all six rounds determines whether the change blocks the release.
+
+Run `python3 bench/against.py --read against` to review the saved results. A failed or missing pass, a missing measurement
+or different loads stop the comparison. Check the logs in `against/old/results` and `against/new/results` before starting a new run.
 
 ## What these results do not show
 

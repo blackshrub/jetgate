@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 from common import APART, all_of, guarded, topology
+from servers import JETGATE_ONLY
 
 BENCH = Path(__file__).resolve().parent
 #: Each test: its script, the seconds of a sample, and about how long it takes, because the longest one starts first.
@@ -52,12 +53,24 @@ def shared():
     return [*free.values()], spare
 
 
-def main():
-    if len(sys.argv) < 5 or not APART:
-        sys.exit(__doc__)
-    jetgate, first, last, *order = sys.argv[1], *map(int, sys.argv[2:])
-    (groups, spare), only = shared(), os.getenv("ONLY", "").split() or [*TESTS]
-    size, most = len(groups[0]), int(os.getenv("LANES", "1"))
+def workloads(order):
+    only = os.getenv("ONLY", "").split() or list(TESTS)
+    if unknown := set(only) - TESTS.keys():
+        sys.exit(f"Choose a workload from {', '.join(TESTS)} instead of {', '.join(sorted(unknown))}.")
+    # A larger server would wait for the client that opens the connections.
+    return [(test, cores) for cores in order for test in only if not test.endswith("handshakes") or cores <= 8]
+
+
+def run(jetgate, first, last, tests, folder=Path("results"), *, jetgate_only=False):
+    if not APART:
+        sys.exit("Start the benchmark with bench/calm.sh on a dedicated machine.")
+    groups, spare = shared()
+    if not groups or any(cores <= 0 or cores > len(groups) * len(groups[0]) for _, cores in tests):
+        sys.exit("Choose a positive core count and leave cores for the application and the load generator.")
+    size, most = len(groups[0]), 1 if jetgate_only else int(os.getenv("LANES", "1"))
+    if most < 1:
+        sys.exit("Set LANES to 1 or more.")
+    extra = [JETGATE_ONLY] if jetgate_only else []
 
     def room(test, cores):
         """How many groups of cores a test takes: for the server, and for the application and the load."""
@@ -69,8 +82,7 @@ def main():
 
     for number in range(first, last + 1):
         begun = time.monotonic()
-        # A larger server would wait for the client that opens the connections.
-        jobs = [(test, cores) for cores in order for test in only if not test.endswith("handshakes") or cores <= 8]
+        jobs = tests.copy()
         # First the tests with a firewall, which matter most. Of the rest the large ones first and alone. The next round uses the cores the other way round, so nobody always has the same neighbour.
         jobs.sort(key=lambda job: (not guarded(job[0]), -sum(room(*job)), -TESTS[job[0]][2]))
         free, running = [*groups][:: 1 if number % 2 else -1], []
@@ -88,14 +100,14 @@ def main():
                 if len(mine) == len(groups):
                     lane += spare
                 script, seconds, _ = TESTS[test]
-                to = Path("results") / str(cores)
+                to = folder / str(cores)
                 to.mkdir(parents=True, exist_ok=True)
                 files = [to / f"{test}-{number}.{kind}" for kind in ("jsonl", "txt", "err")]
                 files[0].unlink(missing_ok=True)
                 seconds = os.getenv("BENCH_SECONDS") or str(seconds)
                 settings = os.environ | {"BENCH_CORES": str(cores), "BENCH_SAMPLES": str(files[0]), "BENCH_LANE": ",".join(lane), "BENCH_SECONDS": seconds}
                 with files[1].open("w") as out, files[2].open("w") as err:
-                    process = subprocess.Popen([sys.executable, BENCH / script[0], *script[1:], jetgate], env=settings, stdout=out, stderr=err)
+                    process = subprocess.Popen([sys.executable, BENCH / script[0], *script[1:], jetgate, *extra], env=settings, stdout=out, stderr=err)
                 running.append((process, job, mine, files[2], time.monotonic()))
                 jobs.remove(job)
             time.sleep(0.2)
@@ -110,10 +122,13 @@ def main():
                 if process.returncode:
                     why = (errors.read_text().splitlines() or [f"exit status {process.returncode}"])[-1]
                     print(line := f"FAILED: {test}, {cores} cores, round {number}: {why}", flush=True)
-                    with Path("results/failed.txt").open("a") as log:
+                    with (folder / "failed.txt").open("a") as log:
                         print(line, file=log)
         print(f"round {number} done: {time.monotonic() - begun:.0f} seconds", flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) < 5:
+        sys.exit(__doc__)
+    first, last, *order = map(int, sys.argv[2:])
+    run(sys.argv[1], first, last, workloads(order))

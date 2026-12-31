@@ -10,7 +10,7 @@ import functools
 import sys
 
 from common import CORES, FEW, MANY, ROUNDS, SAME, SECONDS, application, content, different, in_turn, isolate, ours, parts, running, setup, wrk
-from servers import SERVERS, program
+from servers import SERVERS, competitors, program
 
 APPLICATION, FIRST, OURS = 38080, 38081, 38180
 
@@ -30,7 +30,7 @@ def main():
         "same request, 64 KB answer": (MANY, SAME, "/64k", 65536),
     }
     names, commands = {}, {}
-    for port, name in enumerate(chosen or SERVERS, FIRST):
+    for port, name in enumerate(competitors(chosen, SERVERS), FIRST):
         image, path, configure, _ = SERVERS[name]
         if command := program(image, path):
             names[port], commands[port] = name, (server, configure(command, setup(name, port, APPLICATION, www, CORES)))
