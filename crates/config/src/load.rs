@@ -1756,6 +1756,18 @@ impl Loader {
         let mut ports: Vec<(Address, bool, bool, bool, bool, &Host)> = Vec::new();
         let mut secure = Vec::new();
         let listens_with_tls = draft.listens.iter().any(|(_, tls, ..)| *tls);
+        if !listens_with_tls
+            && !self.is_translated
+            && let Some(host) = hosts.iter().find(|host| host.tls == Some(true))
+            && let Some(listen) = line.block.iter().flatten().find(|line| line.name() == "listen")
+        {
+            // Not a mistake: a server in front may take the encryption off, and such a file has worked until now.
+            let name = &host.name;
+            let text =
+                format!("{name} is written with https://, but its line listen has no word tls, so this site answers without encryption");
+            let fix = Fix::Line(format!("{} tls", as_written(&listen.words, false)));
+            self.notes.push(Problem::new(listen.at(), text, fix));
+        }
         for host in hosts {
             if !draft.listens.is_empty() {
                 if listens_with_tls {
@@ -5819,6 +5831,26 @@ mod tests {
             "need all\nallow all\nask 127.0.0.1:1",
         ] {
             assert_eq!(notes(fine).1, [""; 0], "{fine}");
+        }
+    }
+
+    #[test]
+    fn a_name_with_https_that_listens_without_tls_is_named() {
+        let notes = |names: &str, listen: &str| {
+            let (_, notes) = read(&format!("{names} {{\nrespond 200\n{listen}\n}}")).unwrap();
+            notes.into_iter().map(|note| (note.at.line, format!("{} {:?}", note.text, note.fix))).collect::<Vec<_>>()
+        };
+        let said = notes("shop.lan https://a.example.com:8443", "listen 127.0.0.1:8443 proxy");
+        assert_eq!((said.len(), said[0].0), (1, 3), "{said:?}");
+        assert!(said[0].1.contains("a.example.com is written with https://"), "{said:?}");
+        assert!(said[0].1.contains("listen 127.0.0.1:8443 proxy tls"), "{said:?}");
+        for (names, listen) in [
+            ("https://a.example.com:8443", "listen 127.0.0.1:8443 tls"),
+            ("https://a.example.com", "listen 80\nlisten 443 tls"),
+            ("a.example.com", "listen 127.0.0.1:8080"),
+            ("http://a.example.com", "listen 127.0.0.1:8080"),
+        ] {
+            assert_eq!(notes(names, listen), [], "{names} {listen}");
         }
     }
 

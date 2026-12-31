@@ -83,7 +83,7 @@ Start a site block with its host name. For multiple names, separate them with co
 
 Names that exist only inside a network, such as `localhost`, `shop.lan` or `192.168.1.10`, use HTTP on port 80. With `https://` in front, they
 use HTTPS with [a certificate that jetgate makes itself](certificates.md#names-inside-your-network). A site with the line
-`listen` uses the addresses and ports given there. Use `tcp://` or `tls://` for [TCP services](tcp.md) that forward whole connections.
+`listen` uses the addresses and ports given there, and HTTPS only where the line has the word `tls`: `listen 127.0.0.1:8443 tls`. Use `tcp://` or `tls://` for [TCP services](tcp.md) that forward whole connections.
 Use `udp://` for [UDP services](udp.md) that
 forward datagrams.
 

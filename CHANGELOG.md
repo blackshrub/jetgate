@@ -267,6 +267,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Files of Caddy:** `localhost` and other local names use HTTPS as in Caddy, and `tls internal` and `local_certs` are read. Version 1.0.0
   served `localhost` over HTTP and refused the others.
 - `jetgate check` names a local name with `https://` that shares a block with public names and therefore has no certificate.
+- A site whose name is written with `https://`, but whose `listen` line has no `tls`, answers without encryption. `jetgate check` now names this
+  line and shows it with [`tls`](docs/configuration.md#sites-and-their-names) at its end.
 
 ### Sites from labels of containers
 
