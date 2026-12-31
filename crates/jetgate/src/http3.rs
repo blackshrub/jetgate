@@ -331,8 +331,7 @@ impl Sender {
     fn collect(&mut self) {
         while self.under_way.front().is_some_and(Asked::has_result) {
             let Some(asked) = self.under_way.pop_front() else { return };
-            // Some networks cannot cut messages into datagrams. What is lost now is sent again.
-            if asked.next().is_some_and(|(result, _)| matches!(-result, libc::EIO | libc::EINVAL)) {
+            if asked.next().is_some_and(|(result, _)| cannot_cut(-result)) {
                 self.most = 1;
             }
             if let Some(message) = asked.take_message() {
@@ -343,15 +342,31 @@ impl Sender {
 
     fn dispatch(&mut self, now: Instant) {
         let mut http = self.shared.http.borrow_mut();
-        while self.under_way.len() < MESSAGES {
+        let mut sent = 0;
+        while self.under_way.len() < MESSAGES && sent < MESSAGES {
             let mut message = self.spare.pop().unwrap_or_default();
             let Some(about) = http.transmit(now, self.most, &mut message.bytes) else {
                 self.spare.push(message);
                 break;
             };
             message.direct(about.to, about.from, about.segment, about.ecn);
+            // The report of io_uring about each message would wake this worker again before much has come in, so that every round is short.
+            if self.under_way.is_empty()
+                && let Some(result) = datagram::give(&*self.socket, &mut message)
+            {
+                if result.is_err_and(|error| cannot_cut(error.raw_os_error().unwrap_or(0))) {
+                    self.most = 1;
+                }
+                self.spare.push(message);
+                sent += 1;
+                continue;
+            }
             let ask = Ask::Message(self.socket.as_raw_fd(), message.raw());
             self.under_way.push_back(here().ask(ask, Keep::Message(message)));
+        }
+        if sent == MESSAGES {
+            // The others get their turn, and then there may be more to send.
+            here().wake(here().current());
         }
         // When the first has left, there is room for more. When the last has, there may be nothing left to do.
         let is_full = self.under_way.len() == MESSAGES;
@@ -370,6 +385,11 @@ impl Sender {
             self.call = Some((due, asked));
         }
     }
+}
+
+/// Some networks cannot cut messages into datagrams. What is lost now is sent again.
+fn cannot_cut(error: i32) -> bool {
+    matches!(error, libc::EIO | libc::EINVAL)
 }
 
 impl Shared {

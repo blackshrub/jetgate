@@ -124,6 +124,16 @@ fn address(raw: &[u8]) -> Option<SocketAddr> {
     }
 }
 
+/// Sends this message at once. Nothing comes back when the socket has no room for it yet.
+pub fn give(through: &impl AsRawFd, message: &mut Message) -> Option<io::Result<()>> {
+    // SAFETY: the message stays where it is until the call is over, and the kernel only reads it.
+    if unsafe { libc::sendmsg(through.as_raw_fd(), message.raw(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) } >= 0 {
+        return Some(Ok(()));
+    }
+    let error = io::Error::last_os_error();
+    (!matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)).then_some(Err(error))
+}
+
 /// Sends datagrams at once, from where they lie. All are as long as `segment`, only the last one may be shorter. A socket that is
 /// connected knows where `to` send them, and they leave from the address `from`.
 pub fn send(through: &impl AsRawFd, to: Option<SocketAddr>, from: Option<IpAddr>, bytes: &[u8], segment: usize) -> io::Result<()> {

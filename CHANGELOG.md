@@ -378,6 +378,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **io_uring on Ubuntu 24.04:** kernels from 6.8.0-136 on refuse a correct request for receive buffers
   ([a mistake in Ubuntu's kernel](https://bugs.launchpad.net/bugs/2162843)). jetgate therefore used epoll there and wrote "using epoll instead
   of io_uring" at every start. It now gets its buffers on these kernels too.
+- **HTTP/3 with io_uring:** a worker sends its packets straight to the socket. Before, a report about each one woke it too early, so it handled
+  fewer requests in one round.
 - A client that connects to an HTTPS port and sends something other than TLS is refused at once, even if its bytes arrive in pieces. Before,
   jetgate could wait for more until the time for the handshake was over.
 - A request in chunks whose last lines contain one without a name and a colon now receives 400. Before, jetgate ignored such a line. If an
