@@ -251,9 +251,22 @@ fn issuer_from(issuer: &model::Issuer, base: &Path) -> Issuer {
             };
             Way::Token { host, token: base.join(token), api: None }
         }
+        model::Dns::Route53(key) => Way::Route53 { key: base.join(key), api: None },
+        model::Dns::Update(server, key) => Way::Update { server: server.clone(), key: base.join(key) },
     });
     let dns = dns.map(|way| Dns { way, seen_at: None });
     Issuer { directory: issuer.url.clone(), staging, email: issuer.email.clone(), binding: issuer.account.clone(), dns }
+}
+
+/// Says why a file with a secret is of no use as it is: nobody can read it, or everybody can.
+fn closed(what: &str, path: &Path, advice: &str) -> Option<String> {
+    let mode = File::open(path).and_then(|file| Ok(file.metadata()?.permissions().mode()));
+    let path = path.display();
+    match mode {
+        Err(e) => Some(format!("the {what} {path} cannot be read: {e}. {advice}")),
+        Ok(mode) if mode & 0o007 == 0 => None,
+        Ok(_) => Some(format!("every user of this machine can open the {what} {path}. Close it with \"chmod 600 {path}\".")),
+    }
 }
 
 /// What keeps those that change the DNS from doing it. Without this look it would show only at the first order.
@@ -270,14 +283,15 @@ pub fn complain(config: &Config, base: &Path, place: &dyn Fn(At) -> String) -> V
                 }
             }
             model::Dns::Token(host, token) => {
-                let path = base.join(token);
-                let mode = File::open(&path).and_then(|file| Ok(file.metadata()?.permissions().mode()));
-                let path = path.display();
-                match mode {
-                    Err(e) => format!("the token {path} cannot be read: {e}. Make a token at {host:?} and write it into this file."),
-                    Ok(mode) if mode & 0o007 == 0 => return None,
-                    Ok(_) => format!("every user of this machine can open the token {path}. Close it with \"chmod 600 {path}\"."),
-                }
+                closed("token", &base.join(token), &format!("Make a token at {host:?} and write it into this file."))?
+            }
+            model::Dns::Route53(key) => {
+                let advice = "Make an access key in the console of AWS and write it into this file, in the form of ~/.aws/credentials.";
+                closed("key", &base.join(key), advice)?
+            }
+            model::Dns::Update(_, key) => {
+                let path = base.join(key);
+                closed("key", &path, &format!("Make one with \"tsig-keygen acme > {}\", also for the DNS server.", path.display()))?
             }
         };
         Some(format!("{}: {why}", place(issuer.at)))

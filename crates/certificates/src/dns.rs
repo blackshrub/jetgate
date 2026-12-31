@@ -4,6 +4,8 @@
 use crate::{
     Control,
     hosts::{Account, DnsHost, Place},
+    route53::Route53,
+    update::Server,
 };
 use std::{
     fs, mem,
@@ -29,6 +31,11 @@ pub enum Way {
     Run(PathBuf),
     /// A company that hosts the DNS, with the file that holds a token for the zone. Only tests ask another address than its own.
     Token { host: DnsHost, token: PathBuf, api: Option<String> },
+    /// Amazon Route 53, with the file that holds a key, in the form of `~/.aws/credentials`.
+    Route53 { key: PathBuf, api: Option<String> },
+    /// A DNS server of the owner that takes changes (RFC 2136), such as BIND, Knot or PowerDNS, with the file that holds the key for them.
+    /// The server is a name or an address, with a port if it is not 53.
+    Update { server: String, key: PathBuf },
 }
 
 /// How long the program may take for one record.
@@ -40,7 +47,7 @@ const SEEN: Duration = Duration::from_secs(120);
 const ANSWER: Duration = Duration::from_secs(2);
 
 const NS: u16 = 2;
-const TXT: u16 = 16;
+pub(crate) const TXT: u16 = 16;
 
 /// Records that are in the DNS until this is dropped.
 pub struct Records<'a> {
@@ -54,6 +61,8 @@ struct Record {
     value: String,
     /// Where it is at the company that hosts the DNS.
     place: Option<Place>,
+    /// The zone it is in at a server of the owner, as soon as it may be there.
+    zone: Option<String>,
 }
 
 impl<'a> Records<'a> {
@@ -63,28 +72,41 @@ impl<'a> Records<'a> {
 
     pub fn add(&mut self, domain: &str, value: String) -> Result<(), String> {
         let name = format!("_acme-challenge.{domain}");
-        let mut place = None;
+        let (mut place, mut zone) = (None, None);
+        let unable = |why| format!("The record {name} could not be added. {why}");
         let added = match &self.dns.way {
             Way::Run(program) => run(program, "add", &name, &value, RUN, Some(self.control)),
             Way::Token { host, token, api } => Account::new(*host, token, api.as_deref(), self.control.clone())
                 .and_then(|account| account.add(domain, &name, &value, &mut place))
-                .map_err(|why| format!("The record {name} could not be added. {why}")),
+                .map_err(unable),
+            Way::Route53 { key, api } => Route53::new(key, api.as_deref(), self.control.clone())
+                .and_then(|account| account.add(domain, &name, &value, &mut place))
+                .map_err(unable),
+            Way::Update { server, key } => {
+                Server::new(server, key, self.control.clone()).and_then(|server| server.add(&name, &value, &mut zone)).map_err(unable)
+            }
         };
         // Also what fails halfway is taken away again.
-        self.set.push(Record { name, value, place });
+        self.set.push(Record { name, value, place, zone });
         added
     }
 
     /// Takes all records away. Returns what somebody should know about those that stay.
     pub fn remove(&mut self) -> Vec<String> {
-        let remove = |Record { name, value, place }: Record| {
+        let remove = |Record { name, value, place, zone }: Record| {
             let removed = match (&self.dns.way, place) {
                 (Way::Run(program), _) => run(program, "remove", &name, &value, REMOVE, None),
                 // Not with the control of the server: this happens also when the server stops.
                 (Way::Token { host, token, api }, Some(place)) => {
                     Account::new(*host, token, api.as_deref(), Arc::default()).and_then(|account| account.remove(&name, &value, &place))
                 }
-                (Way::Token { .. }, None) => Ok(()),
+                (Way::Route53 { key, api }, Some(place)) => {
+                    Route53::new(key, api.as_deref(), Arc::default()).and_then(|account| account.remove(&name, &value, &place))
+                }
+                (Way::Update { server, key }, _) if zone.is_some() => {
+                    Server::new(server, key, Arc::default()).and_then(|server| server.remove(&zone.unwrap_or_default(), &name, &value))
+                }
+                (Way::Token { .. } | Way::Route53 { .. } | Way::Update { .. }, _) => Ok(()),
             };
             Some(format!("Check the DNS record {name} and remove it if it is still there. {}", removed.err()?))
         };
@@ -188,11 +210,7 @@ fn ask(server: SocketAddr, name: &str, kind: u16) -> Option<Vec<(u16, String)>> 
     aws_lc_rs::rand::fill(&mut id).ok()?;
     // One question, and the server may ask others.
     let mut question = [&id[..], &[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]].concat();
-    for part in name.split('.') {
-        question.push(u8::try_from(part.len()).ok().filter(|length| (1..64).contains(length))?);
-        question.extend(part.as_bytes());
-    }
-    question.push(0);
+    question.extend(wire(name)?);
     question.extend(kind.to_be_bytes());
     question.extend([0, 1]);
     socket.send(&question).ok()?;
@@ -241,8 +259,19 @@ fn read(answer: &[u8]) -> Option<Vec<(u16, String)>> {
     Some(records)
 }
 
+/// A name as it stands in a message. `None` if it is none.
+pub(crate) fn wire(name: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(name.len() + 2);
+    for part in name.split('.') {
+        out.push(u8::try_from(part.len()).ok().filter(|length| (1..64).contains(length))?);
+        out.extend(part.as_bytes());
+    }
+    out.push(0);
+    (out.len() < 256).then_some(out)
+}
+
 /// The name that begins here, and where the next field begins.
-fn name_at(answer: &[u8], mut at: usize) -> Option<(String, usize)> {
+pub(crate) fn name_at(answer: &[u8], mut at: usize) -> Option<(String, usize)> {
     let (mut name, mut end) = (String::new(), None);
     // No name has more parts, so one that leads in a circle ends too.
     for _ in 0..128 {

@@ -996,11 +996,33 @@ impl Loader {
                 }
                 "dns" => {
                     let (Some(way), Some(file)) = (words.next(), words.next()) else {
-                        let what = "the word run and a program that changes the DNS, or the word cloudflare, hetzner or digitalocean and the file of a token";
+                        let what = "the word run and a program that changes the DNS, or the word cloudflare, hetzner, digitalocean, route53 or rfc2136 and the file of a token or key";
                         return self.needs(line, Some(word), what).unwrap_or_default();
                     };
                     issuer.at = file.at;
+                    // A key of these two may have a slash in it, but no dot.
+                    let is_path = |word: &Word| word.text.contains('.') || word.text.starts_with(['/', '{']);
                     issuer.dns = Some(match &*way.text {
+                        "route53" if is_path(file) => Dns::Route53(self.secret(file)),
+                        "route53" => {
+                            let fix = "Write the key into a file that only root may read, in the form of ~/.aws/credentials, and the path of this file \
+                                       here, for example: /etc/jetgate/route53.key";
+                            self.wrong(way.at, "\"route53\" needs the path of a file with the key", Fix::Do(fix.to_owned()));
+                            Dns::Route53(PathBuf::new())
+                        }
+                        "rfc2136" => match (address(&file.text, Some(53)), words.next()) {
+                            (Some(Address::Ip(..) | Address::Name(..)), Some(key)) if is_path(key) => {
+                                issuer.at = key.at;
+                                Dns::Update(file.text.clone(), self.secret(key))
+                            }
+                            _ => {
+                                let text = "\"rfc2136\" needs the address of the DNS server and the path of a file with the key";
+                                let fix = "Have tsig-keygen make the key, write it into a file that only root may read, and name both here, for \
+                                           example: dns rfc2136 192.0.2.53 /etc/jetgate/update.key";
+                                self.wrong(way.at, text, Fix::Do(fix.to_owned()));
+                                Dns::Update(String::new(), PathBuf::new())
+                            }
+                        },
                         "run" => Dns::Run(self.file(file)),
                         name @ ("cloudflare" | "hetzner" | "digitalocean") => {
                             let host = match name {
@@ -1022,8 +1044,9 @@ impl Loader {
                         }
                         other => {
                             let text = format!("\"{other}\" is no way to change the DNS");
-                            let fix = "Write \"dns cloudflare\", \"dns hetzner\" or \"dns digitalocean\" and the file of a token, or \"dns run\" and a program. The program is called \
-                                       with: add NAME VALUE, and later with: remove NAME VALUE.";
+                            let fix = "Write \"dns cloudflare\", \"dns hetzner\" or \"dns digitalocean\" and the file of a token, \"dns route53\" and the file \
+                                       of a key, \"dns rfc2136\", your DNS server and the file of a key, or \"dns run\" and a program. The program is \
+                                       called with: add NAME VALUE, and later with: remove NAME VALUE.";
                             return self.wrong(way.at, text, Fix::Do(fix.to_owned()));
                         }
                     });
@@ -1862,7 +1885,7 @@ impl Loader {
         } else if let Some(host) = star {
             let name = &host.name;
             let text = format!("jetgate cannot get a certificate for {name} by itself. A name with a star takes a change in the DNS");
-            let place = "above the sites. The words hetzner and digitalocean work the same way. For any other DNS write \"dns run\" and a program that makes this change. Or give the site a \"certificate\" of its own";
+            let place = "above the sites. The words hetzner, digitalocean and route53 work the same way, and rfc2136 with a DNS server of your own. For any other DNS write \"dns run\" and a program that makes this change. Or give the site a \"certificate\" of its own";
             let own = "    certificates letsencrypt dns cloudflare /etc/jetgate/cloudflare.token";
             self.wrong(line.at(), text, Fix::Add(place.to_owned(), own.to_owned()));
         }
@@ -5850,6 +5873,19 @@ mod tests {
         for (word, host) in [("hetzner", DnsHost::Hetzner), ("digitalocean", DnsHost::DigitalOcean)] {
             let config = good(&format!("certificates letsencrypt dns {word} /etc/a.token\n*.example.com {{ files /var/www }}"));
             assert_eq!(config.issuers.last().unwrap().dns, Some(Dns::Token(host, "/etc/a.token".into())));
+        }
+        let config = good("certificates letsencrypt dns route53 /etc/a.key\n*.example.com { files /var/www }");
+        assert_eq!(config.issuers.last().unwrap().dns, Some(Dns::Route53("/etc/a.key".into())));
+        assert!(config.secrets.contains(&"/etc/a.key".into()));
+        for server in ["192.0.2.53", "192.0.2.53:5353", "ns1.example.com", "[2001:db8::1]:53"] {
+            let config =
+                good(&format!("certificates letsencrypt me@example.com dns rfc2136 {server} a.key\n*.example.com {{ files /var/www }}"));
+            assert_eq!(config.issuers.last().unwrap().dns, Some(Dns::Update(server.to_owned(), "a.key".into())));
+        }
+        for wrong in
+            ["route53 wJalrXUtnFEMI/K7MDENG/bPx", "rfc2136 192.0.2.53", "rfc2136 192.0.2.53 abc/def==", "rfc2136 /etc/a.key 192.0.2.53"]
+        {
+            assert!(read(&format!("certificates letsencrypt dns {wrong}\n*.example.com {{ files /var/www }}")).is_err(), "{wrong}");
         }
     }
 

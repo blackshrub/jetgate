@@ -398,6 +398,10 @@ pub enum Dns {
     Run(PathBuf),
     /// A company that hosts the DNS, with the file that holds a token.
     Token(DnsHost, PathBuf),
+    /// Amazon Route 53, with the file that holds a key.
+    Route53(PathBuf),
+    /// A DNS server that takes changes itself (RFC 2136), with the file that holds the key for them.
+    Update(String, PathBuf),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

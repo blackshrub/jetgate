@@ -89,14 +89,16 @@ certificate authority. jetgate answers only for certificates that it has ordered
 ## Certificates through DNS
 
 Use a DNS TXT record to prove control of your domain when you need a wildcard certificate or when neither port 80 nor port 443 is
-reachable. jetgate can set the record directly at Cloudflare, Hetzner or DigitalOcean, or call a program that updates your domain's
-DNS records.
+reachable. jetgate can set the record directly at Cloudflare, Hetzner, DigitalOcean or Amazon Route 53, on a DNS server of your own, or call
+a program that updates your domain's DNS records.
 
 | Your DNS | Line |
 | --- | --- |
 | Cloudflare | `certificates letsencrypt me@example.com dns cloudflare /etc/jetgate/cloudflare.token` |
 | Hetzner | `certificates letsencrypt me@example.com dns hetzner /etc/jetgate/hetzner.token` |
 | DigitalOcean | `certificates letsencrypt me@example.com dns digitalocean /etc/jetgate/digitalocean.token` |
+| Amazon Route 53 | `certificates letsencrypt me@example.com dns route53 /etc/jetgate/route53.key` |
+| Your own server: BIND, Knot DNS, PowerDNS | `certificates letsencrypt me@example.com dns rfc2136 192.0.2.53 /etc/jetgate/update.key` |
 | Any other | `certificates letsencrypt me@example.com dns run /usr/local/bin/my-dns` |
 
 ```jetgate
@@ -118,13 +120,72 @@ valid for the whole project, so keep the zone in a project without servers. A to
 **DigitalOcean.** Create a personal access token with the custom scopes `domain:read`, `domain:create` and `domain:delete`.
 
 **The token file.** Save the token in a file and restrict access with `chmod 600`. jetgate reads the file before each use, so you can replace the token
-without reloading.
+without reloading. The same applies to the key files below.
+
+### Amazon Route 53
+
+Create an access key for a user who may only change this zone, and save it in the format of `~/.aws/credentials`:
+
+```ini
+[default]
+aws_access_key_id = AKIA…
+aws_secret_access_key = …
+```
+
+The user needs this policy. Replace `ZONEID` with the ID of your hosted zone:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Effect": "Allow", "Action": "route53:ListHostedZonesByName", "Resource": "*" },
+    {
+      "Effect": "Allow",
+      "Action": ["route53:ListResourceRecordSets", "route53:ChangeResourceRecordSets"],
+      "Resource": "arn:aws:route53:::hostedzone/ZONEID"
+    }
+  ]
+}
+```
+
+Temporary keys also need the line `aws_session_token`. jetgate uses the public hosted zone of the domain. It does not change records with a routing policy,
+and the AWS partitions for China and GovCloud are not supported.
+
+### Your own DNS server
+
+jetgate changes records with signed messages (RFC 2136, TSIG), which BIND, Knot DNS and PowerDNS accept. Name the primary server of the zone, with a port if
+it is not 53. Create a key that both servers know:
+
+```sh
+tsig-keygen acme > /etc/jetgate/update.key
+chmod 600 /etc/jetgate/update.key
+```
+
+In BIND, copy this file to the DNS server, include it in `named.conf`, and let the key change TXT records of the zone:
+
+```text
+include "/etc/bind/update.key";
+
+zone "example.com" {
+    type primary;
+    file "/var/lib/bind/example.com.zone";
+    update-policy { grant acme zonesub TXT; };
+};
+```
+
+BIND needs write access to the folder of the zone file. To limit the key to one record, write
+`grant acme name _acme-challenge.example.com. TXT;` instead. It covers `example.com` and `*.example.com`. Every other name has a record of its own, such as
+`_acme-challenge.shop.example.com`.
+
+The key has to use `hmac-sha224` or stronger. `tsig-keygen` uses `hmac-sha256` by default.
+
+### Any other DNS
 
 **A program.** jetgate calls it with `add NAME VALUE` and later with `remove NAME VALUE`. `NAME` is the full record name, such as
 `_acme-challenge.example.com`. Two records can share the same name at the same time. The
 program must exit with status 0 on success. jetgate logs its error output.
 
-`jetgate check` reports a program that cannot be run, and a token file that is missing or that every user of the machine can read.
+`jetgate check` reports a program that cannot be run, and a file with a token or key that is missing or that every user of the machine can read.
 
 ## Names inside your network
 

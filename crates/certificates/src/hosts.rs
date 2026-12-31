@@ -33,9 +33,9 @@ pub struct Account {
 
 /// Where a record is. It has no number if the answer that names it was lost.
 pub struct Place {
-    path: String,
+    pub(crate) path: String,
     /// At Hetzner a record has no number, and its value stands here.
-    id: Option<String>,
+    pub(crate) id: Option<String>,
 }
 
 impl Account {
@@ -182,7 +182,8 @@ impl Account {
 
     /// The answer to a request. A refusal comes with its status, which is 0 if there was no answer.
     fn send(&self, method: &str, path: &str, json: &str) -> Result<Value, (u16, String)> {
-        let answer = self.client.call(method, &format!("{}{path}", self.api), &format!("Bearer {}", self.token), json);
+        let (url, token) = (format!("{}{path}", self.api), format!("Bearer {}", self.token));
+        let answer = self.client.call(method, &url, "application/json", &[("Authorization", &token)], json);
         let (status, body) = answer.map_err(|why| (0, why))?;
         let answer = Value::read(&body).unwrap_or(Value::Null);
         if (200..300).contains(&status) && (self.host != Cloudflare || answer.get("success") == &Value::Bool(true)) {

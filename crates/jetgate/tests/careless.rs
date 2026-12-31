@@ -320,6 +320,14 @@ fn a_check_finds_out_whether_the_dns_can_be_changed() {
         ("hetzner open.token", "every user of this machine can open the token"),
         ("digitalocean good.token", ""),
         ("digitalocean no.token", "Make a token at DigitalOcean and write it into this file"),
+        ("route53 good.token", ""),
+        ("route53 open.token", "every user of this machine can open the key"),
+        ("route53 no.key", "Make an access key in the console of AWS and write it into this file"),
+        ("route53 wJalrXUtnFEMI/K7MDENG/bPxRfiCYABCDEFGKEY", "\"route53\" needs the path of a file with the key"),
+        ("rfc2136 192.0.2.53 good.token", ""),
+        ("rfc2136 192.0.2.53 open.token", "every user of this machine can open the key"),
+        ("rfc2136 ns1.example.com no.key", "Make one with \"tsig-keygen acme > "),
+        ("rfc2136 192.0.2.53", "\"rfc2136\" needs the address of the DNS server and the path of a file with the key"),
         ("cloudflare v1x0ABCDEFGHIJKLMNOPQRSTUVWXYZ-abcdefghi", "\"cloudflare\" needs the path of a file with the token"),
     ] {
         let said = said(&folder, "dns.conf", &format!("certificates letsencrypt dns {dns}\n*.example.com {{\napp 127.0.0.1:3000\n}}"));

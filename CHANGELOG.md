@@ -172,7 +172,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 ### Certificates through the DNS
 
 - [`certificates letsencrypt you@example.com dns cloudflare FILE`](docs/certificates.md) verifies domain ownership through a DNS record.
-  This works for wildcard certificates and servers where port 80 is closed. `hetzner` and `digitalocean` work the same way, and `dns run` calls a program of yours.
+  This works for wildcard certificates and servers where port 80 is closed. `hetzner`, `digitalocean` and
+  [`route53`](docs/certificates.md#amazon-route-53) work the same way. `rfc2136` changes the record on [your own DNS server](docs/certificates.md#your-own-dns-server),
+  such as BIND, and `dns run` calls a program of yours.
 
 ### HTTPS inside your network
 

@@ -6,8 +6,10 @@ mod der;
 mod dns;
 mod hosts;
 mod local;
+mod route53;
 mod store;
 mod text;
+mod update;
 
 use acme::{Account, Issued, Problem};
 pub use client::{Client, Timed};

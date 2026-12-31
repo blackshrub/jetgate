@@ -446,8 +446,10 @@ lines! {
         Anywhere,
         "certificates letsencrypt me@example.com\ncertificates zerossl me@example.com\n\
          certificates letsencrypt me@example.com dns run /usr/local/bin/my-dns\n\
-         certificates letsencrypt me@example.com dns cloudflare /etc/jetgate/cloudflare.token",
-        "Who gives the certificates, whom to write to, and who proves names in the DNS: a program, or Cloudflare, Hetzner or DigitalOcean with a token.",
+         certificates letsencrypt me@example.com dns cloudflare /etc/jetgate/cloudflare.token\n\
+         certificates letsencrypt me@example.com dns route53 /etc/jetgate/route53.key\n\
+         certificates letsencrypt me@example.com dns rfc2136 192.0.2.53 /etc/jetgate/update.key",
+        "Who gives the certificates, whom to write to, and who proves names in the DNS: a program, Cloudflare, Hetzner or DigitalOcean with a token, Route 53 or a DNS server of your own (rfc2136) with a key.",
     ),
     ("dns", Top, "dns 1.1.1.1", "Where names are looked up."),
     // Connections that are sent on without looking into them.

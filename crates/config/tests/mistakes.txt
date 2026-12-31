@@ -1790,7 +1790,7 @@ example.com, *.example.com {
 jetgate.conf:1:1: jetgate cannot get a certificate for *.example.com by itself. A name with a star takes a change in the DNS
   1 | example.com, *.example.com {
     | ^^^^^^^^^^^
-  Add this above the sites. The words hetzner and digitalocean work the same way. For any other DNS write "dns run" and a program that makes this change. Or give the site a "certificate" of its own:
+  Add this above the sites. The words hetzner, digitalocean and route53 work the same way, and rfc2136 with a DNS server of your own. For any other DNS write "dns run" and a program that makes this change. Or give the site a "certificate" of its own:
     |     certificates letsencrypt dns cloudflare /etc/jetgate/cloudflare.token
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
@@ -1860,16 +1860,44 @@ jetgate.conf:1:30: "digitalocean" needs the path of a file with the token
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== a key of Route 53 where its file belongs
+certificates letsencrypt dns route53 wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+*.example.com {
+    files /var/www
+}
+---
+jetgate.conf:1:30: "route53" needs the path of a file with the key
+  1 | certificates letsencrypt dns route53 ****
+    |                              ^^^^^^^
+  Write the key into a file that only root may read, in the form of ~/.aws/credentials, and the path of this file here, for example: /etc/jetgate/route53.key
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a DNS server without a key
+certificates letsencrypt dns rfc2136 192.0.2.53
+*.example.com {
+    files /var/www
+}
+---
+jetgate.conf:1:30: "rfc2136" needs the address of the DNS server and the path of a file with the key
+  1 | certificates letsencrypt dns rfc2136 192.0.2.53
+    |                              ^^^^^^^
+  Have tsig-keygen make the key, write it into a file that only root may read, and name both here, for example: dns rfc2136 192.0.2.53 /etc/jetgate/update.key
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
 === a way to change the DNS that is not known
-certificates letsencrypt dns route53 /etc/jetgate/route53.token
+certificates letsencrypt dns gandi /etc/jetgate/gandi.token
 example.com {
     files /var/www
 }
 ---
-jetgate.conf:1:30: "route53" is no way to change the DNS
-  1 | certificates letsencrypt dns route53 /etc/jetgate/route53.token
-    |                              ^^^^^^^
-  Write "dns cloudflare", "dns hetzner" or "dns digitalocean" and the file of a token, or "dns run" and a program. The program is called with: add NAME VALUE, and later with: remove NAME VALUE.
+jetgate.conf:1:30: "gandi" is no way to change the DNS
+  1 | certificates letsencrypt dns gandi /etc/jetgate/gandi.token
+    |                              ^^^^^
+  Write "dns cloudflare", "dns hetzner" or "dns digitalocean" and the file of a token, "dns route53" and the file of a key, "dns rfc2136", your DNS server and the file of a key, or "dns run" and a program. The program is called with: add NAME VALUE, and later with: remove NAME VALUE.
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
@@ -2463,7 +2491,7 @@ jetgate.conf:1:1: this site needs a certificate of its own. Nobody gives one for
 jetgate.conf:2:1: jetgate cannot get a certificate for *.example.com by itself. A name with a star takes a change in the DNS
   2 | tls://*.example.com { app 10.0.0.5:1935 }
     | ^^^^^^^^^^^^^^^^^^^
-  Add this above the sites. The words hetzner and digitalocean work the same way. For any other DNS write "dns run" and a program that makes this change. Or give the site a "certificate" of its own:
+  Add this above the sites. The words hetzner, digitalocean and route53 work the same way, and rfc2136 with a DNS server of your own. For any other DNS write "dns run" and a program that makes this change. Or give the site a "certificate" of its own:
     |     certificates letsencrypt dns cloudflare /etc/jetgate/cloudflare.token
 
 jetgate.conf:3:45: with tls://, jetgate opens TLS, and it cannot do that without a certificate

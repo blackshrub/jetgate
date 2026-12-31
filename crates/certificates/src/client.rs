@@ -66,8 +66,8 @@ type Connection = BufReader<StreamOwned<ClientConnection, Timed>>;
 
 /// A socket that gives up at a set time, however slowly the other side sends.
 pub struct Timed {
-    socket: TcpStream,
-    until: Instant,
+    pub(crate) socket: TcpStream,
+    pub(crate) until: Instant,
 }
 
 impl Timed {
@@ -180,11 +180,12 @@ impl Client {
         Ok(answer.map(|answer| (answer.status, answer.wait, answer.body)))
     }
 
-    /// Sends a request with JSON, or with nothing, to an address once. Returns the status and the body.
-    pub(crate) fn call(&self, method: &str, url: &str, authorization: &str, json: &str) -> Result<(u16, Vec<u8>), String> {
-        let length = json.len();
-        let headers = format!("{OWN}\r\nAuthorization: {authorization}\r\nContent-Type: application/json\r\nContent-Length: {length}");
-        let answer = self.once((method, url), &headers, json, MOST, (WHOLE, Instant::now() + WHOLE))??;
+    /// Sends a request with a text of this kind, or with nothing, to an address once. Returns the status and the body.
+    pub(crate) fn call(&self, method: &str, url: &str, kind: &str, headers: &[(&str, &str)], body: &str) -> Result<(u16, Vec<u8>), String> {
+        let more: String = headers.iter().map(|(name, value)| format!("\r\n{name}: {value}")).collect();
+        let (version, length) = (env!("CARGO_PKG_VERSION"), body.len());
+        let headers = format!("User-Agent: jetgate/{version}\r\nAccept: {kind}{more}\r\nContent-Type: {kind}\r\nContent-Length: {length}");
+        let answer = self.once((method, url), &headers, body, MOST, (WHOLE, Instant::now() + WHOLE))??;
         Ok((answer.status, answer.body))
     }
 
@@ -280,7 +281,7 @@ impl Client {
     }
 
     /// Connects, and remembers the socket, so that `stop` can end the wait for an answer.
-    fn reach(&self, host: &str, port: u16, until: Instant, only_here: bool) -> Result<TcpStream, String> {
+    pub(crate) fn reach(&self, host: &str, port: u16, until: Instant, only_here: bool) -> Result<TcpStream, String> {
         let left = |most: Duration| until.saturating_duration_since(Instant::now()).min(most);
         let wanted = (host.to_string(), port);
         let Some(Ok(mut found)) = self.within(left(LOOKUP), move || wanted.to_socket_addrs().map(Vec::from_iter)) else {
@@ -374,7 +375,7 @@ fn read_max_age(value: &str) -> Option<u64> {
 }
 
 /// The host and the port of a place such as `example.org:444` or `[::1]`.
-fn split(place: &str, usual: u16) -> Option<(&str, u16)> {
+pub(crate) fn split(place: &str, usual: u16) -> Option<(&str, u16)> {
     let port = place.rsplit_once(':').filter(|(_, port)| !port.ends_with(']'));
     let (host, port) = port.map_or(Some((place, usual)), |(host, port)| Some((host, port.parse().ok()?)))?;
     Some((host.trim_start_matches('[').trim_end_matches(']'), port))
