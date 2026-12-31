@@ -21,10 +21,13 @@ There are no native builds for those systems.
 
 ## Protocols
 
+Visitors reach your sites over HTTP/1.1, HTTP/2 and HTTP/3. All three are active without a line in the configuration. The limits below are
+about mail, and about the connection between jetgate and your applications behind it.
+
 | Not available | Reason | Alternative |
 | --- | --- | --- |
 | Mail proxy with a login of its own | Mail servers check the login themselves. | [TCP forwarding](tcp.md) of the mail ports |
-| HTTP/3 to applications | Its advantage is a line that loses data. Between servers in one network that is rare. | HTTP/1.1 or [HTTP/2](applications.md#applications-over-http2) |
+| HTTP/3 on the way from jetgate to an application. Visitors still use HTTP/3. | HTTP/3 helps on lines that lose data. Between servers in one network that is rare. | HTTP/1.1 or [HTTP/2](applications.md#applications-over-http2) to the application |
 
 For [TCP services](tcp.md), jetgate does not encrypt the connection to the application, limit the number of connections of one client, or
 limit their speed.
