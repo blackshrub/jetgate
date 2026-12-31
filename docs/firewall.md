@@ -50,7 +50,9 @@ Most requests contain nothing that resembles an attack, so the engine spends its
 3. **Decision:** the request receives status 403 if a reader finds something that would run. If no reader does, the value passes, unless the
    model is certain.
 
-The readers also examine what is packed inside a value: JSON, forms, GraphQL, Base64 and several layers of URL encoding.
+The readers also examine what is packed inside a value: JSON, forms, GraphQL and several layers of URL encoding. A value of 16 or more
+characters that is entirely Base64 is decoded, and so are the parts of a login token (JWT) between its dots. The readers then examine the text
+inside. If the decoded bytes are not text, or only a part of the value is Base64, the value is examined as it was sent.
 
 The source code of the readers and the rules is available under the license of jetgate. The model is a file with
 [a license of its own](../licenses/firewall-model.txt): it is free on any number of servers, also in a business and with a jetgate that you

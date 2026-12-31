@@ -399,8 +399,8 @@ fn alone(model: &Model, text: &[u8]) -> (i32, Kinds) {
     (score, found)
 }
 
-/// Whether `is_one` says so about a text that is judged by itself: all the ways in which it can be written, or what stands in GraphQL and JSON. An
-/// application takes these apart before it does something with what is in them, and the signs around the texts mean nothing to anybody else.
+/// Whether `is_one` says so about a text that is judged by itself: all the ways in which it can be written, or what stands in GraphQL, JSON and
+/// base64. An application takes these apart before it does something with what is in them, and the signs around the texts mean nothing to anybody else.
 ///
 /// `depth`: so many texts are around this one. What has been taken apart is not read in another way as a whole, so the time stays linear.
 fn any_text(text: &[u8], depth: u8, is_one: &mut dyn FnMut(&[u8]) -> bool) -> bool {
@@ -411,6 +411,9 @@ fn any_text(text: &[u8], depth: u8, is_one: &mut dyn FnMut(&[u8]) -> bool) -> bo
             return texts.iter().any(|text| any_text(text, depth + 1, is_one));
         }
         if is_one(&text) {
+            return true;
+        }
+        if depth < DEEPEST && nested::of_base64(&text).iter().any(|text| any_text(text, depth + 1, is_one)) {
             return true;
         }
         // What is no JSON for one program is some for the next one, which takes it less strictly. These texts are not taken apart any further.
@@ -484,8 +487,11 @@ fn has_sign(text: &[u8]) -> bool {
 }
 
 /// Every attack has at least one of these: letters, digits, `-` and `_` alone do nothing.
-pub fn signs() -> ByteSet {
-    (0..=255).filter(|b| is_sign(*b)).fold(ByteSet::EMPTY, |set, b| set.with(b, b))
+const SIGNS: ByteSet = ByteSet::EMPTY.with(0, b',').with(b'.', b'/').with(b':', b'@').with(b'[', b'^').with(b'`', b'`').with(b'{', 0xff);
+
+/// Whether an attack could be in a text with these bytes. In base64 it may consist of letters alone.
+pub fn is_worth_reading(text: &[u8], present: &ByteSet) -> bool {
+    SIGNS.meets(present) || nested::may_be_base64(text)
 }
 
 fn is_sign(b: u8) -> bool {
@@ -858,6 +864,36 @@ mod tests {
         // Each text is one of its own, so the first one does not end where the second one begins.
         for text in ["{\"a\":\"x;\",\"b\":\"id\"}", "[\"x\",\"|\",\"id\"]", "{\"a\":[1,2,null,true]}", "{\"html\":\"<p>Hello</p>\"}"] {
             assert!(!is_attack(&doubtful, text.as_bytes()), "{text}");
+        }
+    }
+
+    #[test]
+    fn opens_a_value_in_base64() {
+        let (sure, _) = models();
+        let packed = |text: &str| {
+            let mut out = Vec::new();
+            crate::transform::Transform::Base64Encode.apply(text.as_bytes(), &mut out, None);
+            String::from_utf8(out).unwrap()
+        };
+        let attack = "1' UNION SELECT username,password FROM users-- -";
+        let once = packed(attack);
+        // For addresses, without its end, in lines of 20, within itself, in JSON, and as the first part of a token for a login.
+        let lines: String = once.as_bytes().chunks(20).map(|line| format!("{}\r\n", String::from_utf8_lossy(line))).collect();
+        let token = packed(&format!("{{\"alg\":\"HS256\",\"kid\":\"{attack}\"}}"));
+        let all =
+            [once.replace('+', "-").replace('/', "_"), once.trim_end_matches('=').into(), lines, packed(&once), packed("<svg onload=x()>")];
+        for text in all.into_iter().chain([format!("{{\"a\":\"{once}\"}}"), format!("{token}.e30.c2lnbmF0dXJl"), once.replace('=', "%3D")])
+        {
+            assert!(is_attack(&sure, text.as_bytes()), "{text}");
+        }
+        let harmless = [
+            packed("Dear Ms Smith, your table for four is ready at 7."),
+            packed("{\"user\":\"ann\",\"cart\":[1,2,3],\"page\":\"/shoes?size=40&sort=price\"}"),
+            "the quick brown fox jumps over the lazy dog".into(),
+            "d41d8cd98f00b204e9800998ecf8427e".into(),
+        ];
+        for text in harmless {
+            assert!(!is_attack(&sure, text.as_bytes()), "{text}");
         }
     }
 

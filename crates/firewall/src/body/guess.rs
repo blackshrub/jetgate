@@ -91,15 +91,16 @@ pub fn is_nearly_text(body: &[u8]) -> bool {
 
 /// The parts `name=value` of a body that is no text, between two `&`. Some applications read whatever comes as a form: PHP with `parse_str` and
 /// `php://input`, Ruby when no type is named. In a packed file such a part stands by chance ten times in a megabyte, so a value counts only if
-/// somebody could have written it: it has 16 readable signs one after the other, or is readable for the most part.
+/// somebody could have written it.
 pub fn form_in_noise(body: &[u8]) -> impl Iterator<Item = &[u8]> {
+    body.split(|byte| *byte == b'&').filter(|part| value_of(part.trim_ascii_start()).is_some_and(holds_text))
+}
+
+/// Whether somebody could have written this: it has 16 readable signs one after the other, or is readable for the most part.
+pub fn holds_text(value: &[u8]) -> bool {
     let is_readable = |byte: &u8| matches!(byte, b' '..=b'~' | b'\t' | b'\n' | b'\r');
-    body.split(|byte| *byte == b'&').filter(move |part| {
-        value_of(part.trim_ascii_start()).is_some_and(|value| {
-            value.split(|byte| !is_readable(byte)).any(|run| run.len() >= 16)
-                || value.iter().filter(|byte| is_readable(byte)).count() * 4 >= value.len() * 3
-        })
-    })
+    value.split(|byte| !is_readable(byte)).any(|run| run.len() >= 16)
+        || value.iter().filter(|byte| is_readable(byte)).count() * 4 >= value.len() * 3
 }
 
 /// Whether a PUT to this address stores a file, as in /files/build.sh. If the name of a program stands in it, the program gets the body. Only
@@ -319,6 +320,24 @@ pub fn parts<'a>(content_type: &[u8], body: &'a [u8]) -> Vec<(&'a [u8], &'a [u8]
     let ends = places.iter().skip(1).copied().chain([body.len()]);
     let pieces = places.iter().zip(ends).map(|(from, to)| &body[from + delimiter.len()..to]);
     pieces.filter(|piece| !piece.starts_with(b"--")).map(split_head).collect()
+}
+
+/// The body with its parts, for somebody who takes all of it for one form. The heads of the parts, and those of requests in them, are lines that
+/// belong there and none that a value adds. So blanks take the place of their ends.
+pub fn with_heads_in_line(body: &[u8], parts: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut all = body.to_vec();
+    let place = |text: &[u8]| text.as_ptr() as usize - body.as_ptr() as usize;
+    for (head, content) in parts {
+        // The empty line behind a head ends it.
+        let (inner, rest) = split_head(content);
+        all[place(head)..place(rest)].iter_mut().filter(|c| matches!(c, b'\r' | b'\n')).for_each(|c| *c = b' ');
+        // In `GET /files?fields=id HTTP/1.1` the last value is `id`.
+        let line = inner.split(|c| matches!(c, b'\r' | b'\n')).next().unwrap_or_default();
+        if let Some(at) = line.len().checked_sub(b" HTTP/1.1".len()).filter(|at| line[*at..].starts_with(b" HTTP/")) {
+            all[place(line) + at] = b'&';
+        }
+    }
+    all
 }
 
 /// What stands before the first empty line, and what behind it.

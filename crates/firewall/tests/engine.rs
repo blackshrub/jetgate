@@ -101,6 +101,18 @@ fn the_operators_of_a_database_may_stand_in_a_filter_only() {
     );
 }
 
+/// In base64, an attack may consist of letters and digits alone.
+#[test]
+fn a_value_in_base64_is_opened() {
+    // 1' UNION SELECT username,password FROM users-- a
+    let value = "MScgVU5JT04gU0VMRUNUIHVzZXJuYW1lLHBhc3N3b3JkIEZST00gdXNlcnMtLSBh";
+    let (query, json) = (format!("GET /items?filter={value}"), format!("{{\"filter\":\"{value}\"}}"));
+    check(
+        &[("GET /items?filter=RGVhciBNcyBTbWl0aCwgeW91ciB0YWJsZSBpcyByZWFkeSBhdCA3Lg", "", b"")],
+        &[(&query, "", b"", 202024), ("POST /items", JSON, json.as_bytes(), 202024), ("POST /items", "", value.as_bytes(), 202024)],
+    );
+}
+
 /// Texts for a model, queries for a database and states of machines are free at the addresses that belong to them. Whoever sends a request chooses what
 /// stands behind the name of a program, so that frees nothing.
 #[test]
@@ -324,6 +336,44 @@ fn a_sign_that_no_text_has_hides_nothing() {
 }
 
 /// A form with so many fields, each one harmless but close enough to an attack that the engine has to read it. No two are the same.
+/// PHP with `php://input`, Node with `express.text()` and others read a form or JSON out of whatever comes, and ask neither for the type nor for
+/// the first bytes.
+#[test]
+fn a_body_that_looks_like_something_else_is_read_as_a_form_as_well() {
+    let attack = "id=1%27%20UNION%20SELECT%20username%2Cpassword%20FROM%20users--%20-&z=1";
+    let json = r#"{"id":"1' UNION SELECT username,password FROM users-- -"}"#;
+    let kinds = ["", "text/plain", "image/png", FILE, "application/json", "multipart/mixed; boundary=b", "multipart/related; boundary=b"];
+    let fronts: [&[u8]; 7] = [b"\xff\xfe&", b"\xfe\xff&", b"\xff\xfe\0\0&", b"\0\0\0 &", b" \0&", b"\0 &", b"\0&"];
+    let part = "\r\n--b\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b--\r\n";
+    let forms = fronts.map(|front| [front, attack.as_bytes()].concat());
+    let mut refused = Vec::new();
+    for kind in kinds {
+        refused.extend(forms.iter().map(|body| ("POST /save", kind, &body[..], 202024)));
+    }
+    let with_part = [attack, json].map(|text| format!("{text}{part}"));
+    for kind in &kinds[5..] {
+        refused.push(("POST /save", kind, json.as_bytes(), 202024));
+        refused.extend(with_part.iter().map(|body| ("POST /save", *kind, body.as_bytes(), 202024)));
+    }
+    let wide = |text: &str| [b"\xff\xfe".to_vec(), text.encode_utf16().flat_map(u16::to_le_bytes).collect()].concat();
+    let (letter, order) = (wide("Dear Ms Smith, salt & pepper = 3 dollars & more"), wide(r#"{"note":"salt & pepper = 3 dollars"}"#));
+    // Several requests in one, as the interfaces of large services take them.
+    let one = "--b\r\nContent-Type: application/http\r\nContent-Transfer-Encoding: binary\r\n\r\nGET /files?q=report&fields=id HTTP/1.1\r\nX-Client: 7\r\n\r\n";
+    let several = format!("{one}{one}--b--\r\n");
+    let upload = format!("--b\r\nContent-Type: application/json\r\n\r\n{{\"name\":\"holiday.jpg\"}}{part}");
+    check(
+        &[
+            ("POST /save", "text/plain", &letter),
+            ("POST /save", FILE, &letter),
+            ("POST /save", "application/json", &order),
+            ("POST /save", "multipart/related; boundary=b", upload.as_bytes()),
+            ("POST /batch", "multipart/mixed; boundary=b", several.as_bytes()),
+            ("POST /save", "multipart/mixed; boundary=b", format!("This is a multi-part message in MIME format.{part}").as_bytes()),
+        ],
+        &refused,
+    );
+}
+
 fn doubtful(fields: usize) -> Vec<u8> {
     (0..fields).map(|n| format!("f{n}=is {n} or 13 %3D 25 a sum, or (a%2Bb)*c?&")).collect::<String>().into_bytes()
 }

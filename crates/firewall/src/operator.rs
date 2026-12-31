@@ -331,7 +331,7 @@ impl Operator {
             Self::Utf8Encoding => sets(&[ByteSet::EMPTY.with(0x80, 0xff)]),
             Self::Xss => sets(&[ByteSet::of(b"<=")]),
             Self::Traversal => judge::need_of_climbing(),
-            Self::Attack(..) => Need { least: 3, ..sets(&[judge::signs()]) },
+            Self::Attack(..) => Need { least: 3, ..Need::default() },
             Self::CardNumber(_) | Self::Identifier(..) => sets(&[ByteSet::EMPTY.with(b'0', b'9')]),
             _ => Need::default(),
         }

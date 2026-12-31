@@ -1472,7 +1472,11 @@ impl Inspection {
                     // one value.
                     Err((why, at)) if p.settings.reads_loosely && !json::is_too_much(why) => {
                         let first = text.iter().find(|byte| !guess::is_blank(**byte));
-                        let rest = &text[if matches!(first, Some(b'{' | b'[' | b'"')) { at } else { 0 }..];
+                        let begins = matches!(first, Some(b'{' | b'[' | b'"'));
+                        if !begins {
+                            self.read_form_in_noise(p, whole);
+                        }
+                        let rest = &text[if begins { at } else { 0 }..];
                         let is_inside = first == Some(&b'{') && !rest.starts_with(b"{");
                         self.add_argument(
                             p,
@@ -1603,7 +1607,12 @@ impl Inspection {
         let is = |start: &[u8]| kind.get(..start.len()).is_some_and(|c| c.eq_ignore_ascii_case(start));
         if is(b"multipart/") {
             // The parts of a request for several things at once, or a file with what is to be known about it.
-            for (head, content) in guess::parts(kind, body).into_iter().filter(|_| is_outside) {
+            let parts = if is_outside { guess::parts(kind, body) } else { Vec::new() };
+            // Whoever expects JSON or a form does not ask for the type and knows no parts.
+            if is_outside && (parts.is_empty() || matches!(guess::guess(body, true), Guess::Json(_) | Guess::Xml)) {
+                return self.read_unnamed(p, b"text/plain", body, true);
+            }
+            for (head, content) in &parts {
                 let name = guess::parameter(head, b"name").filter(|_| guess::parameter(head, b"filename").is_none());
                 if let Some(name) = name {
                     let content = content.strip_suffix(b"\n").unwrap_or(content);
@@ -1614,6 +1623,9 @@ impl Inspection {
                 }
                 self.read_unnamed(p, b"", content, false);
                 self.read_inner_request(p, content);
+            }
+            if is_outside {
+                self.read_form_in_noise(p, &guess::with_heads_in_line(body, &parts));
             }
             return;
         }
@@ -1665,18 +1677,27 @@ impl Inspection {
     /// A text in no form that is known here. An application that reads it reads it as it is, so it is one value.
     fn read_text(&mut self, p: &Program, body: &[u8]) {
         if !self.is_one_value(body) {
-            if !self.is_stored {
-                guess::form_in_noise(body).for_each(|part| self.read_arguments(p, part, Source::BODY));
-            }
-            return;
+            return self.read_form_in_noise(p, body);
         }
         if body.len() > p.settings.request_limit_without_files {
             return self.complain(body::TOO_BIG);
         }
-        for text in guess::texts(&guess::in_utf8(body)) {
+        let text = guess::in_utf8(body);
+        // The first bytes speak of UTF-16 or UTF-32. Whoever takes any body for a form does not look at them.
+        if matches!(text, Cow::Owned(_)) {
+            self.read_form_in_noise(p, body);
+        }
+        for text in guess::texts(&text) {
             if let Err(e) = self.add_argument(p, Source::BODY, b"request_body", Some(text)) {
                 return self.complain(e);
             }
+        }
+    }
+
+    /// Reads the parts of a form in a body that is none, for the applications that take whatever comes for one.
+    fn read_form_in_noise(&mut self, p: &Program, body: &[u8]) {
+        if !self.is_stored {
+            guess::form_in_noise(body).for_each(|part| self.read_arguments(p, part, Source::BODY));
         }
     }
 

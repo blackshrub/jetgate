@@ -179,6 +179,17 @@ fn main() {
             plain("application/x-www-form-urlencoded", fields.collect())
         });
     }
+    for depth in 1..=6 {
+        measure(format!("a field in base64 within itself, {depth} times"), &|n| {
+            let mut text = fill(b"1' or (a*b)/2 = 'x ", n * 3usize.pow(depth) / 4usize.pow(depth));
+            for _ in 0..depth {
+                let mut packed = Vec::new();
+                firewall::transform::Transform::Base64Encode.apply(&text, &mut packed, None);
+                text = packed;
+            }
+            plain("application/x-www-form-urlencoded", [b"a=".to_vec(), encode(&text)].concat())
+        });
+    }
     measure("many fields without a value".into(), &|n| plain("application/x-www-form-urlencoded", fill(b"&", n)));
     measure("deep JSON".into(), &|n| plain("application/json", fill(b"[", n)));
     measure("deep JSON objects".into(), &|n| plain("application/json", fill(b"{\"a\":", n)));

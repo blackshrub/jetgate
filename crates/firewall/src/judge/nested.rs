@@ -1,10 +1,14 @@
-//! Texts that hold other texts: GraphQL documents and JSON.
+//! Texts that hold other texts: GraphQL documents, JSON and base64.
 //!
 //! An application takes such a value apart before it does anything with it. So what counts is each text in it, not the signs around them.
 use std::borrow::Cow;
 
+use crate::transform::base64_decode;
+
 /// Selections within selections of GraphQL. Nobody asks for more.
 const DEEPEST: usize = 64;
+/// So many signs of base64 hold twelve, and hardly an attack is shorter.
+const SHORTEST: usize = 16;
 
 struct Reader<'a> {
     s: &'a [u8],
@@ -115,6 +119,42 @@ pub fn of_loose(s: &[u8]) -> Vec<Cow<'_, [u8]>> {
         at += end + 1;
     }
     texts
+}
+
+/// Whether a text has only the signs of base64, and enough of them to hold something. Decoders pass over blanks and the ends of lines. The parts of
+/// a token for a login stand between dots.
+pub fn may_be_base64(s: &[u8]) -> bool {
+    let is_part = |c: u8| {
+        c.is_ascii_alphanumeric()
+            | (c == b'+')
+            | (c == b'/')
+            | (c == b'-')
+            | (c == b'_')
+            | (c == b'=')
+            | (c == b'.')
+            | (c == b' ')
+            | (c == b'\r')
+            | (c == b'\n')
+    };
+    s.len() >= SHORTEST && super::first(s, |c| !is_part(c)).is_none()
+}
+
+/// The texts that an application finds when it decodes a value in base64. What comes out of an ordinary word or number is no text, and neither is a
+/// packed record with some words in it, such as the beacons of advertisers.
+pub fn of_base64(s: &[u8]) -> Vec<Vec<u8>> {
+    if !may_be_base64(s) {
+        return Vec::new();
+    }
+    let decoded = s.split(|c| *c == b'.').filter(|part| part.len() >= SHORTEST).map(|part| {
+        let mut text = Vec::with_capacity(part.len() / 4 * 3 + 3);
+        base64_decode(part, true, &mut text);
+        text
+    });
+    decoded.filter(|text| is_text(text)).collect()
+}
+
+fn is_text(s: &[u8]) -> bool {
+    std::str::from_utf8(s).is_ok_and(|s| !s.bytes().any(|c| c.is_ascii_control() && !matches!(c, b'\t' | b'\r' | b'\n')))
 }
 
 /// The names and texts in JSON: nothing else in it can hold what somebody else would run. Nothing: it is none, or has a mistake in it.

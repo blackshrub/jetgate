@@ -584,8 +584,7 @@ impl Filter {
             if !rules.meets(asking) {
                 continue;
             }
-            // They all need the same signs.
-            let is_worth_it = asking.iter().next().is_some_and(|r| self.needs[r].fits(length, present));
+            let is_worth_it = length >= 3 && judge::is_worth_reading(t.bytes_of(text), present);
             // A request that needs more than this is refused, so nobody has to read the rest of it.
             let (kinds, work) =
                 if is_worth_it && t.work <= effort::MOST { judge::search(model, t.bytes_of(text)) } else { (Kinds::default(), 0) };
