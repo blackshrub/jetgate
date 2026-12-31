@@ -77,6 +77,15 @@ class Comparison(unittest.TestCase):
 
 
 class Launch(unittest.TestCase):
+    def test_haproxy_cache_has_room_for_a_64_kib_response_and_headers(self):
+        configure = SERVERS["HAProxy"][2]
+        for cache, size in ((True, 131072), (False, 65536)):
+            with self.subTest(cache=cache), tempfile.TemporaryDirectory() as folder, patch.object(common, "FOLDER", Path(folder)):
+                setup = common.setup("haproxy", 38180, 38080, None, 2, cache=cache)
+                configure(["haproxy"], setup)
+                lines = (setup.folder / "haproxy.cfg").read_text().splitlines()
+                self.assertEqual([int(line.split()[1]) for line in lines if line.strip().startswith("tune.bufsize ")], [size])
+
     def test_selection_survives_unshare_without_changing_the_field(self):
         for field in (SERVERS, FIREWALLS):
             self.assertIs(competitors([], field), field)

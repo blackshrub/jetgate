@@ -195,6 +195,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Measurements
 
+- The [cache benchmark](docs/numbers.md#test-method) now gives HAProxy room for a 64 KiB body and its headers in one buffer.
+  The [repeat with all eight servers](bench/results/cache-1.0.0/README.md) includes every sample and the original HAProxy rates.
+
 - On two sockets, the [benchmark runner](docs/numbers.md#test-method) now keeps the client and application together on
   the socket opposite the server when they fit. Previously, a single connection could reach either socket and change the result.
 

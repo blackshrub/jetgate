@@ -1,0 +1,25 @@
+results/16/cache-2.jsonl: OpenResty, from the cache, 1 KB, 64 connections, round 1: 93% of 16 cores
+results/16/cache-3.jsonl: Angie, from the cache, 1 KB, 64 connections, round 1: 94% of 16 cores
+results/16/cache-3.jsonl: OpenLiteSpeed, from the cache, 1 KB, 64 connections, round 1: 95% of 16 cores
+results/32/cache-1.jsonl: OpenLiteSpeed, from the cache, 1 KB, round 1: 51% of 32 cores
+results/32/cache-1.jsonl: OpenLiteSpeed, from the cache, 1 KB, 128 connections, round 1: 49% of 32 cores
+results/32/cache-1.jsonl: OpenLiteSpeed, from the cache, 1,000 pages, round 1: 47% of 32 cores
+results/32/cache-1.jsonl: OpenLiteSpeed, from the cache, 64 KB, round 1: 52% of 32 cores
+results/32/cache-2.jsonl: OpenResty, from the cache, 1 KB, 128 connections, round 1: 92% of 32 cores
+results/32/cache-2.jsonl: OpenLiteSpeed, from the cache, 1 KB, round 1: 51% of 32 cores
+results/32/cache-2.jsonl: OpenLiteSpeed, from the cache, 1 KB, 128 connections, round 1: 50% of 32 cores
+results/32/cache-2.jsonl: OpenLiteSpeed, from the cache, 1,000 pages, round 1: 49% of 32 cores
+results/32/cache-2.jsonl: OpenLiteSpeed, from the cache, 64 KB, round 1: 52% of 32 cores
+results/32/cache-3.jsonl: Angie, from the cache, 1 KB, 128 connections, round 1: 94% of 32 cores
+results/32/cache-3.jsonl: OpenLiteSpeed, from the cache, 1 KB, round 1: 51% of 32 cores
+results/32/cache-3.jsonl: OpenLiteSpeed, from the cache, 1 KB, 128 connections, round 1: 50% of 32 cores
+results/32/cache-3.jsonl: OpenLiteSpeed, from the cache, 1,000 pages, round 1: 48% of 32 cores
+results/32/cache-3.jsonl: OpenLiteSpeed, from the cache, 64 KB, round 1: 52% of 32 cores
+results/4/cache-1.jsonl: Angie, from the cache, 1 KB, 16 connections, round 1: 91% of 4 cores
+results/4/cache-1.jsonl: OpenLiteSpeed, from the cache, 1 KB, 16 connections, round 1: 95% of 4 cores
+results/4/cache-2.jsonl: OpenResty, from the cache, 1 KB, 16 connections, round 1: 75% of 4 cores
+results/4/cache-3.jsonl: nginx, from the cache, 1 KB, 16 connections, round 1: 75% of 4 cores
+results/4/cache-3.jsonl: OpenResty, from the cache, 1 KB, 16 connections, round 1: 91% of 4 cores
+results/4/cache-3.jsonl: OpenLiteSpeed, from the cache, 1 KB, 16 connections, round 1: 74% of 4 cores
+results/8/cache-1.jsonl: Angie, from the cache, 1 KB, 32 connections, round 1: 91% of 8 cores
+24 samples in which the server was not the limit

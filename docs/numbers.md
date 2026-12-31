@@ -292,9 +292,10 @@ To repeat the tests, use a machine with no other workloads.
 - **Kernel interface.** jetgate ran over epoll in all tests (`JETGATE_WITHOUT_IO_URING=1`), as it does in containers, where io_uring is
   usually blocked. Without this setting it uses io_uring wherever the system permits it.
 - **Servers that wait.** Three servers leave much of their processor time unused in some tests, because their requests wait for something else.
-  - HAProxy sends 64 KB from its cache with pauses of up to 200 ms, because the response and its header do not fit into one buffer of our
-    configuration (`tune.bufsize 65536`). In a trial with 128 KB the pauses were gone. Its results in this test are therefore too low, and we
-    are measuring the cache tests of all servers again.
+  - The original HAProxy buffer (`tune.bufsize 65536`) had no room for headers alongside a 64 KiB body. This understated HAProxy’s
+    cache throughput. We [repeated all cache tests](../bench/results/cache-1.0.0/README.md) with a 128 KiB buffer for HAProxy.
+    On 32 cores its median rate for 64 KiB rose from 25,411 to 438,722 requests/s. jetgate led all 20 throughput comparisons in the
+    repeat. Peak memory for a 64 KiB response on 32 cores was a tie with OpenLiteSpeed. The tables above keep the original samples.
   - Zentinel is fastest on 4 cores with the firewall off and uses 11% of 32 cores. It runs with one thread for each core, as in the example of
     its makers. After each response, all threads update the state of the application behind one shared lock.
   - H2O uses 32% to 51% of its cores over HTTP/3 with 32 connections for each core. Half of its responses take 25 ms or longer. Five other

@@ -126,7 +126,7 @@ def haproxy(command, s):
     # Its manual says so for networks that are as fast as this one.
     pacing = " tune.quic.fe.tx.pacing off\n" if s.quic else ""
     (s.folder / "haproxy.cfg").write_text(
-        f"global\n nbthread {s.workers}\n tune.bufsize 65536\n maxconn 20000\n{pacing}"
+        f"global\n nbthread {s.workers}\n tune.bufsize {131072 if s.cache else 65536}\n maxconn 20000\n{pacing}"
         "defaults\n mode http\n timeout connect 1s\n timeout client 60s\n timeout server 60s\n http-reuse always\n"
         f"{store}frontend f\n{bind}{check} default_backend b\n"
         f"backend b\n server s 127.0.0.1:{s.application}\n{agent}"
