@@ -511,7 +511,9 @@ impl Loader {
         let may_be_locked = matches!(line.name(), "certificate" | "app-client-certificate");
         let is_longer = may_be_locked && has("password") || line.name() == "client-certificates" && has("revoked");
         let more = if is_longer { 2 } else { 0 };
-        let most = most(line.name(), line.words.get(1).map_or("", |word| &word.text)) + more;
+        let is_off = |word: &Word| matches!(&*word.text, "off" | "none") && !word.quoted;
+        let is_off = line.words.get(1).is_some_and(is_off) && matches!(line.name(), "rules" | "hide" | "header" | "app-header");
+        let most = if is_off { 1 } else { most(line.name(), line.words.get(1).map_or("", |word| &word.text)).saturating_add(more) };
         let Some(word) = most.checked_add(1).and_then(|first| line.words.get(first)) else { return false };
         if line.name() == "login" {
             let title: Vec<&str> = line.words[most..].iter().map(|word| &*word.text).take_while(|word| *word != "for").collect();
@@ -519,8 +521,18 @@ impl Loader {
             self.wrong(word.at, "a title of several words needs quotation marks", fix);
             return true;
         }
-        let (_, fix) = if self.trial { (None, Fix::Nothing) } else { self.right(line, Some(word), "") };
         let before = &line.words[most].text;
+        // Who names rules here wants to leave out these, and not the whole firewall.
+        let is_number = |word: &Word| word.text.starts_with(|first: char| first.is_ascii_digit());
+        if line.name() == "rules" && line.words[2..].iter().all(is_number) {
+            let numbers = line.words[2..].iter().map(|word| &*word.text).collect::<Vec<_>>().join(" ");
+            let text = format!("\"rules {before}\" turns the whole firewall off here, not only these rules");
+            let fix =
+                format!("Write \"SecRuleRemoveById {numbers}\" into a file such as exceptions.conf, and here: rules on exceptions.conf");
+            self.wrong(word.at, text, Fix::Do(fix));
+            return true;
+        }
+        let (_, fix) = if self.trial { (None, Fix::Nothing) } else { self.right(line, Some(word), "") };
         let text = match before.starts_with('/') {
             true => format!("nothing may follow here. Is it one name with a space? Then write \"{before} {}\"", word.text),
             false => format!("nothing may follow \"{before}\" here"),

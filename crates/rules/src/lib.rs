@@ -182,7 +182,13 @@ impl Source {
         let version: Version = match self {
             Self::Owasp { releases, .. } => {
                 let address = client.leads_to(&format!("{releases}/latest"))?;
-                address.rsplit_once("/v").map_or("", |(_, version)| version).parse()?
+                let version: Version = address.rsplit_once("/v").map_or("", |(_, version)| version).parse()?;
+                // Whoever answers for the project could hold a server at rules with a known gap. A server of ours may ask as another group after a
+                // restart, so there an older one is all right.
+                if version.0[0] == used.0[0] && version < used {
+                    return Err(format!("{releases}/latest names {version} as the newest version, which is older than {used}."));
+                }
+                version
             }
             Self::Engine { folder, group, .. } => {
                 let text = client.download(&format!("{folder}/{}/newest-{group}", used.0[0]), MOST_SIGNATURE)?;
@@ -227,7 +233,12 @@ impl Rules {
         new.push(".new");
         let new = PathBuf::from(new);
         let failed = |error: io::Error| vec![format!("The rules cannot be written to {}: {error}.", folder.display())];
-        let load = || program::load(&new.join(self.0.start())).map_err(|errors| errors.iter().map(ToString::to_string).collect());
+        let start = new.join(self.0.start());
+        // The signature says who has made them. Rules of the OWASP project that start programs or read other files are refused all the same.
+        let load = || {
+            let program = if self.0 == Set::Owasp { program::load_foreign(&start) } else { program::load(&start) };
+            program.map_err(|errors| errors.iter().map(ToString::to_string).collect())
+        };
         let stored = self
             .write(&new)
             .map_err(failed)

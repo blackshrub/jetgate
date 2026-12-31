@@ -330,9 +330,7 @@ impl Drop for Sample {
     }
 }
 
-/// Who gets an answer. All who come from the same network count as one, so nobody becomes several visitors by changing the address. What
-/// a proxy says about the visitor is believed here, even if the configuration does not mention that proxy. Whoever lies about it
-/// only has more of the answers looked at that they get themselves.
+/// Who gets an answer. All who come from the same network count as one, so nobody becomes several visitors by changing the address.
 fn visitor(known: &Known) -> IpAddr {
     let told = |name: &'static [u8]| {
         let first = known.header(name).next()?.split(|&letter| letter == b',').next()?;
@@ -343,7 +341,14 @@ fn visitor(known: &Known) -> IpAddr {
     if address != known.visitor.peer.ip() {
         return network(address);
     }
-    network(told(b"x-forwarded-for").or_else(|| told(b"x-real-ip")).unwrap_or(address))
+    seen_as(address, || told(b"x-forwarded-for").or_else(|| told(b"x-real-ip")))
+}
+
+/// What a proxy in an own network says about the visitor is believed here, even if the configuration does not mention that proxy. A
+/// stranger could pretend to be many visitors with it, and what is learned would come from this one alone.
+fn seen_as(address: IpAddr, told: impl Fn() -> Option<IpAddr>) -> IpAddr {
+    let own = network(address);
+    if own == address.to_canonical() { told().map_or(own, network) } else { own }
 }
 
 /// The network that an address belongs to. In a private one each address is a machine of its own.
@@ -353,5 +358,25 @@ pub fn network(address: IpAddr) -> IpAddr {
         IpAddr::V4(public) => Ipv4Addr::from_bits(public.to_bits() & !0xff).into(),
         IpAddr::V6(own) if own.is_loopback() || own.is_unique_local() || own.is_unicast_link_local() => own.into(),
         IpAddr::V6(public) => Ipv6Addr::from_bits(public.to_bits() >> 80 << 80).into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_proxy_in_an_own_network_can_name_the_visitor() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        for (peer, told, seen) in [
+            ("127.0.0.1", Some("9.8.7.6"), "9.8.7.0"),
+            ("::ffff:10.1.2.3", Some("9.8.7.6"), "9.8.7.0"),
+            ("fd00::1", Some("2001:db8:1:2::3"), "2001:db8:1::"),
+            ("10.1.2.3", None, "10.1.2.3"),
+            ("203.0.113.9", Some("9.8.7.6"), "203.0.113.0"),
+            ("2001:db8:5:6::7", Some("9.8.7.6"), "2001:db8:5::"),
+        ] {
+            assert_eq!(seen_as(ip(peer), || told.map(ip)), ip(seen), "{peer} {told:?}");
+        }
     }
 }

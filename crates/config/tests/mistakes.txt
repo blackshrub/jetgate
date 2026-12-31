@@ -4262,3 +4262,33 @@ Notes:
   Caddyfile:1: Caddy compresses only with "encode", and jetgate compresses texts by itself unless a site has "compress off"
   Caddyfile:5: Caddy takes /x in large and small letters, and jetgate only as it is written here
 
+=== More words after off and none
+example.org {
+    files /var/www
+    rules off 920170 920171
+    hide none Server
+    /a header none X-Frame-Options
+    /b rules off own.conf
+}
+---
+jetgate.conf:3:15: "rules off" turns the whole firewall off here, not only these rules
+  3 |     rules off 920170 920171
+    |               ^^^^^^
+  Write "SecRuleRemoveById 920170 920171" into a file such as exceptions.conf, and here: rules on exceptions.conf
+
+jetgate.conf:4:15: nothing may follow "none" here
+  4 |     hide none Server
+    |               ^^^^^^
+  Write this instead:
+    |     hide none
+  1 more like this: jetgate.conf:5
+
+jetgate.conf:6:18: nothing may follow "off" here
+  6 |     /b rules off own.conf
+    |                  ^^^^^^^^
+  Write this instead:
+    |     rules off
+
+4 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+

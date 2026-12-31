@@ -55,6 +55,8 @@ standard gzip, which every browser supports.
 
 - **Scope:** pages, JSON and other texts are compared separately, in each part of the configuration that has an application. jetgate waits
   one minute at most for the 24 clients. If the site changes and more of the content is new than before, the comparison starts again.
+  All names of a block, such as `*.example.com`, are compared together. If they belong to customers who must learn nothing about each
+  other, write `compress-learn off` there.
 - **Personal data:** jetgate reuses a section only after at least five clients have received exactly the same text. Clients on the same network count as
   one. The section must also contain `<` or `"`, which applications do not leave unchanged in text from users.
 - **Storage:** jetgate keeps the responses it compares in memory for at most one minute and never writes them to disk. This includes responses with

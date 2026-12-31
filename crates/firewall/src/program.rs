@@ -326,6 +326,54 @@ pub fn load(path: &Path) -> Result<Program, Vec<Error>> {
     if errors.is_empty() { Ok(program) } else { Err(errors) }
 }
 
+/// The same for rules that come from somebody else, which only judge requests: they start no program, name no file outside of their folder
+/// and change no setting of the server. `path` is a file of our own that includes them.
+pub fn load_foreign(path: &Path) -> Result<Program, Vec<Error>> {
+    let (mut directives, mut errors) = (Vec::new(), Vec::new());
+    seclang::read(path, &mut directives, &mut errors);
+    let foreign = directives.iter().filter(|directive| *directive.place.file != *path);
+    errors.extend(foreign.filter_map(|directive| {
+        let message = goes_too_far(directive, path.parent()?)?;
+        Some(Error { place: directive.place.clone(), message })
+    }));
+    // What is not allowed is not compiled either, because that already opens files.
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let program = compile(directives, &mut errors);
+    if errors.is_empty() { Ok(program) } else { Err(errors) }
+}
+
+/// What rules of somebody else may not do, if this line does it.
+fn goes_too_far(directive: &Directive, folder: &Path) -> Option<String> {
+    let name = directive.name.to_ascii_lowercase();
+    let is_inside = directive.place.file.parent().is_some_and(|parent| parent == folder || parent == folder.join("rules"));
+    let is_rule = matches!(&name[..], "secrule" | "secaction");
+    let is_harmless = is_rule
+        || matches!(&name[..], "secmarker" | "seccomponentsignature" | "secdefaultaction" | "seccollectiontimeout")
+        || name.starts_with("secruleremoveby")
+        || name.starts_with("secruleupdate");
+    if !is_inside || !is_harmless {
+        return Some(format!("{} is not allowed in rules that come from somebody else", directive.name));
+    }
+    let actions = directive.args.last().map(|text| seclang::actions(text));
+    if let Some(Ok(actions)) = actions
+        && actions.iter().any(|action| action.name == "exec")
+    {
+        return Some("exec is an action that is not allowed in rules that come from somebody else".to_owned());
+    }
+    let operator =
+        directive.args.get(1).filter(|_| name == "secrule")?.trim_start().trim_start_matches('!').trim_start().strip_prefix('@')?;
+    let (operator, value) = operator.split_once(char::is_whitespace).unwrap_or((operator, ""));
+    let is_own_file = || value.split_ascii_whitespace().all(|file| !file.contains('/') && file.ends_with(".data"));
+    let is_fine = match &operator.to_ascii_lowercase()[..] {
+        "inspectfile" | "fuzzyhash" | "validatedtd" | "validateschema" | "detectattack" => false,
+        "pmf" | "pmfromfile" | "ipmatchf" | "ipmatchfromfile" => is_own_file(),
+        _ => true,
+    };
+    (!is_fine).then(|| format!("@{operator} {value} is not allowed in rules that come from somebody else"))
+}
+
 /// Compiles rules given as text. `path` names the text in messages and anchors relative paths.
 pub fn load_text(text: &str, path: &Path) -> Result<Program, Vec<Error>> {
     let (mut directives, mut errors) = (Vec::new(), Vec::new());
@@ -1357,6 +1405,44 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn rules_of_somebody_else_only_judge_requests() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name);
+        std::fs::create_dir(path("rules")).unwrap();
+        std::fs::write(path("start.conf"), "SecRuleEngine On\nInclude rules/*.conf\n").unwrap();
+        std::fs::write(path("rules/own.data"), "one\n").unwrap();
+        std::fs::write(path("other.conf"), "SecAction \"id:7,phase:1,pass\"\n").unwrap();
+        let load = |text: &str| {
+            std::fs::write(path("rules/a.conf"), text).unwrap();
+            super::load_foreign(&path("start.conf")).map_err(|errors| errors[0].message.clone())
+        };
+        for text in [
+            "SecRule ARGS \"@pmFromFile own.data\" \"id:1,phase:2,deny,chain\"\nSecRule ARGS \"!@rx ^a/b exec:\" \"t:none\"",
+            "SecRuleUpdateTargetById 1 !ARGS:a\nSecRuleRemoveById 2\nSecMarker END\nSecAction \"id:3,pass,setvar:tx.a=1\"",
+        ] {
+            assert!(load(text).is_ok(), "{text}: {:?}", load(text).err());
+        }
+        for (text, why) in [
+            ("SecRule ARGS \"@inspectFile /bin/true\" \"id:1,deny\"", "@inspectFile"),
+            ("SecRule ARGS \"! @InspectFile own.lua\" \"id:1,deny\"", "@InspectFile"),
+            ("SecRule ARGS a \"id:1,deny,chain\"\nSecRule ARGS \"@inspectFile x\" \"t:none\"", "@inspectFile"),
+            ("SecRule ARGS \"@pmFromFile ../own.data\" \"id:1,deny\"", "@pmFromFile"),
+            ("SecRule ARGS \"@ipMatchFromFile /etc/hosts\" \"id:1,deny\"", "@ipMatchFromFile"),
+            ("SecRule ARGS \"@pmf own.data /etc/passwd\" \"id:1,deny\"", "@pmf"),
+            ("SecAction \"id:1,phase:1,pass,exec:/tmp/a.lua\"", "exec"),
+            ("SecAction \"id:1,phase:1,pass\"\nSecRuleUpdateActionById 1 \"exec:/tmp/a.lua\"", "exec"),
+            ("SecRuleScript a.lua \"id:1,pass\"", "SecRuleScript"),
+            ("SecRuleEngine Off", "SecRuleEngine"),
+            ("SecAuditLog /etc/passwd", "SecAuditLog"),
+            ("SecUploadDir /", "SecUploadDir"),
+            ("Include ../other.conf", "SecAction"),
+        ] {
+            let said = load(text).err();
+            assert!(said.as_ref().is_some_and(|said| said.starts_with(why)), "{text}: {said:?}");
         }
     }
 

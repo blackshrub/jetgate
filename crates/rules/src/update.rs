@@ -2,7 +2,7 @@
 use crate::{
     Set, Source, Version,
     state::{DAY, State},
-    trial,
+    trial::{self, No},
 };
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use certificates::Client;
@@ -204,7 +204,9 @@ impl Updates {
                 state.said = None;
                 match &result {
                     Ok(()) => state.begin_trial(version, today, Version::is_urgent(&file)),
-                    Err(_) => state.refused.push(version),
+                    Err(No::Wrong(_)) => state.refused.push(version),
+                    // The next question tries them again.
+                    Err(No::Slow(_)) => {}
                 }
                 if !self.keep(&state, now, say) {
                     return false;
@@ -216,7 +218,11 @@ impl Updates {
                             "The {name} {version} are on trial from now on: for at least {long} the rules before them have the last word."
                         )
                     }
-                    Err(why) => format!("The {name} {version} are not used, because {why}"),
+                    Err(No::Wrong(why)) => format!("The {name} {version} are not used, because {why}"),
+                    Err(No::Slow(why)) => {
+                        let next = if set.pause() == DAY { "a day" } else { "15 minutes" };
+                        format!("The {name} {version} are not used yet, because {why}. The next try is in {next}.")
+                    }
                 });
                 result.is_ok()
             }

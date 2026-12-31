@@ -26,6 +26,9 @@ rules off
 
 A request is checked by the engine or by the OWASP rules, never by both. `rules on owasp` is therefore an error.
 
+To leave out single rules, write [`SecRuleRemoveById`](#custom-rules-and-exceptions) into the file. `rules off 920350` is reported as a mistake, because `off` ends
+the whole firewall.
+
 If you use a rules file on its own, as in the line with `own.conf`, start the file with `SecRuleEngine On`. Without that setting, none of the
 rules in the file run. `jetgate check` reports the missing setting.
 
@@ -219,6 +222,7 @@ and it tests new rules before they can affect a request. No manual intervention,
 | Query | Every 15 minutes at `jetgate.io` | Once a day at `github.com` |
 | Signature | Two signatures of the jetgate project, Ed25519 and ML-DSA-87. Both have to be valid, so a [quantum computer](certificates.md#quantum-safe-encryption) cannot forge them either. | A valid signature of the OWASP project |
 | Distribution | Each server chooses one of ten groups at random when it starts. The groups receive a new version one after the other. | All servers can receive a new version on the same day |
+| Limits | The release comes from the jetgate project itself and brings its own settings. | Fetched rules can only check requests. jetgate refuses a release whose rules start a program, open a file outside of the release or change a setting such as `SecRuleEngine`. |
 | Test | The new rules must refuse 58 known attacks, accept 71 harmless requests, and use at most 1.5 times as much CPU time as the current rules. | The same |
 | Trial | For at least one day and at most one week, a request is refused only if both the new and the current rules refuse it. The log marks every difference with "on trial". | The same |
 | Activation | The new rules decide alone. Connections, cache and limits are retained. | The same |

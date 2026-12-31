@@ -151,8 +151,11 @@ fn only_a_newer_version_of_the_same_kind_is_taken() {
     };
     assert_eq!(newest("4.99.1", "4.32.0"), Ok(Some(version("4.99.1"))));
     assert_eq!(newest("4.100.0", "4.99.1"), Ok(Some(version("4.100.0"))));
-    for there in ["4.99.1", "4.99.0", "4.9.9", "3.100.0", "5.0.0"] {
+    for there in ["4.99.1", "3.100.0", "5.0.0"] {
         assert_eq!(newest(there, "4.99.1"), Ok(None), "{there}");
+    }
+    for there in ["4.99.0", "4.9.9"] {
+        assert!(newest(there, "4.99.1").unwrap_err().contains("is older than 4.99.1"), "{there}");
     }
     assert!(newest("4.99", "4.32.0").unwrap_err().contains("no version"));
 }
@@ -323,6 +326,8 @@ fn the_engine_is_taken_only_with_both_signatures() {
     let newest = |case: &str| source(case).newest(&client, used);
     assert_eq!([newest("right"), newest("same"), newest("next")], [Ok(Some(new)), Ok(None), Ok(None)]);
     assert!(newest("strange").is_err() && newest("missing").is_err());
+    // After a restart it may ask as a group that has not got the new version yet.
+    assert_eq!(source("same").newest(&client, new), Ok(None));
 
     for case in ["first", "second", "alone", "short", "empty", "swapped", "changed"] {
         let error = source(case).fetch(&client, new).err().unwrap_or_default();
@@ -515,6 +520,32 @@ fn rules_that_are_wrong_about_a_request_are_not_used() {
         assert_eq!((server.state().used, server.state().refused), (None, vec![version("4.99.1")]));
         assert!(!server.has("4.99.1"));
     }
+}
+
+#[test]
+fn rules_that_start_a_program_are_not_used() {
+    let release = next(|name, text| {
+        if name.starts_with("REQUEST-942") && name.ends_with(".conf") {
+            text.extend(b"\nSecRule ARGS \"@inspectFile /bin/true\" \"id:942999,phase:2,deny\"\n");
+        }
+    });
+    let mut server = Server::new("program", Some(release));
+    assert!(!server.look(1, 0));
+    assert!(server.said.len() == 1 && server.said[0].contains("@inspectFile /bin/true is not allowed"), "{:?}", server.said);
+    assert_eq!((server.state().used, server.has("4.99.1"), server.has("4.99.1.new")), (None, false, false));
+}
+
+#[test]
+fn rules_that_took_too_long_are_tried_again() {
+    let (mut server, used) = (Server::new("slow", Some(next(|_, _| ()))), version("4.50.0"));
+    // Next to rules that do nothing, all others are slow.
+    let start = Set::Owasp.file(&server.updates.folder, Some(used));
+    fs::create_dir_all(start.parent().unwrap()).unwrap();
+    fs::write(&start, "SecRuleEngine On\n").unwrap();
+    server.set(&State { used: Some(used), ..State::default() });
+    assert_eq!([server.look(1, 0), server.look(25, 0)], [false; 2], "{:?}", server.said);
+    assert!(server.said.len() == 2 && server.said.iter().all(|said| said.contains("not used yet")), "{:?}", server.said);
+    assert_eq!((server.state().used, server.state().refused), (Some(used), vec![]));
 }
 
 #[test]

@@ -97,13 +97,23 @@ impl Judge {
     }
 }
 
+/// Why new rules are not used.
+#[derive(Debug, PartialEq, Eq)]
+pub enum No {
+    /// They are wrong about a request, and will be the next time as well.
+    Wrong(String),
+    /// They took too long, which can also come from other work on the machine.
+    Slow(String),
+}
+
 /// Whether the rules in a file may take the place of those in use. If not, it says why.
-pub fn check(new: &Path, used: &Path) -> Result<(), String> {
+pub fn check(new: &Path, used: &Path) -> Result<(), No> {
     let samples = Sample::all();
-    let mut both = [Judge::load(new)?, Judge::load(used)?];
+    let load = |rules| Judge::load(rules).map_err(No::Wrong);
+    let mut both = [load(new)?, load(used)?];
     if let Some(sample) = samples.iter().find(|sample| !both[0].is_right(sample)) {
         let what = if sample.is_harmless { "refuse a harmless request" } else { "let an attack pass" };
-        return Err(format!("they {what}: {}", sample.line));
+        return Err(No::Wrong(format!("they {what}: {}", sample.line)));
     }
     let mut least = [Duration::MAX; 2];
     for _ in 0..RUNS {
@@ -114,12 +124,12 @@ pub fn check(new: &Path, used: &Path) -> Result<(), String> {
             let elapsed = Duration::try_from(clock_gettime(ClockId::ThreadCPUTime) - start)
                 .ok()
                 .filter(|time| !time.is_zero())
-                .ok_or("the processor clock did not advance during the test")?;
+                .ok_or_else(|| No::Slow("the processor clock did not advance during the test".to_owned()))?;
             *least = elapsed.min(*least);
         }
     }
     let times = least[0].as_secs_f64() / least[1].as_secs_f64();
-    if times > 1.5 { Err(format!("they take {times:.1} times as long as the rules in use")) } else { Ok(()) }
+    if times > 1.5 { Err(No::Slow(format!("they took {times:.1} times as long as the rules in use"))) } else { Ok(()) }
 }
 
 #[cfg(test)]
@@ -146,6 +156,6 @@ mod tests {
         fs::write(&fast, "SecRuleEngine On\n").unwrap();
         let result = check(&owasp(), &fast);
         fs::remove_file(&fast).unwrap();
-        assert!(result.is_err_and(|why| why.contains("times as long")));
+        assert!(matches!(&result, Err(No::Slow(why)) if why.contains("times as long")), "{result:?}");
     }
 }

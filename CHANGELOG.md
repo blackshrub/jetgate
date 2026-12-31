@@ -355,6 +355,14 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   jetgate could wait for more until the time for the handshake was over.
 - A request in chunks whose last lines contain one without a name and a colon now receives 400. Before, jetgate ignored such a line. If an
   application sends one, the response counts as broken.
+- **Lines with `off` and `none`:** `rules off 920350` switched off the whole firewall without a word about the number. `hide none`, `header none`
+  and `app-header none` ignored further words as well. `jetgate check` now reports such a line and says how to
+  [leave out a single rule](docs/firewall.md#custom-rules-and-exceptions). If your configuration contains one, correct it before the update.
+- **Updates of the OWASP rules:** a release is refused if its rules start a program, open other files or change settings of the server. If
+  GitHub names an older version as the newest, the log says so. Rules that only took too long in the
+  [test](docs/firewall.md#self-updating-protection) are tried again the next day.
+- **Compression:** for what [responses have in common](docs/compression.md#personalized-pages), jetgate believes `X-Forwarded-For` only from a
+  proxy in a private network. Before, one client could pretend to be many and make the pages of the others larger.
 - **UDP services:** a [server](docs/udp.md) that does not answer in time now stops receiving questions at once. Before, some could still go
   there after the log had reported it.
 - Each worker now allocates space for the headers and references to [compressed versions of a cached page](docs/cache.md#default-functions)

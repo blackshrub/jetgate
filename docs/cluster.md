@@ -112,7 +112,8 @@ that it lacks a purge.
 - **Key file:** it contains at least 32 characters and must not be readable by all users of the system. Otherwise, jetgate rejects the
   configuration and states the reason.
 - **Clocks:** the clocks of the servers may differ by at most 30 seconds. Messages with a larger difference are refused, and
-  `jetgate_cluster_messages_refused_total` counts them. Use a time service such as chrony or systemd-timesyncd.
+  `jetgate_cluster_messages_refused_total` counts them. Use a time service such as chrony or systemd-timesyncd. If the clock of one server
+  is ahead, its messages from this span of time can count twice after another server restarts, provided that somebody has recorded them.
 
 To replace the key, copy the new file to all servers and reload them. Until the last one is reloaded, servers with different keys do not
 exchange messages. Changing the key also reassigns clients with [sticky sessions](applications.md#sticky-sessions) to application servers.
