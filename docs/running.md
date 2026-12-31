@@ -220,9 +220,10 @@ starts, without a reload.
   container keeps it. A label that contains an error affects only its own container, and `docker compose logs jetgate` shows the reason.
 - **Networks:** jetgate and the application need a common network, as in every `compose.yaml` without `networks`.
 - **Access to the socket:** anyone who can write to the Docker socket controls the entire machine, even if you mount the socket with
-  `:ro`. jetgate reads only the container list. Threads that handle client connections cannot access the socket. For stronger isolation,
-  put a proxy in front of the socket that allows only `GET /containers/json` and `GET /events`. Point jetgate at the proxy with
-  `docker tcp://socket-proxy:2375`.
+  `:ro`. jetgate reads only the container list, and with Podman the port of a container without `jetgate.port`. Threads that handle client
+  connections cannot access the socket. For stronger isolation, put a proxy in front of the socket that allows only `GET /containers/json`
+  and `GET /events`. Point jetgate at the proxy with `docker tcp://socket-proxy:2375`. With Podman, such a proxy also needs
+  `GET /containers/ID/json`, or each container `jetgate.port`.
 - **jetgate directly on the system** reads the labels as well. Write the line `docker` above the sites, or `docker /run/podman/podman.sock`
   for Podman.
 

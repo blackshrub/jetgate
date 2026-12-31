@@ -155,6 +155,7 @@ pub fn start(live: &Live, before: Option<Running>) -> Option<Running> {
         kept: Vec::new(),
         said: HashSet::new(),
         trouble: String::new(),
+        ports: HashMap::new(),
     };
     let own = control.clone();
     let thread = thread::spawn(move || {
@@ -185,6 +186,8 @@ struct Listener {
     said: HashSet<String>,
     /// Why there was no answer, if that was so.
     trouble: String,
+    /// The ports that the image of a container names, by the number of the container. They stay the same for as long as it exists.
+    ports: HashMap<String, Vec<Value>>,
 }
 
 impl Listener {
@@ -257,7 +260,8 @@ impl Listener {
 
     /// Asks for the list, and tells the server if it is another one.
     fn look(&mut self) -> Result<(), String> {
-        let list = self.list(ALL)?;
+        let mut list = self.list(ALL)?;
+        self.add_ports(&mut list);
         let own = own_number().map(|number| self.list(&format!(r#"{{"id":["{number}"]}}"#))).transpose()?;
         let own = own.as_ref().and_then(|list| list.list().first()).map(Networks::of);
         know(names(&list, own.as_ref()));
@@ -306,6 +310,40 @@ impl Listener {
         kept.extend(sites.into_iter().map(|site| (site, None)));
         kept.sort_by(|(a, _), (b, _)| a.names.cmp(&b.names));
         self.kept = kept;
+    }
+
+    /// Podman lists only the ports that are published, so the container itself is asked for those that its image names.
+    fn add_ports(&mut self, list: &mut Value) {
+        let Value::List(containers) = list else { return };
+        let mut known = HashMap::new();
+        for container in containers {
+            let labels = container.get("Labels");
+            let needs_port = labels.get("jetgate.site").text().is_some()
+                && labels.get("jetgate.port").text().is_none()
+                && listed_ports(container).next().is_none();
+            let Some(number) = container.get("Id").text().filter(|_| needs_port).map(str::to_owned) else { continue };
+            // Without an answer, what the list says has to be enough, and the next look asks again.
+            let Some(named) = self.ports.remove(&number).or_else(|| self.named_ports(&number)) else { continue };
+            if let Value::Object(about) = container
+                && let Some((_, Value::List(ports))) = about.iter_mut().find(|(name, _)| name == "Ports")
+            {
+                ports.extend(named.iter().cloned());
+            }
+            known.insert(number, named);
+        }
+        self.ports = known;
+    }
+
+    /// The ports that the image of this container names, as a list would show them.
+    fn named_ports(&self, number: &str) -> Option<Vec<Value>> {
+        let (status, about) = request(&self.place, "GET", &format!("/containers/{number}/json"), "", PATIENCE).ok()?;
+        let Value::Object(ports) = about.get("Config").get("ExposedPorts") else { return (status == 200).then(Vec::new) };
+        let port = |name: &str| {
+            let (port, kind) = name.split_once('/')?;
+            let port = ("PrivatePort".to_owned(), Value::Number(port.to_owned()));
+            Some(Value::Object(vec![port, ("Type".to_owned(), Value::Text(kind.to_owned()))]))
+        };
+        Some(ports.iter().filter_map(|(name, _)| port(name)).collect())
     }
 
     fn list(&self, filter: &str) -> Result<Value, String> {
@@ -580,6 +618,12 @@ fn is_local(name: &str) -> bool {
     name == "localhost" || name.ends_with(".localhost")
 }
 
+/// The TCP ports inside of a container, as the list names them.
+fn listed_ports(container: &Value) -> impl Iterator<Item = u64> {
+    let ports = container.get("Ports").list().iter().filter(|port| port.get("Type").text() == Some("tcp"));
+    ports.filter_map(|port| port.get("PrivatePort").number())
+}
+
 /// Reads the labels of one container. `None` if it is not there for visitors.
 fn wish<'a>(
     container: &'a Value,
@@ -624,8 +668,7 @@ fn wish<'a>(
             }
         },
         None => {
-            let ports = container.get("Ports").list().iter().filter(|port| port.get("Type").text() == Some("tcp"));
-            let mut ports: Vec<_> = ports.filter_map(|port| port.get("PrivatePort").number()).collect();
+            let mut ports: Vec<_> = listed_ports(container).collect();
             ports.sort_unstable();
             ports.dedup();
             match ports[..] {
@@ -721,6 +764,7 @@ mod tests {
             kept: Vec::new(),
             said: HashSet::new(),
             trouble: String::new(),
+            ports: HashMap::new(),
         };
         let site = |name: &str, by: &str| Site { names: vec![name.into()], text: String::new(), by: by.into() };
         let now = Instant::now();
@@ -906,6 +950,7 @@ mod tests {
             kept: Vec::new(),
             said: HashSet::new(),
             trouble: String::new(),
+            ports: HashMap::new(),
         };
         let site = |name: &str, by: &str| Site { names: vec![name.to_owned()], text: format!("{name} {by}\n"), by: by.to_owned() };
         let start = Instant::now();

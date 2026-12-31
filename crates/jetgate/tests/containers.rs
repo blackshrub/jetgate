@@ -25,6 +25,8 @@ fn has_network() -> bool {
 struct Docker {
     path: PathBuf,
     list: Arc<Mutex<String>>,
+    /// The ports that the image of every container names.
+    ports: Arc<Mutex<String>>,
     listeners: Arc<Mutex<Vec<UnixStream>>>,
 }
 
@@ -32,14 +34,14 @@ impl Docker {
     fn start(name: &str) -> Self {
         let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}.sock", std::process::id()));
         let _ = fs::remove_file(&path);
-        let docker = Self { list: Arc::new(Mutex::new("[]".to_owned())), listeners: Arc::default(), path };
+        let docker = Self { list: Arc::new(Mutex::new("[]".to_owned())), ports: Arc::default(), listeners: Arc::default(), path };
         docker.open();
         docker
     }
 
     fn open(&self) {
         let socket = UnixListener::bind(&self.path).unwrap();
-        let (list, listeners) = (self.list.clone(), self.listeners.clone());
+        let (list, ports, listeners) = (self.list.clone(), self.ports.clone(), self.listeners.clone());
         thread::spawn(move || {
             for stream in socket.incoming() {
                 let mut stream = stream.unwrap();
@@ -51,6 +53,8 @@ impl Docker {
                 let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n");
                 if first.starts_with("GET /events?") {
                     listeners.lock().unwrap().push(stream);
+                } else if first.starts_with("GET /containers/1/json ") {
+                    let _ = write!(stream, r#"{{"Id":"1","Config":{{"ExposedPorts":{{{}}}}}}}"#, ports.lock().unwrap());
                 } else {
                     assert!(first.starts_with("GET /containers/json?filters=%7B%7D "), "{first}");
                     let _ = stream.write_all(list.lock().unwrap().as_bytes());
@@ -130,6 +134,21 @@ fn an_application_is_found_by_the_name_of_its_container() {
     let start = Instant::now();
     until("the new address", || is_there("own.example.com"));
     assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
+}
+
+/// Podman lists only the ports that are published.
+#[test]
+fn a_port_that_only_the_image_names_is_found() {
+    if !has_network() {
+        return;
+    }
+    let docker = Docker::start("ports");
+    let application = Application::start();
+    let port = application.address.port();
+    *docker.ports.lock().unwrap() = format!(r#""{port}/tcp":{{}},"53/udp":{{}}"#);
+    docker.runs(&[shop(1, &application, SITE).replace(&format!(r#""jetgate.port":"{port}","#), "")]);
+    let _server = Server::with(&format!("docker {}\n", docker.path.display()), &[]);
+    until("the site", || is_there("shop.example.com"));
 }
 
 #[test]
