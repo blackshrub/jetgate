@@ -198,6 +198,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Reliability and HTTP
 
+- The [compression exception for event streams](docs/compression.md#content-types) now matches the full media type.
+  It no longer excludes other text types whose names start with `text/event-stream`.
 - jetgate now honors `Cache-Control: no-transform` in a request when it chooses whether to
   [compress an application response](docs/compression.md#selection-of-the-method), including a response from the cache.
 - [`metrics short`](docs/metrics.md#short-form) now counts each busy HTTP/2 or HTTP/3 connection once. Several requests on one

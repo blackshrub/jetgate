@@ -204,7 +204,9 @@ const TEXTS: [&str; 34] = [
 pub fn is_text(kind: &[u8]) -> bool {
     let is = |part: Option<&[u8]>, text: &str| part.is_some_and(|part| part.eq_ignore_ascii_case(text.as_bytes()));
     if is(kind.get(..5), "text/") {
-        return !is(kind.get(5..17), "event-stream");
+        const EVENTS: &str = "event-stream";
+        let subtype = &kind[5..];
+        return !is(subtype.get(..EVENTS.len()), EVENTS) || bare(subtype).len() != EVENTS.len();
     }
     let kind = bare(kind);
     let ends = |end: &&str| is(kind.len().checked_sub(end.len()).map(|at| &kind[at..]), end);
@@ -225,6 +227,7 @@ mod tests {
         for kind in [
             "text/html",
             "Text/HTML; charset=utf-8",
+            "Text/Event-Stream+Json; charset=utf-8",
             "text/",
             "image/svg+xml",
             "application/ld+JSON",

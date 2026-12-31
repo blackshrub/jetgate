@@ -83,7 +83,8 @@ The following responses are sent unchanged:
   `Content-Encoding` from a `header` line
 - parts of a file, so that an interrupted download can be continued
 - responses with `Cache-Control: no-transform` or with a digest of their content, such as `Content-Digest`
-- event streams (`text/event-stream`)
+- event streams (`text/event-stream`, including `text/event-stream; charset=utf-8`). Other text types with a longer name, such as
+  `text/event-stream-log`, can be compressed.
 - responses that compression would make longer
 
 ## Precompressed files

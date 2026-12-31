@@ -161,6 +161,8 @@ fn what_stays_as_it_is() {
         ("/more/?Content-Type:%20text/css".to_owned(), "zstd", "accept-encoding"),
         // They arrive one by one, and each of them must be there at once.
         ("/?Content-Type:%20text/event-stream".to_owned(), "", ""),
+        ("/?Content-Type:%20Text/Event-Stream%20;%20charset=utf-8".to_owned(), "", ""),
+        ("/?Content-Type:%20text/event-stream-log".to_owned(), "zstd", "accept-encoding"),
         ("/?X-Kind:%20none".to_owned(), "", ""),
         (format!("/{html}%0ACache-Control:%20no-transform"), "", ""),
         (format!("/{html}%0AContent-Digest:%20sha-256=:abc=:"), "", ""),
