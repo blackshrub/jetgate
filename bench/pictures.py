@@ -245,6 +245,43 @@ def tier(w):
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------
+# Switching: the same server before and after `jetgate switch`, with one site that was not ticked. The names are those in docs/switching.md.
+
+
+def switching(w):
+    moved, stays = ("shop.example.com", "blog.example.com"), "intern.example.com"
+    words = ("intern.example.com was not ticked.", "jetgate passes it on without opening it,", "and nginx keeps the certificate.")
+    if w == WIDE:
+        W, D, H, height = 176, 66, 74, 612
+        first, second = (150, 142), (150, 388)
+        out = text(34, 44, "Before", 22, "b")
+        out += way(spot(first, -110, D / 2, H * 0.4), spot(first, W * 3 + 10, D / 2, H * 0.4), 4, 3)
+        out += block(first, W * 3, D, H, GREY, (), (*moved, stays)) + sign(spot(first, W * 3 + 10, D, H * 0.45), "nginx")
+        out += text(34, 286, "After", 22, "b")
+        out += way(spot(second, -110, D / 2, H * 0.4), spot(second, W * 2 + 130, D / 2, H * 0.4), 4, 4)
+        out += block(second, W * 2, D, H, OWN, (), moved) + sign(spot(second, W * 1.2, D + 12, H), "jetgate", "y")
+        there = spot(second, W * 2 + 120)
+        out += block(there, W, D, H, GREY, (stays,)) + sign(spot(there, W + 10, D, H * 0.45), "nginx")
+        x, y, size = 34, 500, 17
+    else:
+        W, D, H, height = 196, 50, 62, 600
+        first, second = (30, 136), (30, 344)
+        out = text(16, 40, "Before", 20, "b") + block(first, W * 2 - 20, D, H, GREY, ("nginx", "shop, blog, intern"), size=18)
+        out += text(16, 250, "After", 20, "b") + block(second, W, D, H, OWN, ("jetgate", "shop, blog"), size=18)
+        out += way(spot(second, W + D * 0.5, D / 2, H * 0.4), spot(second, W + 66, D / 2, H * 0.4), 2, 1)
+        out += block(spot(second, W + 52), W - 52, D, H, GREY, ("nginx", "intern"), size=18)
+        x, y, size = 16, 482, 17
+    out += "".join(text(x, y + i * 24, line, size, "q") for i, line in enumerate(words))
+    out += text(x, y + 84, "jetgate switch back", size, "m b y") + text(x + size * 0.602 * 20, y + 84, "returns to nginx" if w == PHONE else "returns to the state before, at any time", size, "q")
+    title = "Before: nginx answers for shop.example.com, blog.example.com and intern.example.com. After: jetgate answers for shop and blog. It passes intern, which was not ticked, on to nginx without opening it, and nginx keeps the certificate. jetgate switch back returns to the state before."
+    return card(w, height, title, out)
+
+
+def sign(point, words, kind=""):
+    return text(*point, words, 20, f"b {kind}")
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
 # The inspection: requests recorded on 27 December 2026 with the default configuration. Rules, messages and scores are those of the log.
 
 CASES = (
@@ -502,6 +539,7 @@ def main(cores):
         pictures = {
             "hero": hero(w, servers, cores),
             "tier": tier(w),
+            "switching": switching(w),
             "inspection": inspection(w),
             "speed": speed(w, servers, cores),
             "upgrades": upgrades(w, run),

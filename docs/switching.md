@@ -87,6 +87,13 @@ empty configuration or a difference returns 1, even if another file matched.
 
 Run the following command to find web servers on this machine and list their sites. Choose which sites to move.
 
+<p>
+<picture>
+  <source media="(max-width: 600px)" srcset="pictures/switching-phone.svg">
+  <img src="pictures/switching.svg" width="100%" alt="Before: nginx answers for shop.example.com, blog.example.com and intern.example.com. After: jetgate answers for shop and blog. It passes intern, which was not ticked, on to nginx without opening it, and nginx keeps the certificate. jetgate switch back returns to the state before.">
+</picture>
+</p>
+
 ```text
 $ sudo jetgate switch
 
