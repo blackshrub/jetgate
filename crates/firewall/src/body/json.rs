@@ -52,7 +52,8 @@ pub fn parse<'a>(s: &'a [u8], depth: usize, is_whole: bool, each: &'a mut Each<'
     if p.i == s.len() { Ok(()) } else { Err(MORE) }
 }
 
-/// The same for documents that follow each other, as in lines of JSON. An error comes with the place up to which all was read.
+/// The same for documents that follow each other, as in lines of JSON. An error comes with the place up to which all was told. That is in front
+/// of a text with a mistake in it, and in front of a name whose value cannot be read.
 pub fn parse_all<'a>(s: &'a [u8], depth: usize, is_whole: bool, each: &'a mut Each<'a>) -> std::result::Result<(), (&'static str, usize)> {
     let mut p = Parser::new(s, is_whole, each).map_err(|why| (why, 0))?;
     loop {
@@ -194,18 +195,22 @@ impl Parser<'_> {
             if self.s.get(self.i) != Some(&b'"') {
                 return Err("JSON: a key is missing");
             }
+            let start = self.i;
             self.string()?;
             self.path.push(b'.');
             self.path.extend_from_slice(&self.text);
             if !self.eat(b':') {
+                self.i = start;
                 return Err("JSON: a colon is missing");
             }
             self.space();
-            if matches!(self.s.get(self.i), Some(b'{' | b'[')) {
+            let is_told = matches!(self.s.get(self.i), Some(b'{' | b'['));
+            if is_told {
                 charge(&mut self.left[1], self.path.len())?;
                 (self.each)(&self.path, None)?;
             }
-            self.value(depth)?;
+            // Without a value nobody has heard of the name.
+            self.value(depth).inspect_err(|_| self.i = if is_told { self.i } else { start })?;
             self.path.truncate(base);
             if !self.eat(b',') {
                 return if self.eat(b'}') { Ok(()) } else { Err("JSON: an object is not closed") };
@@ -258,6 +263,11 @@ impl Parser<'_> {
 
     /// Reads the string at the quote into `text`.
     fn string(&mut self) -> Result {
+        let start = self.i;
+        self.read_string().inspect_err(|_| self.i = start)
+    }
+
+    fn read_string(&mut self) -> Result {
         self.i += 1;
         self.text.clear();
         loop {

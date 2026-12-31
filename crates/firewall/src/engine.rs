@@ -2693,6 +2693,17 @@ mod tests {
         check(JSON, &json, b"{}", &[(2, "REQBODY_PROCESSOR_ERROR_MSG", "")]);
     }
 
+    /// Some applications read JSON with such mistakes, so neither a value nor a name with one next to it may go past the rules.
+    #[test]
+    fn a_mistake_hides_nothing_in_front_of_it() {
+        let values = [&b"\"b\":\"<b>\x01\"}"[..], b"\"b\":\"<b>\\\"}", b"\"b\":\"<b>\\x\"}", b"\"b\":[1,\"<b>\x01\"]}"];
+        let names = [&b"\"<b>\":'x'}"[..], b"\"<b>\" 1}", b"\"<b>\":-}", b"\"<b>\x01\":1}", b"\"c\":{\"<b>\":x}}"];
+        for broken in values.into_iter().chain(names) {
+            let body = [b"{\"a\":\"1\",", broken].concat();
+            check("", &[("Content-Type", "text/plain")], &body, &[(2, "ARGS:json.a", "1"), (2, "ARGS:json", ".*<b>.+")]);
+        }
+    }
+
     /// The reader is chosen by a rule when the type of the body does not choose it.
     const JSON: &str = "SecAction \"id:99,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON\"";
 

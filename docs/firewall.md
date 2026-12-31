@@ -34,9 +34,10 @@ and the values of a JSON or XML document.
   `TRACK`, `CONNECT` and `DEBUG` are refused. A rule file can leave less for a site that only shows pages:
   `SecRule REQUEST_METHOD "!@within GET HEAD POST" "id:1,phase:1,deny,status:403"`.
 - **Types of content:** a body of any type passes. If it could be read as JSON, XML or a form, the rules read it that way, whatever its
-  `Content-Type` says. Any other text, such as CSV or YAML, is one value with the name `request_body`. A body with bytes that no text has,
-  such as a picture or a binary message, is a file: it passes, and the rules do not search it. A `PUT` or `PATCH` to the name of a file, such as
-  `/files/build.sh`, also stores a file.
+  `Content-Type` says. If a JSON document that no `Content-Type` announces contains a mistake, the rest of it, beginning with the name or
+  value that has the mistake, is one value with the name `json`. Any other text, such as CSV or YAML, is one value with the name
+  `request_body`. A body with bytes that no text has, such as a picture or a binary message, is a file: it passes, and the rules do not search
+  it. A `PUT` or `PATCH` to the name of a file, such as `/files/build.sh`, also stores a file.
 - **Programs for the server:** a `PUT` that would store a program where the server runs it, such as `/shell.jsp`, receives status 403. So does
   an object of Java or .NET in a body, which runs when an application opens it.
 - **Files left behind:** addresses under which people look for dumps, databases, logs, settings and keys receive status 403, for example
