@@ -233,7 +233,7 @@ fn a_form_that_can_be_read_in_two_ways_is_refused() {
     }
     assert_eq!(send("multipart/form-data boundary=----form1", good), 400);
     // What the rules do not know they read up to the same length as a form.
-    assert!([403, 413].contains(&send("application/unknown", &"x".repeat(2 << 20))));
+    assert!([403, 413].contains(&send("application/unknown", &"x".repeat(9 << 20))));
 }
 
 #[test]

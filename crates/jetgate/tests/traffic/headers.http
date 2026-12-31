@@ -1,0 +1,555 @@
+### WebDAV: lists a folder
+PROPFIND /dav/files/ann/
+Depth: 1
+Content-Type: application/xml; charset=utf-8
+
+<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getlastmodified/><d:getetag/></d:prop></d:propfind>
+
+### WebDAV: a new folder
+MKCOL /dav/files/ann/Photos
+
+### WebDAV: moves
+MOVE /dav/files/ann/a.txt
+Destination: https://app.example.com/dav/files/ann/b.txt
+Overwrite: F
+
+### WebDAV: copies
+COPY /dav/files/ann/a.txt
+Destination: https://app.example.com/dav/files/ann/c.txt
+
+### WebDAV: locks
+LOCK /dav/files/ann/a.docx
+Timeout: Second-3600
+Content-Type: application/xml
+
+<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>
+
+### WebDAV: saves with a lock
+PUT /dav/files/ann/a.docx
+If: (<opaquelocktoken:f81de2ad-7f3d-a1b2-4f3c-00a0c91a9d76>)
+Content-Type: application/vnd.openxmlformats-officedocument.wordprocessingml.document
+
+hex 504b030414
+
+### WebDAV: unlocks
+UNLOCK /dav/files/ann/a.docx
+Lock-Token: <opaquelocktoken:f81de2ad-7f3d-a1b2-4f3c-00a0c91a9d76>
+
+### WebDAV: changes properties
+PROPPATCH /dav/files/ann/a.txt
+Content-Type: application/xml
+
+<?xml version="1.0"?><d:propertyupdate xmlns:d="DAV:"><d:set><d:prop><d:displayname>A</d:displayname></d:prop></d:set></d:propertyupdate>
+
+### CalDAV: a report
+REPORT /calendars/ann/work/
+Depth: 1
+Content-Type: application/xml; charset=utf-8
+
+<?xml version="1.0"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/></d:prop><c:filter><c:comp-filter name="VCALENDAR"/></c:filter></c:calendar-query>
+
+### CalDAV: a new calendar
+MKCALENDAR /calendars/ann/new/
+
+### WebDAV: a search
+SEARCH /dav/
+Content-Type: text/xml
+
+<?xml version="1.0"?><d:searchrequest xmlns:d="DAV:"><d:basicsearch/></d:searchrequest>
+
+### Purges a cache behind it
+PURGE /page/7
+
+### A large upload that asks first
+PUT /bucket/photo.jpg
+Expect: 100-continue
+Content-Type: image/jpeg
+
+hex ffd8ffe000104a46494600
+
+### curl with a large form
+POST /form
+Expect: 100-continue
+Content-Type: application/x-www-form-urlencoded
+
+a=1&b=2
+
+### An upload in parts
+PUT /upload/7
+Content-Range: bytes 0-4/1000
+Content-Type: application/octet-stream
+
+hello
+
+### tus: begins
+POST /files/
+Tus-Resumable: 1.0.0
+Upload-Length: 1000
+Upload-Metadata: filename d29ybGRfZG9taW5hdGlvbl9wbGFuLnBkZg==,filetype YXBwbGljYXRpb24vcGRm
+
+### tus: goes on
+PATCH /files/24e533e02ec3bc40c387f1a0e460e216
+Tus-Resumable: 1.0.0
+Upload-Offset: 0
+Content-Type: application/offset+octet-stream
+
+hello
+
+### tus: asks how far
+HEAD /files/24e533e02ec3bc40c387f1a0e460e216
+Tus-Resumable: 1.0.0
+
+### A method in a header
+POST /v1/items/7
+X-HTTP-Method-Override: PATCH
+Content-Type: application/json
+
+{"price":21}
+
+### OpenTelemetry, packed
+POST /v1/traces
+Content-Type: application/x-protobuf
+Content-Encoding: gzip
+
+hex 1f8b080000000000000093e2602e492d2e6197e2cfc8cc4b2d5748cd2b2e2d4a51280000
+
+### Sentry
+POST /api/7/envelope/?sentry_key=4a5b6c&sentry_version=7&sentry_client=sentry.javascript.react%2F9.1.0
+Content-Type: text/plain;charset=UTF-8
+Origin: https://shop.example.org
+
+{"event_id":"9ec79c33ec9942ab8353589fcb2e04dc","sent_at":"2026-12-31T03:00:00.000Z","sdk":{"name":"sentry.javascript.react"}}
+{"type":"event"}
+{"exception":{"values":[{"type":"TypeError","value":"Cannot read properties of undefined (reading 'map')","stacktrace":{"frames":[{"filename":"https://shop.example.org/app.js","function":"render","lineno":17}]}}]}}
+
+### Prometheus remote write
+POST /api/v1/write
+Content-Type: application/x-protobuf
+Content-Encoding: snappy
+X-Prometheus-Remote-Write-Version: 0.1.0
+
+hex 0a240a0374657310071a0b68656c6c6f
+
+### Docker: which version
+GET /v2/
+
+### Docker: begins a layer
+POST /v2/shop/web/blobs/uploads/
+
+### Docker: sends a layer
+PATCH /v2/shop/web/blobs/uploads/7f3a?_state=REZhc2Rm-_x
+Content-Type: application/octet-stream
+Content-Range: 0-4
+
+hello
+
+### Docker: ends a layer
+PUT /v2/shop/web/blobs/uploads/7f3a?_state=REZhc2Rm&digest=sha256%3A2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+Content-Type: application/octet-stream
+
+### Docker: the manifest
+PUT /v2/shop/web/manifests/latest
+Content-Type: application/vnd.docker.distribution.manifest.v2+json
+
+{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{"mediaType":"application/vnd.docker.container.image.v1+json","size":7023,"digest":"sha256:b5b2"},"layers":[]}
+
+### OCI: the manifest
+PUT /v2/shop/web/manifests/1.0
+Content-Type: application/vnd.oci.image.manifest.v1+json
+
+{"schemaVersion":2,"config":{"mediaType":"application/vnd.oci.image.config.v1+json","size":7023,"digest":"sha256:b5b2"},"layers":[]}
+
+### npm: a package with a scope
+GET /@shop%2fbuttons
+Accept: application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*
+User-Agent: npm/11.0.0 node/v24.1.0 linux x64 workspaces/false
+
+### npm: publishes
+PUT /@shop%2fbuttons
+Content-Type: application/json
+User-Agent: npm/11.0.0 node/v24.1.0 linux x64 workspaces/false
+
+{"_id":"@shop/buttons","name":"@shop/buttons","versions":{"1.0.0":{"name":"@shop/buttons","version":"1.0.0","scripts":{"test":"node --test && echo ok","build":"rm -rf dist && tsc -p ."},"dist":{"shasum":"ab12","tarball":"http://app.example.com/@shop/buttons/-/@shop/buttons-1.0.0.tgz"}}},"_attachments":{"@shop/buttons-1.0.0.tgz":{"content_type":"application/octet-stream","data":"H4sIAAAAAAAAA+3BMQEAAADCoPVPbQhfoAAAAAAAAAAAAAAAAAAAAIC3AYbSVKsAQAAA","length":45}}}
+
+### pip: the simple index
+GET /simple/requests/
+User-Agent: pip/25.0 {"ci":null,"cpu":"x86_64","distro":{"id":"trixie","libc":{"lib":"glibc","version":"2.41"},"name":"Debian GNU/Linux"},"implementation":{"name":"CPython","version":"3.13.1"}}
+
+### Maven: uploads
+PUT /repository/releases/com/example/shop/1.0/shop-1.0.pom
+User-Agent: Apache-Maven/3.9.9 (Java 21.0.5; Linux 6.12)
+
+<?xml version="1.0"?><project><modelVersion>4.0.0</modelVersion></project>
+
+### git: refs
+GET /ann/shop.git/info/refs?service=git-upload-pack
+User-Agent: git/2.47.0
+Git-Protocol: version=2
+
+### git: fetches
+POST /ann/shop.git/git-upload-pack
+Content-Type: application/x-git-upload-pack-request
+Accept: application/x-git-upload-pack-result
+User-Agent: git/2.47.0
+
+0014command=ls-refs
+0000
+
+### git: fetches, packed
+POST /ann/shop.git/git-upload-pack
+Content-Type: application/x-git-upload-pack-request
+Content-Encoding: gzip
+User-Agent: git/2.47.0
+
+hex 1f8b0800000000000003333030343033494fce4d57c8cc4b49ad50c82f2de1020047f1a4bb11000000
+
+### git LFS
+POST /ann/shop.git/info/lfs/objects/batch
+Content-Type: application/vnd.git-lfs+json
+Accept: application/vnd.git-lfs+json
+
+{"operation":"upload","transfers":["basic"],"objects":[{"oid":"12345678","size":123}]}
+
+### S3: an object
+PUT /bucket/2026/12/photo%20one.jpg
+Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261231/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=fe5f80f77d5fa3beca038a248ff027d0445342fe2855ddc963176630326f1024
+X-Amz-Content-Sha256: STREAMING-AWS4-HMAC-SHA256-PAYLOAD
+Content-Encoding: aws-chunked
+Content-Type: image/jpeg
+Expect: 100-continue
+
+5;chunk-signature=ad80c730
+
+### S3: a signed address
+GET /bucket/photo.jpg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261231%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261231T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404
+
+### S3: parts
+POST /bucket/big.bin?uploads
+
+### S3: ends the parts
+POST /bucket/big.bin?uploadId=VXBsb2FkIElE
+Content-Type: application/xml
+
+<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>"a54357aff0632cce46d942af68356b38"</ETag></Part></CompleteMultipartUpload>
+
+### S3: removes many
+POST /bucket/?delete
+Content-Type: application/xml
+Content-MD5: 1B2M2Y8AsgTpgAmY7PhCfg==
+
+<Delete><Object><Key>a.txt</Key></Object></Delete>
+
+### AWS JSON
+POST /
+Content-Type: application/x-amz-json-1.0
+X-Amz-Target: DynamoDB_20120810.GetItem
+
+{"TableName":"items","Key":{"id":{"S":"7"}}}
+
+### WebSocket
+GET /socket
+Connection: Upgrade
+Upgrade: websocket
+Sec-WebSocket-Version: 13
+Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==
+Sec-WebSocket-Protocol: graphql-transport-ws
+Origin: https://app.example.com
+
+### Docker: exec
+POST /v1.47/exec/7f3a/start
+Connection: Upgrade
+Upgrade: tcp
+Content-Type: application/json
+
+{"Detach":false,"Tty":true}
+
+### Server-Sent Events
+GET /events
+Accept: text/event-stream
+Cache-Control: no-cache
+Last-Event-ID: 1735614000000-0
+
+### A range
+GET /video.mp4
+Range: bytes=0-
+Accept-Encoding: identity;q=1, *;q=0
+
+### Many ranges, a PDF reader
+GET /report.pdf
+Range: bytes=0-1023,2048-4095,8192-9215,10240-20479,30000-40000,50000-60000
+
+### An address of a machine as host
+GET /
+Host: 203.0.113.9
+
+### An address with a port
+GET /api/status
+Host: 192.168.1.20:8123
+
+### No User-Agent
+GET /api/status
+User-Agent: 
+
+### curl
+GET /api/status
+User-Agent: curl/8.11.0
+
+### Python
+GET /api/status
+User-Agent: python-requests/2.32.3
+
+### Go
+GET /api/status
+User-Agent: Go-http-client/1.1
+
+### wget
+GET /install
+User-Agent: Wget/1.25.0
+
+### An uptime check
+HEAD /
+User-Agent: Mozilla/5.0+(compatible; UptimeRobot/2.0; http://www.uptimerobot.com/)
+
+### A language that is written strangely
+GET /
+Accept-Language: *
+
+### Charsets as older clients ask
+GET /
+Accept-Charset: utf-8, iso-8859-1;q=0.5
+
+### A long cookie
+GET /
+Cookie: session=eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..mBvM0c5Q6y9e3x.aGVsbG8td29ybGQ; theme=dark; _ga=GA1.1.1234567890.1735614000; _gcl_au=1.1.123.456; OptanonConsent=isGpcEnabled=0&datestamp=Thu+Dec+31+2026+10%3A00%3A00+GMT%2B0700+(Western+Indonesia+Time)&version=202401.1.0&groups=C0001%3A1%2CC0002%3A0
+
+### A cookie with JSON
+GET /
+Cookie: consent={"necessary":true,"analytics":false,"date":"2026-12-31"}; cart=[{"id":7,"n":2}]
+
+### A referer from a search
+GET /
+Referer: https://www.google.com/search?q=select+a+chair+from+oak+or+pine&source=hp
+
+### A referer with an address in it
+GET /
+Referer: https://app.example.com/login?next=%2Fadmin%2F%3Ftab%3Dusers%26sort%3Dname
+
+### An installer
+GET /install.sh
+
+### A schema
+GET /schemas/order.xsd
+
+### A log in a viewer
+GET /api/logs/app.log
+
+### A file of a repository
+GET /raw/main/db/schema.sql
+
+### Source in C#
+GET /src/Program.cs
+
+### A lock file
+GET /packages/Cargo.lock
+
+### A key that is public
+GET /keys/release.key
+
+### A certificate that is public
+GET /certs/root.crt
+
+### A name that ends in .com
+GET /api/domains/example.com
+
+### An address of e-mail in a path
+GET /users/ann@example.com
+
+### A mastodon name
+GET /@ann@social.example.com
+
+### A webfinger
+GET /.well-known/webfinger?resource=acct:ann@app.example.com
+
+### Data files
+GET /assets/icudtl.dat
+
+### A configuration that everybody may read
+GET /static/runtime.config
+
+### A database for the browser
+GET /data/cities.sqlite
+
+### A path with an encoded slash
+GET /api/v4/projects/group%2Fsubgroup%2Fproject/repository/files/src%2Fmain.rs?ref=main
+
+### A path with an address in it
+GET /proxy/https://example.org/a/b.json
+
+### A path with dots
+GET /ann/shop/compare/v1.0...v1.1
+
+### Semicolons and commas
+GET /map;layer=roads/7,3.5,-6.2?bbox=106.7,-6.3,106.9,-6.1
+
+### Names in other languages
+GET /wiki/%E6%97%A5%E6%9C%AC%E8%AA%9E
+
+### Spaces and signs
+GET /files/Q4%20%28final%29%20%26%20budget%20100%25%20+%20notes.pdf
+
+### A UUID with a version
+GET /api/items/018f6d3e-7b1a-7cc2-9f10-3c2b1a0d9e8f:publish
+
+### Next.js pictures
+GET /_next/image?url=%2F_next%2Fstatic%2Fmedia%2Fhero.4f1a.png&w=1920&q=75
+
+### Next.js pictures from elsewhere
+GET /_next/image?url=https%3A%2F%2Fimages.example.org%2Fa.jpg%3Fw%3D800&w=640&q=75
+
+### Next.js: React components
+GET /shop?_rsc=1a2b3
+RSC: 1
+Next-Router-State-Tree: %5B%22%22%2C%7B%22children%22%3A%5B%22shop%22%2C%7B%22children%22%3A%5B%22__PAGE__%22%2C%7B%7D%5D%7D%5D%7D%2Cnull%2Cnull%2Ctrue%5D
+
+### Next.js: a server action
+POST /shop
+Next-Action: 7f3a9b
+Content-Type: text/plain;charset=UTF-8
+
+[{"id":7,"count":2},"$undefined","$D2026-12-31T00:00:00.000Z"]
+
+### Next.js: a server action with a form
+POST /shop
+Next-Action: 7f3a9b
+Content-Type: multipart/form-data; boundary=----b
+
+------b
+Content-Disposition: form-data; name="1_$ACTION_ID_7f3a9b"
+
+
+------b
+Content-Disposition: form-data; name="0"
+
+["$K1"]
+------b--
+
+### Remix and React Router
+POST /items/7?index&_data=routes%2Fitems.%24id
+Content-Type: application/x-www-form-urlencoded;charset=UTF-8
+
+intent=save&price=21
+
+### SvelteKit
+POST /login?/register
+Content-Type: application/x-www-form-urlencoded
+X-SvelteKit-Action: true
+
+name=Ann
+
+### Nuxt
+GET /items/_payload.json?8f1d2c
+
+### Astro actions
+POST /_actions/addComment/
+Content-Type: application/json
+
+{"text":"Nice"}
+
+### tRPC
+GET /api/trpc/item.list,user.me?batch=1&input=%7B%220%22%3A%7B%22json%22%3A%7B%22limit%22%3A10%7D%7D%2C%221%22%3A%7B%22json%22%3Anull%2C%22meta%22%3A%7B%22values%22%3A%5B%22undefined%22%5D%7D%7D%7D
+
+### Livewire
+POST /livewire/update
+Content-Type: application/json
+X-Livewire: 
+
+{"_token":"abc","components":[{"snapshot":"{\"data\":{\"search\":\"\",\"items\":[[],{\"s\":\"arr\"}]},\"memo\":{\"id\":\"x1\",\"name\":\"shop.list\"},\"checksum\":\"9f8e\"}","updates":{"search":"chair"},"calls":[{"path":"","method":"$refresh","params":[]}]}]}
+
+### HTMX
+POST /items/7/like
+HX-Request: true
+HX-Target: likes-7
+HX-Current-URL: https://app.example.com/items?sort=price&page=2
+Content-Type: application/x-www-form-urlencoded
+
+### Turbo
+POST /items
+Accept: text/vnd.turbo-stream.html, text/html, application/xhtml+xml
+Content-Type: application/x-www-form-urlencoded;charset=UTF-8
+
+authenticity_token=abc%2B%2F%3D%3D&item%5Bname%5D=Chair&commit=Save
+
+### LiveView, Phoenix
+GET /live/longpoll?_csrf_token=IRkP&_track_static%5B0%5D=https%3A%2F%2Fapp.example.com%2Fassets%2Fapp.css&vsn=2.0.0
+
+### Socket.IO, polls
+GET /socket.io/?EIO=4&transport=polling&t=OxYz123
+
+### Socket.IO, sends
+POST /socket.io/?EIO=4&transport=polling&t=OxYz124&sid=lv_VI97HAXpY6yYWAAAC
+Content-Type: text/plain;charset=UTF-8
+
+42["message",{"room":"shop","text":"hello"}]
+
+### SignalR
+POST /hubs/chat/negotiate?negotiateVersion=1
+Content-Type: text/plain;charset=UTF-8
+X-SignalR-User-Agent: Microsoft SignalR/9.0 (9.0.0; Unknown OS; Browser; Unknown Runtime Version)
+
+### SignalR, sends
+POST /hubs/chat?id=abc
+Content-Type: text/plain;charset=UTF-8
+
+hex 7b2270726f746f636f6c223a226a736f6e222c2276657273696f6e223a317d1e
+
+### sendBeacon
+POST /collect?v=2&tid=G-ABC123&gtm=45je4&_p=1735&cid=123.456&ul=id-id&sr=1920x1080&en=page_view&dl=https%3A%2F%2Fapp.example.com%2F&dt=Shop%20%7C%20Home
+Content-Type: text/plain;charset=UTF-8
+
+en=scroll&epn.percent_scrolled=90
+
+### A login with OpenID Connect
+GET /oauth2/authorize?response_type=code&client_id=shop&redirect_uri=https%3A%2F%2Fshop.example.org%2Fcallback&scope=openid%20profile%20email&state=xyz&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256
+
+### A login of a program on the own machine
+GET /oauth2/authorize?response_type=code&client_id=cli&redirect_uri=http%3A%2F%2F127.0.0.1%3A49152%2Fcallback&scope=openid
+
+### A login with localhost
+GET /oauth2/authorize?response_type=code&client_id=cli&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fapi%2Fauth%2Fcallback%2Fshop&scope=openid
+
+### The answer of the login
+GET /callback?code=4%2F0AeaYSHB-x_y&state=eyJuIjoiYSIsInIiOiIvIn0%3D&iss=https%3A%2F%2Faccounts.google.com&scope=email%20profile%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fuserinfo.email
+
+### A token
+POST /oauth2/token
+Content-Type: application/x-www-form-urlencoded
+Authorization: Basic c2hvcDpzM2NyZXQ=
+
+grant_type=authorization_code&code=4%2F0AeaYSHB&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcallback&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk
+
+### A webhook of GitHub
+POST /hooks/github
+Content-Type: application/json
+X-GitHub-Event: push
+X-Hub-Signature-256: sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17
+
+{"ref":"refs/heads/main","commits":[{"id":"7fd1a","message":"Fix the login (#17)\n\n* select the right user from the table\n* drop old sessions","url":"https://github.com/ann/shop/commit/7fd1a"}],"repository":{"full_name":"ann/shop"}}
+
+### A webhook of Stripe
+POST /hooks/stripe
+Content-Type: application/json; charset=utf-8
+Stripe-Signature: t=1492774577,v1=5257a869e7ecebeda32affa62cdca3fa51cad7e77a0e56ff536d0ce8e108d8bd
+
+{"id":"evt_1","object":"event","type":"checkout.session.completed","data":{"object":{"id":"cs_test_1","amount_total":2000}}}
+
+### A webhook of Slack
+POST /hooks/slack
+Content-Type: application/x-www-form-urlencoded
+
+payload=%7B%22type%22%3A%22block_actions%22%2C%22user%22%3A%7B%22id%22%3A%22U1%22%7D%2C%22response_url%22%3A%22https%3A%2F%2Fhooks.slack.com%2Factions%2FT0%2F1%2Fx%22%7D
+
+### A webhook of Telegram
+POST /hooks/telegram
+Content-Type: application/json
+
+{"update_id":1,"message":{"message_id":2,"from":{"id":3,"is_bot":false,"first_name":"Ann","language_code":"id"},"chat":{"id":3,"type":"private"},"date":1735614000,"text":"/start"}}

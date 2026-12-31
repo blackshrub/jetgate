@@ -98,6 +98,14 @@ impl Part {
         Self { from: from.min(to), to, place: Place::Shared(bytes) }
     }
 
+    /// The bytes for somebody who keeps them, without a copy if they are a whole text.
+    pub fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self { place: Place::Text(mut text), from: 0, to } if to == text.len() => mem::take(&mut *text),
+            part => part.to_vec(),
+        }
+    }
+
     // The same as those of the bytes, but nobody has to look for these.
     pub fn len(&self) -> usize {
         self.to - self.from

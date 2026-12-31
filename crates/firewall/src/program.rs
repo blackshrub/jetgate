@@ -51,6 +51,10 @@ pub struct Settings {
     pub request_limit: usize,
     /// The limit for everything in a request body that is not an uploaded file.
     pub request_limit_without_files: usize,
+    /// Somebody has chosen the limit: it holds for all of a JSON document, as in ModSecurity, and not only for its texts.
+    pub has_own_limit: bool,
+    /// The same for a message of a WebSocket connection, which is judged between those of others.
+    pub message_limit: usize,
     /// How many seconds a collection stays after its last change.
     pub collection_timeout: u64,
     pub refuse_long_request: bool,
@@ -87,6 +91,8 @@ impl Default for Settings {
             response_body: false,
             request_limit: 128 << 20,
             request_limit_without_files: 1 << 20,
+            has_own_limit: false,
+            message_limit: 1 << 20,
             collection_timeout: 3600,
             refuse_long_request: true,
             response_limit: 512 << 10,
@@ -246,8 +252,25 @@ pub struct Program {
     pub settings: Settings,
     /// Everything a rule or a message reads.
     pub used: VarSet,
+    /// Somebody has written rules of their own for what comes in a body, so all of it is shown as it came. For the rules of OWASP it is
+    /// enough to see the beginning of a file, and a value once.
+    pub reads_all: bool,
     /// What was accepted and has no effect here, with the reason.
     pub notes: Vec<String>,
+}
+
+impl Rule {
+    /// Whether it comes with the program or from OWASP, whatever file it stands in.
+    fn is_of_owasp(&self) -> bool {
+        self.version.starts_with("OWASP_CRS/") || source::is_built_in(&self.place.file)
+    }
+
+    /// Whether it sets a limit for the length or the number of values, which a rule of OWASP then looks after.
+    fn sets_limit(&self, names: &Names) -> bool {
+        let limits = ["arg_length", "arg_name_length", "total_arg_length", "max_num_args"].map(|name| names.find(Var::Tx, name.as_bytes()));
+        let mut sets = self.links.iter().flat_map(|link| &link.sets);
+        sets.any(|set| matches!(set.name, Name::Slot(slot) if set.store == Var::Tx && limits.contains(&Some(slot))))
+    }
 }
 
 impl Program {
@@ -534,7 +557,13 @@ impl Reader {
                     "secrequestbodyaccess" => s.request_body = on_off(arg(0)?)?,
                     "secresponsebodyaccess" => s.response_body = on_off(arg(0)?)?,
                     "secrequestbodylimit" => s.request_limit = size(arg(0)?)?,
-                    "secrequestbodynofileslimit" => s.request_limit_without_files = size(arg(0)?)?,
+                    "secrequestbodynofileslimit" => {
+                        s.request_limit_without_files = size(arg(0)?)?;
+                        if !source::is_built_in(&d.place.file) {
+                            s.message_limit = s.request_limit_without_files;
+                            s.has_own_limit = true;
+                        }
+                    }
                     "secrequestbodylimitaction" => s.refuse_long_request = limit_action(arg(0)?)?,
                     "secresponsebodylimit" => s.response_limit = size(arg(0)?)?,
                     "secresponsebodylimitaction" => s.refuse_long_response = limit_action(arg(0)?)?,
@@ -767,6 +796,8 @@ pub fn compile(directives: Vec<Directive>, errors: &mut Vec<Error>) -> Program {
     }
     let raw: Vec<&RawRule> = order.iter().map(|o| o.1).collect();
     let mut seen = HashMap::new();
+    let arguments = VarSet::of(&[Var::Args, Var::ArgsNames, Var::ArgsPost, Var::ArgsPostNames, Var::ArgsCombinedSize]);
+    let mut reads_all = false;
     let mut rules = Vec::new();
     for (index, (at, r)) in order.iter().enumerate() {
         if let Some(other) = seen.insert(r.id, &r.links[0].place) {
@@ -778,8 +809,15 @@ pub fn compile(directives: Vec<Directive>, errors: &mut Vec<Error>) -> Program {
             let end = starts[r.phase];
             marker.map_or(end, |m| order[index..end].iter().position(|(at, _)| *at > m).map_or(end, |n| index + n))
         };
-        match b.rule(r, index, starts[r.phase], &raw, &after) {
-            Ok(rule) => rules.push(rule),
+        let before = (std::mem::take(&mut b.used), std::mem::take(&mut b.names.used));
+        let rule = b.rule(r, index, starts[r.phase], &raw, &after);
+        let reads = b.used.union(b.names.used);
+        (b.used, b.names.used) = (before.0.union(reads), before.1);
+        match rule {
+            Ok(rule) => {
+                reads_all |= reads.meets(arguments) && !rule.is_of_owasp() || rule.sets_limit(&b.names);
+                rules.push(rule);
+            }
             Err((place, message)) => errors.push(Error { place, message }),
         }
     }
@@ -794,7 +832,7 @@ pub fn compile(directives: Vec<Directive>, errors: &mut Vec<Error>) -> Program {
     notes.sort();
     notes.dedup();
     let used = b.used.union(b.names.used);
-    Program { rules, starts, sets: b.sets, names: b.names, settings, used, notes }
+    Program { rules, starts, sets: b.sets, names: b.names, settings, used, reads_all, notes }
 }
 
 struct Builder {

@@ -22,6 +22,11 @@ impl Unzip {
         Self { engine: Inflate::new(has_head, window), room: vec![0; ROOM] }
     }
 
+    /// How many bytes it has read.
+    pub fn used(&self) -> usize {
+        usize::try_from(self.engine.total_in()).unwrap_or(usize::MAX)
+    }
+
     /// Hands over the text of these bytes, piece by piece, until `take` has enough. Returns whether it wants more bytes.
     pub fn read(&mut self, mut bytes: &[u8], mut take: impl FnMut(&[u8]) -> bool) -> bool {
         loop {

@@ -14,8 +14,14 @@ within version 1.
 
 ### Firewall
 
-- Applications can save with `PUT` and `PATCH` and remove with `DELETE`. Until now the firewall refused these methods unless a rule file
-  allowed them.
+- [Requests of today's applications](docs/firewall.md#what-is-checked) pass without a line for them. Until now the firewall refused methods
+  such as `PUT`, `PATCH` and `DELETE`, most types of content, compressed bodies and many header fields unless a rule file allowed them.
+- Calls to language models, tools over MCP, and queries for Prometheus, Loki and OData pass although they contain code, commands or signs
+  that look like an attack.
+- JSON, XML and forms are checked under every type of content, so an attack does not hide behind a wrong one.
+- Documents of up to 8 MB and 100,000 values are checked instead of 1 MB and 10,000. Long ones are checked on other threads, so other clients
+  do not wait.
+- 238 requests of browsers, applications and devices, and 50 attacks, are [part of the tests](crates/jetgate/tests/traffic).
 - [`profile immich`](docs/firewall.md#application-profiles) lets the users of an application work with code, queries and templates that look
   like an attack. There are 15 profiles, among them n8n, Grafana, Gitea, Forgejo, Vaultwarden, Jellyfin, Home Assistant and Ghost, each
   tried with the application itself. Its login and everything else that strangers can reach stay checked.

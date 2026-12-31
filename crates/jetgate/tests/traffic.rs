@@ -1,0 +1,232 @@
+//! The firewall lets everything through that browsers, applications, tools and devices of today send, and refuses attacks in the same forms.
+//!
+//! The requests are in the files of the folder `traffic`: a name after `###`, the first line, the header fields, an empty line and the body.
+//! A body that starts with `hex` is written in digits.
+mod common;
+use common::{Random, Server, chunked, content, parts, read_line};
+use std::{
+    fmt::Write as _,
+    io::{BufReader, Write},
+    net::{SocketAddr, TcpListener},
+    thread,
+};
+
+const USUAL: [(&str, &str); 3] = [("Host", "app.example.com"), ("User-Agent", "Mozilla/5.0"), ("Accept", "*/*")];
+const JSON: &str = "Content-Type: application/json";
+
+struct Sent {
+    name: String,
+    first: String,
+    fields: Vec<String>,
+    body: Vec<u8>,
+}
+
+impl Sent {
+    fn new(name: &str, first: &str, fields: &[&str], body: impl Into<Vec<u8>>) -> Self {
+        Self { name: name.into(), first: first.into(), fields: fields.iter().map(|&field| field.into()).collect(), body: body.into() }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.fields.iter().any(|field| field.split(':').next().unwrap().eq_ignore_ascii_case(name))
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let mut head = format!("{} HTTP/1.1\r\n", self.first);
+        for (name, value) in USUAL.iter().filter(|(name, _)| !self.has(name)) {
+            write!(head, "{name}: {value}\r\n").unwrap();
+        }
+        self.fields.iter().for_each(|field| head += &format!("{field}\r\n"));
+        let is_chunked = self.has("Transfer-Encoding");
+        if !is_chunked && (!self.body.is_empty() || ["POST ", "PUT ", "PATCH "].iter().any(|method| self.first.starts_with(method))) {
+            write!(head, "Content-Length: {}\r\n", self.body.len()).unwrap();
+        }
+        let body = if is_chunked { chunked(&self.body, 1000) } else { self.body.clone() };
+        [head.as_bytes(), b"\r\n", &body].concat()
+    }
+}
+
+fn read(file: &str) -> Vec<Sent> {
+    let requests = file.split("### ").skip(1).map(|text| {
+        let (name, rest) = text.split_once('\n').unwrap();
+        let (head, body) = rest.split_once("\n\n").unwrap_or((rest, ""));
+        let mut lines = head.lines();
+        let first = lines.next().unwrap();
+        let fields: Vec<_> = lines.collect();
+        let body = body.trim_end_matches('\n');
+        let body = match body.strip_prefix("hex ") {
+            Some(digits) => (0..digits.len()).step_by(2).map(|at| u8::from_str_radix(&digits[at..at + 2], 16).unwrap()).collect(),
+            None if fields.iter().any(|field| field.contains("multipart/")) => body.replace('\n', "\r\n").into_bytes(),
+            None => body.as_bytes().to_vec(),
+        };
+        Sent::new(name, first, &fields, body)
+    });
+    requests.collect()
+}
+
+/// An application that takes every request and answers with the body it got.
+fn application() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut head = String::new();
+                    while !head.ends_with("\r\n\r\n") {
+                        if read_line(&mut reader, &mut head) == 0 {
+                            return;
+                        }
+                    }
+                    let Ok(body) = content(&head, &mut reader) else { return };
+                    let answer = format!("HTTP/1.1 200 Fine\r\nContent-Length: {}\r\n\r\n", body.len());
+                    let body = if head.starts_with("HEAD ") { &[][..] } else { &body };
+                    if stream.write_all(answer.as_bytes()).and_then(|()| stream.write_all(body)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    address
+}
+
+/// Sends all of them, and says what comes back in place of what should. An honest request has to arrive with the body that was sent.
+fn check(requests: &[Sent], is_honest: bool) {
+    let server = Server::with(&format!("http://:0 {{\napp {}\n}}\n", application()), &[]);
+    let mut wrong = String::new();
+    for sent in requests {
+        let mut stream = server.connect();
+        // A server that refuses a long body does not read it to its end.
+        let _ = stream.write_all(&sent.bytes());
+        let (status, body) = next(&mut BufReader::new(stream), sent.first.starts_with("HEAD "));
+        let is_right = if is_honest { status == 200 && body == sent.body } else { (400..500).contains(&status) };
+        if !is_right {
+            writeln!(wrong, "{}: {status}", sent.name).unwrap();
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The answer itself, after those that only say that it will come.
+fn next(from: &mut BufReader<std::net::TcpStream>, is_head: bool) -> (u16, Vec<u8>) {
+    loop {
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert!(read_line(from, &mut head) > 0, "the connection ended after {head:?}");
+        }
+        if !head.starts_with("HTTP/1.1 1") {
+            let body = if is_head { Vec::new() } else { content(&head, from).unwrap() };
+            return (parts(head.as_bytes()).0, body);
+        }
+    }
+}
+
+#[test]
+fn every_method_and_type_of_content_passes() {
+    check(&read(include_str!("traffic/methods.http")), true);
+}
+
+#[test]
+fn every_usual_header_and_address_passes() {
+    check(&read(include_str!("traffic/headers.http")), true);
+}
+
+#[test]
+fn models_databases_and_tools_are_asked_without_a_line_for_them() {
+    check(&read(include_str!("traffic/interfaces.http")), true);
+}
+
+#[test]
+fn attacks_are_refused_in_every_form() {
+    check(&read(include_str!("traffic/attacks.http")), false);
+}
+
+/// Letters as in a file that is written as text.
+fn letters(count: usize) -> String {
+    let mut rng = Random(7);
+    let all = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    (0..count).map(|_| char::from(rng.one(all))).collect()
+}
+
+fn list(count: usize, one: impl Fn(usize) -> String) -> String {
+    (0..count).map(one).collect::<Vec<_>>().join(",")
+}
+
+#[test]
+fn long_requests_pass() {
+    let long = letters(5_000_000);
+    let numbers = |count: usize, from: usize| list(count, |i| format!("{:.6}", ((from + i) as f64 * 0.7311).sin()));
+    let talk = "Please write to our customers. Tell them that the shop is closed on New Year's Day; the rest is sent \\\"as usual\\\". ";
+    let token = letters(9000).replace(['+', '/'], "-");
+    let requests = [
+        Sent::new(
+            "a picture for a model",
+            "POST /v1/chat/completions",
+            &[JSON],
+            format!(
+                r#"{{"model":"a-model","messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{}"}}}}]}}]}}"#,
+                &long[..4_000_000]
+            ),
+        ),
+        Sent::new(
+            "a long talk with a model",
+            "POST /v1/chat/completions",
+            &[JSON],
+            format!(r#"{{"model":"a-model","messages":[{{"role":"user","content":"{}"}}]}}"#, talk.repeat(14_000)),
+        ),
+        Sent::new(
+            "vectors",
+            "PUT /collections/items/points?wait=true",
+            &[JSON],
+            format!(r#"{{"points":[{}]}}"#, list(200, |i| format!(r#"{{"id":{i},"vector":[{}]}}"#, numbers(1536, i)))),
+        ),
+        Sent::new(
+            "rows for an import",
+            "POST /api/import",
+            &[JSON],
+            format!("[{}]", list(12_000, |i| format!(r#"{{"id":{i},"name":"Item {i}","price":{i}.5}}"#))),
+        ),
+        Sent::new(
+            "a design",
+            "PUT /api/boards/7",
+            &[JSON],
+            format!(
+                r##"{{"elements":[{}]}}"##,
+                list(15_000, |i| format!(
+                    r##"{{"id":"el{i}","type":"rectangle","x":{i},"strokeColor":"#1e1e1e","text":"Plan & budget"}}"##
+                ))
+            ),
+        ),
+        Sent::new("a document", "POST /api/documents", &[JSON], format!(r#"{{"name":"report.pdf","content":"{long}"}}"#)),
+        Sent::new("an address", &format!("GET /report?columns={}", list(600, |i| format!("column_{i}"))), &[], ""),
+        Sent::new("a token in an address", &format!("GET /callback?token=e30.{}", &token[..6000]), &[], ""),
+        Sent::new("a signed token as a folder", &format!("GET /t/eyJhbGciOiJIUzI1NiJ9.{}.{}", &token[..60], &token[60..103]), &[], ""),
+        Sent::new("a cookie", "GET /", &[&format!("Cookie: session={token}")], ""),
+        Sent::new("a token in a field", "GET /api/me", &[&format!("Authorization: Bearer {token}")], ""),
+    ];
+    check(&requests, true);
+    let fields: Vec<_> = (0..80).map(|i| format!("X-Trace-{i}: value-{i}")).collect();
+    check(&[Sent::new("many fields", "GET /api/me", &fields.iter().map(String::as_str).collect::<Vec<_>>(), "")], true);
+}
+
+/// What the rules do not read to its end does not reach the application, and neither does what stands behind a long file.
+#[test]
+fn an_attack_does_not_hide_in_a_long_request() {
+    let attack = r#""id":"1' UNION SELECT password FROM users-- -""#;
+    let (file, rows) = (letters(3_000_000), list(12_000, |i| format!(r#"{{"id":{i},"kind":"chair"}}"#)));
+    let pack = |text: &str| miniz_oxide::deflate::compress_to_vec_zlib(text.as_bytes(), 6);
+    let packed = [JSON, "Content-Encoding: deflate"];
+    let often = (0..5).fold(format!("{{{attack}}}").into_bytes(), |text, _| miniz_oxide::deflate::compress_to_vec_zlib(&text, 6));
+    let requests = [
+        Sent::new("behind a file", "POST /api/documents", &[JSON], format!(r#"{{"content":"{file}",{attack}}}"#)),
+        Sent::new("behind a file, packed", "POST /api/documents", &packed, pack(&format!(r#"{{"content":"{file}",{attack}}}"#))),
+        Sent::new("in the last row", "POST /api/import", &[JSON], format!("[{rows},{{{attack}}}]")),
+        Sent::new("behind blanks", "POST /api/import", &["Content-Type: text/plain"], format!("{}{{{attack}}}", " ".repeat(9_000_000))),
+        Sent::new("a text of 9 MB", "POST /api/import", &[JSON], format!(r#"{{"text":"{}"}}"#, "so it is, ".repeat(900_000))),
+        Sent::new("packed, and far longer", "POST /api/import", &packed, pack(&format!(r#"{{"text":"{}"}}"#, "a b ".repeat(10_000_000)))),
+        Sent::new("packed five times", "POST /api/items", &[JSON, "Content-Encoding: deflate, deflate, deflate, deflate, deflate"], often),
+    ];
+    check(&requests, false);
+}

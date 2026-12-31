@@ -418,6 +418,7 @@ fn the_firewall_reads_json_and_xml() {
     };
     const SQL: &str = "1' OR '1'='1' UNION SELECT password FROM users--";
     let many = |count: usize| format!("[{}]", vec!["1"; count].join(","));
+    let words = |count: usize| format!("[{}]", (0..count).map(|i| format!("\"word {i}\"")).collect::<Vec<_>>().join(","));
     let long = |size: usize| format!("{{\"text\":\"{}\"}}", "word ".repeat(size / 5));
     for (kind, body, status) in [
         (
@@ -435,11 +436,12 @@ fn the_firewall_reads_json_and_xml() {
         ("application/soap+xml", "<order item=\"&lt;script&gt;alert(1)&lt;/script&gt;\"/>", 403),
         // Nobody knows what is in a body that cannot be read, and in the part that is not read.
         ("application/json", r#"{"name":"#, 400),
-        ("application/json", &many(9_000), 200),
-        ("application/json", &many(11_000), 413),
-        ("application/json", &long(900_000), 200),
-        ("application/json", &long(1_100_000), 413),
-        ("application/x-www-form-urlencoded", &format!("text={}", "word+".repeat(220_000)), 413),
+        ("application/json", &many(200_000), 200),
+        ("application/json", &words(90_000), 200),
+        ("application/json", &words(110_000), 413),
+        ("application/json", &long(7_900_000), 200),
+        ("application/json", &long(8_600_000), 413),
+        ("application/x-www-form-urlencoded", &format!("text={}", "word+".repeat(1_720_000)), 413),
     ] {
         assert_eq!(ask(kind, body), status, "{kind}: {}", &body[..body.len().min(120)]);
     }

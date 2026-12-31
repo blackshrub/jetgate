@@ -68,6 +68,10 @@ pub fn built_in() -> PathBuf {
     Path::new(FOLDER).join("jetgate.conf")
 }
 
+pub fn is_built_in(file: &Path) -> bool {
+    file.starts_with(FOLDER)
+}
+
 /// A file as it was written. The rules that come with the program cannot be replaced by a folder of the same name.
 pub fn read(path: &Path) -> io::Result<Vec<u8>> {
     let Ok(name) = path.strip_prefix(FOLDER) else {

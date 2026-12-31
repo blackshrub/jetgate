@@ -118,7 +118,7 @@ pub async fn pump<E: End>(
 impl<'a, 's, E: End> Guarded<'a, 's, E> {
     fn new(visitor: &'a E, known: &'a Known<'s>, reading: &Reading, early: Part, frames: Frames) -> Self {
         let settings = &known.setup.firewall(reading.number).0.program.settings;
-        let most = settings.request_limit_without_files;
+        let most = settings.message_limit;
         Self {
             visitor,
             known,

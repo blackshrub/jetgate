@@ -1,0 +1,509 @@
+### Browser: a page
+GET /
+
+### Browser: only the head
+HEAD /
+
+### Browser: a preflight for an API
+OPTIONS /api/items/7
+Origin: https://app.example.org
+Access-Control-Request-Method: DELETE
+Access-Control-Request-Headers: authorization,content-type,x-requested-with
+
+### REST: creates
+POST /api/items
+Content-Type: application/json
+
+{"name":"Chair","price":19.5,"tags":["wood","oak"]}
+
+### REST: replaces
+PUT /api/items/7
+Content-Type: application/json
+
+{"name":"Chair","price":21}
+
+### REST: changes a part
+PATCH /api/items/7
+Content-Type: application/json
+
+{"price":21}
+
+### REST: JSON Merge Patch
+PATCH /api/items/7
+Content-Type: application/merge-patch+json
+
+{"price":null}
+
+### REST: JSON Patch
+PATCH /api/items/7
+Content-Type: application/json-patch+json
+
+[{"op":"replace","path":"/price","value":21},{"op":"remove","path":"/tags/0"}]
+
+### REST: removes
+DELETE /api/items/7
+
+### REST: removes, with a body
+DELETE /api/items
+Content-Type: application/json
+
+{"ids":[7,8,9]}
+
+### REST: removes, empty body with a type
+DELETE /api/items/7
+Content-Type: application/json
+Content-Length: 0
+
+### REST: POST without a body
+POST /api/items/7/publish
+
+### REST: POST without a body but with a type
+POST /api/items/7/publish
+Content-Type: application/json
+
+### HTTP QUERY, the safe method with a body
+QUERY /api/items
+Content-Type: application/json
+
+{"filter":{"price":{"lt":30}}}
+
+### JSON:API
+POST /api/articles
+Content-Type: application/vnd.api+json
+Accept: application/vnd.api+json
+
+{"data":{"type":"articles","attributes":{"title":"Spring"}}}
+
+### HAL and problem documents
+POST /api/errors
+Content-Type: application/problem+json
+
+{"type":"about:blank","title":"Not found","status":404}
+
+### Linked data, ActivityPub
+POST /inbox
+Content-Type: application/activity+json
+Signature: keyId="https://social.example.org/users/ann#main-key",algorithm="rsa-sha256",headers="(request-target) host date digest",signature="aGVsbG8="
+Digest: SHA-256=47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=
+
+{"@context":"https://www.w3.org/ns/activitystreams","type":"Follow","actor":"https://social.example.org/users/ann","object":"https://app.example.com/users/bob"}
+
+### JSON-LD
+POST /inbox
+Content-Type: application/ld+json; profile="https://www.w3.org/ns/activitystreams"
+
+{"@context":"https://www.w3.org/ns/activitystreams","type":"Create","object":{"type":"Note","content":"<p>Hello <a href=\"https://app.example.com/@bob\">@bob</a></p>"}}
+
+### JSON-RPC
+POST /rpc
+Content-Type: application/json-rpc
+
+{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"0x6b17","data":"0x70a08231"},"latest"],"id":1}
+
+### CloudEvents
+POST /events
+Content-Type: application/cloudevents+json; charset=utf-8
+
+{"specversion":"1.0","type":"com.example.order.created","source":"/shop","id":"A234","data":{"order":17}}
+
+### CloudEvents, many at once
+POST /events
+Content-Type: application/cloudevents-batch+json
+
+[{"specversion":"1.0","type":"com.example.a","source":"/shop","id":"1"},{"specversion":"1.0","type":"com.example.b","source":"/shop","id":"2"}]
+
+### SCIM
+PATCH /scim/v2/Users/42
+Content-Type: application/scim+json
+
+{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"op":"replace","path":"active","value":false}]}
+
+### FHIR, health data
+POST /fhir/Patient
+Content-Type: application/fhir+json
+
+{"resourceType":"Patient","name":[{"family":"Berg","given":["Ann"]}]}
+
+### GeoJSON
+POST /layers
+Content-Type: application/geo+json
+
+{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[106.8,-6.2]},"properties":{"name":"Monas"}}]}
+
+### GraphQL as JSON
+POST /graphql
+Content-Type: application/json
+
+{"operationName":"User","variables":{"id":"7"},"query":"query User($id: ID!) {\n  user(id: $id) {\n    id\n    name\n    __typename\n  }\n}"}
+
+### GraphQL as text
+POST /graphql
+Content-Type: application/graphql
+
+query { items(first: 10, where: {price: {_lt: 30}}) { id name } }
+
+### GraphQL introspection
+POST /graphql
+Content-Type: application/json
+
+{"query":"query IntrospectionQuery { __schema { queryType { name } types { ...FullType } } } fragment FullType on __Type { kind name fields(includeDeprecated: true) { name args { name } } }"}
+
+### GraphQL over GET
+GET /graphql?query=%7Bitems%28first%3A10%29%7Bid%20name%7D%7D&variables=%7B%22a%22%3A1%7D
+
+### GraphQL, a persisted query
+GET /graphql?operationName=Items&variables=%7B%7D&extensions=%7B%22persistedQuery%22%3A%7B%22version%22%3A1%2C%22sha256Hash%22%3A%22ecf4edb46db40b5132295c0291d62fb65d6759a9eedfa4d5d612dd5ec54a6b38%22%7D%7D
+
+### GraphQL upload
+POST /graphql
+Content-Type: multipart/form-data; boundary=----b7
+
+------b7
+Content-Disposition: form-data; name="operations"
+
+{"query":"mutation($file: Upload!) { upload(file: $file) { id } }","variables":{"file":null}}
+------b7
+Content-Disposition: form-data; name="map"
+
+{"0":["variables.file"]}
+------b7
+Content-Disposition: form-data; name="0"; filename="a.txt"
+Content-Type: text/plain
+
+hello
+------b7--
+
+### GraphQL response type
+POST /graphql
+Content-Type: application/json
+Accept: application/graphql-response+json, application/json; q=0.9, multipart/mixed
+
+{"query":"{ me { id } }"}
+
+### SOAP 1.1
+POST /service
+Content-Type: text/xml; charset=utf-8
+SOAPAction: "http://tempuri.org/IOrder/Get"
+
+<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><Get xmlns="http://tempuri.org/"><id>7</id></Get></soap:Body></soap:Envelope>
+
+### SOAP 1.2
+POST /service
+Content-Type: application/soap+xml; charset=utf-8; action="urn:get"
+
+<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><Get xmlns="urn:x"><id>7</id></Get></s:Body></s:Envelope>
+
+### Atom entry
+POST /feed
+Content-Type: application/atom+xml
+
+<?xml version="1.0"?><entry xmlns="http://www.w3.org/2005/Atom"><title>Hello</title><content type="text">Some text</content></entry>
+
+### SAML answer in a form
+POST /saml/acs
+Content-Type: application/x-www-form-urlencoded
+
+SAMLResponse=PHNhbWxwOlJlc3BvbnNlIHhtbG5zOnNhbWxwPSJ1cm46b2FzaXM6bmFtZXM6dGM6U0FNTDoyLjA6cHJvdG9jb2wiPjwvc2FtbHA6UmVzcG9uc2U%2B&RelayState=https%3A%2F%2Fapp.example.com%2Fdashboard
+
+### YAML
+POST /apis/apply
+Content-Type: application/yaml
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shop
+data:
+  color: blue
+
+### CBOR
+POST /telemetry
+Content-Type: application/cbor
+
+hex a26474656d7018156268756d183c
+
+### MessagePack
+POST /telemetry
+Content-Type: application/msgpack
+
+hex 82a474656d7015a368756d3c
+
+### Protocol Buffers
+POST /twirp/shop.Items/Get
+Content-Type: application/protobuf
+
+hex 0a0374657310071a0b68656c6c6f20776f726c64
+
+### Protocol Buffers, the older name
+POST /v1/traces
+Content-Type: application/x-protobuf
+
+hex 0a0374657310071a0b68656c6c6f20776f726c64
+
+### gRPC-Web
+POST /shop.Items/Get
+Content-Type: application/grpc-web+proto
+X-Grpc-Web: 1
+
+hex 00000000050a03746573
+
+### gRPC-Web as text
+POST /shop.Items/Get
+Content-Type: application/grpc-web-text
+X-Grpc-Web: 1
+
+AAAAAAUKA3Rlcw==
+
+### Connect
+POST /shop.Items/Get
+Content-Type: application/proto
+Connect-Protocol-Version: 1
+
+hex 0a03746573
+
+### Connect, a stream
+POST /shop.Items/List
+Content-Type: application/connect+json
+Connect-Protocol-Version: 1
+
+hex 00000000027b7d
+
+### Lines of JSON
+POST /_bulk
+Content-Type: application/x-ndjson
+
+{"index":{"_index":"items","_id":"1"}}
+{"name":"Chair","price":19.5}
+{"index":{"_index":"items","_id":"2"}}
+{"name":"Table","price":99}
+
+### Lines of JSON, another name
+POST /import
+Content-Type: application/jsonl
+
+{"name":"Chair"}
+{"name":"Table"}
+
+### Plain text
+POST /notes
+Content-Type: text/plain
+
+Buy milk; call Ann (tomorrow) and send the report.
+
+### Plain text with a charset
+PUT /notes/7
+Content-Type: text/plain;charset=UTF-8
+
+Rapat jam 10, bahas anggaran & jadwal.
+
+### Markdown
+PUT /pages/start.md
+Content-Type: text/markdown
+
+# Start
+
+Some *text* with a [link](https://example.org) and `code`.
+
+### CSV
+POST /import
+Content-Type: text/csv
+
+name,price
+Chair,19.5
+Table,99
+
+### HTML
+PUT /pages/start
+Content-Type: text/html
+
+<h1>Start</h1><p>Welcome</p>
+
+### A calendar entry
+PUT /calendars/ann/work/17.ics
+Content-Type: text/calendar; charset=utf-8
+
+BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:17@example.com
+SUMMARY:Meeting
+END:VEVENT
+END:VCALENDAR
+
+### A contact
+PUT /addressbooks/ann/17.vcf
+Content-Type: text/vcard
+
+BEGIN:VCARD
+VERSION:4.0
+FN:Ann Berg
+END:VCARD
+
+### A picture, raw
+PUT /files/photo.jpg
+Content-Type: image/jpeg
+
+hex ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707
+
+### A picture, PNG
+POST /upload
+Content-Type: image/png
+
+hex 89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489
+
+### SVG, raw
+PUT /files/logo.svg
+Content-Type: image/svg+xml
+
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><path d="M0 0h8v8H0z"/></svg>
+
+### A video
+PUT /files/clip.mp4
+Content-Type: video/mp4
+
+hex 000000186674797069736f6d0000020069736f6d69736f32
+
+### A sound
+POST /v1/audio
+Content-Type: audio/wav
+
+hex 524946462400000057415645666d74201000000001000100
+
+### A PDF
+PUT /files/report.pdf
+Content-Type: application/pdf
+
+%PDF-1.7 1 0 obj << /Type /Catalog >> endobj
+
+### A ZIP
+PUT /files/backup.zip
+Content-Type: application/zip
+
+hex 504b0304140000000800
+
+### A packed archive
+PUT /files/data.tar.gz
+Content-Type: application/gzip
+
+hex 1f8b0800000000000003
+
+### Any bytes
+PUT /files/data
+Content-Type: application/octet-stream
+
+hex 00010203fffefd8081
+
+### Any bytes without a type
+PUT /files/data
+
+hex 00010203fffefd8081
+
+### A binary body, unknown type
+POST /ingest
+Content-Type: application/vnd.acme.record
+
+hex 00010203fffefd8081
+
+### WebAssembly
+PUT /modules/a.wasm
+Content-Type: application/wasm
+
+hex 0061736d01000000
+
+### SPARQL
+POST /sparql
+Content-Type: application/sparql-query
+
+SELECT ?name WHERE { ?person <http://xmlns.com/foaf/0.1/name> ?name } LIMIT 10
+
+### DNS over HTTPS
+POST /dns-query
+Content-Type: application/dns-message
+Accept: application/dns-message
+
+hex 00000100000100000000000003777777076578616d706c6503636f6d0000010001
+
+### OCSP
+POST /ocsp
+Content-Type: application/ocsp-request
+
+hex 30423040303e303c303a300906052b0e03021a05000414
+
+### ACME
+POST /acme/new-order
+Content-Type: application/jose+json
+
+{"protected":"eyJhbGciOiJFUzI1NiJ9","payload":"eyJpZGVudGlmaWVycyI6W119","signature":"abc_def-123"}
+
+### A form
+POST /contact
+Content-Type: application/x-www-form-urlencoded
+
+name=Ann+Berg&email=ann%40example.org&message=Hello%2C+I%27d+like+to+know+your+opening+hours.
+
+### A form with a charset
+POST /contact
+Content-Type: application/x-www-form-urlencoded; charset=UTF-8
+
+name=Ann&city=K%C3%B6ln
+
+### An upload
+POST /upload
+Content-Type: multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxkTrZu0gW
+
+------WebKitFormBoundary7MA4YWxkTrZu0gW
+Content-Disposition: form-data; name="title"
+
+Holiday
+------WebKitFormBoundary7MA4YWxkTrZu0gW
+Content-Disposition: form-data; name="file"; filename="photo (1).jpg"
+Content-Type: image/jpeg
+
+abc
+------WebKitFormBoundary7MA4YWxkTrZu0gW--
+
+### multipart/related, Google Drive and SOAP attachments
+POST /upload/drive/v3/files?uploadType=multipart
+Content-Type: multipart/related; boundary=foo_bar
+
+--foo_bar
+Content-Type: application/json; charset=UTF-8
+
+{"name":"photo.jpg"}
+--foo_bar
+Content-Type: image/jpeg
+
+abc
+--foo_bar--
+
+### multipart/mixed, OData batch
+POST /odata/$batch
+Content-Type: multipart/mixed; boundary=batch_1
+
+--batch_1
+Content-Type: application/http
+Content-Transfer-Encoding: binary
+
+GET /odata/Items(1) HTTP/1.1
+
+
+--batch_1--
+
+### CSP reports
+POST /csp
+Content-Type: application/csp-report
+
+{"csp-report":{"document-uri":"https://app.example.com/","violated-directive":"script-src 'self'","blocked-uri":"inline"}}
+
+### The Reporting API
+POST /reports
+Content-Type: application/reports+json
+
+[{"type":"csp-violation","age":10,"url":"https://app.example.com/","user_agent":"Mozilla/5.0","body":{"blockedURL":"inline","effectiveDirective":"script-src-elem"}}]
+
+### Chunked JSON
+POST /api/items
+Content-Type: application/json
+Transfer-Encoding: chunked
+
+{"name":"Chair"}

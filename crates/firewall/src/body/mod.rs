@@ -1,4 +1,5 @@
 //! Splits request bodies into the values rules look at.
+pub mod guess;
 pub mod json;
 pub mod message;
 pub mod multipart;

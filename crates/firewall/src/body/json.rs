@@ -1,5 +1,9 @@
 //! JSON bodies. `{"a":[{"b":1}]}` becomes the argument `json.a.array_0.b`, the name ModSecurity 3 gives it.
 use super::Result;
+use std::{
+    collections::HashSet,
+    hash::{BuildHasher, Hash, Hasher, RandomState},
+};
 
 /// Every value repeats the keys around it, so a small body could turn into gigabytes. All names and values together may
 /// take this many times the size of the body, or `LEAST` bytes.
@@ -16,28 +20,93 @@ struct Parser<'a> {
     text: Vec<u8>,
     /// What values and their names may still take, and the names of objects and arrays.
     left: [usize; 2],
+    /// The next value is one of many in an array, and only a text or something with values of its own is told.
+    is_plain: bool,
+    /// Every value is told, because somebody has written rules of their own for them.
+    is_whole: bool,
+    /// How many values were told, and which ones, by a hash.
+    told: usize,
+    names: HashSet<u64>,
+    keys: RandomState,
     each: &'a mut Each<'a>,
 }
 
 /// Receives the path of a value and the value, or no value for a key that holds an object or an array.
 pub type Each<'a> = dyn FnMut(&[u8], Option<&[u8]>) -> Result + 'a;
 
-/// Calls `each` for every value and every key. At most `depth` levels are accepted.
-pub fn parse<'a>(s: &'a [u8], depth: usize, each: &'a mut Each<'a>) -> Result {
-    if std::str::from_utf8(s).is_err() {
-        return Err("JSON: the text is not UTF-8");
-    }
-    let left = [s.len().saturating_mul(GROWTH).max(LEAST); 2];
-    let mut p = Parser { s, i: 0, path: b"json".to_vec(), text: Vec::new(), left, each };
+/// So many numbers of an array are told. Vectors and measurements have thousands, and no attack is written in digits.
+const NUMBERS: usize = 16;
+
+/// So many values of a document are told, whatever they are. Behind them the same names come again and again, for each row of a table, and
+/// some values are not told a second time: a number or an identifier under a name that is known, and a word that has been there before.
+const VALUES: usize = 1000;
+/// Longer words may be something else.
+const WORD: usize = 64;
+
+/// Calls `each` for every value and every key. If `is_whole` is not set, that leaves out what no rule of OWASP finds anything in: most
+/// numbers of a long array, and values that come again. At most `depth` levels are accepted.
+pub fn parse<'a>(s: &'a [u8], depth: usize, is_whole: bool, each: &'a mut Each<'a>) -> Result {
+    let mut p = Parser::new(s, is_whole, each)?;
     p.value(depth)?;
     p.space();
-    if p.i == s.len() { Ok(()) } else { Err("JSON: data after the end of the document") }
+    if p.i == s.len() { Ok(()) } else { Err(MORE) }
+}
+
+/// The same for documents that follow each other, as in lines of JSON. An error comes with the place up to which all was read.
+pub fn parse_all<'a>(s: &'a [u8], depth: usize, is_whole: bool, each: &'a mut Each<'a>) -> std::result::Result<(), (&'static str, usize)> {
+    let mut p = Parser::new(s, is_whole, each).map_err(|why| (why, 0))?;
+    loop {
+        p.value(depth).map_err(|why| (why, p.i.min(s.len())))?;
+        let end = p.i;
+        while s.get(p.i).is_some_and(|byte| super::guess::is_blank(*byte)) {
+            p.i += 1;
+        }
+        match s.get(p.i) {
+            None => return Ok(()),
+            // Without a blank only an object can follow: `{}{}` are two documents, `{}"x"` is a mistake.
+            Some(byte) if end == p.i && *byte != b'{' => return Err((MORE, end)),
+            Some(_) => {}
+        }
+        p.path.truncate(ROOT.len());
+    }
 }
 
 /// Takes `size` from what is left.
 fn charge(left: &mut usize, size: usize) -> Result {
     *left = left.checked_sub(size).ok_or(TOO_LONG)?;
     Ok(())
+}
+
+const ROOT: &[u8] = b"json";
+const MORE: &str = "JSON: data after the end of the document";
+
+impl<'a> Parser<'a> {
+    fn new(s: &'a [u8], is_whole: bool, each: &'a mut Each<'a>) -> Result<Self> {
+        if std::str::from_utf8(s).is_err() {
+            return Err("JSON: the text is not UTF-8");
+        }
+        let left = [s.len().saturating_mul(GROWTH).max(LEAST); 2];
+        Ok(Self {
+            s,
+            i: 0,
+            path: ROOT.to_vec(),
+            text: Vec::new(),
+            left,
+            is_plain: false,
+            is_whole,
+            told: 0,
+            names: HashSet::new(),
+            keys: RandomState::new(),
+            each,
+        })
+    }
+}
+
+/// Whether this can only be a number of some kind, such as a UUID or a sum. No command and no keyword is written like that.
+fn is_identifier(text: &[u8]) -> bool {
+    text.iter().any(u8::is_ascii_digit)
+        && text.iter().all(|byte| byte.is_ascii_hexdigit() || *byte == b'-')
+        && !text.windows(2).any(|two| two == b"--")
 }
 
 impl Parser<'_> {
@@ -54,14 +123,31 @@ impl Parser<'_> {
         found
     }
 
-    fn emit(&mut self, value: std::ops::Range<usize>) -> Result {
+    fn emit(&mut self, value: std::ops::Range<usize>, is_plain: bool) -> Result {
+        if is_plain && !self.is_whole || self.is_repeated(None) {
+            return Ok(());
+        }
         charge(&mut self.left[0], self.path.len() + value.len())?;
         (self.each)(&self.path, Some(&self.s[value]))
+    }
+
+    /// Whether a value of no interest may be left out: many were told, and one with this name was among them, or this word under this name.
+    /// Names that differ only in their digits are the same name.
+    fn is_repeated(&mut self, word: Option<&[u8]>) -> bool {
+        self.told += 1;
+        if self.is_whole || self.told <= VALUES / 2 {
+            return false;
+        }
+        let mut hasher = self.keys.build_hasher();
+        self.path.split(u8::is_ascii_digit).filter(|part| !part.is_empty()).for_each(|part| hasher.write(part));
+        word.hash(&mut hasher);
+        !self.names.insert(hasher.finish()) && self.told > VALUES
     }
 
     fn value(&mut self, depth: usize) -> Result {
         self.space();
         let start = self.i;
+        let is_plain = std::mem::take(&mut self.is_plain);
         match self.s.get(self.i) {
             Some(b'{') => {
                 self.i += 1;
@@ -73,18 +159,27 @@ impl Parser<'_> {
             }
             Some(b'"') => {
                 self.string()?;
+                let is_word = self.text.len() <= WORD && self.text.iter().all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(byte));
+                if is_word {
+                    let text = std::mem::take(&mut self.text);
+                    let is_repeated = self.is_repeated(Some(&text).filter(|text| !is_identifier(text)).map(|text| &text[..]));
+                    self.text = text;
+                    if is_repeated {
+                        return Ok(());
+                    }
+                }
                 charge(&mut self.left[0], self.path.len() + self.text.len())?;
                 (self.each)(&self.path, Some(&self.text))
             }
             Some(b'-' | b'0'..=b'9') => {
                 self.number()?;
-                self.emit(start..self.i)
+                self.emit(start..self.i, is_plain)
             }
             _ => {
                 let rest = &self.s[self.i..];
                 let word = [&b"true"[..], b"false", b"null"].into_iter().find(|w| rest.starts_with(w)).ok_or("JSON: invalid value")?;
                 self.i += word.len();
-                self.emit(start..if word == b"null" { start } else { self.i })
+                self.emit(start..if word == b"null" { start } else { self.i }, is_plain)
             }
         }
     }
@@ -126,6 +221,7 @@ impl Parser<'_> {
         for index in 0usize.. {
             self.path.extend_from_slice(b".array_");
             self.path.extend_from_slice(index.to_string().as_bytes());
+            self.is_plain = index >= NUMBERS;
             self.value(depth)?;
             self.path.truncate(base);
             if !self.eat(b',') {
@@ -220,7 +316,7 @@ mod tests {
 
     fn run(s: &str) -> Result<Vec<String>> {
         let mut got = Vec::new();
-        parse(s.as_bytes(), 8, &mut |n, v| {
+        parse(s.as_bytes(), 8, false, &mut |n, v| {
             got.push(format!("{}={}", n.escape_ascii(), v.map_or("..".into(), |v| String::from_utf8_lossy(v))));
             Ok(())
         })?;
@@ -240,16 +336,52 @@ mod tests {
         for bad in ["", "{", "[1,]", "{\"a\"}", "{a:1}", "01", "1 2", "\"a", "tru", "\"\\x\"", "[[[[[[[[[1]]]]]]]]]", "\"\n\""] {
             assert!(run(bad).is_err(), "{bad}");
         }
-        assert!(parse(b"\"\xc0\xa7\"", 8, &mut |_, _| Ok(())).is_err());
+        assert!(parse(b"\"\xc0\xa7\"", 8, false, &mut |_, _| Ok(())).is_err());
     }
 
     #[test]
     fn refuses_names_that_grow_out_of_proportion() {
         // Every value takes a few bytes of the body, and a thousand of memory.
         let body = |leaf: &str, n: usize| format!("{{\"{}\":[{}{leaf}]}}", "k".repeat(1000), format!("{leaf},").repeat(n - 1));
-        for leaf in ["1", "{\"a\":[]}"] {
+        for leaf in ["\"1\"", "{\"a\":[]}"] {
             assert!(run(&body(leaf, 60)).is_ok(), "{leaf}");
             assert!(run(&body(leaf, 600)).is_err(), "{leaf}");
         }
+        // Only the first of many numbers are told, so they cost nothing.
+        assert_eq!(run(&body("1", 600)).unwrap().len(), 1 + NUMBERS);
+    }
+
+    #[test]
+    fn of_a_long_table_only_texts_are_told() {
+        let rows = |n: usize| (0..n).map(|i| format!("{{\"id\":{i},\"kind\":\"chair\",\"note\":\"a b\"}}")).collect::<Vec<_>>().join(",");
+        let count = |rest: &str, what: &str| {
+            let got = run(&format!("[{}{rest}]", rows(3000))).unwrap();
+            got.iter().filter(|line| line.contains(what)).count()
+        };
+        assert_eq!(count("", ".note=a b"), 3000);
+        assert!((1..1000).contains(&count("", ".kind=chair")) && (1..1000).contains(&count("", ".id=")));
+        // A name that was not there before is told, and so is its value.
+        assert_eq!(count(",{\"other\":7}", ".other=7"), 1);
+        assert_eq!(count(",{\"kind\":\"chair; id\"}", "chair; id"), 1);
+    }
+
+    #[test]
+    fn reads_documents_one_after_the_other() {
+        let mut got = Vec::new();
+        let mut run = |text: &[u8]| {
+            got.clear();
+            let result = parse_all(text, 8, false, &mut |name, value| {
+                got.push(format!("{}={}", name.escape_ascii(), value.unwrap_or(b"..").escape_ascii()));
+                Ok(())
+            });
+            (result, got.join(" "))
+        };
+        assert_eq!(run(b"{\"a\":1}\n{\"b\":2}\n"), (Ok(()), "json.a=1 json.b=2".into()));
+        assert_eq!(run(b"\x1e{\"a\":1}".trim_ascii_start().strip_prefix(b"\x1e").unwrap()).0, Ok(()));
+        assert_eq!(run(b"{\"a\":1}{\"b\":2}"), (Ok(()), "json.a=1 json.b=2".into()));
+        assert_eq!(run(b"{}\"&q=bar\"").0, Err((MORE, 2)));
+        // What came before a mistake has been read, and the place of the mistake is known.
+        let (result, got) = run(b"{\"a\":1} and more");
+        assert_eq!((result, &*got), (Err(("JSON: invalid value", 8)), "json.a=1"));
     }
 }

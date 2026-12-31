@@ -27,7 +27,7 @@ impl Packing {
             text.len() >= most
         };
         match self {
-            Self::Known(Coding::Gzip) => _ = Unzip::default().read(packed, take),
+            Self::Known(Coding::Gzip) => unzip(packed, take),
             // The head of zlib belongs to it, but some leave that out.
             Self::Deflate => _ = Unzip::new(packed.first().is_some_and(|first| first & 15 == 8), 15).read(packed, take),
             Self::Known(Coding::Zstd) => unpack_zstd(packed, take),
@@ -37,6 +37,19 @@ impl Packing {
         }
         text.truncate(most);
         text
+    }
+}
+
+/// Several files of gzip one after the other are one text, and most applications read all of them.
+fn unzip(mut packed: &[u8], mut take: impl FnMut(&[u8]) -> bool) {
+    let mut has_enough = false;
+    while packed.starts_with(&[0x1f, 0x8b]) && !has_enough {
+        let mut unzip = Unzip::default();
+        unzip.read(packed, |piece| {
+            has_enough = take(piece);
+            has_enough
+        });
+        packed = &packed[unzip.used().clamp(1, packed.len())..];
     }
 }
 
@@ -66,6 +79,21 @@ mod tests {
         });
         let deflated = [compress_to_vec_zlib(text, 6), compress_to_vec(text, 6)].map(|bytes| (Packing::Deflate, bytes));
         known.into_iter().chain(deflated).collect()
+    }
+
+    #[test]
+    fn reads_every_file_of_several() {
+        let zip = |text: &[u8]| {
+            let (mut encoder, mut out) = (Encoder::new(Coding::Gzip, 5), Vec::new());
+            encoder.begin(None);
+            encoder.add(text, Then::Nothing, &mut out);
+            out
+        };
+        let (gzip, bytes) = (Packing::Known(Coding::Gzip), [zip(b"one "), zip(b""), zip(b"two")].concat());
+        assert_eq!(gzip.unpack(&bytes, usize::MAX), b"one two");
+        assert_eq!(gzip.unpack(&bytes, 5), b"one t");
+        // What is no gzip behind it is no text.
+        assert_eq!(gzip.unpack(&[&bytes[..], b"three"].concat(), usize::MAX), b"one two");
     }
 
     #[test]

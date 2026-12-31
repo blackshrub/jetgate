@@ -137,7 +137,7 @@ without a part switches the rule off for that address:
 
 ```text
 shop.example.com/comment/*  942100  ARGS:text
-shop.example.com/api/*      920420
+shop.example.com/files/*    920440
 */search                    942100  ARGS:q
 ```
 

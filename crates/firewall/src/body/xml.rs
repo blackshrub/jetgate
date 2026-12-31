@@ -118,6 +118,19 @@ fn from_utf16(s: &[u8]) -> Result<Option<String>> {
 
 const INVALID: &str = "XML: invalid character";
 
+pub const OPENS_FILES: &str = "XML: an entity from outside is not allowed.";
+
+/// Whether this text declares an entity that stands somewhere else, such as `<!ENTITY a SYSTEM "file:///etc/passwd">`.
+pub fn opens_files(s: &[u8]) -> bool {
+    let text = super::guess::in_utf8(s);
+    memmem::find_iter(&text, b"<!ENTITY").any(|at| {
+        let line = &text[at..];
+        // The name of the word cannot stand in the value, which is in quotes.
+        let end = line.iter().position(|b| matches!(b, b'"' | b'\'' | b'>')).unwrap_or(line.len());
+        [&b"SYSTEM"[..], b"PUBLIC"].iter().any(|word| memmem::find(&line[..end], word).is_some())
+    })
+}
+
 fn is_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n')
 }

@@ -192,19 +192,28 @@ fn the_built_in_rules_let_calls_pass_and_refuse_attacks() {
         assert!(said.status == 200 && (web.contains(kind) || has(&said, 0)), "{kind}: {said:?}");
     }
     let refused = [
-        ("/shop.Cart/Get", "application/evil", ("x-note", "1")),
-        ("/shop.Cart/Get", "application/grpc-webs", ("x-note", "1")),
-        ("/shop.Cart/Get", "application/grpc-web; boundary=1", ("x-note", "1")),
         ("/shop.Cart/Get", "application/grpc-web", ("x-note", "() { :; }; /bin/bash -c id")),
-        ("/shop.Cart/Get", "application/grpc+proto; boundary=1", ("x-note", "1")),
         ("/shop.Cart/Get", "application/grpc", ("x-note", "() { :; }; /bin/bash -c id")),
         ("/shop.Cart/Get?q=%3Cscript%3Ealert(1)%3C/script%3E", "application/grpc", ("x-note", "1")),
-        ("/upload", "application/grpc", ("x-note", "1")),
     ];
     for (path, kind, more) in refused {
         let call = caller.call_of(path, kind, &[more]);
         caller.send(call, b"\0\0\0\0\x02\x08\x01", true);
         assert_eq!(caller.end(call).status, 403, "{path} {kind} {more:?}");
+    }
+    // What only looks like a call passes like any other kind of content, and the rules read it if it is JSON.
+    for (path, kind) in [
+        ("/shop.Cart/Get", "application/evil"),
+        ("/shop.Cart/Get", "application/grpc-webs"),
+        ("/shop.Cart/Get", "application/grpc-web; boundary=1"),
+        ("/shop.Cart/Get", "application/grpc+proto; boundary=1"),
+        ("/upload", "application/grpc"),
+    ] {
+        for (message, is_refused) in [(&b"\0\0\0\0\x02\x08\x01"[..], false), (br#"{"q":"<script>alert(1)</script>"}"#, true)] {
+            let call = caller.call_of(path, kind, &[("x-note", "1")]);
+            caller.send(call, message, true);
+            assert_eq!(caller.end(call).status == 403, is_refused, "{path} {kind}");
+        }
     }
     // What is no call is read like the body of any other request.
     for (kind, body, wanted) in [
@@ -216,7 +225,7 @@ fn the_built_in_rules_let_calls_pass_and_refuse_attacks() {
         caller.send(call, body, true);
         assert_eq!(caller.end(call).status, wanted, "{kind}");
     }
-    assert_eq!(calls.count(":path: "), 6);
+    assert_eq!(calls.count(":path: "), 10);
 }
 
 /// What a browser gets of a call: the head of the answer, the messages, and the fields that a call has at its end.

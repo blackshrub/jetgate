@@ -165,6 +165,10 @@ const TODAY: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
+/// Files as they are pass without a profile too. With it they may be longer than what the server holds for the rules.
+const FILES: &[&str] =
+    &["/lib/exe/ajax.php?call=mediaupload&ns=wiki&qqfile=map.png", "/ann/shop.git/git-receive-pack", "/UserImage?userId=7"];
+
 /// Forms that strangers can send, where the files of OWASP switch whole classes of attacks off.
 const OPEN: &[(&str, &str, &str, &str)] = &[
     ("nextcloud", "/ocs/v2.php/apps/spreed/api/v1/chat/x7k2m9pd", JSON, r#"{"message":"TEXT"}"#),
@@ -213,7 +217,7 @@ fn each_application_works_and_its_open_forms_are_checked() {
     };
     for &(name, target, more, body) in HONEST.iter().chain(TODAY) {
         expect(name, (target, more, body), 200);
-        expect("off", (target, more, body), 403);
+        expect("off", (target, more, body), if FILES.contains(&target) { 200 } else { 403 });
         expect(name, ("/index.php?id=1%27%20UNION%20SELECT%20pass%20FROM%20users--%20-", "", ""), 403);
     }
     for &(name, target, more, body) in OPEN {

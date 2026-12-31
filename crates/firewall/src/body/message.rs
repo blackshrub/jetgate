@@ -17,27 +17,27 @@ const COMMANDS: [&[u8]; 11] =
 type Each<'a> = &'a mut dyn FnMut(&[u8], Option<&[u8]>) -> Result;
 
 /// Calls `each` for every value in a message. At most `depth` levels of JSON are accepted. An error says that some of it was not read.
-pub fn parse(content: &[u8], depth: usize, each: Each<'_>) -> Result {
-    content.split(|&byte| byte == MARK).try_for_each(|text| read(text, (NAME, b"json", b"stomp"), depth, WITHIN, each))
+pub fn parse(content: &[u8], depth: usize, is_whole: bool, each: Each<'_>) -> Result {
+    content.split(|&byte| byte == MARK).try_for_each(|text| read(text, (NAME, b"json", b"stomp"), depth, WITHIN, is_whole, each))
 }
 
 /// The names for a text, for the values of JSON, and for the lines of STOMP.
 type Names<'a> = (&'a [u8], &'a [u8], &'a [u8]);
 
-fn read(text: &[u8], names: Names<'_>, depth: usize, within: u8, each: Each<'_>) -> Result {
+fn read(text: &[u8], names: Names<'_>, depth: usize, within: u8, is_whole: bool, each: Each<'_>) -> Result {
     let mut rest = text;
     while let Some(frame) = Frame::read(rest) {
         for (name, value) in frame.lines() {
             each(&[names.2, b".", name].concat(), Some(&unescaped(value)))?;
         }
-        read_one(frame.body, names, depth, within, each)?;
+        read_one(frame.body, names, depth, within, is_whole, each)?;
         rest = frame.rest;
     }
-    read_one(rest, names, depth, within, each)
+    read_one(rest, names, depth, within, is_whole, each)
 }
 
 /// Reads JSON, with a few signs in front or not, or a text.
-fn read_one(text: &[u8], names: Names<'_>, depth: usize, within: u8, each: Each<'_>) -> Result {
+fn read_one(text: &[u8], names: Names<'_>, depth: usize, within: u8, is_whole: bool, each: Each<'_>) -> Result {
     let end = text.iter().rposition(|byte| !matches!(byte, 0 | b'\r' | b'\n')).map_or(0, |last| last + 1);
     let text = &text[..end];
     if text.is_empty() {
@@ -45,11 +45,11 @@ fn read_one(text: &[u8], names: Names<'_>, depth: usize, within: u8, each: Each<
     }
     if let Some(at) = text.iter().position(|byte| matches!(byte, b'{' | b'[')) {
         let (front, document) = text.split_at(at);
-        let result = json::parse(document, depth, &mut |name, value| {
+        let result = json::parse(document, depth, is_whole, &mut |name, value| {
             let name = [names.1, name.strip_prefix(b"json").unwrap_or(name)].concat();
             match value {
                 Some(value) if within > 0 && (value.first().is_some_and(|first| b"{[".contains(first)) || Frame::read(value).is_some()) => {
-                    read(value, (&name, &name, &name), depth, within - 1, each)
+                    read(value, (&name, &name, &name), depth, within - 1, is_whole, each)
                 }
                 _ => each(&name, value),
             }
@@ -135,7 +135,7 @@ mod tests {
     /// Every value as `name=value`.
     fn values(message: &str) -> Vec<String> {
         let mut all = Vec::new();
-        let result = parse(message.as_bytes(), 512, &mut |name, value| {
+        let result = parse(message.as_bytes(), 512, false, &mut |name, value| {
             if let Some(value) = value {
                 all.push(format!("{}={}", String::from_utf8_lossy(name), String::from_utf8_lossy(value)));
             }
@@ -186,7 +186,7 @@ mod tests {
 
     #[test]
     fn what_cannot_be_read_to_its_end_is_an_error() {
-        let result = |message: &str, depth| parse(message.as_bytes(), depth, &mut |_, _| Ok(()));
+        let result = |message: &str, depth| parse(message.as_bytes(), depth, false, &mut |_, _| Ok(()));
         assert_eq!(result(&"[".repeat(20), 10), Err(json::TOO_DEEP));
         assert_eq!(result(&format!("{{\"a\":\"{}\"}}", "[".repeat(20)), 10), Err(json::TOO_DEEP));
         let mut left = 2;
@@ -194,6 +194,6 @@ mod tests {
             left -= 1;
             if left == 0 { Err(TOO_MANY) } else { Ok(()) }
         };
-        assert_eq!(parse(b"[1,2,3]", 10, limited), Err(TOO_MANY));
+        assert_eq!(parse(b"[1,2,3]", 10, false, limited), Err(TOO_MANY));
     }
 }

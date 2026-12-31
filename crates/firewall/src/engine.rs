@@ -2,7 +2,7 @@
 use crate::{
     audit::{self, Kind, Parts},
     bits::Bits,
-    body::{self, json, message, multipart, xml},
+    body::{self, guess, guess::Guess, json, message, multipart, xml},
     filter::{Filter, Known, Quick, Scratch, Views, What},
     fold::{Fold, looks_at_last_match},
     memo::Memo,
@@ -240,6 +240,8 @@ pub struct Inspection {
     head: Span,
     /// How many more arguments the request may have, and the size of those it had.
     arguments_left: usize,
+    /// How many bytes the values in the body may still have.
+    text_left: usize,
     arguments_size: usize,
     processor: Option<Processor>,
     xml_arguments: xml::Mode,
@@ -317,6 +319,7 @@ impl Default for Inspection {
             content_type: Span::default(),
             head: Span::default(),
             arguments_left: 0,
+            text_left: 0,
             arguments_size: 0,
             processor: None,
             xml_arguments: xml::Mode::Off,
@@ -545,6 +548,14 @@ impl Firewall {
         self.phase(w, t, 2)
     }
 
+    /// The same for a body that was packed. `is_cut` says that this is only the start of the text, because nobody unpacks more of one.
+    pub fn unpacked_body(&self, w: &mut Worker, t: &mut Inspection, text: &[u8], is_cut: bool) -> Verdict {
+        if is_cut && self.program.settings.refuse_long_request && t.mode == Mode::On && t.reads(text) {
+            return t.refuse(413, "the request body is too long once it is unpacked");
+        }
+        self.request_body(w, t, text)
+    }
+
     /// Judges a message of a WebSocket connection. For the rules it is the body of `r`, the request that has opened the connection. They have
     /// let the head of that request through before, so what they find in it again is not told a second time.
     pub fn message(&self, w: &mut Worker, t: &mut Inspection, r: &Request, content: &[u8]) -> Verdict {
@@ -555,6 +566,7 @@ impl Firewall {
         t.events.clear();
         t.quiet.clear();
         t.add(&self.program, Var::InboundDataError, b"", b"0");
+        t.text_left = self.program.settings.request_limit_without_files;
         t.read_message(&self.program, content);
         t.keep_for_audit(b'C', content);
         t.join_request(&self.program, content);
@@ -1176,7 +1188,14 @@ impl Inspection {
             self.arguments_left = self.arguments_left.checked_sub(1).ok_or(body::TOO_MANY)?;
             self.arguments_size += name.len() + value.len();
         }
-        self.add_pair(p, to, name, value);
+        // Nobody sends a file in an address.
+        if to != Source::BODY {
+            self.add_pair(p, to, name, value);
+            return Ok(());
+        }
+        let short = value.map(guess::without_files);
+        self.text_left = self.text_left.checked_sub(short.as_ref().map_or(0, |short| short.len())).ok_or(body::TOO_BIG)?;
+        self.add_pair(p, to, name, if p.reads_all { value } else { short.as_deref() });
         Ok(())
     }
 
@@ -1302,6 +1321,12 @@ impl Inspection {
         self.values.iter().find(fits).map(|v| v.data)
     }
 
+    /// Whether this is a text in which the rules look for values, or could be one behind a lot of blanks.
+    fn reads(&self, body: &[u8]) -> bool {
+        let is_blank = || body.iter().take(4096).all(|byte| guess::is_blank(*byte));
+        self.processor.is_some() || is_blank() || guess::guess(body, !self.content_type.range().is_empty()) != Guess::Nothing
+    }
+
     fn read_body(&mut self, p: &Program, body: &[u8]) {
         use Var::*;
         self.body_length = body.len();
@@ -1309,19 +1334,46 @@ impl Inspection {
             return;
         }
         let limit = p.settings.request_limit_without_files;
+        self.text_left = limit;
         let whole = body;
         let body = &body[..body.len().min(limit)];
-        if whole.len() > limit && if self.processor.is_none() { self.force_body } else { self.processor != Some(Processor::Multipart) } {
+        // Of JSON and of forms with files only the texts count, and a file may be a part of them.
+        let is_whole = match self.processor {
+            Some(Processor::Multipart) => true,
+            Some(Processor::Json) if !p.settings.has_own_limit => true,
+            Some(_) => whole.len() <= limit,
+            None => whole.len() <= limit || !self.force_body,
+        };
+        if !is_whole {
             self.complain(body::TOO_BIG);
         }
         let error = match self.processor {
             Some(Processor::UrlEncoded) => {
                 self.add(p, RequestBody, b"", body);
                 self.read_arguments(p, body, Source::BODY);
+                // Some send JSON and forget to say so, and some applications read it all the same.
+                if let Guess::Json(text) = guess::guess(body, true) {
+                    self.read_loose_json(p, &text);
+                }
+                None
+            }
+            Some(Processor::Json) if self.bytes_of(self.content_type).starts_with(b"application/connect+") => {
+                // Messages in envelopes: a sign, the length in four bytes, and the document.
+                let mut rest = whole;
+                while let [sign, a, b, c, d, more @ ..] = rest {
+                    let (message, next) = more.split_at(more.len().min(u32::from_be_bytes([*a, *b, *c, *d]) as usize));
+                    // The first bit says that this one is packed.
+                    if sign & 1 == 0 {
+                        self.read_loose_json(p, message);
+                    }
+                    rest = next;
+                }
                 None
             }
             Some(Processor::Json) => {
-                json::parse(body, p.settings.json_depth, &mut |name, value| self.add_argument(p, Source::BODY, name, value)).err()
+                let text = guess::in_utf8(whole);
+                let each = &mut |name: &[u8], value: Option<&[u8]>| self.add_argument(p, Source::BODY, name, value);
+                json::parse_all(&text, p.settings.json_depth, p.reads_all, each).err().map(|(why, _)| why)
             }
             Some(Processor::Xml) => {
                 let mut text = Vec::new();
@@ -1383,13 +1435,98 @@ impl Inspection {
                 }
                 self.multipart.error
             }
-            None if self.force_body => {
-                self.add(p, RequestBody, b"", body);
+            None => {
+                if self.force_body {
+                    self.add(p, RequestBody, b"", body);
+                }
+                let kind = self.arena[self.content_type.range()].to_vec();
+                self.read_unnamed(p, &kind, whole, true);
                 None
             }
-            None => None,
         };
         if let Some(e) = error {
+            self.complain(e);
+        }
+    }
+
+    /// Reads what an application could find in a body of this type, for which no rule has named a way to read it. A body that is not what it
+    /// looks like is no mistake here: a picture stays a picture.
+    fn read_unnamed(&mut self, p: &Program, kind: &[u8], body: &[u8], is_outside: bool) {
+        use Var::*;
+        let is = |start: &[u8]| kind.get(..start.len()).is_some_and(|c| c.eq_ignore_ascii_case(start));
+        if is(b"multipart/") {
+            // The parts of a request for several things at once, or a file with what is to be known about it.
+            for (head, content) in guess::parts(kind, body).into_iter().filter(|_| is_outside) {
+                let name = guess::parameter(head, b"name").filter(|_| guess::parameter(head, b"filename").is_none());
+                if let Some(name) = name {
+                    let content = content.strip_suffix(b"\n").unwrap_or(content);
+                    let content = content.strip_suffix(b"\r").unwrap_or(content);
+                    if let Err(e) = self.add_argument(p, Source::BODY, name, Some(content)) {
+                        self.complain(e);
+                    }
+                }
+                self.read_unnamed(p, b"", content, false);
+                self.read_inner_request(p, content);
+            }
+            return;
+        }
+        if media_type(kind).eq_ignore_ascii_case(b"application/graphql") {
+            if let Err(e) = self.add_argument(p, Source::BODY, b"query", Some(body)) {
+                self.complain(e);
+            }
+            return;
+        }
+        let limit = p.settings.request_limit_without_files;
+        match guess::guess(body, !kind.is_empty()) {
+            Guess::Json(text) => self.read_loose_json(p, &text),
+            Guess::Xml if body.len() > limit => self.complain(body::TOO_BIG),
+            Guess::Xml => {
+                let mut text = Vec::new();
+                match xml::parse(body, 512, &mut text, &mut |name, value| {
+                    self.add(p, XmlAttributes, name, value);
+                    Ok(())
+                }) {
+                    Ok(()) => {
+                        self.add(p, Xml, b"", body);
+                        self.add(p, XmlText, b"", &text);
+                    }
+                    // An application that opens such an entity reads a file of the machine. A drawing may declare names of its own.
+                    Err(_) if xml::opens_files(body) => self.complain(xml::OPENS_FILES),
+                    Err(_) => {}
+                }
+            }
+            Guess::Form if body.len() > limit => self.complain(body::TOO_BIG),
+            Guess::Form => self.read_arguments(p, body, Source::BODY),
+            Guess::Nothing => {}
+        }
+    }
+
+    /// A whole request as a part of another one: the values behind its address, and its body.
+    fn read_inner_request(&mut self, p: &Program, text: &[u8]) {
+        let (head, body) = guess::split_head(text.trim_ascii_start());
+        let mut words = head.split(|byte| *byte == b'\n').next().unwrap_or_default().split(|byte| *byte == b' ');
+        let (Some(_), Some(target), Some(version)) = (words.next(), words.next(), words.next()) else { return };
+        if version.starts_with(b"HTTP/") {
+            if let Some(at) = memchr::memchr(b'?', target) {
+                self.read_arguments(p, &target[at + 1..], Source::BODY);
+            }
+            self.read_unnamed(p, b"", body, false);
+        }
+    }
+
+    /// Reads JSON that nobody has announced. Some applications read the beginning of a text that is not JSON to its end, or JSON in a looser
+    /// way than this, so what follows is one value.
+    fn read_loose_json(&mut self, p: &Program, text: &[u8]) {
+        let each = &mut |name: &[u8], value: Option<&[u8]>| self.add_argument(p, Source::BODY, name, value);
+        let Err((why, at)) = json::parse_all(text, p.settings.json_depth, p.reads_all, each) else { return };
+        if [body::TOO_MANY, body::TOO_BIG, json::TOO_DEEP, json::TOO_LONG].contains(&why) {
+            return self.complain(why);
+        }
+        if text.starts_with(b"{")
+            && !text.starts_with(b"{{")
+            && !text.starts_with(b"{\\")
+            && let Err(e) = self.add_argument(p, Source::BODY, b"json", Some(&text[at..]))
+        {
             self.complain(e);
         }
     }
@@ -1397,7 +1534,7 @@ impl Inspection {
     /// The length stays 0. The rules take a body with a length for one that came over HTTP, which has to say of what type it is.
     fn read_message(&mut self, p: &Program, content: &[u8]) {
         let depth = p.settings.json_depth;
-        if let Err(e) = message::parse(content, depth, &mut |name, value| self.add_argument(p, Source::BODY, name, value)) {
+        if let Err(e) = message::parse(content, depth, p.reads_all, &mut |name, value| self.add_argument(p, Source::BODY, name, value)) {
             self.complain(e);
         }
     }
@@ -2650,7 +2787,7 @@ mod tests {
 
     #[test]
     fn refuses_more_text_than_it_can_hold() {
-        let body = [b"a=".to_vec(), vec![b'x'; FULL * 2 / 3]].concat();
+        let body = [b"a=".to_vec(), vec![b'.'; FULL * 2 / 3]].concat();
         let rules = "SecRequestBodyNoFilesLimit 100000000\nSecRule REQUEST_BODY|ARGS nothing \"id:1,phase:2,pass\"\n";
         assert_eq!(send(rules, "/", &body, b"").0[1], Verdict::Deny(413));
         assert_eq!(send(&rules.replace("REQUEST_BODY|", ""), "/", &body, b"").0[1], Verdict::Pass);

@@ -768,7 +768,7 @@ fn the_firewall_lets_programs_work() {
         ("GET /files/a.txt?x=../../../../etc/passwd", "", 403),
         ("PUT /files/a.txt?x=../../../../etc/passwd", "", 403),
         ("DELETE /files/a.txt?x=%27%20OR%201=1--%20-", "", 403),
-        ("PROPFIND /", "Depth: 1\r\n", 403),
+        ("PROPFIND /", "Depth: 1\r\n", 405),
     ] {
         assert_eq!(status(&server, start, &format!("{agent}{lines}"), ""), status_of, "{start}");
     }

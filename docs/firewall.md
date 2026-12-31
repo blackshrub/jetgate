@@ -23,8 +23,11 @@ A file that is used alone, as in the third line, begins with `SecRuleEngine On`.
 The address, the header fields and the body of every request. In a body, the rules look into the values of a form, the fields of an upload,
 and the values of a JSON or XML document.
 
-- **Methods:** `GET`, `HEAD`, `POST`, `OPTIONS`, `PUT`, `PATCH` and `DELETE` are allowed. A rule file can leave less for a site that only shows
-  pages: `SecRule REQUEST_METHOD "!@within GET HEAD POST" "id:1,phase:1,deny,status:403"`.
+- **Methods:** every registered method passes, for example `PUT`, `PATCH`, `DELETE`, `QUERY` and those of WebDAV and calendars. `TRACE`,
+  `TRACK`, `CONNECT` and `DEBUG` are refused. A rule file can leave less for a site that only shows pages:
+  `SecRule REQUEST_METHOD "!@within GET HEAD POST" "id:1,phase:1,deny,status:403"`.
+- **Types of content:** a body of any type passes. If it could be read as JSON, XML or a form, the rules read it that way, whatever its
+  `Content-Type` says. Any other body, such as a picture or a binary message, is a file: it passes, and the rules do not search it.
 - **Unreadable bodies:** a body that is not what its `Content-Type` says, such as a broken JSON document, receives status 400.
 - **Ambiguous forms:** applications read some forms with uploads in different ways, for example one with two names for the same field. Such a
   form receives status 400. Browsers and common libraries do not send any.
@@ -32,20 +35,31 @@ and the values of a JSON or XML document.
   JSON document for a gRPC application is inspected as for any other application.
 - **GraphQL:** a query in the field `query` is recognized by its form. Four rules that mistake its brackets and dollar signs for commands or
   code are not applied to it. All other rules check it, and every rule checks its variables.
-- **Long bodies:** up to 1 MB and 10,000 values are checked, without uploaded files. A longer form, JSON or XML document, and a
-  longer body of any other type, receives status 413, because its rest would reach the application without a check.
-- **Compressed bodies:** a request with `Content-Encoding` is refused and not unpacked. If you switch off rule 920450, such a body reaches the
-  application without a check.
+- **Language models:** people ask them about code, commands and SQL. The texts of a call to the interfaces of OpenAI, Ollama, Gemini, Cohere
+  and the servers that speak like them are therefore not taken for attacks, and neither are the arguments of a tool that is called over MCP.
+  Everything else in such a call is checked.
+- **Queries of databases:** Prometheus, Loki, OData, Strapi and PostgREST have signs in their addresses that look like an attack. The rules
+  know where these signs belong and check the rest.
+- **Long bodies:** up to 8 MB and 100,000 values are checked, without uploaded files. A longer form, JSON or XML document, and a
+  longer body of any other type that the rules can read, receives status 413, because its rest would reach the application without a check.
+- **Files within a document:** of a picture or another file that is written as Base64 within JSON, the rules read the beginning. It does not
+  count towards the 8 MB.
+- **Compressed bodies:** a body in gzip, deflate, Brotli or Zstandard is unpacked for the check, up to 32 MB. The application receives it
+  exactly as it was sent.
 - **Files for a drive:** the content of files that [WebDAV](drive.md) stores is not inspected.
 
-A rule file raises both limits. This example is for an application that receives JSON documents of up to 10 MB:
+A rule file raises both limits. This example is for an application that receives JSON documents of up to 20 MB:
 
 ```modsecurity
-SecRequestBodyNoFilesLimit 10485760
-SecArgumentsLimit 50000
+SecRequestBodyNoFilesLimit 20971520
+SecArgumentsLimit 250000
 ```
 
-Add it with `rules on /etc/jetgate/large.conf`, best only for the path that needs it. A document of 1 MB takes about 65 ms of one processor core.
+Add it with `rules on /etc/jetgate/large.conf`, best only for the path that needs it. The check of a long document takes a part of a second.
+Bodies of more than 64 KB are checked on other threads, so the requests of other clients do not wait for them.
+
+In a long document the same values come again and again, for example in each row of a table. The rules that come with jetgate read them once.
+If a rule file has rules of its own for `ARGS`, all rules read every value and every file to its end.
 
 ### Responses
 
@@ -79,8 +93,8 @@ rules websocket on
   with the text `message refused`. The log names the rule, and its line ends with `(WebSocket message)`.
 - **Binary messages:** they end the connection with the code 1003, because the rules read only texts. If the application needs them, write
   `rules websocket on binary`. The rules then check every binary message that is a text, and all others pass without a check.
-- **Size:** a message may be as long as a body without files, 1 MB by default. A longer one ends the connection with the code 1009.
-  `SecRequestBodyNoFilesLimit` changes the limit for both.
+- **Size:** a message may have 1 MB. A longer one ends the connection with the code 1009. `SecRequestBodyNoFilesLimit` in a rule file changes
+  this limit together with the one for bodies.
 - **Custom rules:** a message is the body of the request that opened the connection. The values of a JSON document are in `ARGS` under their
   names, for example `ARGS:json.text`, and a plain text is `ARGS:message`.
 - **Detection mode:** with `rules watch`, every message passes, and the log shows which ones would have been refused.
@@ -292,7 +306,7 @@ the case. A `rules log` line takes precedence over `SecAuditLog`.
 The firewall reduces the cost of each request as follows:
 
 - **Evaluation at startup:** rules that always have the same result run once, at the start. Most settings of the Core Rule Set are such
-  rules. Of 652 rules, 392 are completed before the first request.
+  rules. Of 679 rules, 395 are completed before the first request.
 - **Preselection:** one pass over a value finds the rules that could match it. The others are skipped. A regular expression runs only if the
   value contains a text that every match requires.
 - **Result cache:** browsers send the same headers repeatedly. The firewall stores a keyed 128-bit hash of a value together with the rules

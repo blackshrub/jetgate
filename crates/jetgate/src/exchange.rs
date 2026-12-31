@@ -7,6 +7,7 @@ use crate::{
     http::{self, Body, Chunks, Head, write_field},
     http1,
     known::{Known, Reply, Visitor, bare, encode, is_condition, keep_in_line, port},
+    later::Later,
     limits::{self, Counter},
     list, login, net,
     numbers::{self, Counting, Reason},
@@ -18,6 +19,7 @@ use crate::{
     runtime::{give_way, here, sleep},
     say::{self, Level},
     setup::Setup,
+    shares::Shares,
     smaller::{Press, TextKind, Whole},
     socket::{self, Either, Patience, Socket, first_of, pump_both},
     spool::{Share, Weight},
@@ -35,6 +37,7 @@ use firewall::{
 use messages::Frames;
 use std::{
     borrow::Cow,
+    cell::RefCell,
     future::{Future, poll_fn},
     io::{self, ErrorKind, Write},
     mem,
@@ -131,6 +134,8 @@ pub struct Plan<'s> {
     upgrade: Option<Vec<u8>>,
     /// The number of the rules that watch it, and what they have seen.
     inspection: Option<(usize, Box<Inspection>)>,
+    /// How the body that is held is packed.
+    packings: Vec<Packing>,
     /// Where the record about it goes, if they find something.
     records: records::Target,
     /// What memcached was asked for.
@@ -206,6 +211,7 @@ impl<'s> Plan<'s> {
             hint: None,
             upgrade: None,
             inspection: None,
+            packings: Vec::new(),
             records: records::Target::default(),
             key: Vec::new(),
             is_judged: false,
@@ -551,11 +557,26 @@ impl<'s> Plan<'s> {
         is_whole: bool,
         answer: impl FnOnce(&Known, &engine::Firewall, &mut engine::Worker, &mut Inspection) -> Verdict,
     ) -> Verdict {
+        let Some((before, mut second, mut t)) = self.begin_second(&verdict) else { return verdict };
+        let (firewall, watch) = self.known.setup.firewall(before);
+        let mut watch = watch.borrow_mut();
+        if second == Verdict::Pass && is_whole {
+            second = judge_body(firewall, &mut watch, &mut t, &self.held, &self.packings);
+        }
+        if second == Verdict::Pass {
+            second = answer(&self.known, firewall, &mut watch, &mut t);
+        }
+        drop(watch);
+        self.end_second(verdict, before, second, t)
+    }
+
+    /// Shows the head of the request to the rules before, if there are some and the new ones refuse it.
+    fn begin_second(&mut self, verdict: &Verdict) -> Option<(usize, Verdict, Box<Inspection>)> {
         let (known, setup) = (&self.known, self.known.setup);
-        let Some((number, first)) = self.inspection.as_mut().filter(|_| verdict != Verdict::Pass) else { return verdict };
-        let Some((note, before)) = setup.trial(*number) else { return verdict };
+        let (number, _) = self.inspection.as_ref().filter(|_| *verdict != Verdict::Pass)?;
+        let (_, before) = setup.trial(*number)?;
         let mut fields = http::Fields::aside();
-        let Some(r) = http::request_again(&known.head, &mut fields) else { return verdict };
+        let r = http::request_again(&known.head, &mut fields)?;
         let both = with_both_names(known, r.headers);
         let headers: Vec<_> = both.iter().map(|(name, value)| (&**name, *value)).collect();
         let request = engine::Request {
@@ -570,20 +591,20 @@ impl<'s> Plan<'s> {
             is_counted: true,
         };
         let (firewall, watch) = setup.firewall(before);
-        let (mut watch, mut t) = (watch.borrow_mut(), setup.inspections.borrow_mut().pop().unwrap_or_default());
-        let mut second = firewall.request_head(&mut watch, &mut t, &request);
-        if second == Verdict::Pass && is_whole {
-            second = firewall.request_body(&mut watch, &mut t, &self.held);
-        }
-        if second == Verdict::Pass {
-            second = answer(known, firewall, &mut watch, &mut t);
-        }
+        let mut t = setup.inspections.borrow_mut().pop().unwrap_or_default();
+        let second = firewall.request_head(&mut watch.borrow_mut(), &mut t, &request);
+        Some((before, second, t))
+    }
+
+    /// What counts in the end, once the rules `before` have said `second`.
+    fn end_second(&mut self, verdict: Verdict, before: usize, second: Verdict, mut t: Box<Inspection>) -> Verdict {
+        let (known, setup) = (&self.known, self.known.setup);
         let passes = second == Verdict::Pass;
-        if passes {
+        if let Some((number, first)) = self.inspection.as_mut().filter(|_| passes) {
             mem::swap(first, &mut t);
             // What comes now counts for the one that goes on.
             (first.is_counted, t.is_counted) = (false, true);
-            conclude(setup, *number, &mut t, known, false, note);
+            conclude(setup, *number, &mut t, known, false, setup.trial(*number).map_or("", |(note, _)| note));
             *number = before;
             DISAGREED.fetch_add(1, Ordering::Relaxed);
         }
@@ -1358,12 +1379,96 @@ fn write_down(setup: &Rc<Setup>, known: &mut Known<'_>) {
 /// A body up to this size is held for the rules whatever others hold.
 const SMALL: usize = 256 << 10;
 
+/// So many times the text that the rules read may come out of a packed body. Pictures within JSON count here, and not there.
+const PACKED: usize = 4;
+/// Nobody packs a body more often than this. What is packed more often is not unpacked to its end, and counts as too long.
+const LAYERS: usize = 3;
+/// A body up to this size is judged at once. A longer one takes some thousandths of a second or more, and so may a packed one. The other
+/// visitors of this worker do not wait for that, because another thread does it.
+const AT_ONCE: usize = 64 << 10;
+/// So long somebody waits for the judgement of a long body at most.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+static LONG: Later = Later::wide("long bodies", 5);
+/// So many long bodies are judged or wait for it, and so many of them from one network. The others wait until one of those is done.
+static PLACES: Shares = Shares::new(256, 32);
+
+thread_local! {
+    /// What a thread for long bodies remembers from one to the next.
+    static REMEMBERED: RefCell<engine::Worker> = RefCell::default();
+}
+
+/// What the rules with this number say about the body that is held, or nothing if there is no time for it.
+async fn judge(plan: &mut Plan<'_>, number: usize, mut t: Box<Inspection>) -> Option<(Verdict, Box<Inspection>)> {
+    let setup = plan.known.setup;
+    if plan.held.len() <= AT_ONCE && plan.packings.is_empty() || !t.wants_request_body() {
+        let (firewall, watch) = setup.firewall(number);
+        let verdict = judge_body(firewall, &mut watch.borrow_mut(), &mut t, &plan.held, &plan.packings);
+        return Some((verdict, t));
+    }
+    let (mut left, mut pause) = (PATIENCE, Duration::from_millis(1));
+    let place = loop {
+        if let Some(place) = PLACES.take(plan.known.client.ip()) {
+            break place;
+        }
+        if left.is_zero() {
+            return None;
+        }
+        sleep(pause).await;
+        (left, pause) = (left.saturating_sub(pause), (pause * 2).min(Duration::from_millis(50)));
+    };
+    let (judge, packings) = (setup.live.judge(number), plan.packings.clone());
+    let body = mem::replace(&mut plan.held, Part::EMPTY).into_bytes();
+    let work = move || {
+        let verdict = REMEMBERED.with_borrow_mut(|watch| judge_body(judge.firewall(), watch, &mut t, &body, &packings));
+        drop(place);
+        (verdict, t, body)
+    };
+    let (verdict, t, body) = LONG.run(Some(PATIENCE), work).await.ok()?;
+    plan.held = Text::from(body).into();
+    Some((verdict, t))
+}
+
+/// Shows a body to the rules as the application will read it.
+fn judge_body(firewall: &engine::Firewall, watch: &mut engine::Worker, t: &mut Inspection, body: &[u8], packings: &[Packing]) -> Verdict {
+    let most = firewall.program.settings.request_limit_without_files.saturating_mul(PACKED);
+    match unpacked(packings, body, most) {
+        Some(text) => {
+            let is_cut = text.len() > most || packings.len() > LAYERS;
+            firewall.unpacked_body(watch, t, &text[..text.len().min(most)], is_cut)
+        }
+        None => firewall.request_body(watch, t, body),
+    }
+}
+
+/// How this body is packed, the last way first.
+fn packings(known: &Known) -> Vec<Packing> {
+    let names = known.header(b"content-encoding").flat_map(|line| line.split(|byte| *byte == b',')).map(<[u8]>::trim_ascii);
+    let mut packings: Vec<_> = names.filter_map(Packing::named).collect();
+    packings.reverse();
+    packings
+}
+
+/// The text of a packed body, or nothing if it is not packed. What cannot be unpacked is looked at as it is: many applications never ask
+/// whether a body is packed. Of a longer text comes one byte more than `most`.
+fn unpacked(packings: &[Packing], body: &[u8], most: usize) -> Option<Vec<u8>> {
+    let mut text: Option<Vec<u8>> = None;
+    for packing in packings.iter().take(LAYERS) {
+        let inner = packing.unpack(text.as_deref().unwrap_or(body), most.saturating_add(1));
+        if inner.is_empty() {
+            break;
+        }
+        text = Some(inner);
+    }
+    text
+}
+
 /// Holds a request until its body is here and judged, as far as the rules want to see it.
 async fn inspect_body(client: &mut Client<'_>, plan: &mut Plan<'_>) -> io::Result<()> {
     let setup = plan.known.setup;
     let settings = plan.settings();
     let Some((number, t)) = &mut plan.inspection else { return Ok(()) };
-    let (firewall, watch) = setup.firewall(*number);
+    let (firewall, _) = setup.firewall(*number);
     // The messages of gRPC are binary and may never end. And the files that somebody puts on a drive are their own affair.
     let is_file = plan.known.method() == b"PUT" && drive::is_here(&plan.known);
     if t.wants_request_body() && !plan.is_call && !is_file {
@@ -1394,9 +1499,22 @@ async fn inspect_body(client: &mut Client<'_>, plan: &mut Plan<'_>) -> io::Resul
             }
         }
         plan.held = Text::from(whole).into();
+        plan.packings = packings(&plan.known);
     }
-    let verdict = firewall.request_body(&mut watch.borrow_mut(), t, &plan.held);
-    let verdict = plan.second_opinion(verdict, true, |_, _, _, _| Verdict::Pass);
+    let Some((number, t)) = plan.inspection.take() else { return Ok(()) };
+    let Some((verdict, t)) = judge(plan, number, t).await else {
+        plan.next = Next::Refuse(503);
+        return Ok(());
+    };
+    plan.inspection = Some((number, t));
+    let verdict = match plan.begin_second(&verdict) {
+        Some((before, Verdict::Pass, t)) => match judge(plan, before, t).await {
+            Some((second, t)) => plan.end_second(verdict, before, second, t),
+            None => verdict,
+        },
+        Some((before, second, t)) => plan.end_second(verdict, before, second, t),
+        None => verdict,
+    };
     if let Some(next) = plan.follow(&verdict) {
         plan.next = next;
     }

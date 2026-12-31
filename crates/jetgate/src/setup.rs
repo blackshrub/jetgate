@@ -124,12 +124,18 @@ pub fn remembered() -> Option<&'static Memory> {
 }
 
 /// A firewall, and where its rules come from.
-struct Judge {
+pub struct Judge {
     set: RuleSet,
     /// The file that leads to the OWASP rules, if the set has them.
     owasp: Option<PathBuf>,
     seen: Seen,
     firewall: Firewall,
+}
+
+impl Judge {
+    pub fn firewall(&self) -> &Firewall {
+        &self.firewall
+    }
 }
 
 /// What can be worked out once for a block.
@@ -603,6 +609,11 @@ fn same_counter(config: &Config, number: usize, before: &Config) -> Option<usize
 }
 
 impl Live {
+    /// A firewall for another thread, which may still need it when a new configuration is here.
+    pub fn judge(&self, number: usize) -> Arc<Judge> {
+        self.firewalls[number].clone()
+    }
+
     /// Makes a configuration ready. `before` is the one that holds until now, and stays as it is. A check creates no files.
     pub fn new(
         config: Config,
