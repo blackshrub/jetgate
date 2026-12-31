@@ -15,6 +15,11 @@ servers in our benchmark, with the firewall off and with it on, and its open sou
 **Battle-tested under controlled load.** All **1 billion responses** passed verification in a single two-hour test, with the firewall enabled and no client retries.
 [How we tested](docs/security-testing.md#reliability-under-load) · [Run log](bench/results/reliability.txt) · [Project status](#project-status)
 
+> A customer follows a link to a pair of shoes and lands on the shop’s home page. The server logs `200 OK`.
+> We want the team changing the site to catch that mistake before the customer does.
+>
+> [Read our vision for jetgate](https://jetgate.io/vision/)
+
 ## Fourteen technologies, ten of them active from the first start
 
 | Technology | What it does | Active |
