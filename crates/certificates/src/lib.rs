@@ -224,10 +224,11 @@ pub struct Wanted {
 /// A chain, its key, and a file with the password of the key if it is locked.
 pub type Files = (PathBuf, PathBuf, Option<PathBuf>);
 
-/// Whether one of the certificates in these files, each with its key, can be used at once for all of these names. If not, it says why.
+/// Whether the certificates in these files, each with its key, can be used at once for all of these names. If not, it says why.
 pub fn check(files: &[Files], names: &[String], now: u64) -> Result<(), String> {
-    let (best, ..) = store::look(files, names, now)?;
-    let lacks: Vec<_> = names.iter().filter(|name| !covers(&best.names, name)).map(String::as_str).collect();
+    let found = store::look_for_all(files, names, now)?;
+    let is_lost = |name: &&String| !found.iter().any(|(one, _)| covers(&one.names, name));
+    let lacks: Vec<_> = names.iter().filter(is_lost).map(String::as_str).collect();
     if lacks.is_empty() { Ok(()) } else { Err(format!("The certificate that is there is not for {}.", lacks.join(", "))) }
 }
 
@@ -243,7 +244,7 @@ pub struct Settings {
 
 #[derive(Debug)]
 pub enum Event {
-    /// To be used from now on for these names.
+    /// To be used from now on for these names. Others keep what they have.
     Ready { names: Vec<String>, chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>, until: u64 },
     /// What is in use stays in use. `again` is the time of the next attempt. A start repeats it while the pause lasts.
     Failed { names: Vec<String>, why: String, again: u64 },
@@ -373,6 +374,13 @@ impl<'a> Task<'a> {
         {
             let why = format!("{why} A new one is ordered.");
             tell(Event::Failed { names: self.names.clone(), why, again: self.tries.next.max(now) });
+        }
+        // Until there is one for all names, the others keep the one that they have.
+        let lacks = |held: &Certificate| self.names.iter().filter(|name| !covers(&held.names, name)).cloned().collect();
+        let lacks: Vec<_> = self.held.as_ref().map(lacks).unwrap_or_default();
+        if !lacks.is_empty() {
+            let others = store::look_for_all(&self.wanted.files, &lacks, now).unwrap_or_default();
+            others.iter().for_each(|(certificate, issued)| tell(ready(certificate, issued)));
         }
         if self.tries.next > now {
             tell(Event::Failed { names: self.tries.names.clone(), why: self.tries.why.clone(), again: self.tries.next });
@@ -732,6 +740,29 @@ mod tests {
     }
 
     #[test]
+    fn each_name_keeps_the_certificate_that_it_has_until_there_is_one_for_all() {
+        const START: u64 = 1_800_000_000;
+        let (folder, others) = (store::tests::Folder::new("joint"), store::tests::Folder::new("each"));
+        let (time, (place, asked)) = (Arc::new(AtomicU64::new(START)), rude_issuer());
+        let mut wanted = wanted("a.example www.a.example new.a.example", &place);
+        for name in ["a.example", "www.a.example"] {
+            store::save(&others.0, name, &store::tests::issued(name, START)).unwrap();
+            wanted.files.push((others.0.join(name).join("chain.pem"), others.0.join(name).join("key.pem"), None));
+        }
+        // Also after a restart, when one of them is in the store already.
+        for round in 1..=2 {
+            let run = Run::start(&folder.0, &time, false, vec![wanted.clone()]);
+            let mut names: Vec<_> = (0..2).map(|_| run.events.recv_timeout(Duration::from_secs(60)).unwrap()).collect();
+            names.sort_by_key(|event| format!("{event:?}").len());
+            let names = names.into_iter().map(|event| if let Event::Ready { names, .. } = event { names.concat() } else { String::new() });
+            assert_eq!(names.collect::<Vec<_>>(), ["a.example", "www.a.example"], "{round}");
+            assert_eq!(run.failure().0, "a.example www.a.example new.a.example");
+            assert_eq!(asked(), 1);
+            run.stop();
+        }
+    }
+
+    #[test]
     fn files_that_are_no_good_are_named_and_a_new_one_is_ordered() {
         const START: u64 = 1_800_000_000;
         let (folder, others) = (store::tests::Folder::new("none"), store::tests::Folder::new("bad"));
@@ -759,6 +790,7 @@ mod tests {
         assert_eq!(check(&[pair("old"), pair("star")], "x.a.example"), Ok(()));
         assert_eq!(check(&[pair("old")], "a.example"), say("The certificate in old/chain.pem ended on 2027-01-11."));
         assert_eq!(check(&[pair("other")], "b.example c.example"), say("The certificate that is there is not for c.example."));
+        assert_eq!(check(&[pair("other"), pair("old"), pair("star")], "b.example x.a.example"), Ok(()));
         assert_eq!(check(&[pair("star")], "a.example"), say("The certificate in star/chain.pem is not for a.example."));
         let gone = "none/chain.pem cannot be read: No such file or directory (os error 2).";
         assert_eq!(check(&[pair("none")], "a.example"), say(gone));

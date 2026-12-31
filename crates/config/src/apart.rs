@@ -1,5 +1,6 @@
 //! The sites of another server, each on its own, so that some of them can move and others stay.
 use crate::{
+    caddy,
     model::{Certificate, Config, Issuer, Site},
     nginx,
     report::{self, Checked, Kind},
@@ -28,19 +29,29 @@ pub fn check(path: &Path, mut judge: impl FnMut(Checked) -> Checked) -> (Checked
         let checked = judge(report::check_without(path, "", &without));
         let wrong: Vec<&Problem> =
             checked.problems.iter().chain(checked.notes.iter().filter(|note| !matches!(note.fix, Fix::Nothing))).collect();
-        if wrong.is_empty() || checked.kind != Kind::Nginx {
+        if wrong.is_empty() || !matches!(checked.kind, Kind::Nginx | Kind::Caddy) {
             return (checked, left);
         }
         // The files are read in the same order again, so each place has the same number.
         let mut sources = Sources::default();
-        let lines = nginx::read(&mut sources, &report::first_file(path)).unwrap_or_default();
+        let first = report::first_file(path);
+        let lines = match checked.kind {
+            Kind::Caddy => caddy::blocks(&mut sources, &first).map(|(blocks, _)| blocks),
+            _ => nginx::read(&mut sources, &first),
+        };
+        let lines = lines.unwrap_or_default();
+        let sites: Vec<(&Line, String)> = match checked.kind {
+            Kind::Caddy => {
+                lines.iter().filter(|block| caddy::sites::is_site(block)).map(|site| (site, caddy::sites::names(site))).collect()
+            }
+            _ => nginx::servers(&lines).map(|server| (server, nginx::names(server))).collect(),
+        };
         let before = without.len();
         for problem in wrong {
-            for server in nginx::servers(&lines).filter(|server| holds(server, problem.at)) {
-                if !without.contains(&server.at()) {
-                    without.push(server.at());
-                    let place = sources.place(server.at());
-                    left.push(Left { names: nginx::names(server), at: place, why: problem.clone() });
+            for (site, names) in sites.iter().filter(|(site, _)| holds(site, problem.at)) {
+                if !without.contains(&site.at()) {
+                    without.push(site.at());
+                    left.push(Left { names: names.clone(), at: sources.place(site.at()), why: problem.clone() });
                 }
             }
         }

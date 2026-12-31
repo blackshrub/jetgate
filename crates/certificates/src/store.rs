@@ -185,6 +185,24 @@ pub fn look(files: &[crate::Files], names: &[String], now: u64) -> Result<(Certi
     best.ok_or_else(|| wrong.join(" "))
 }
 
+/// As `look`, and after the best one those for the names that it does not have: another program may have got one for each name.
+pub fn look_for_all(files: &[crate::Files], names: &[String], now: u64) -> Result<Vec<(Certificate, Issued)>, String> {
+    let (mut found, mut lacks) = (Vec::new(), names.to_vec());
+    loop {
+        match look(files, &lacks, now) {
+            Ok((certificate, issued, _)) => {
+                lacks.retain(|name| !crate::covers(&certificate.names, name));
+                found.push((certificate, issued));
+            }
+            Err(why) if found.is_empty() => return Err(why),
+            Err(_) => return Ok(found),
+        }
+        if lacks.is_empty() {
+            return Ok(found);
+        }
+    }
+}
+
 /// `None` if there is nothing yet.
 pub fn load(folder: &Path, entry: &str) -> Result<Option<(Certificate, Issued)>, String> {
     let folder = folder.join(entry);

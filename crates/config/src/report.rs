@@ -168,7 +168,7 @@ pub fn check_with(path: &Path, given: &str) -> Checked {
     check_without(path, given, &[])
 }
 
-/// The same, without the sites of nginx that begin in these places.
+/// The same, without the sites of nginx or Caddy that begin in these places.
 pub(crate) fn check_without(path: &Path, given: &str, without: &[At]) -> Checked {
     let mut new = Checked::nothing();
     let start = if path.is_dir() { first_file(path) } else { path.to_path_buf() };
@@ -194,7 +194,7 @@ pub(crate) fn check_without(path: &Path, given: &str, without: &[At]) -> Checked
     if new.kind != Kind::Own {
         let said = match new.kind {
             Kind::Haproxy => haproxy::read(&mut new.sources, &files[0]).map(|lines| haproxy::translate(&lines)),
-            Kind::Caddy => caddy::read(&mut new.sources, &start),
+            Kind::Caddy => caddy::read(&mut new.sources, &start, without),
             Kind::Apache => apache::read(&mut new.sources, &start).map(|lines| apache::translate(&new.sources, &lines)),
             _ => nginx::read(&mut new.sources, &start).map(|mut lines| {
                 nginx::leave_out(&mut lines, without);

@@ -115,7 +115,8 @@ seconds and then reverses the move if the difference persists. Raw TCP, TLS and 
   live as soon as you save it, if that server finds no mistake in it. If jetgate cannot read the new site list or refuses to reload
   it, the previous list stays in use. Correct the reported error and repeat the `jetgate switch follow` command in the message.
   With Apache, HAProxy and OpenResty, all sites move or none.
-- **A site that cannot move is in the list with the reason**, and with the line in its file.
+- **A site that cannot move is in the list with the reason**, and with the line in its file. With nginx, Angie and Caddy, the others can
+  move without it.
 - **Certificates move along.** jetgate renews those of Let's Encrypt from then on.
 
 Return to the previous servers at any time, with their files as they are now:
@@ -338,10 +339,11 @@ jetgate uses the longest matching path. The conversion preserves the response th
 | `tls /etc/ssl/shop.pem /etc/ssl/shop.key` | `certificate /etc/ssl/shop.pem /etc/ssl/shop.key` |
 | `nas.lan { tls internal }` | `https://nas.lan { ... }` |
 
-- **Certificates:** jetgate obtains new ones for the same names. It does not read the storage of Caddy.
+- **Certificates:** `jetgate switch` uses those that Caddy obtained, so no site waits for a new one, and renews them from then on. If you start
+  jetgate with the file itself, as in `jetgate /etc/caddy/Caddyfile`, it obtains new ones for the same names.
 - **`localhost` and other local names:** as in Caddy, they use HTTPS with a certificate of this server. Its certificate authority is new, so run
-  [`sudo jetgate trust`](certificates.md#names-inside-your-network) once in place of `caddy trust`. `tls internal` for a public name is not
-  read, because this authority signs local names only.
+  [`sudo jetgate trust`](certificates.md#names-inside-your-network) once in place of `caddy trust`. A site that has `tls internal` with a public
+  name cannot move, because this authority signs local names only.
 - **Changed paths:** `uri strip_suffix` and `uri path_regexp` are read for a whole site without lines for single paths. The check names every other `uri` line and says what to do about it. With
   `handle_path` and `uri strip_prefix`, `%2F` in an address reaches the application as a slash, and capitals count in the prefix.
 - **Upper and lower case:** Caddy treats `/Admin` and `/admin` as the same path. jetgate preserves this behavior on paths that require

@@ -21,7 +21,7 @@ use std::{
     io,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{self, Path},
-    process, slice,
+    process,
     sync::{Arc, Mutex, PoisonError},
     thread,
     time::Duration,
@@ -35,8 +35,8 @@ struct Order {
     wanted: Wanted,
     /// The numbers of the sites that show it.
     sites: Vec<usize>,
-    /// The one in use.
-    shown: Option<tls::Certificate>,
+    /// Those in use and their names. There are several until there is one for all names.
+    shown: Vec<(Vec<String>, tls::Certificate)>,
     /// The last problem that was said.
     said: String,
 }
@@ -119,7 +119,7 @@ pub fn start(live: Arc<Live>, base: &Path, before: Option<Running>) -> Option<Ru
     let stopped = Arc::new(Control::default());
     stopped.stop();
     run(&settings(stopped), &wanted, &answers, |place, event| keeper.take(place, event, true));
-    for Order { wanted, sites, .. } in keeper.orders.iter().filter(|order| is_start && order.shown.is_none()) {
+    for Order { wanted, sites, .. } in keeper.orders.iter().filter(|order| is_start && order.shown.is_empty()) {
         let from = wanted.issuer.directory.split('/').nth(2).unwrap_or_default();
         say::info!(
             "{}: waiting for the certificate from {from}. Until it is here, {}.",
@@ -168,7 +168,7 @@ impl Keeper {
             if place == orders.len() {
                 let issuer = issuer_from(&live.config.issuers[*issuer], base);
                 let wanted = Wanted { names: Vec::new(), issuer, profile: None, files: Vec::new() };
-                orders.push(Order { wanted, sites: Vec::new(), shown: None, said: String::new() });
+                orders.push(Order { wanted, sites: Vec::new(), shown: Vec::new(), said: String::new() });
             }
             orders[place].sites.push(number);
             for pair in files {
@@ -211,16 +211,23 @@ impl Keeper {
         let order = &mut self.orders[place];
         match event {
             Event::Ready { names, chain, key, until } => {
-                if order.shown.as_ref().is_some_and(|shown| shown.chain() == chain) {
+                if order.shown.iter().any(|(_, shown)| shown.chain() == chain) {
                     return;
                 }
                 let certificate = match tls::Certificate::from_der(chain, &key) {
                     Ok(certificate) => certificate,
                     Err(problem) => return say::error!("{}: the new certificate cannot be used. {problem}", names.join(", ")),
                 };
-                let (names, lacks): (Vec<_>, Vec<_>) = order.wanted.names.iter().cloned().partition(|name| covers(&names, name));
-                order.sites.iter().for_each(|&site| self.live.ports.renew(site, slice::from_ref(&certificate), lacks.clone()));
-                (order.shown, order.said) = (Some(certificate), String::new());
+                let (names, mut lacks): (Vec<_>, Vec<_>) = order.wanted.names.iter().cloned().partition(|name| covers(&names, name));
+                order.shown.retain(|(names, _)| {
+                    let before = lacks.len();
+                    lacks.retain(|name| !covers(names, name));
+                    lacks.len() < before
+                });
+                order.shown.insert(0, (names.clone(), certificate));
+                let shown: Vec<_> = order.shown.iter().map(|(_, certificate)| certificate.clone()).collect();
+                order.sites.iter().for_each(|&site| self.live.ports.renew(site, &shown, lacks.clone()));
+                order.said.clear();
                 if !is_start {
                     say::info!("{}: the certificate is here and in use. It is good until {}.", names.join(", "), clock::date(until));
                 }

@@ -40,6 +40,10 @@ fn made(kind: &str) -> (Vec<u8>, Vec<u8>) {
         };
         return (pem("CERTIFICATE", made.der()), pem("PRIVATE KEY", &key.serialize_der()));
     }
+    made_for("DNS:example.com,DNS:*.example.net", kind)
+}
+
+fn made_for(names: &str, kind: &str) -> (Vec<u8>, Vec<u8>) {
     let folder = folder();
     fs::write(folder.join("conf"), "[req]\ndistinguished_name=dn\n[dn]\n").unwrap();
     let mut command = process::Command::new("openssl");
@@ -54,7 +58,7 @@ fn made(kind: &str) -> (Vec<u8>, Vec<u8>) {
         "-subj",
         "/O=Example Ltd/CN=example.com",
     ]);
-    command.args(["-addext", "basicConstraints=critical,CA:FALSE", "-addext", "subjectAltName=DNS:example.com,DNS:*.example.net"]);
+    command.args(["-addext", "basicConstraints=critical,CA:FALSE", "-addext", &format!("subjectAltName={names}")]);
     command.args(["-keyout", "key", "-out", "certificate", "-newkey"]);
     match kind.strip_prefix("P-") {
         Some(_) => command.args(["ec", "-pkeyopt", &format!("ec_paramgen_curve:{kind}")]),
@@ -283,6 +287,25 @@ fn what_is_no_record_is_refused_at_once() {
             assert_eq!(output, [21, 3, 3, 0, 2, 2, 10]);
         }
     }
+}
+
+#[test]
+fn a_site_with_one_certificate_for_each_name_shows_the_right_one() {
+    let made = ["DNS:example.com", "DNS:www.example.com", "DNS:*.example.com"].map(|name| made_for(name, "P-256"));
+    let one = |index: usize| Certificate::from_pem(&made[index].0, &made[index].1).unwrap();
+    let tls = server(vec![site(&["example.com", "www.example.com", "*.example.com"], one(0), Rules::default())]);
+    let shown = |name: &str| {
+        let mut link = Link::new(&Arc::new(client(&[], None, &[])), name, &tls);
+        link.run().unwrap();
+        let place = |shown: &[u8]| made.iter().position(|made| shown == der(&made.0));
+        let quic = shake(&tls.quic(), name, &client(&[], None, &["h3"])).unwrap().certificate;
+        assert_eq!(place(link.shown()), place(&quic), "{name}");
+        place(&quic)
+    };
+    assert_eq!(["example.com", "www.example.com"].map(shown), [Some(0); 2]);
+    tls.renew(0, vec![one(0), one(1), one(2)]);
+    let all = ["example.com", "www.example.com", "a.example.com", "other.example", "192.0.2.1"];
+    assert_eq!(all.map(shown), [Some(0), Some(1), Some(2), Some(0), Some(0)]);
 }
 
 #[test]

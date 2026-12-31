@@ -28,12 +28,16 @@ fn identity(key: &CertifiedKey) -> Option<Arc<Identity>> {
     Identity::new(&key.cert, own, &[(1, &zlib), (2, &brotli)]).map(Arc::new)
 }
 
-/// What visitors with HTTP/3 get from the site with these certificates.
-pub(crate) fn site(keys: &[Arc<CertifiedKey>], is_quantum_safe: bool) -> Arc<Site> {
-    let mut site = Site::new(keys.iter().filter_map(|key| identity(key)).collect(), b"h3");
-    site.groups.retain(|group: &Group| !is_quantum_safe || group.is_quantum_safe());
-    site.tickets = Some(Arc::new(ForQuic));
-    Arc::new(site)
+/// What visitors with HTTP/3 get from the site with these certificates, once for each: that one comes first, and the others follow.
+pub(crate) fn sites(keys: &[Arc<CertifiedKey>], is_quantum_safe: bool) -> Vec<Arc<Site>> {
+    let all: Vec<_> = keys.iter().map(|key| identity(key)).collect();
+    let led_by = |first: usize| {
+        let mut site = Site::new(all[first..].iter().chain(&all[..first]).flatten().cloned().collect(), b"h3");
+        site.groups.retain(|group: &Group| !is_quantum_safe || group.is_quantum_safe());
+        site.tickets = Some(Arc::new(ForQuic));
+        Arc::new(site)
+    };
+    (0..all.len().max(1)).map(led_by).collect()
 }
 
 /// Those of all sites that HTTP/3 can serve, and whether a site only lets in visitors who are safe from quantum computers.
@@ -57,6 +61,6 @@ impl ByName {
 impl Sites for ByName {
     fn choose(&self, hello: &Hello) -> Result<Arc<Site>, Alert> {
         let open = self.open.get(self.number(hello.name)).and_then(Option::as_ref);
-        open.map(|(keys, is_quantum_safe)| keys.for_quic(*is_quantum_safe)).ok_or(Alert::UnrecognizedName)
+        open.and_then(|(keys, is_quantum_safe)| keys.for_quic(hello.name, *is_quantum_safe)).ok_or(Alert::UnrecognizedName)
     }
 }

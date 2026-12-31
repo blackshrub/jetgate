@@ -49,8 +49,12 @@ pub fn can(source: &Source, rest: &[&One], needed: &[u16], care: Care) -> Result
     if let Some(port) = own.into_iter().find(|port| !matches!(port, 80 | 443) && needed.contains(port)) {
         return Err(format!("it shares port {port} with a site that you have ticked, and only ports 80 and 443 can be shared"));
     }
-    let is_lost = |site: &One, kind: &str| has(site, kind) && handed_on(site, kind).is_empty();
-    if let Some(site) = rest.iter().find(|site| is_lost(site, "http") || is_lost(site, "https")) {
+    let is_named = |site: &One, kind: &str| !handed_on(site, kind, &source.name).is_empty();
+    let is_lost = |site: &&&One| match site.piece {
+        Some(_) => ["http", "https"].iter().any(|kind| has(site, kind) && !is_named(site, kind)),
+        None => !is_named(site, "http") && !is_named(site, "https") && !has_own_port(site),
+    };
+    if let Some(site) = rest.iter().find(is_lost) {
         let names =
             if site.names == "*" { "one of its sites has no name".to_owned() } else { format!("{} is not a plain name", site.names) };
         return Err(format!("{names}, and jetgate hands sites on by their names"));
@@ -91,8 +95,16 @@ fn has(site: &One, kind: &str) -> bool {
     site.piece.is_none() || ports.any(|port| port == kind)
 }
 
-/// The names of a site that can be handed on, in our own words.
-fn handed_on(site: &One, kind: &str) -> Vec<String> {
+/// Whether a site that cannot move is only at ports that nobody takes away from it.
+fn has_own_port(site: &One) -> bool {
+    site.names.split(", ").all(|name| {
+        let port = name.strip_prefix("port ").or_else(|| name.rsplit_once(':').map(|(_, port)| port));
+        port.and_then(|port| port.parse::<u16>().ok()).is_some_and(|port| !matches!(port, 80 | 443))
+    })
+}
+
+/// The names of a site that can be handed on, in our own words. Caddy answers without encryption only for names with `http://`.
+fn handed_on(site: &One, kind: &str, server: &str) -> Vec<String> {
     // Who comes with encryption and asks for no name that somebody here has gets an answer from jetgate.
     let is_plain = |name: &&str| !name.starts_with('~') && !name.contains([':', ' ', '/']) && !(*name == "*" && kind == "https");
     // A single site can have separate blocks for HTTP and HTTPS, each with aliases of its own.
@@ -112,7 +124,13 @@ fn handed_on(site: &One, kind: &str) -> Vec<String> {
             }
         }
     } else {
-        names.extend(site.names.split(", "));
+        for name in site.names.split(", ") {
+            match name.split_once("://") {
+                Some((scheme, name)) if scheme == kind => names.push(name),
+                None if server != "Caddy" || kind == "https" => names.push(name),
+                _ => {}
+            }
+        }
     }
     names
         .into_iter()
@@ -372,7 +390,7 @@ fn hand_on(known: &Known, rest: &[&One], taken: &mut BTreeSet<String>) -> String
     let mut text =
         format!("# {} keeps these sites, and jetgate hands them on by their names. To move them too: jetgate switch\n", known.name);
     let names = |kind: &str| -> BTreeSet<String> {
-        let all = rest.iter().flat_map(|site| handed_on(site, kind));
+        let all = rest.iter().flat_map(|site| handed_on(site, kind, &known.name));
         all.filter(|name| !taken.contains(name)).collect()
     };
     let (mut http, https) = (names("http"), names("https"));
@@ -797,6 +815,12 @@ mod tests {
         assert!(caddy.contains("http://plain.example.com {\n    app 127.0.0.1:1\n    app-proxy v2\n"), "{caddy}");
         assert!(caddy.contains("http://safe.example.com {\n    app 127.0.0.1:1\n    rules off\n"), "{caddy}");
         assert!(of("nginx").contains("http://plain.example.com, http://safe.example.com {\n    app 127.0.0.1:1\n    app-proxy v2\n"));
+        // Of a site that cannot move only the names are known.
+        let left = |names: &str| One { names: names.to_owned(), ..One::default() };
+        let (safe, own) = (left("safe.example.com, http://plain.example.com, own.example.com:8443"), left("port 8081"));
+        let text = hand_on(&known("Caddy"), &[&safe, &own], &mut BTreeSet::new());
+        assert_eq!(text.split_once('\n').unwrap().1, caddy.split_once('\n').unwrap().1);
+        assert!(has_own_port(&own) && !has_own_port(&safe) && !has_own_port(&left("*")));
     }
 
     #[test]

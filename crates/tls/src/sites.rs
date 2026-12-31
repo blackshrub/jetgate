@@ -3,11 +3,14 @@ use crate::client::unusable;
 use crate::connection::Connection;
 use crate::quic::{self, ByName};
 use crate::tickets::ticketer;
+use rustls::client::verify_server_name;
 use rustls::compress::CompressionCache;
 use rustls::crypto::aws_lc_rs::{ALL_CIPHER_SUITES, default_provider, kx_group};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
-use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
-use rustls::server::{ClientHello, NoServerSessionStorage, ResolvesServerCert, ServerConfig, VerifierBuilderError, WebPkiClientVerifier};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName};
+use rustls::server::{
+    ClientHello, NoServerSessionStorage, ParsedCertificate, ResolvesServerCert, ServerConfig, VerifierBuilderError, WebPkiClientVerifier,
+};
 use rustls::sign::CertifiedKey;
 use rustls::version::{TLS12, TLS13};
 use rustls::{CipherSuite, NamedGroup, ProtocolVersion, RootCertStore, SupportedCipherSuite};
@@ -269,8 +272,8 @@ pub(crate) struct Keys(RwLock<Shown>);
 
 struct Shown {
     keys: Vec<Arc<CertifiedKey>>,
-    /// The same for HTTP/3, made when the first visitor asks for it.
-    quic: OnceLock<Arc<handshake::Site>>,
+    /// The same for HTTP/3, made when the first visitor asks for it: one for each certificate, which that one leads.
+    quic: OnceLock<Vec<Arc<handshake::Site>>>,
 }
 
 impl fmt::Debug for Shown {
@@ -292,10 +295,20 @@ impl Keys {
         self.0.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn for_quic(&self, is_quantum_safe: bool) -> Arc<handshake::Site> {
+    pub fn for_quic(&self, name: Option<&str>, is_quantum_safe: bool) -> Option<Arc<handshake::Site>> {
         let shown = self.shown();
-        shown.quic.get_or_init(|| quic::site(&shown.keys, is_quantum_safe)).clone()
+        shown.quic.get_or_init(|| quic::sites(&shown.keys, is_quantum_safe)).get(leader(&shown.keys, name)).cloned()
     }
+}
+
+/// The place of the first certificate with this name. Another program may have got one for each name of a site.
+fn leader(keys: &[Arc<CertifiedKey>], name: Option<&str>) -> usize {
+    let Some(name) = name.filter(|_| keys.len() > 1).and_then(|name| ServerName::try_from(name).ok()) else { return 0 };
+    let has_name = |key: &Arc<CertifiedKey>| {
+        let own = key.cert.first().and_then(|own| ParsedCertificate::try_from(own).ok());
+        own.is_some_and(|own| verify_server_name(&own, &name).is_ok())
+    };
+    keys.iter().position(has_name).unwrap_or(0)
 }
 
 impl ResolvesServerCert for Keys {
@@ -305,7 +318,10 @@ impl ResolvesServerCert for Keys {
         // With one certificate the handshake itself chooses the signature scheme.
         match keys.as_slice() {
             [only] => Some(only.clone()),
-            _ => keys.iter().find(fits).or(keys.first()).cloned(),
+            _ => {
+                let (before, from) = keys.split_at(leader(keys, hello.server_name()));
+                from.iter().chain(before).find(fits).or(from.first()).cloned()
+            }
         }
     }
 }

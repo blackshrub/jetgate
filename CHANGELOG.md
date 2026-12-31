@@ -225,6 +225,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - [`jetgate switch`](docs/switching.md#change-over) lists the sites it finds on this machine. Choose which ones to move.
   The rest continue to run on nginx, Angie or Caddy behind jetgate. jetgate compares responses before and after the move
   and rolls back if the comparison fails. To return to the previous servers, run `jetgate switch back`.
+- `jetgate switch` uses the certificates that Caddy obtained and renews them. Sites with local names or `tls internal` no longer stop the move.
+  A site of a Caddyfile that jetgate cannot serve stays with Caddy, and the others move without it.
+- If another program obtained one certificate for each name of a site, each name keeps its own until jetgate has one for all of them. Visitors
+  with HTTP/3 get the right one too.
 - Text files from the folders of a Caddyfile are sent with `charset=utf-8`, as Caddy does. Without it, a page that does not name its
   encoding could show wrong characters.
 - Each site now has its own configuration file. Previously, `jetgate setup FILE` wrote one file for all sites.

@@ -169,17 +169,18 @@ fn keep_certificates(piece: &mut Piece, server: &str) {
             }
         }
         if !has_one && server == "Caddy" {
-            let found: Vec<Line> = names.iter().filter_map(|name| of_caddy(name)).collect();
+            let homes = ["/var/lib/caddy", "/root"].map(|home| Path::new(home).join(".local/share/caddy/certificates"));
+            let found: Vec<Line> = names.iter().filter_map(|name| of_caddy(&homes, name)).collect();
             block.splice(0..0, found);
         }
     }
 }
 
-/// The certificate that Caddy has got for a name.
-fn of_caddy(name: &str) -> Option<Line> {
-    let homes = ["/var/lib/caddy", "/root"].map(|home| Path::new(home).join(".local/share/caddy"));
+/// The certificate that Caddy has got for a name. Those that it made itself last for hours: for such names this machine makes its own.
+fn of_caddy(homes: &[PathBuf], name: &str) -> Option<Line> {
     let name = name.replace('*', "wildcard_");
-    let makers = homes.iter().filter_map(|home| fs::read_dir(home.join("certificates")).ok()).flatten().flatten();
+    let makers = homes.iter().filter_map(|home| fs::read_dir(home).ok()).flatten().flatten();
+    let makers = makers.filter(|maker| maker.file_name() != "local");
     let folder = makers.map(|maker| maker.path().join(&name)).find(|folder| folder.join(format!("{name}.crt")).is_file())?;
     let file = |ending: &str| folder.join(format!("{name}.{ending}")).display().to_string();
     Some(Line::new(Default::default(), ["certificate".to_owned(), file("crt"), file("key"), "renew".to_owned()]))
@@ -200,4 +201,27 @@ fn in_words(piece: &Piece) -> String {
         }
     }
     all.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Those from its own authority are good for twelve hours, and nobody but Caddy can renew them.
+    #[test]
+    fn a_certificate_that_caddy_made_itself_stays_with_it() {
+        let home = std::env::temp_dir().join(format!("jetgate-of-caddy-{}", std::process::id()));
+        for (maker, name) in
+            [("local", "nas.lan"), ("local", "shop.example.com"), ("acme-v02.api.letsencrypt.org-directory", "shop.example.com")]
+        {
+            let folder = home.join(maker).join(name);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join(format!("{name}.crt")), "").unwrap();
+        }
+        let homes = [home.clone()];
+        let found = of_caddy(&homes, "shop.example.com").unwrap();
+        assert!(found.words[1].text.contains("letsencrypt"), "{}", found.words[1].text);
+        assert!(of_caddy(&homes, "nas.lan").is_none());
+        fs::remove_dir_all(home).unwrap();
+    }
 }

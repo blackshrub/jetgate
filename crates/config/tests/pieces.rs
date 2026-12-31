@@ -126,6 +126,28 @@ fn the_sites_of_caddy_come_apart() {
     fs::remove_dir_all(folder).unwrap();
 }
 
+/// As with nginx, whatever a snippet brings counts for every site that imports it.
+#[test]
+fn a_site_of_caddy_that_cannot_move_is_left_out() {
+    let text = "(own) {\n tls {\n  dns cloudflare abc\n }\n}\na.example.com {\n respond a\n}\n\
+                https://B.example.com, http://b.example.com:8080, *.b.example.com {\n import own\n respond b\n}\n\
+                c.example.com, http://c.example.com {\n tls internal\n respond c\n}\n:8081 {\n import own\n respond d\n}\n";
+    let folder = folder("caddy-left", &[("Caddyfile", text)]);
+    let (checked, left) = config::apart::check(&folder.join("Caddyfile"), |checked| checked);
+    assert!(checked.is_fine(), "{}", checked.report(&folder, true));
+    let left: Vec<_> = left.iter().map(|left| (&*left.names, left.why.text.contains("dns"))).collect();
+    assert_eq!(
+        left,
+        [("b.example.com, b.example.com:8080, *.b.example.com", true), ("port 8081", true), ("c.example.com, http://c.example.com", false)]
+    );
+    let pieces = checked.pieces(&folder).map_err(|problems| problems[0].text.clone()).unwrap();
+    assert_eq!(pieces.sites.iter().map(|site| &*site.name).collect::<Vec<_>>(), ["a.example.com"]);
+    // A setting of the server concerns all of them.
+    fs::write(folder.join("Caddyfile"), format!("{{\n acme_ca https://ca.example.com\n}}\n{text}")).unwrap();
+    assert!(!config::apart::check(&folder.join("Caddyfile"), |checked| checked).0.is_fine());
+    fs::remove_dir_all(folder).unwrap();
+}
+
 /// The files that Debian brings, with one site.
 #[test]
 fn the_usual_files_of_debian_come_apart() {

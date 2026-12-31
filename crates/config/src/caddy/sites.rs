@@ -110,6 +110,40 @@ struct Sites<'a> {
     invoking: Vec<String>,
 }
 
+/// Whether a block holds the settings of the server.
+fn is_settings(block: &Line) -> bool {
+    block.name() == "{" && !block.words[0].quoted
+}
+
+/// The name of a route that sites invoke.
+fn route(block: &Line) -> Option<&str> {
+    block.name().strip_prefix("&(")?.strip_suffix(')')
+}
+
+pub(crate) fn is_site(block: &Line) -> bool {
+    !is_settings(block) && route(block).is_none()
+}
+
+/// The names of a site, or its port if it has none. One that is only there without encryption begins with `http://`.
+pub(crate) fn names(site: &Line) -> String {
+    let bare = |word: &'_ Word| {
+        let (scheme, rest) = word.text.split_once("://").unwrap_or(("", &word.text));
+        let name = rest.split('/').next().unwrap_or_default().to_lowercase();
+        let is_port = |port: &str| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit());
+        let usual = if scheme == "http" { "80" } else { "443" };
+        match name.rsplit_once(':').filter(|(_, port)| is_port(port)).unwrap_or((&name, usual)) {
+            ("", port) => format!("port {port}"),
+            (host, "80") => format!("http://{host}"),
+            (host, "443") => host.to_owned(),
+            (host, port) => format!("{host}:{port}"),
+        }
+    };
+    let mut names: Vec<String> = site.words.iter().map(bare).collect();
+    let mut known = HashSet::new();
+    names.retain(|name| known.insert(name.clone()));
+    names.join(", ")
+}
+
 pub fn translate(sources: &Sources, blocks: &[Line], said: Translated) -> Translated {
     let (top, told) = (Vec::new(), HashSet::new());
     let mut sites = Sites {
@@ -129,14 +163,11 @@ pub fn translate(sources: &Sources, blocks: &[Line], said: Translated) -> Transl
         invoking: Vec::new(),
     };
     sites.names.learn(blocks);
-    let route = |block: &Line| block.name().strip_prefix("&(").and_then(|name| name.strip_suffix(')')).map(str::to_owned);
-    sites.named = blocks.iter().filter_map(|block| Some((route(block)?, block.block.clone().unwrap_or_default()))).collect();
-    let is_server = |block: &&Line| block.name() == "{" && !block.words[0].quoted;
-    for option in blocks.iter().filter(is_server).flat_map(|block| block.block.iter().flatten()) {
+    sites.named = blocks.iter().filter_map(|block| Some((route(block)?.to_owned(), block.block.clone().unwrap_or_default()))).collect();
+    for option in blocks.iter().filter(|block| is_settings(block)).flat_map(|block| block.block.iter().flatten()) {
         sites.setting(option);
     }
-    let all: Vec<_> =
-        blocks.iter().filter(|block| !is_server(block) && route(block).is_none()).map(|site| (site, sites.addresses(site))).collect();
+    let all: Vec<_> = blocks.iter().filter(|block| is_site(block)).map(|site| (site, sites.addresses(site))).collect();
     let on = |port: u16| all.iter().flat_map(|(_, all)| all).filter(move |address| address.port == port).map(|address| &*address.host);
     // Who has a site of their own for HTTP is not sent on from there.
     let taken: HashSet<_> = on(sites.http).collect();

@@ -21,13 +21,18 @@ pub fn is_caddyfile(path: &Path) -> bool {
 }
 
 /// Reads a file with everything that it imports, and says it in our language.
-pub fn read(sources: &mut Sources, path: &Path) -> Result<Translated, Problem> {
+pub fn read(sources: &mut Sources, path: &Path, without: &[At]) -> Result<Translated, Problem> {
+    let (mut blocks, said) = blocks(sources, path)?;
+    blocks.retain(|block| !without.contains(&block.at()));
+    Ok(sites::translate(sources, &blocks, said))
+}
+
+/// The sites of a file, each with its addresses as words, and among them the settings and the named routes.
+pub(crate) fn blocks(sources: &mut Sources, path: &Path) -> Result<(Vec<Line>, Translated), Problem> {
     let mut reader = Reader { sources, snippets: HashMap::new(), rest: Vec::new(), ends: Ends::default(), said: Translated::default() };
     reader.rest = reader.file(path, At::default())?;
     reader.rest.reverse();
-    let blocks = reader.blocks()?;
-    let said = reader.said;
-    Ok(sites::translate(sources, &blocks, said))
+    Ok((reader.blocks()?, reader.said))
 }
 
 /// A letter and its place. What comes from the environment stands where its name does.
