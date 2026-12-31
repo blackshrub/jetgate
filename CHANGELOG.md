@@ -325,6 +325,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   busy servers that run for weeks.
 - **HTTP/1.1:** some clients close their sending direction right after the request. On systems without io_uring, a slow client of this kind could
   lose the end of a response. It now receives the whole response.
+- **Uploads that are refused:** over HTTP/3, Chrome did not show the response to an upload that jetgate or the application refused early, for
+  example with status 413, and the page loaded without end. Over HTTP/1.1 and a slow line, Firefox reported a network error instead. jetgate now
+  [accepts and discards the rest of the upload](docs/help.md#an-upload-is-refused) for up to 30 seconds, and both browsers show the response.
 - When an HTTP/2 client accepts data again after a pause, the response with the highest priority goes first. Before, a picture could go before
   a style sheet.
 - A request over HTTP/2 or HTTP/3 for a protocol other than WebSocket receives status 501. Before, the application received a `GET` request that

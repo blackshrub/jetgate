@@ -445,6 +445,63 @@ fn large_body(faults: u64) {
     assert_eq!((pair.frames(id).len(), pair.code()), (1, None));
 }
 
+/// Chromium shows an answer only after it has sent the whole request, and never if it is told to stop.
+#[test]
+fn a_client_may_finish_what_nobody_wants() {
+    for faults in [0, 1] {
+        // Two of these bodies do not fit into the window of the connection.
+        let limits = Limits { connection_window: 100_000, stream_window: 100_000, ..Limits::default() };
+        let mut pair = Pair::new(limits, faults);
+        for _ in 0..3 {
+            let id = pair.ask(b"\x01\x18\0\0\xd4\xd7\x50\x09localhost\xc1\x54\x06300000\0\x80\x04\x93\xe0", false);
+            let stream = pair.request().0;
+            pair.server.respond(stream, 413, NONE, true);
+            let mut left = 300_000;
+            while left > 0 {
+                match pair.quic.send_stream(id).write(&vec![b'a'; left]) {
+                    Err(WriteError::Blocked) => {}
+                    taken => left -= taken.unwrap(),
+                }
+                pair.round(50);
+            }
+            pair.quic.send_stream(id).finish().unwrap();
+            pair.run();
+            assert_eq!((pair.frames(id).len(), pair.resets.get(&id), pair.code()), (1, None, None));
+            assert_eq!(pair.heard(), []);
+        }
+        // Nothing is left of them that could keep the connection.
+        pair.server.shutdown(pair.now);
+        pair.run();
+        assert!(pair.code() == Some(0x100) && pair.server.is_idle());
+    }
+}
+
+#[test]
+fn a_client_may_not_go_on_for_ever() {
+    for leaves in [false, true] {
+        let mut pair = Pair::new(Limits::default(), 0);
+        let id = pair.ask(POST, false);
+        let stream = pair.request().0;
+        pair.server.respond(stream, 413, NONE, true);
+        pair.run();
+        if leaves {
+            pair.server.shutdown(pair.now);
+        }
+        for _ in 0..29 {
+            // A frame that nobody knows. The connection stays as well, or the answer could be lost.
+            assert_eq!((pair.quic.send_stream(id).write(b"\x21\x02xy"), pair.code()), (Ok(4), None));
+            (0..10).for_each(|_| _ = pair.round(100));
+        }
+        (0..10).for_each(|_| _ = pair.round(100));
+        let stopped = Err(WriteError::Stopped(VarInt::from_u32(0x100)));
+        assert!(if leaves {
+            pair.code() == Some(0x100)
+        } else {
+            pair.quic.send_stream(id).write(b"a") == stopped && pair.code().is_none()
+        });
+    }
+}
+
 /// The answer is larger than every window, so the server has to wait for the client many times.
 fn large_answer(limits: Limits, faults: u64) {
     let mut pair = Pair::new(limits, faults);
@@ -1054,7 +1111,7 @@ fn heads_that_are_too_large_in_pieces() {
             pair.say(id, &[&head[cut..], b"\0\x80\x01\0\0", &[b'a'; 0x10000]].concat(), false);
             pair.run();
             assert_eq!(pair.frames(id), frame_431());
-            assert_eq!(pair.quic.send_stream(id).write(b"a"), Err(WriteError::Stopped(VarInt::from_u32(0x100))));
+            assert_eq!(pair.quic.send_stream(id).write(b"a"), Ok(1));
         }
         assert_eq!((pair.code(), pair.heard()), (None, vec![]));
     }

@@ -11,7 +11,7 @@ use bytes::{Buf, Bytes};
 use quinn_proto::{ConnectionEvent, Dir, Event, ReadError, StreamEvent, StreamId, Transmit, VarInt};
 use std::{
     cmp::Reverse,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     hash::{BuildHasherDefault, Hasher},
     net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
@@ -159,6 +159,10 @@ enum Leaving {
     Yes,
 }
 
+/// So long after an answer the rest of its request is thrown away as it comes, before the client is told to stop. Chromium does not show the
+/// answer if it is told that while it sends.
+const UNWANTED: Duration = Duration::from_secs(30);
+
 /// The largest number of a request that there can be.
 const MOST: u64 = (1 << 62) - 4;
 
@@ -176,6 +180,8 @@ pub struct Connection<V> {
     unflushed: Vec<StreamId>,
     /// The buffer of an answer that has left, for the next one. The endpoint drops it when there is nothing to send.
     pub spare: Vec<u8>,
+    /// Requests that have their answer although not all of them has come, and when the client is told to stop, the first one first.
+    unwanted: VecDeque<(StreamId, Instant)>,
     row: Row,
     readers: Vec<(StreamId, Reader)>,
     incoming: Incoming,
@@ -211,6 +217,7 @@ impl<V> Connection<V> {
             window: limits.connection_window.into(),
             unflushed: Vec::new(),
             spare: Vec::new(),
+            unwanted: VecDeque::new(),
             row: Row::default(),
             readers: Vec::new(),
             incoming: Incoming::default(),
@@ -289,13 +296,41 @@ impl<V> Connection<V> {
         self.unsent.append(&mut bytes);
     }
 
-    pub fn flush(&mut self) {
+    /// When the next client is told to stop.
+    pub fn stops_at(&self) -> Option<Instant> {
+        self.unwanted.front().map(|(_, at)| *at)
+    }
+
+    /// Tells the client to stop what nobody has wanted for too long.
+    pub fn stop_unwanted(&mut self, now: Instant) {
+        while let Some(&(id, at)) = self.unwanted.front()
+            && at <= now
+        {
+            self.unwanted.pop_front();
+            let _ = self.quic.recv_stream(id).stop(Code::NoError.into());
+        }
+    }
+
+    /// Throws away what has come of a request that has its answer.
+    fn throw_away(&mut self, id: StreamId) {
+        let Some(at) = self.unwanted.iter().position(|(unwanted, _)| *unwanted == id) else { return };
+        loop {
+            match pull(&mut self.quic, id) {
+                Piece::Bytes(_) => {}
+                Piece::Nothing => return,
+                Piece::End | Piece::Reset => break,
+            }
+        }
+        self.unwanted.remove(at);
+    }
+
+    pub fn flush(&mut self, now: Instant) {
         if let Some(control) = self.control.filter(|_| !self.unsent.is_empty()) {
             let taken = self.quic.send_stream(control).write(&self.unsent).unwrap_or(0);
             self.unsent.drain(..taken);
         }
         while let Some(id) = self.unflushed.pop() {
-            self.write(id, &[]);
+            self.write(now, id, &[]);
         }
     }
 
@@ -332,7 +367,10 @@ impl<V> Connection<V> {
                 }
                 Event::Stream(StreamEvent::Readable { id }) if id.dir() == Dir::Uni => self.read_one_way(id)?,
                 Event::Stream(StreamEvent::Readable { id }) => {
-                    let Some(request) = self.requests.get_mut(&id) else { continue };
+                    let Some(request) = self.requests.get_mut(&id) else {
+                        self.throw_away(id);
+                        continue;
+                    };
                     if let Ok(Some(_)) = self.quic.recv_stream(id).received_reset() {
                         self.cancel(id, limits, handler)?;
                     } else if request.phase == Phase::Head {
@@ -345,7 +383,7 @@ impl<V> Connection<V> {
                     }
                 }
                 Event::Stream(StreamEvent::Writable { id }) => {
-                    self.write(id, &[]);
+                    self.write(now, id, &[]);
                     if self.requests.get_mut(&id).is_some_and(|request| std::mem::take(&mut request.writes)) {
                         writable.push(id);
                     }
@@ -445,12 +483,14 @@ impl<V> Connection<V> {
                 handler.reset(self.stream(id));
             }
         }
+        self.unwanted.clear();
         self.visitor = None;
     }
 
     /// Whether the client got all answers after it heard that it should leave. Our control stream stays open to the end.
     pub fn has_left(&mut self) -> bool {
-        self.leaving == Leaving::Yes && self.unsent.is_empty() && self.requests.is_empty() && self.quic.streams().send_streams() <= 1
+        let is_quiet = self.unsent.is_empty() && self.requests.is_empty() && self.unwanted.is_empty();
+        self.leaving == Leaving::Yes && is_quiet && self.quic.streams().send_streams() <= 1
     }
 
     /// Reads a stream on which only the client sends.
@@ -576,7 +616,7 @@ impl<V> Connection<V> {
         request.unsent.len() - start
     }
 
-    pub fn send(&mut self, id: StreamId, bytes: &[u8], end: bool) -> usize {
+    pub fn send(&mut self, now: Instant, id: StreamId, bytes: &[u8], end: bool) -> usize {
         let mut taken = 0;
         loop {
             let Some(request) = self.requests.get_mut(&id).filter(|request| !request.finishing) else { return taken };
@@ -584,7 +624,7 @@ impl<V> Connection<V> {
             if rest.is_empty() {
                 if end {
                     request.finishing = true;
-                    self.write(id, &[]);
+                    self.write(now, id, &[]);
                 }
                 return taken;
             }
@@ -594,7 +634,7 @@ impl<V> Connection<V> {
                 frame::write_varint(request.owed, &mut request.unsent);
             }
             let part = &rest[..rest.len().min(usize::try_from(request.owed).unwrap_or(usize::MAX))];
-            let written = self.write(id, part);
+            let written = self.write(now, id, part);
             taken += written;
             if written < part.len() {
                 if let Some(request) = self.requests.get_mut(&id) {
@@ -606,7 +646,7 @@ impl<V> Connection<V> {
     }
 
     /// Writes what waits and then this. Together if it is little, so that quinn has one piece less to keep.
-    fn write(&mut self, id: StreamId, bytes: &[u8]) -> usize {
+    fn write(&mut self, now: Instant, id: StreamId, bytes: &[u8]) -> usize {
         let Some(request) = self.requests.get_mut(&id) else { return 0 };
         let mut stream = self.quic.send_stream(id);
         // quinn tells that there is room again only after it took nothing at all.
@@ -644,11 +684,12 @@ impl<V> Connection<V> {
                 // A 431 does not pay for a request that was given up.
                 self.cancelled = self.cancelled.saturating_sub(u32::from(request.told));
             }
-            // Nobody reads the rest of the request.
-            if !request.ended {
-                let _ = self.quic.recv_stream(id).stop(Code::NoError.into());
-            }
+            let has_ended = request.ended;
             self.forget(id);
+            if !has_ended {
+                self.unwanted.push_back((id, now + UNWANTED));
+                self.throw_away(id);
+            }
         }
         taken
     }
@@ -657,6 +698,7 @@ impl<V> Connection<V> {
     pub fn abort(&mut self, id: StreamId, code: Code) -> bool {
         let _ = self.quic.send_stream(id).reset(code.into());
         let _ = self.quic.recv_stream(id).stop(code.into());
+        self.unwanted.retain(|(unwanted, _)| *unwanted != id);
         self.forget(id).is_some_and(|request| request.told)
     }
 

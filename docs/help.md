@@ -194,6 +194,10 @@ shop.example.com {
 
 Check the application's upload limits as well. For PHP, check `upload_max_filesize` and `post_max_size`.
 
+Some browsers show the response only once they have sent the whole file. jetgate therefore accepts and discards the rest of a refused upload for
+up to 30 seconds. If the upload takes longer, the visitor may see an error of the browser instead of the status 413. To avoid this, let the page
+check the size of the file before it sends it.
+
 ## The browser warns about the certificate
 
 `jetgate certificates` shows each name with the reason if its certificate is missing:

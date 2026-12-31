@@ -306,7 +306,8 @@ impl<V> Endpoint<V> {
                 connection.quic.handle_event(event);
             }
         }
-        let next = connection.quic.poll_timeout().into_iter().chain(connection.heads).chain(connection.leaves_at()).min();
+        let ours = connection.heads.into_iter().chain(connection.leaves_at()).chain(connection.stops_at());
+        let next = ours.chain(connection.quic.poll_timeout()).min();
         if connection.quic.is_drained() {
             // quinn has forgotten it and gives its number to the next one.
             if let Some(due) = connection.due {
@@ -371,6 +372,7 @@ impl<V> Endpoint<V> {
         if connection.leaves_at().is_some_and(|at| at <= now) {
             connection.end_requests();
         }
+        connection.stop_unwanted(now);
         self.settle(number, handler);
     }
 
@@ -394,7 +396,7 @@ impl<V> Endpoint<V> {
 
     fn transmit_for(&mut self, number: usize, most: usize, buffer: &mut Vec<u8>) -> Option<Transmit> {
         let Some(Some(connection)) = self.connections.get_mut(number) else { return None };
-        connection.flush();
+        connection.flush(self.now);
         while let Some(transmit) = connection.quic.poll_transmit(self.now, datagrams(&connection.quic, most), buffer) {
             if connection.may_send(self.now, &transmit) {
                 // The others come first now, so that a large answer does not hold them up.
@@ -457,7 +459,8 @@ impl<V> Endpoint<V> {
     /// Returns how many bytes it took. If that is not all, `writable` tells when to come back, and the rest has to come before
     /// anything else: the client already knows the length.
     pub fn send(&mut self, stream: Stream, bytes: &[u8], end: bool) -> usize {
-        let taken = self.connection(stream).map_or(0, |connection| connection.send(stream.id, bytes, end));
+        let now = self.now;
+        let taken = self.connection(stream).map_or(0, |connection| connection.send(now, stream.id, bytes, end));
         self.queue(stream.connection as usize);
         taken
     }

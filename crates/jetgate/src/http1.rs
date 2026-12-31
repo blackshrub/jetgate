@@ -22,7 +22,7 @@ use std::{
     rc::Rc,
     sync::Arc,
     task::Poll,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// What a client says first that speaks HTTP/2.
@@ -35,6 +35,8 @@ const DRAINED: u64 = 64 * 1024;
 
 /// How long an answer has time to arrive before the connection is cut.
 pub const LINGER: Duration = Duration::from_secs(2);
+/// And how long if the client still sends its request meanwhile. Firefox shows the answer only after it has sent everything.
+const UNWANTED: Duration = Duration::from_secs(30);
 /// How long somebody who has only just come may take to say something when the server ends, and how long an application may work for
 /// somebody who may have left.
 const MOMENT: Duration = Duration::from_secs(1);
@@ -480,9 +482,13 @@ impl Client {
         }
         self.socket.end();
         self.held = Part::EMPTY;
-        here().limit(LINGER);
-        while !self.socket.receive().await?.is_empty() {}
-        Ok(())
+        let end = Instant::now() + UNWANTED;
+        loop {
+            here().limit(LINGER.min(end.saturating_duration_since(Instant::now())));
+            if self.socket.receive().await?.is_empty() {
+                return Ok(());
+            }
+        }
     }
 }
 

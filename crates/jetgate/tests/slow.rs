@@ -337,6 +337,26 @@ fn an_application_gets_a_request_once_it_is_whole() {
     }
 }
 
+/// Firefox shows an answer only after it has sent everything.
+#[test]
+fn a_client_may_finish_what_nobody_wants() {
+    let finish = |has_ring| {
+        let server = Server::begin("example.org {\nlisten 127.0.0.1:0\nupload 1MB\nrespond 200\n}", &[], has_ring);
+        let mut stream = server.connect();
+        stream.write_all(b"POST / HTTP/1.1\r\nHost: example.org\r\nContent-Type: a/b\r\nContent-Length: 3000000\r\n\r\n").unwrap();
+        for _ in 0..10 {
+            thread::sleep(Duration::from_millis(300));
+            stream.write_all(&[b'a'; 300_000]).unwrap();
+        }
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 413 "), "{answer}");
+    };
+    thread::scope(|scope| {
+        [true, false].map(|has_ring| scope.spawn(move || finish(has_ring))).into_iter().for_each(|it| it.join().unwrap())
+    });
+}
+
 /// Sends one body after the other through the same connection, some of them with a request right behind them.
 fn many_uploads(stream: impl Read + Write, sizes: &[usize]) {
     let mut stream = BufReader::new(stream);
