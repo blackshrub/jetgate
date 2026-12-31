@@ -17,6 +17,7 @@ use config::{
 };
 use dav::{Asked, Blocked, Caller, Change, Depth, Entry, Held, Locks, Properties, Tokens, Wish, Wrong};
 use std::{
+    cell::Cell,
     ffi::{CStr, CString},
     fs::{self, File, FileTimes, Metadata, Permissions},
     io::{self, ErrorKind},
@@ -52,7 +53,7 @@ const NAMED: usize = 100;
 /// What programs have said about a file is kept in this attribute of it, up to this size. Most file systems have room for 4 KB.
 const PROPERTIES: &CStr = c"user.jetgate.properties";
 const LARGEST: usize = 60_000;
-/// A list for a program is no longer than this.
+/// A list for a program is no longer than this, and no more than this is read for it of what programs have said.
 const LONGEST_LIST: usize = 100 << 20;
 /// A lock lasts for so many seconds at most. Programs renew it as long as they need it.
 pub const LONGEST: u32 = 3600;
@@ -1036,10 +1037,12 @@ impl Work {
         }
         let mut text = Vec::with_capacity(1024 + 768 * found.len());
         let (now, length) = (now(), href.len());
-        let is_about_own = asked.is_about_own();
+        let (is_about_own, read) = (asked.is_about_own(), Cell::new(0));
         let tell = |href: &[u8], place: &[u8], member: Option<&[u8]>, about: &Metadata, text: &mut Vec<u8>| {
             let etag = if about.is_file() { files::etag(about) } else { String::new() };
-            let own = if is_about_own { Properties::read(&said_about(&folder, member)) } else { Properties::default() };
+            let said = if is_about_own { said_about(&folder, member) } else { Vec::new() };
+            read.set(read.get() + said.len());
+            let own = Properties::read(&said);
             // Only now, because everybody who changes something waits for the locks.
             let locks = locks();
             let entry = Entry {
@@ -1061,7 +1064,7 @@ impl Work {
             encode(name, &mut href);
             href.extend_from_slice(if about.is_dir() { b"/" } else { b"" });
             tell(&href, place, Some(name), about, &mut text);
-            if text.len() > LONGEST_LIST {
+            if text.len().max(read.get()) > LONGEST_LIST {
                 return Err(507.into());
             }
         }

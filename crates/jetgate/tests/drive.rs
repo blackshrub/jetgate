@@ -271,6 +271,13 @@ fn a_file_takes_its_properties_along() {
     assert_eq!(status(&server, "DELETE /files/folder/b.txt", "", ""), 204);
     assert_eq!(status(&server, "PUT /files/folder/b.txt", "", "b"), 201);
     assert_eq!(author("folder/b.txt", "0"), "");
+    // More of them than one request can name.
+    let some = |from: usize| (from..from + 70).map(|one| format!("<x:p{one}/>")).collect::<String>();
+    for from in [0, 70] {
+        assert!(say("copy/", &format!("<D:set><D:prop>{}</D:prop></D:set>", some(from))).contains("200 OK"));
+    }
+    let all = ask(&server, "PROPFIND /files/copy/", "Depth: 0\r\n", "").text;
+    assert!(["<x:p0 ", "<x:p69 ", "<x:p139 "].iter().all(|one| all.contains(one)), "{all}");
     // More than there is room for changes nothing.
     let large = say("copy/b.txt", &set(&"x".repeat(62_000)));
     assert!(large.contains("507 Insufficient Storage"), "{large}");

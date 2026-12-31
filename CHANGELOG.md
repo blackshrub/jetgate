@@ -334,6 +334,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   remaining headers use the configured response timeout.
 - A cache purge counts each stored variant once, even when it is present both in memory and on disk.
 - WebDAV reports all active shared locks. A shallow copy of a folder preserves its properties without copying its children.
+- **WebDAV:** a file with 128 or more properties lost all of them, although the program that stored them received status 200. Now only their size
+  counts, [60,000 bytes per file](docs/drive.md#limits). Properties that version 1.0.0 no longer showed appear again if no program has changed
+  the properties of the file since.
 - Imports from nginx and Apache keep temporary redirects temporary when the destination site also serves HTTPS.
 
 ### On the command line

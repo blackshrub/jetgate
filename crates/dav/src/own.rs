@@ -63,8 +63,20 @@ impl Properties {
             return Self::default();
         }
         let whole = [b"<kept>", kept, b"</kept>"].concat();
-        let all = xml::text(&whole).and_then(|text| changes(&text, |path| (path.len() == 1).then_some(true)));
-        Self(all.unwrap_or_default().into_iter().filter_map(|change| change.text.map(|text| (change.name, text))).collect())
+        let all = xml::text(&whole).and_then(|text| {
+            let (mut reader, mut all) = (Reader::new(&text), Vec::new());
+            // The element around them.
+            reader.next()?;
+            while let Some(event) = reader.next()? {
+                if let Event::Start(name) = event {
+                    all.push((name, reader.element()?));
+                    // They came with many requests, and the limit is one for a request.
+                    reader.count_again();
+                }
+            }
+            Ok(all)
+        });
+        Self(all.unwrap_or_default())
     }
 
     /// The same as text, one after the other. Nothing: there are none.

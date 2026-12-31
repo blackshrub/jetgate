@@ -519,6 +519,25 @@ fn properties_come_back_as_they_were() {
     }
 }
 
+/// A file may have more properties than one request can name. All of them come back, and quickly.
+#[test]
+fn a_file_keeps_many_properties() {
+    let mut own = Properties::new();
+    for request in 0..30 {
+        let some: String = (0..100).map(|one| format!("<p{request}-{one}/>")).collect();
+        let body = format!("<D:propertyupdate xmlns:D='DAV:' xmlns='u'><D:set><D:prop>{some}</D:prop></D:set></D:propertyupdate>");
+        own.change(proppatch(body.as_bytes()).unwrap());
+        own = Properties::read(&own.write());
+    }
+    for name in ["p0-0", "p0-99", "p29-0", "p29-99"].map(|own| name("u", own)) {
+        let lines = answer(|out| entry(&Asked::These(vec![name.clone()]), &Entry { own: &own, ..file(b"/a") }, out));
+        assert!(lines.iter().any(|line| line.ends_with("200 OK")), "{lines:?}");
+    }
+    // One alone has no more names than a request can have.
+    let huge = format!("<a xmlns='u'>{}</a>", "<b/>".repeat(300));
+    assert_eq!(Properties::read(huge.as_bytes()), Properties::new());
+}
+
 #[test]
 fn answers_about_changes_and_locks() {
     let said = Properties::new().change(proppatch(EXPLORER_PATCH.as_bytes()).unwrap());

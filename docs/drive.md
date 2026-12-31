@@ -133,6 +133,8 @@ copy or move. Whole folders can then not be copied, moved, deleted or locked, an
 
 - `upload 2GB` limits the size of one file. Without this line there is no limit.
 - One request copies, moves or deletes at most 50,000 files, in folders of up to 100 levels.
+- Programs can store up to 60,000 bytes of properties with a file or folder. Some file systems have less room: ext4 usually allows about 4,000
+  bytes. If the room is not enough, the program receives status 507 and the earlier properties stay.
 - Locks apply on one server. In a [cluster](cluster.md), one server should serve the drive. A power failure ends them.
 - Applications save the data they receive. Keep directives that modify files in transit, such as `includes`, `replace` and
   `charset … from`, out of the drive block.

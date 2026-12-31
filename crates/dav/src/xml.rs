@@ -56,6 +56,11 @@ impl<'a> Reader<'a> {
         Self { rest: text, begun: text, open, spaces, languages, names: 0, has_root: false, is_short: false }
     }
 
+    /// Lets what follows have as many names as a whole text.
+    pub fn count_again(&mut self) {
+        self.names = 0;
+    }
+
     /// What comes next. `None`: the document is complete.
     #[expect(clippy::should_implement_trait, reason = "an iterator would hand out events after a mistake")]
     pub fn next(&mut self) -> Result<Option<Event>, Wrong> {
