@@ -759,10 +759,9 @@ fn many_servers_can_follow_each_other() {
         if before != server.first() {
             wait_until("the one between them has ended", || threads(before).is_none());
         }
-        // It gets the store of the refusals once the one before it has let go.
+        // The folder opens even when the previous server still holds the lock. Count only once this one can read the store.
         wait_until("the store of the refusals", || {
-            let mut open = fs::read_dir(format!("/proc/{}/fd", server.number)).unwrap().flatten();
-            open.any(|fd| fs::read_link(fd.path()).is_ok_and(|path| path.to_string_lossy().contains("/state/events/")))
+            Command::new(env!("CARGO_BIN_EXE_jetgate")).arg("why").arg(&server.folder).output().unwrap().status.success()
         });
         // What is under way may need one more for a moment, but nothing piles up from server to server.
         let most = *most.get_or_insert_with(|| files(server.number));
