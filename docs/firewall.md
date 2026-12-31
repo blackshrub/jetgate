@@ -6,7 +6,7 @@ readers behind it are part of the program and cost nothing.
 One line puts the complete [OWASP Core Rule Set](https://coreruleset.org) in its place. In tests on 32 cores with the same rules enabled, jetgate delivered
 [40 times the throughput](numbers.md#with-a-web-application-firewall) of the second fastest server. The engine of jetgate is newer than these
 tests, which used version 1.0.0. Its speed and its accuracy will be published with the method and every single result once they are measured
-in the same way.
+in the same way. The [program that measures the accuracy](../bench/accuracy/README.md) is public, so you can run it yourself.
 
 Custom rules are written in SecRule, the language of the Core Rule Set, and work with both.
 

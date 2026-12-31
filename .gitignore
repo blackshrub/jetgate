@@ -1,3 +1,5 @@
 target/
 *.log
 __pycache__/
+# May not be passed on with a security product, see bench/accuracy/compose.yaml
+open-appsec-advanced-model.tgz

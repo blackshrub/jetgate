@@ -1,0 +1,136 @@
+# The firewalls that run.py tests, each with the settings that its maker delivers. A profile starts one of them, so nothing else runs.
+# The labels say how the result is called and where the firewall listens. The names end in .test, because the OWASP rules count a numeric
+# address in "Host" against a request.
+name: accuracy
+
+services:
+  application:
+    image: python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f
+    command: ["python3", "-u", "/application.py"]
+    init: true
+    volumes: ["./application.py:/application.py:ro"]
+
+  # jetgate with its own engine, the default.
+  jetgate:
+    profiles: [jetgate]
+    image: ${JETGATE_IMAGE:-ghcr.io/blackshrub/jetgate:1.1.0}
+    volumes: ["./firewalls/jetgate.conf:/etc/jetgate/jetgate.conf:ro"]
+    networks: {default: {aliases: [jetgate.test]}}
+    labels: {accuracy.name: "jetgate", accuracy.url: "http://jetgate.test"}
+
+  # jetgate with the OWASP rules alone, like the servers below.
+  jetgate-owasp:
+    profiles: [jetgate-owasp]
+    image: ${JETGATE_IMAGE:-ghcr.io/blackshrub/jetgate:1.1.0}
+    volumes: ["./firewalls/jetgate-owasp.conf:/etc/jetgate/jetgate.conf:ro"]
+    networks: {default: {aliases: [jetgate-owasp.test]}}
+    labels: {accuracy.name: "jetgate, OWASP CRS 4.32.0", accuracy.url: "http://jetgate-owasp.test"}
+
+  # The images of the OWASP project itself, with paranoia level 1 and the thresholds 5 and 4.
+  nginx-modsecurity:
+    profiles: [nginx-modsecurity]
+    image: owasp/modsecurity-crs:4.32.0-nginx-202612220412@sha256:c24784ea3b4f440b885892b57ed9754775d6094538f32af20e61323ae208e1ab
+    environment: {BACKEND: "http://application:8000", SERVER_NAME: nginx-modsecurity.test}
+    networks: {default: {aliases: [nginx-modsecurity.test]}}
+    labels: {accuracy.name: "nginx, ModSecurity 3, OWASP CRS 4.32.0", accuracy.url: "http://nginx-modsecurity.test:8080"}
+  apache-modsecurity:
+    profiles: [apache-modsecurity]
+    image: owasp/modsecurity-crs:4.32.0-apache-202612220412@sha256:99e897a125017937227ff8ecbae4310aa63638a5e2bad36aab060cbb1edb2230
+    environment: {BACKEND: "http://application:8000", SERVER_NAME: apache-modsecurity.test}
+    networks: {default: {aliases: [apache-modsecurity.test]}}
+    labels: {accuracy.name: "Apache, ModSecurity 2, OWASP CRS 4.32.0", accuracy.url: "http://apache-modsecurity.test:8080"}
+
+  # Caddy with the module of the Coraza project, in the way its README builds it, and with its example for the OWASP rules. The module brings
+  # the rules 4.31.0 with it; the Dockerfile takes 4.32.0 instead, like the other servers here.
+  caddy-coraza:
+    profiles: [caddy-coraza]
+    build: ./firewalls/caddy-coraza
+    image: caddy-coraza:2.11.9-2.7.1-4.32.0
+    pull_policy: build
+    volumes: ["./firewalls/caddy-coraza/Caddyfile:/etc/caddy/Caddyfile:ro"]
+    networks: {default: {aliases: [caddy-coraza.test]}}
+    labels: {accuracy.name: "Caddy, Coraza 3.8.2, OWASP CRS 4.32.0", accuracy.url: "http://caddy-coraza.test"}
+
+  # HAProxy with the agent of the Coraza project and its example configuration. The two settings that are not in the example are explained in
+  # haproxy.cfg: it waits for the body of a request, and hands 64 KB of it to the agent instead of 16 KB.
+  haproxy-coraza:
+    profiles: [haproxy-coraza]
+    image: haproxy:3.4.11-alpine@sha256:3b41d541392187c5cacf411a92e79e91201c250c1b89a501459a13ea0c042f25
+    depends_on: [haproxy-coraza-agent]
+    volumes:
+      - ./firewalls/haproxy-coraza/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - ./firewalls/haproxy-coraza/coraza.cfg:/usr/local/etc/haproxy/coraza.cfg:ro
+    networks: {default: {aliases: [haproxy-coraza.test]}}
+    labels: {accuracy.name: "HAProxy, Coraza 3.9.0, OWASP CRS 4.32.0", accuracy.url: "http://haproxy-coraza.test"}
+  haproxy-coraza-agent:
+    profiles: [haproxy-coraza]
+    image: ghcr.io/corazawaf/coraza-spoa:0.9.2@sha256:afaa51b2bee22974866daf830d745fe864e8590435b09760b444edfb9677a5ad
+    volumes: ["./firewalls/haproxy-coraza/agent.yaml:/config.yaml:ro"]
+
+  # open-appsec of Check Point, whose people also made the tool and the data of this test. Its policy is the maker's file for prevention, and the
+  # two entries are the two values of minimum-confidence in the maker's own comparison: high, and critical as in that file. The model is the basic
+  # one, which is in the image. The advanced model needs an account at the maker. The agent gets the requests from nginx through shared memory, so
+  # the two share that and not the memory of the whole machine ("ipc: host"). It needs up to 1.7 MB for each worker of nginx, and nginx starts one
+  # for each processor, so the 64 MB of Docker are too small on a large machine.
+  # The agent loads the policy only after it has registered itself at the maker's cloud (inext-agents.cloud.ngen.checkpoint.com), so it needs the
+  # internet at the start. That works without an account. Until then nginx lets everything through; run.py waits for the first blocked attack.
+  open-appsec: &open-appsec
+    profiles: [open-appsec]
+    image: ghcr.io/openappsec/agent:1.1.38@sha256:e8f2ef2b33a6d96ad22a3289bceb44e5364d25691e82a8d881f682c3f015433a
+    ipc: shareable
+    shm_size: 1gb
+    volumes: ["./firewalls/open-appsec/high.yaml:/ext/appsec/local_policy.yaml:ro"]
+    labels: {accuracy.name: "open-appsec 1.1.38, basic model, high confidence", accuracy.url: "http://open-appsec.test"}
+  open-appsec-nginx: &open-appsec-nginx
+    profiles: [open-appsec]
+    image: ghcr.io/openappsec/nginx-attachment:1.1.38@sha256:91db83b58cc6e8bccdbb639577144a538e7a741cf559dc5faff0163a6f0fac46
+    depends_on: [application, open-appsec]
+    ipc: service:open-appsec
+    volumes: ["./firewalls/open-appsec/nginx.conf:/etc/nginx/conf.d/default.conf:ro"]
+    networks: {default: {aliases: [open-appsec.test]}}
+  open-appsec-critical:
+    <<: *open-appsec
+    profiles: [open-appsec-critical]
+    volumes: ["./firewalls/open-appsec/critical.yaml:/ext/appsec/local_policy.yaml:ro"]
+    labels: {accuracy.name: "open-appsec 1.1.38, basic model, critical confidence", accuracy.url: "http://open-appsec-critical.test"}
+  open-appsec-critical-nginx:
+    <<: *open-appsec-nginx
+    profiles: [open-appsec-critical]
+    depends_on: [application, open-appsec-critical]
+    ipc: service:open-appsec-critical
+    networks: {default: {aliases: [open-appsec-critical.test]}}
+
+  # The same two with the advanced model. Its licence keeps it out of this repository: download it with a free account at my.openappsec.io
+  # (user menu, "Download Advanced ML Model") into firewalls/open-appsec/. Without the file these two do not start, because the agent would
+  # take the basic model and say nothing.
+  open-appsec-advanced:
+    <<: *open-appsec
+    profiles: [open-appsec-advanced]
+    volumes:
+      - ./firewalls/open-appsec/high.yaml:/ext/appsec/local_policy.yaml:ro
+      - &open-appsec-model
+        type: bind
+        source: ./firewalls/open-appsec/open-appsec-advanced-model.tgz
+        target: /advanced-model/open-appsec-advanced-model.tgz
+        read_only: true
+        bind: {create_host_path: false}
+    labels: {accuracy.name: "open-appsec 1.1.38, advanced model, high confidence", accuracy.url: "http://open-appsec-advanced.test"}
+  open-appsec-advanced-nginx:
+    <<: *open-appsec-nginx
+    profiles: [open-appsec-advanced]
+    depends_on: [application, open-appsec-advanced]
+    ipc: service:open-appsec-advanced
+    networks: {default: {aliases: [open-appsec-advanced.test]}}
+  open-appsec-advanced-critical:
+    <<: *open-appsec
+    profiles: [open-appsec-advanced-critical]
+    volumes:
+      - ./firewalls/open-appsec/critical.yaml:/ext/appsec/local_policy.yaml:ro
+      - *open-appsec-model
+    labels: {accuracy.name: "open-appsec 1.1.38, advanced model, critical confidence", accuracy.url: "http://open-appsec-advanced-critical.test"}
+  open-appsec-advanced-critical-nginx:
+    <<: *open-appsec-nginx
+    profiles: [open-appsec-advanced-critical]
+    depends_on: [application, open-appsec-advanced-critical]
+    ipc: service:open-appsec-advanced-critical
+    networks: {default: {aliases: [open-appsec-advanced-critical.test]}}
