@@ -1,7 +1,6 @@
 //! Texts that hold other texts: GraphQL documents and JSON.
 //!
 //! An application takes such a value apart before it does anything with it. So what counts is each text in it, not the signs around them.
-use memchr::memmem;
 use std::borrow::Cow;
 
 /// Selections within selections of GraphQL. Nobody asks for more.
@@ -32,8 +31,13 @@ pub fn of_graphql(s: &[u8]) -> Option<Vec<Cow<'_, [u8]>>> {
 pub fn of_form(s: &[u8]) -> Option<Vec<Cow<'_, [u8]>>> {
     // What begins in one part could end in another one.
     if s.len() < 7
-        || s.iter().any(|c| matches!(c, b'\'' | b'"' | b'`' | b'<' | b'\\'))
-        || [&b"$("[..], b"${", b">("].iter().any(|begin| memmem::find(s, begin).is_some())
+        || memchr::memchr3(b'&', b'\n', b'\r', s).is_none()
+        || memchr::memchr(b'=', s).is_none()
+        || super::has_pair(s, |a, b| {
+            let is_quote = (a == b'\'') | (a == b'"') | (a == b'`') | (a == b'<') | (a == b'\\');
+            is_quote | (a == b'$') & ((b == b'(') | (b == b'{')) | (a == b'>') & (b == b'(')
+        })
+        || matches!(s.last(), Some(b'\'' | b'"' | b'`' | b'<' | b'\\'))
     {
         return None;
     }

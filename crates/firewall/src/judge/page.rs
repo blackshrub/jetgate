@@ -48,6 +48,8 @@ pub fn surely_runs(s: &[u8]) -> bool {
     has_tag(&s, true)
         || memchr2_iter(b'<', b'"', &s).chain(memchr_iter(b'\'', &s)).next().is_some() && handles_event(&s)
         || in_address(&s, 1)
+        || code::goes_on(&s)
+        || memchr(b'<', &s).is_some() && !is_whole(&s) && takes_password(&s)
 }
 
 /// With every %41 as the sign that it stands for. Nothing: there is none.
@@ -73,17 +75,62 @@ fn in_page(s: &[u8]) -> bool {
         || without_tags(&plain).is_some_and(|text| has_tag(&text, false) || handles_event(&text) || code::runs(&text, Kind::Page))
 }
 
+/// A form that sends a password to another server.
+fn takes_password(s: &[u8]) -> bool {
+    contains(s, "password")
+        && effort::tries(memchr_iter(b'<', s)).any(|at| {
+            let tag = &s[at + 1..memchr(b'>', &s[at..]).map_or(s.len(), |n| at + n)];
+            let value = |tag: &[u8], name: &[u8]| {
+                let at = memmem::find(&tag.to_ascii_lowercase(), name)? + name.len();
+                let value = tag[at..].trim_ascii_start().strip_prefix(b"=")?.trim_ascii_start();
+                Some(value[value.iter().take_while(|c| matches!(c, b'\'' | b'"')).count()..].to_ascii_lowercase())
+            };
+            tag.len() > 4
+                && tag[..4].eq_ignore_ascii_case(b"form")
+                && value(tag, b"action").is_some_and(|to| [&b"//"[..], b"http://", b"https://"].iter().any(|front| to.starts_with(front)))
+                && value(&s[at..], b"type").is_some()
+                && memmem::find_iter(&s[at..].to_ascii_lowercase(), b"password").any(|n| {
+                    let before = s[at..at + n].trim_ascii_end();
+                    let before = before.strip_suffix(b"\"").or(before.strip_suffix(b"'")).unwrap_or(before).trim_ascii_end();
+                    before.strip_suffix(b"=").is_some_and(|before| before.trim_ascii_end().to_ascii_lowercase().ends_with(b"type"))
+                })
+        })
+}
+
+/// A tag with a script for one of the libraries that read pages, written without quotes: ng-click=$event.view.alert(1)
+fn binds(s: &[u8]) -> bool {
+    let Some(tag) = memchr(b'<', s) else { return false };
+    effort::tries(memchr_iter(b'=', &s[tag..]).map(|at| tag + at)).any(|at| {
+        let name = &s[..at];
+        let name = &name[name.iter().rposition(|c| c.is_ascii_whitespace() || *c == b'/').map_or(0, |n| n + 1)..];
+        let is_bound = [&b"ng-"[..], b"data-ng-", b"x-", b"v-", b"hx-on", b"@"]
+            .iter()
+            .any(|front| name.len() > front.len() && name[..front.len()].eq_ignore_ascii_case(front));
+        let value = &s[at + 1..];
+        let value = &value[..value.iter().position(|c| c.is_ascii_whitespace() || *c == b'>').unwrap_or(value.len())];
+        is_bound && !matches!(value.first(), Some(b'"' | b'\'')) && code::runs(&with_signs(value), Kind::Page)
+    })
+}
+
 /// `depth`: how many texts in base64 are opened.
 fn acts(s: &[u8], depth: u8) -> bool {
     // +ADw- stands for < in UTF-7.
-    has_tag(s, false) || handles_event(s) || in_address(s, depth) || in_style(s) || contains(s, "+adw") && contains(s, "utf-7")
+    has_tag(s, false)
+        || handles_event(s)
+        || in_address(s, depth)
+        || in_style(s)
+        || contains(s, "+adw") && contains(s, "utf-7")
+        || !is_whole(s) && (takes_password(s) || binds(s))
 }
 
 /// Without the signs that browsers go over within words, and with the plain letters that programs make of some others:
 /// S&#304;CRIPT in small letters is script.
 fn simple(s: &[u8]) -> Cow<'_, [u8]> {
     let is_control = |c: &u8| matches!(c, 0..=8 | 0xb | 0xe..=0x1f);
-    if !s.iter().any(|c| is_control(c) || matches!(c, 0xc4 | 0xc5 | 0xe2 | 0xef)) {
+    let may_change = super::first(s, |c| {
+        (c < 0x20) & (c != b'\t') & (c != b'\n') & (c != b'\r') & (c != 0xc) | (c == 0xc4) | (c == 0xc5) | (c == 0xe2) | (c == 0xef)
+    });
+    if may_change.is_none() {
         return Cow::Borrowed(s);
     }
     let mut plain = Vec::with_capacity(s.len());
@@ -156,10 +203,7 @@ fn without_tags(s: &[u8]) -> Option<Vec<u8>> {
 /// `is_strict`: only one that brings a script counts, and not the names of tags in a list or in a language of somebody's own.
 fn has_tag(s: &[u8], is_strict: bool) -> bool {
     // A whole page has styles, frames and a head of its own. In a piece of one somebody has put them.
-    let start = s.trim_ascii_start();
-    let is_whole = [&b"<!doctype html"[..], b"<html", b"<head", b"<body"]
-        .iter()
-        .any(|word| start.len() > word.len() && start[..word.len()].eq_ignore_ascii_case(word));
+    let is_whole = is_whole(s);
     let has_data = contains(s, "datasrc") || contains(s, "dataformatas");
     // Many tags may end at the same sign. So it is known where that is, and how far the values were read for each of the two ways in which the quotes
     // before it can belong together.
@@ -200,6 +244,14 @@ fn has_tag(s: &[u8], is_strict: bool) -> bool {
         }
         false
     })
+}
+
+/// Whether the text is a page from its beginning on, as a program sends it that keeps or shows whole pages.
+fn is_whole(s: &[u8]) -> bool {
+    let start = s.trim_ascii_start();
+    [&b"<!doctype html"[..], b"<html", b"<head", b"<body"]
+        .iter()
+        .any(|word| start.len() > word.len() && start[..word.len()].eq_ignore_ascii_case(word))
 }
 
 /// Whether the tag whose name begins `rest` brings a script or takes the visitor away, whatever else is in the text.
@@ -273,16 +325,57 @@ fn is_declaration(rest: &[u8]) -> bool {
     let inside = || &rest[..memchr(b'>', rest).unwrap_or(rest.len())];
     begins(b"--#")
         || begins(b"entity")
-        || begins(b"doctype") && !effort::spend(inside().len()) && (memchr(b'[', inside()).is_some() || contains(inside(), "system"))
+        || begins(b"doctype")
+            && !effort::spend(inside().len())
+            && (memchr(b'[', inside()).is_some()
+                || match fetches(inside()) {
+                    Some(is_known) => !is_known,
+                    None => contains(inside(), "system"),
+                })
+}
+
+/// Whether all addresses in a declaration belong to those who publish the well-known formats. Nothing: there is no address.
+fn fetches(s: &[u8]) -> Option<bool> {
+    const PUBLISHERS: [&str; 19] = [
+        "www.w3.org",
+        "www.apple.com",
+        "xml.cxml.org",
+        "www.oasis-open.org",
+        "docbook.org",
+        "www.docbook.org",
+        "java.sun.com",
+        "hibernate.org",
+        "www.hibernate.org",
+        "hibernate.sourceforge.net",
+        "mybatis.org",
+        "struts.apache.org",
+        "www.springframework.org",
+        "dtd.nlm.nih.gov",
+        "jats.nlm.nih.gov",
+        "www.ncbi.nlm.nih.gov",
+        "www.openmobilealliance.org",
+        "www.wapforum.org",
+        "www.musicxml.org",
+    ];
+    let mut all = memmem::find_iter(s, b"://").map(|at| {
+        let host = &s[at + 3..];
+        let is_web = s[..at].to_ascii_lowercase().ends_with(b"http") || s[..at].to_ascii_lowercase().ends_with(b"https");
+        is_web && PUBLISHERS.iter().any(|known| host.strip_prefix(known.as_bytes()).is_some_and(|rest| rest.starts_with(b"/")))
+    });
+    let first = all.next()?;
+    Some(first && all.all(|is_known| is_known))
 }
 
 /// Whether a link, a button or a form lies over the whole window, so that every click of a visitor goes there.
 pub fn covers(s: &[u8]) -> bool {
+    let is_whole = is_whole(s);
     let mut at = 0;
     while let Some(n) = memchr(b'<', &s[at..]) {
         at += n + 1;
         let name = &s[at..at + s[at..].iter().take(8).take_while(|c| c.is_ascii_alphabetic()).count()];
-        if ![&b"a"[..], b"form", b"button", b"input", b"area"].iter().any(|known| name.eq_ignore_ascii_case(known)) {
+        let is_target = [&b"a"[..], b"form", b"button", b"input", b"area"].iter().any(|known| name.eq_ignore_ascii_case(known));
+        let is_frame = [&b"div"[..], b"dialog", b"section", b"main"].iter().any(|known| name.eq_ignore_ascii_case(known));
+        if !is_target && !(is_frame && !is_whole && contains(&s[at..], "<form")) {
             continue;
         }
         // To the end of the tag, which is none in the quotes of a value.
@@ -315,6 +408,10 @@ pub fn covers(s: &[u8]) -> bool {
 
 /// An attribute such as onload, in a tag or behind the end of a text in quotes.
 fn handles_event(s: &[u8]) -> bool {
+    let is_there = memchr(b'=', s).is_some() && super::has_pair(s, |a, b| (a | 0x20 == b'o') & (b | 0x20 == b'n'));
+    if !is_there {
+        return false;
+    }
     let markup = s.iter().position(|c| matches!(c, b'<' | b'"' | b'\'' | b'`'));
     effort::tries(memchr2_iter(b'o', b'O', s)).any(|at| {
         if !matches!(s.get(at + 1), Some(b'n' | b'N'))
@@ -524,6 +621,14 @@ fn is_page(rest: &[u8], depth: u8) -> bool {
 /// Styles that old browsers run or that bring other files with them.
 fn in_style(s: &[u8]) -> bool {
     let read = |s: &[u8]| {
+        // Two letters of each word: expression, binding, behavior, @import
+        let may_be = super::has_pair(s, |a, b| {
+            let (a, b) = (a | 0x20, b | 0x20);
+            (a == b'x') & (b == b'p') | (a == b'b') & (b == b'i') | (a == b'e') & (b == b'h') | (a == b'@' | 0x20) & (b == b'i')
+        });
+        if !may_be {
+            return false;
+        }
         // What stands behind a word and this sign, for each place where they stand.
         let behind = |word: &'static str, sign: u8, is: &dyn Fn(&[u8]) -> bool| {
             let first = word.as_bytes()[0];

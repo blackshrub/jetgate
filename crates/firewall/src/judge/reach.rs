@@ -347,7 +347,7 @@ fn leads(address: &Address) -> bool {
         // A program that waits for an answer on somebody's own computer never has the port of the web.
         Host::Inside => {
             address.is_signed
-                || address.server.starts_with(b"127.") && address.port.is_none()
+                || (address.server.starts_with(b"127.") || address.server == b"[::1]") && address.port.is_none()
                 || address.port.is_some_and(|port| SERVICES.contains(&port))
                 || PATHS.iter().chain(&KEYS).any(|known| begins(path, known))
         }
@@ -399,7 +399,13 @@ fn host(name: &[u8]) -> Host {
     if let Some(name) = name.strip_prefix(b"[") {
         let name = name.strip_suffix(b"]").unwrap_or(name);
         let name = &name[..name.iter().position(|c| *c == b'%').unwrap_or(name.len())];
-        return std::str::from_utf8(name).ok().and_then(|name| name.parse().ok()).map_or(Host::Outside, of_six);
+        let who = std::str::from_utf8(name).ok().and_then(|name| name.parse().ok()).map_or(Host::Outside, of_six);
+        // Everybody writes ::1 for the own computer. 0:0:0:0:0:0:0:1 is there to get past a check.
+        return if who == Host::Inside && name != b"::1" && name.ends_with(b":1") && name.iter().all(|c| b"0:1".contains(c)) {
+            Host::Hidden
+        } else {
+            who
+        };
     }
     // ①②⑦.⓪.⓪.① and 127。0。0。1 are read like the plain signs.
     if name.windows(2).any(|two| matches!(two, [0xe2, 0x91..=0x93]))

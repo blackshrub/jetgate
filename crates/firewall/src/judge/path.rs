@@ -86,6 +86,25 @@ struct Read {
 
 /// Whether the text leads out of its folder, or to a file of the system, and is written so that a check does not see it.
 pub fn climbs(text: &[u8]) -> bool {
+    // Two dots, a disk of another machine, or a sign that is written in a way of its own. Most texts have none of these.
+    let may_climb = super::has_pair(text, |a, b| {
+        let is_dot = |c: u8| (c == b'.') | (c == b'?');
+        let is_filler = (b < 0x20) | (b == 0x7f);
+        let is_long = (a == 0xc0) | (a == 0xc1) | (a == 0xe0) | (a == 0xef) | (a == 0xf0) | (a == 0xf8) | (a == 0xfc);
+        // The signs in U+2000 to U+203F are the dashes and quotes of every text, and only one of them looks like a dot.
+        let is_wide = (a == 0xe2) & (b != 0x80) | (a == 0x80) & (b == 0xa4);
+        is_long | is_wide | is_dot(a) & (is_dot(b) | is_filler) | (a == b'0') & (b | 0x20 == b'x') | (a == b'\\') & (b == b'\\')
+    });
+    // %20 and %2F are in every address. What they stand for is no part of another way of writing.
+    let is_usual = |at: usize| {
+        text[at + 1..].get(..2).is_some_and(|two| {
+            two.iter().all(u8::is_ascii_hexdigit)
+                && pair(two).is_some_and(|c| matches!(c, b' '..=b'~') && !c.is_ascii_alphanumeric() && !b".?%".contains(&c))
+        })
+    };
+    if !may_climb && memchr::memchr_iter(b'%', text).all(is_usual) {
+        return false;
+    }
     if is_share(text) || is_split(text) {
         return true;
     }

@@ -18,8 +18,8 @@ fn length_of(s: &[u8], is: impl Fn(&u8) -> bool) -> usize {
 /// `*)(uid=*))(|(uid=*`: a bracket closes that the text has not opened, and a filter follows.
 fn adds_filter(s: &[u8]) -> bool {
     let mut open = 0usize;
-    for (at, c) in s.iter().enumerate() {
-        match c {
+    for at in memchr::memchr2_iter(b'(', b')', s) {
+        match s[at] {
             b'(' => open += 1,
             b')' if open > 0 => open -= 1,
             b')' => {

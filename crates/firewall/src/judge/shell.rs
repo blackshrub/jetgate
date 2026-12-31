@@ -8,6 +8,7 @@ use super::{
     names::{self, Use},
 };
 use memchr::memmem;
+use std::sync::LazyLock;
 
 /// Commands within commands. Nobody who writes a text goes further.
 const DEEPEST: usize = 24;
@@ -56,6 +57,10 @@ impl Word {
         }
     }
 
+    fn append(&mut self, signs: &[u8]) {
+        self.text.extend_from_slice(&signs[..signs.len().min(LONGEST - self.text.len())]);
+    }
+
     /// `name=value` before a command.
     fn assigned(&self) -> Option<&[u8]> {
         let end = self.text.iter().position(|c| !c.is_ascii_alphanumeric() && *c != b'_')?;
@@ -81,6 +86,16 @@ enum Block {
     Done,
     Brace,
 }
+
+/// The signs that end a word or mean something in it. All others stand for themselves.
+const ENDS: [bool; 256] = {
+    let (mut ends, signs, mut at) = ([false; 256], b" \t\r\n;&|()<>'\"\\`$", 0);
+    while at < signs.len() {
+        ends[signs[at] as usize] = true;
+        at += 1;
+    }
+    ends
+};
 
 /// Which names a shell knows.
 type Names = fn(&[u8]) -> Option<Use>;
@@ -210,7 +225,7 @@ pub fn runs(s: &[u8]) -> bool {
 /// Whether that is so without a doubt: a command whose name is no word of a language, with an argument that is none either. This does not depend on
 /// what else stands in the text, so nobody can hide a command between ordinary words.
 pub fn surely_runs(s: &[u8]) -> bool {
-    may_be_sure(s) && runs_somehow(s, true)
+    brings_option(s, true) || may_be_sure(s) && runs_somehow(s, true)
 }
 
 /// Whether a command that can be sure stands where one can begin, or something that a shell has to work out first. Most texts have none, and are not
@@ -238,7 +253,10 @@ fn may_be_sure(s: &[u8]) -> bool {
             continue;
         }
         // The next place is behind a sign that ends a command, and behind a=b.
-        let Some(length) = s[at..].iter().position(|c| matches!(c, b';' | b'|' | b'&' | b'\n' | b'\r' | b'`' | b'(' | b'\\' | b'=')) else {
+        let ends = |c| {
+            (c == b';') | (c == b'|') | (c == b'&') | (c == b'\n') | (c == b'\r') | (c == b'`') | (c == b'(') | (c == b'\\') | (c == b'=')
+        };
+        let Some(length) = super::first(&s[at..], ends) else {
             return false;
         };
         at += length + 1;
@@ -251,7 +269,33 @@ fn may_be_sure(s: &[u8]) -> bool {
     }
 }
 
+/// An option for a program that gets the text as its argument, and with which it runs something or writes a file: --output=/var/www/a.php
+fn brings_option(s: &[u8], is_strict: bool) -> bool {
+    const RUNNING: [&[u8]; 9] = [
+        b"-oproxycommand=",
+        b"-opermitlocalcommand=",
+        b"--checkpoint-action=",
+        b"--upload-pack=",
+        b"--receive-pack=",
+        b"--use-askpass=",
+        b"--to-command=",
+        b"--use-compress-program=",
+        b"--unzip-command=",
+    ];
+    const FILES: [&[u8]; 5] = [b"--output=", b"--output-document=", b"--post-file=", b"--body-file=", b"--config="];
+    if !s.starts_with(b"-") || s.contains(&b' ') {
+        return false;
+    }
+    let s = s.to_ascii_lowercase();
+    RUNNING.iter().any(|option| s.len() > option.len() && s.starts_with(option))
+        || !is_strict
+            && FILES.iter().any(|option| s.strip_prefix(*option).is_some_and(|file| file.starts_with(b"/") || file.starts_with(b"..")))
+}
+
 fn runs_somehow(s: &[u8], is_strict: bool) -> bool {
+    if !is_strict && brings_option(s, false) {
+        return true;
+    }
     if is_only_file(s) || is_told(s) || builds(s) {
         return false;
     }
@@ -533,8 +577,8 @@ const NOUNS: [&str; 62] = [
 
 /// The name at the start of a line and what stands behind it, without `^` and `""`, which the command line of Windows drops. The last value says
 /// whether there were any within the name.
-fn windows_name(line: &[u8]) -> (Vec<u8>, &[u8], bool) {
-    let mut name = Vec::new();
+fn windows_name<'a>(line: &'a [u8], name: &mut Vec<u8>) -> (&'a [u8], bool) {
+    name.clear();
     let mut at = 0;
     while at < line.len() && name.len() < 40 {
         match &line[at..] {
@@ -548,7 +592,7 @@ fn windows_name(line: &[u8]) -> (Vec<u8>, &[u8], bool) {
         }
     }
     let is_split = at > name.len() && name.len() > 2;
-    (name, &line[at..], is_split)
+    (&line[at..], is_split)
 }
 
 /// Whether PowerShell knows this name: `invoke-webrequest`
@@ -568,14 +612,36 @@ pub fn surely_orders_windows(s: &[u8]) -> bool {
     orders_somehow(s, true)
 }
 
+/// Whether a name can be one of those that `orders_somehow` knows. Most words are not even as long as one that begins with the same letter.
+fn may_order(name: &[u8]) -> bool {
+    static LENGTHS: LazyLock<[u64; 256]> = LazyLock::new(|| {
+        let mut lengths = [0; 256];
+        let listed = ORDERS.iter().map(|(name, _)| name).chain(TOOLS.iter().map(|(name, _)| name)).map(|name| name.as_bytes());
+        listed.chain(names::all_of_windows()).chain([&b"start"[..]]).for_each(|name| lengths[usize::from(name[0])] |= 1 << name.len());
+        lengths
+    });
+    name.first().is_some_and(|first| LENGTHS[usize::from(*first)] >> name.len() & 1 == 1) || name.iter().any(|c| matches!(c, b'.' | b'-'))
+}
+
 fn orders_somehow(s: &[u8], is_strict: bool) -> bool {
     let mut is_behind = false;
-    s.split(|c| matches!(c, b'&' | b'|' | b';' | b'\n' | b'\r')).enumerate().any(|(n, line)| {
+    let mut name = Vec::with_capacity(40);
+    let mut left = Some(s);
+    let lines = std::iter::from_fn(|| {
+        let s = left?;
+        let end = super::first(s, |c| (c == b'&') | (c == b'|') | (c == b';') | (c == b'\n') | (c == b'\r'));
+        left = end.map(|end| &s[end + 1..]);
+        Some(&s[..end.unwrap_or(s.len())])
+    });
+    lines.enumerate().any(|(n, line)| {
         let line = line.trim_ascii();
-        let (name, rest, is_split) = windows_name(line);
+        let (rest, is_split) = windows_name(line, &mut name);
         is_behind |= n > 0;
         if is_behind && line.get(..9).is_some_and(|name| name.eq_ignore_ascii_case(b"%comspec%")) {
             return true;
+        }
+        if !may_order(&name) {
+            return false;
         }
         let (name, is_file) = name.strip_suffix(b".exe").map_or((&name[..], false), |name| (name, true));
         if name.len() < 2 {
@@ -679,8 +745,8 @@ fn in_any_place(s: &[u8], names: Names, is_strict: bool) -> bool {
     let within = |quote: u8| reads(&[&[quote], s, &[quote]].concat(), names, false, is_strict);
     reads(s, names, true, is_strict)
         || reads(s, names, false, is_strict)
-        || s.iter().any(|c| matches!(c, b'"' | b'`' | b'$')) && within(b'"')
-        || s.contains(&b'\'') && within(b'\'')
+        || memchr::memchr3(b'"', b'`', b'$', s).is_some() && within(b'"')
+        || memchr::memchr(b'\'', s).is_some() && within(b'\'')
 }
 
 /// `ours`: the text begins with the name of a command, not with one of its arguments.
@@ -1069,7 +1135,7 @@ impl Reader<'_> {
                 b'\'' | b'"' if self.is_last() => self.at = self.s.len(),
                 b'\'' => {
                     let length = memchr::memchr(b'\'', &self.s[self.at + 1..]).ok_or(Stop::Broken)?;
-                    self.s[self.at + 1..][..length].iter().for_each(|c| w.push(*c));
+                    w.append(&self.s[self.at + 1..][..length]);
                     self.at += length + 2;
                     w.quoted = true;
                 }
@@ -1096,9 +1162,11 @@ impl Reader<'_> {
                         break;
                     }
                 }
-                c => {
-                    w.push(c);
-                    self.at += 1;
+                _ => {
+                    let rest = &self.s[self.at..];
+                    let length = rest.iter().position(|c| ENDS[usize::from(*c)]).unwrap_or(rest.len());
+                    w.append(&rest[..length]);
+                    self.at += length;
                 }
             }
         }
@@ -1133,9 +1201,11 @@ impl Reader<'_> {
                 b'$' => {
                     self.dollar(w, true)?;
                 }
-                c => {
-                    w.push(c);
-                    self.at += 1;
+                _ => {
+                    let rest = &self.s[self.at..];
+                    let length = super::first(rest, |c| (c == b'"') | (c == b'\\') | (c == b'`') | (c == b'$')).unwrap_or(rest.len());
+                    w.append(&rest[..length]);
+                    self.at += length;
                 }
             }
         }

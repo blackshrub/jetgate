@@ -236,6 +236,13 @@ fn runs_somehow(s: &[u8], is_strict: bool) -> bool {
         }
         return runs_somehow(&plain, is_strict);
     }
+    // MongoDB reads a script in some places, and there a comment begins with //: '||1==1//
+    if !is_strict
+        && let Some(text) = s.trim_ascii_end().strip_suffix(b"//")
+        && matches!(text.first(), Some(b'\'' | b'"'))
+    {
+        return runs_somehow(&[text, b"-- "].concat(), is_strict);
+    }
     in_some_way(s, is_strict) && !super::condition::is_whole(s) || orders_behind(s, is_strict) || !is_strict && ends_value(s)
 }
 
@@ -394,6 +401,22 @@ impl<'a> Reader<'a> {
 
     fn follows(&self, text: &[u8]) -> bool {
         self.s[self.after..].starts_with(text)
+    }
+
+    /// Where the bracket stands that follows the word, if there are only blanks and comments between them.
+    fn bracket_behind(&self) -> Option<usize> {
+        let mut at = self.after;
+        loop {
+            at += self.s[at..].iter().take_while(|c| c.is_ascii_whitespace()).count();
+            match &self.s[at..] {
+                [b'(', ..] => return Some(at),
+                [b'/', b'*', rest @ ..] => {
+                    effort::spend(rest.len() / 16);
+                    at += memmem::find(rest, b"*/")? + 4;
+                }
+                _ => return None,
+            }
+        }
     }
 
     /// Goes over blanks and comments.
@@ -692,7 +715,8 @@ impl<'a> Reader<'a> {
     fn other_side(&mut self) -> Read<bool> {
         let start = self.at;
         let is_constant = matches!(self.next, Text(true) | Number);
-        let calls = is_dangerous(self.word()) && self.follows(b"(");
+        let calls =
+            is_dangerous(self.word()) && self.bracket_behind().is_some_and(|at| at == self.after || self.s[self.after..at].contains(&b'/'));
         let is_more = self.comparison(true)?;
         // The last text goes on in the program.
         let end = if self.next == Text(false) { self.s.len() } else { self.at };
@@ -879,13 +903,16 @@ impl<'a> Reader<'a> {
                 if w.len() > 128 {
                     return Err(Stop::Broken);
                 }
-                let at = self.after;
+                let bracket = self.bracket_behind();
+                let at = bracket.unwrap_or(self.after);
+                // sleep/**/(5) is written by nobody who tells of a sleep (of 5 hours).
+                let is_joined = bracket.is_some_and(|at| at == self.after || self.s[self.after..at].contains(&b'/'));
                 self.name()?;
                 // A function with its brackets.
-                let is_there = self.s.get(at..).is_some_and(|rest| rest.trim_ascii_start().starts_with(b"("));
+                let is_there = bracket.is_some();
                 // "a set (8 pieces)" calls nothing.
-                let is_call = is_there && (self.s.get(at) == Some(&b'(') || kind(w) == Some(b'f'));
-                if is_call && kind(w) == Some(b'f') && self.s.get(at) == Some(&b'(') && is_dangerous(w) {
+                let is_call = is_there && (is_joined || kind(w) == Some(b'f'));
+                if is_joined && kind(w) == Some(b'f') && is_dangerous(w) {
                     self.strong = true;
                 }
                 // IF(1=1, a, b) asks nothing, but shows somebody that the database answers.
@@ -1066,9 +1093,15 @@ impl<'a> Reader<'a> {
                     if self.is_enough() && (self.is("VALUES") || self.is("TABLE")) {
                         return Err(Stop::Runs);
                     }
-                    self.strong = self.is("SELECT");
+                    let is_select = self.is("SELECT");
+                    self.strong = false;
                     let start = self.at;
                     self.query()?;
+                    // "Union Select Committee meets on Monday" has only names.
+                    let read = &self.s[start..self.at];
+                    let is_sentence =
+                        read.iter().all(|c| c.is_ascii_alphanumeric() || *c == b' ') && read.split(|c| *c == b' ').count() > 3;
+                    self.strong |= is_select && !is_sentence;
                     // UNION SELECT 1,2 and UNION SELECT name() are no words of a sentence.
                     self.certain |= self.s[start..self.at].iter().any(|c| b",(*'\"@".contains(c));
                 }
@@ -1224,6 +1257,7 @@ impl<'a> Reader<'a> {
         let second = self.next;
         // Words of a language that people speak as well: "if yes, click", "set your password", "call us"
         let has_signs = || self.has_ahead(|c| matches!(c, b'(' | b'=' | b'@' | b';'));
+        let copies = is(first, "COPY") && copies_program(&self.s[self.at..]);
         let is_statement = match second {
             Word(w) => {
                 let what = [
@@ -1275,7 +1309,8 @@ impl<'a> Reader<'a> {
                             "GLOBAL",
                         ],
                     ),
-                    b"CALL" | b"COPY" | b"DO" => has_signs(),
+                    b"COPY" => has_signs() || copies,
+                    b"CALL" | b"DO" => has_signs(),
                     b"EXEC" | b"EXECUTE" | b"HANDLER" | b"USE" | b"PRAGMA" | b"ATTACH" => {
                         self.name()?;
                         !matches!(first.first(), Some(b'u' | b'U')) || matches!(self.next, End | Sign(b";"))
@@ -1292,7 +1327,7 @@ impl<'a> Reader<'a> {
             }
             Variable | Name | Text(_) => among(first, &["DECLARE", "SET", "EXEC", "EXECUTE", "PRINT", "USE", "CALL"]),
             Sign(b"(") if is(first, "IF") => decides(&self.s[self.at..]),
-            Sign(b"(") => among(first, &["EXEC", "EXECUTE", "DECLARE", "CALL", "PRINT"]),
+            Sign(b"(") => among(first, &["EXEC", "EXECUTE", "DECLARE", "CALL", "PRINT"]) || copies,
             End | Sign(b";") => among(first, &["SHUTDOWN", "COMMIT", "ROLLBACK", "BEGIN", "END", "GO"]),
             Number => among(first, &["KILL", "PRINT"]),
             Sign(_) => false,
@@ -1300,6 +1335,7 @@ impl<'a> Reader<'a> {
         // "start exec now", "shutdown" and "if x > 10 then" are said about other things as well.
         let is_sure = || match first.to_ascii_uppercase().as_slice() {
             b"DROP" | b"CREATE" | b"ALTER" | b"TRUNCATE" | b"INSERT" | b"DELETE" | b"UPDATE" | b"WAITFOR" => true,
+            b"COPY" => copies,
             b"EXEC" | b"EXECUTE" => {
                 let name = self.s[self.at.min(self.s.len())..].trim_ascii_start();
                 matches!(second, Word(w) if ["xp_", "sp_", "master"].iter().any(|front| w.len() > front.len() && w[..front.len()].eq_ignore_ascii_case(front.as_bytes())))
@@ -1309,6 +1345,28 @@ impl<'a> Reader<'a> {
         };
         Err(if is_statement && (self.is_enough() || is_sure()) { Stop::Runs } else { Stop::Broken })
     }
+}
+
+/// COPY users TO PROGRAM 'id': the database runs a command.
+fn copies_program(s: &[u8]) -> bool {
+    // A comment parts two words like a blank.
+    let mut plain = Vec::with_capacity(s.len());
+    let mut rest = s;
+    while let Some((at, length)) = memmem::find(rest, b"/*").and_then(|at| Some((at, memmem::find(&rest[at..], b"*/")? + 2))) {
+        plain.extend_from_slice(&rest[..at]);
+        plain.push(b' ');
+        rest = &rest[at + length..];
+    }
+    plain.extend_from_slice(rest);
+    let words = plain.split(|c| c.is_ascii_whitespace()).filter(|word| !word.is_empty()).collect::<Vec<_>>();
+    words.windows(2).enumerate().any(|(at, two)| {
+        let next = words.get(at + 2).and_then(|word| word.first());
+        // One name, or a question in brackets, stands before it.
+        (at == 1 || words[0].starts_with(b"("))
+            && among(two[0], &["FROM", "TO"])
+            && two[1].get(..7).is_some_and(|word| is(word, "PROGRAM"))
+            && matches!(two[1].get(7).or(next), Some(b'\'' | b'$'))
+    })
 }
 
 /// Whether `s` compares two values that are written out: 1=1, 'a'<'b'. Only somebody who wants a certain answer does.

@@ -108,7 +108,8 @@ pub fn takes_hold(s: &[u8]) -> bool {
             }
             Place::Word => is_start && !is_letter(behind.first()) && !is_place(),
             Place::Class => is_start && front.last() != Some(&b'.') && !is_place() && !is_report(behind),
-            Place::Call => is_start && behind.trim_ascii_start().first() == Some(&b'(') && !is_place(),
+            // "Add support for Runtime.exec (#695)"
+            Place::Call => is_start && matches!(behind.trim_ascii_start(), [b'(', rest @ ..] if rest.first() != Some(&b'#')) && !is_place(),
         }
     }) || has_object(s)
         || uses_server(s)

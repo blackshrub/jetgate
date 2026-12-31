@@ -282,6 +282,16 @@ pub fn runs(s: &[u8], kind: Kind) -> bool {
         || places(s, b"${").any(|at| read(&s[at + 2..], kind, false, Some(b"}")).is_some_and(|(acts, _)| acts.reach()))
 }
 
+/// Whether words end a text in quotes and code with comments in it goes on: `some words';/*a*/location/*b*/=name//`. A script that somebody shows
+/// to others has signs of code in front of its first quote too.
+pub fn goes_on(s: &[u8]) -> bool {
+    memmem::find(s, b"/*").is_some()
+        && memchr::memchr2(b'\'', b'"', s).is_some_and(|at| {
+            let is_told = s[..at].iter().all(|c| c.is_ascii_alphanumeric() || *c >= 0x80 || b" .,!?:-".contains(c));
+            is_told && read(&s[at + 1..], Kind::Page, true, None).is_some_and(|(acts, _)| acts.reach())
+        })
+}
+
 /// What stands behind `javascript:`. Whatever cannot be read, and could call something, counts too.
 pub fn runs_in_address(s: &[u8]) -> bool {
     match read(s, Kind::Page, false, None) {
@@ -404,7 +414,8 @@ impl Reader<'_> {
             at += 1;
         }
         self.at = self.s.len();
-        (self.s.len() - start < 32).then_some(())
+        // The program closes it. Behind code that has done something already it may be as long as it likes.
+        (self.s.len() - start < 32 || self.acts.reach()).then_some(())
     }
 
     fn code(&mut self, mut is_value: bool, end: Option<&[u8]>) -> Option<()> {
@@ -524,6 +535,16 @@ impl Reader<'_> {
                         if self.at < self.s.len() {
                             return None;
                         }
+                    }
+                    // a./*b*/c is a.c
+                    b'.' if self.kind == Kind::Page && self.follows(b"./*") => {
+                        let rest = after_blanks(&self.s[self.at + 1..]);
+                        if !rest.first().is_some_and(|c| is_name(*c) && !c.is_ascii_digit()) {
+                            return None;
+                        }
+                        self.at = self.s.len() - rest.len();
+                        callee = Some(self.name(true));
+                        is_part = true;
                     }
                     _ if self.follows(b"?.")
                         || self.follows(b"->")
@@ -709,7 +730,15 @@ impl Reader<'_> {
         let rest = after_blanks(&self.s[self.at..]);
         let is_set = rest.starts_with(b"=") && !rest.starts_with(b"==") && !rest.starts_with(b"=>");
         if is_part {
-            return is_set && among(word, &["location", "cookie"]);
+            // new Image().src='//example.com', forms[0].action='//example.com': something goes to another server or comes from there.
+            let is_elsewhere = || {
+                let value = after_blanks(&rest[1..]);
+                matches!(value.first(), Some(b'\'' | b'"' | b'`'))
+                    && [&b"//"[..], b"http://", b"https://"].iter().any(|front| value[1..].starts_with(front))
+            };
+            return is_set
+                && (among(word, &["location", "cookie"])
+                    || self.kind == Kind::Page && among(word, &["src", "action", "formaction"]) && is_elsewhere());
         }
         match rest {
             [b'(' | b'`', ..] => CALLABLE.has(word),
@@ -889,6 +918,18 @@ pub fn in_template(s: &[u8]) -> bool {
         {
             return true;
         }
+        // FreeMarker: ${a?api}, ${"freemarker.template.utility.Execute"?new()}
+        if matches!(open, b"${" | b"<#")
+            && let Some(end) = effort::find(inside, close)
+            && places(&inside[..end], b"?").any(|at| {
+                let word = &inside[at + 1..end];
+                let length = word.iter().take_while(|c| is_name(**c)).count();
+                among(&word[..length], &["api", "new", "eval", "interpret"])
+                    && !matches!(after_blanks(&word[length..]).first(), Some(b':' | b'?'))
+            })
+        {
+            return true;
+        }
         // ${env:NAME} asks something else for the value.
         let word = inside.iter().take_while(|c| c.is_ascii_alphanumeric()).count();
         if open == b"${" && inside.get(word) == Some(&b':') && ASKED.has(&inside[..word]) {
@@ -904,13 +945,16 @@ pub fn in_template(s: &[u8]) -> bool {
                 && acts.computes;
             // ${UIPID()} and {{ a.b }} are places that a program fills. {{config}} shows what the program knows.
             let first = text.iter().take_while(|c| is_name(**c)).count();
-            let shows =
-                among(&text[..first], &["config", "settings", "self", "_self", "env", "process", "global", "globals", "application"])
-                    || OF_SERVER.has(&text[..first]);
+            // {% config %} says what to do and not what to show.
+            let shows = open != b"{%"
+                && among(&text[..first], &["config", "settings", "self", "_self", "env", "process", "global", "globals", "application"])
+                || OF_SERVER.has(&text[..first])
+                || matches!(open, b"{{" | b"{%") && gives_settings(text);
             // ${request} and <%= param.x %>, while {{ request.id }} is a field of somebody's own.
             let shows = shows
+                || among(&text[..first], &["request", "response"]) && first == text.len()
                 || among(&text[..first], &["request", "response", "param", "header", "cookie"])
-                    && (first == text.len() || !matches!(open, b"{{" | b"{%" | b"${"));
+                    && (first == text.len() && open == b"${" || !matches!(open, b"{{" | b"{%" | b"${"));
             // {{ price | currency }}
             let is_binding = open == b"{{" && !acts.calls && is_binding(text);
             let runs = open == b"${" && acts.calls && (PHP_CALLS.has(&text[..first]) || among(&text[..first], &["sleep", "usleep"]));
@@ -918,6 +962,35 @@ pub fn in_template(s: &[u8]) -> bool {
                 return true;
             }
         }
+    }
+    false
+}
+
+/// Whether the settings of the program are the value of something: `{% set a=config %}`, `{{ "x" and config }}`. A part of them, as in config.title,
+/// is for everybody, and `{% if config %}` shows nothing.
+fn gives_settings(text: &[u8]) -> bool {
+    let first = text.iter().take_while(|c| is_name(**c)).count();
+    if among(&text[..first], &["if", "elif", "elseif", "unless"]) {
+        return false;
+    }
+    let (mut at, mut quote) = (first, None);
+    while let Some(&c) = text.get(at) {
+        let length = text[at..].iter().take_while(|c| is_name(**c)).count();
+        match quote {
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None if matches!(c, b'\'' | b'"') => quote = Some(c),
+            None if length > 0 => {
+                let is_part = text[..at].trim_ascii_end().ends_with(b".");
+                let rest = after_blanks(&text[at + length..]);
+                let is_other = matches!(rest.first(), Some(b'.' | b':')) || rest.starts_with(b"=") && !rest.starts_with(b"==");
+                if !is_part && !is_other && among(&text[at..at + length], &["config", "self", "_self", "globals"]) {
+                    return true;
+                }
+            }
+            None => {}
+        }
+        at += length.max(1);
     }
     false
 }

@@ -265,6 +265,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Log:** a refusal by the engine names the kind of attack, the field and the part of the value that is the attack.
 - **Answers of applications:** `rules responses on` works with the engine too. It holds back error messages of databases, source code and other
   [texts that are not for visitors](docs/firewall.md#what-is-checked).
+- **Exceptions at their own addresses:** what the engine accepts for the interfaces of language models, databases, Terraform and OpenTofu applies
+  only at the [addresses of these interfaces](docs/firewall.md#what-is-checked), and not behind the name of a program, as in
+  `/search.php/v1/completions`.
 - **Limit of work:** the engine spends a [limited number of steps](docs/firewall.md#how-the-engine-decides) on each value and each request.
 - **Large and binary bodies:** the limit of 8 MB no longer applies to a raw upload that is no text, with `rules owasp` either. Calls of Google Web
   Toolkit are checked text by text.

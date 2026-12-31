@@ -14,9 +14,14 @@ pub fn surely_names_system(s: &[u8]) -> bool {
 
 pub fn names_system(s: &[u8]) -> bool {
     // One slash for \ and for several.
-    let mut path: Vec<u8> = Vec::with_capacity(s.len());
-    for c in s {
+    let is_plain = !super::has_pair(s, |a, b| (a == b'\\') | (b == b'\\') | (a == b'/') & ((b == b'/') | (b == b'.')));
+    let mut path: Vec<u8> = if is_plain && s.len() > 1 { s.to_ascii_lowercase() } else { Vec::with_capacity(s.len()) };
+    for c in &s[path.len()..] {
         let c = if *c == b'\\' { b'/' } else { c.to_ascii_lowercase() };
+        // /etc/./passwd
+        if c == b'/' && path.ends_with(b"/.") {
+            path.pop();
+        }
         if c != b'/' || path.last() != Some(&b'/') {
             path.push(c);
         }
@@ -60,6 +65,7 @@ pub fn names_system(s: &[u8]) -> bool {
         || runs()
         || is_setting()
         || climbs_to_server(&path)
+        || path == b"web-inf/web.xml"
         || in_folder(b"/etc/", &ETC)
         || in_folder(b"/proc/", &["self", "version", "cpuinfo", "meminfo", "mounts", "cmdline", "net", "sys", "sched_debug", "1"])
         || in_folder(b"/run/secrets", &[""])
@@ -303,7 +309,7 @@ pub fn adds_line(s: &[u8]) -> bool {
         [0xe5, 0x98, 0x8a | 0x8d, ..] => 3,
         _ => 0,
     };
-    let Some(end) = (0..s.len()).find(|at| is_end(&s[*at..]) > 0) else { return is_request(s) };
+    let Some(end) = memchr::memchr3_iter(b'\r', b'\n', 0xe5, s).find(|at| is_end(&s[*at..]) > 0) else { return is_request(s) };
     let first = s[..end].trim_ascii();
     // Parts of a body, each with a head of its own, or the head of an answer as a whole, which the script of a page can read: only what it would
     // not find there is a line of somebody else.

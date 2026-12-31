@@ -119,9 +119,13 @@ and the values of a JSON or XML document.
   `/v1/embeddings` and the interfaces of Azure, Gemini, Vertex AI and Bedrock are therefore not taken for attacks. Neither are the arguments of
   a tool that is called over MCP at `/mcp` or `/messages`. Everything else in such a call is checked. Other addresses, such as `/api/chat`,
   belong to many applications, and a site says with [`profile llm`](#interfaces-and-kinds-of-text) that a model answers there.
+- **State of Terraform and OpenTofu:** it contains the programs that a new machine runs first. The attributes in it are accepted at an address that
+  names Terraform, OpenTofu or a state, such as `/terraform/state/shop`.
 - **Queries of databases:** the interfaces of Loki and VictoriaLogs, `/api/v1/query_range` of Prometheus, OData, Strapi and PostgREST have signs
   in their addresses that look like an attack. The rules know where these signs belong and check the rest. An operator of MongoDB in the field
   of a password or a token, as in `filter[password][$ne]`, is refused.
+- **Address behind a program:** in `/search.php/v1/completions`, the program `search.php` receives the request. So the previous three points do not
+  apply behind a name such as `.php`, `.cgi` or `.jsp`.
 - **Long bodies:** up to 8 MB and 100,000 values are checked, without uploaded files. A longer form, JSON or XML document, and a
   longer body of any other type that the rules can read, receives status 413, because its rest would reach the application without a check.
 - **Files within a document:** of a picture or another file that is written as Base64 within JSON, the rules read the beginning. It does not

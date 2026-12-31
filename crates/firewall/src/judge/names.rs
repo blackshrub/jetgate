@@ -116,6 +116,11 @@ static WINDOWS: LazyLock<Names> = LazyLock::new(|| {
     ])
 });
 
+/// All names of `of_windows` that do not end like a file.
+pub fn all_of_windows() -> impl Iterator<Item = &'static [u8]> {
+    WINDOWS.keys().copied()
+}
+
 /// How one uses the command `name` of Windows, in any case and also as `name.exe`.
 pub fn of_windows(name: &[u8]) -> Option<Use> {
     let name = name.to_ascii_lowercase();

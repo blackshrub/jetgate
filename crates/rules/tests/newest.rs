@@ -441,14 +441,15 @@ fn new_rules_are_on_trial_until_both_agree_for_a_day() {
     assert!(server.said.len() == 2 && server.has("4.99.1"), "{:?}", server.said);
 }
 
+// 1.99.1 is newer than the engine in the program, whatever its number is.
 #[test]
 fn an_urgent_engine_decides_after_minutes() {
     const MINUTE: u64 = 60;
-    let (mut server, new) = (Server::with_engine("urgent", "1.0.1 urgent", ""), Some(version("1.0.1")));
+    let (mut server, new) = (Server::with_engine("urgent", "1.99.1 urgent", ""), Some(version("1.99.1")));
     assert!(server.look_after(MINUTE, 0), "{:?}", server.said);
     let state = server.state();
     assert_eq!((state.used, state.trial, state.is_urgent), (new, Some(START + MINUTE), true));
-    assert!(server.said[0].contains("The engine rules 1.0.1 are on trial") && server.said[0].contains("10 minutes"), "{:?}", server.said);
+    assert!(server.said[0].contains("The engine rules 1.99.1 are on trial") && server.said[0].contains("10 minutes"), "{:?}", server.said);
     server.set(&state);
     assert!(!server.look_after(6 * MINUTE, 1) && !server.look_after(15 * MINUTE, 0));
     assert!(server.look_after(16 * MINUTE, 0));
@@ -464,7 +465,7 @@ fn an_urgent_engine_decides_after_minutes() {
 
 #[test]
 fn a_usual_engine_is_on_trial_for_a_day_and_a_wrong_one_never() {
-    let mut server = Server::with_engine("usual", "1.0.1", "");
+    let mut server = Server::with_engine("usual", "1.99.1", "");
     assert!(server.look(1, 0), "{:?}", server.said);
     let state = server.state();
     assert!(!state.is_urgent && server.said[0].contains("a day and at most a week"), "{:?}", server.said);
@@ -472,10 +473,10 @@ fn a_usual_engine_is_on_trial_for_a_day_and_a_wrong_one_never() {
     assert!(!server.look(24, 0) && server.look(25, 0));
 
     let more = "SecRule ARGS \"@contains O'Brien\" \"id:202999,phase:2,deny,status:403\"\n";
-    let mut server = Server::with_engine("wrong", "1.0.1", more);
+    let mut server = Server::with_engine("wrong", "1.99.1", more);
     assert!(!server.look(1, 0));
     assert!(server.said[0].contains("refuse a harmless request: GET /search"), "{:?}", server.said);
-    assert_eq!(server.state().refused, [version("1.0.1")]);
+    assert_eq!(server.state().refused, [version("1.99.1")]);
 }
 
 #[test]
