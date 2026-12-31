@@ -264,7 +264,11 @@ If a table or chart differs, run `python3 bench/publish.py bench/results/field` 
 and measurement date. Run the check again to confirm the result.
 
 Before replacing any table, the publisher checks the load names, the server results and all four latency percentiles
-(p50, p90, p99 and p99.9) in each clean sample. The `pass` column in `all.csv` keeps the number from the sample file.
+(p50, p90, p99 and p99.9) in each clean sample. Each pass must account for every server included in that load, even when it did
+not answer or other programs disturbed every attempt. If a record is missing, the publisher names the server and the load and
+leaves the published results unchanged.
+
+The `pass` column in `all.csv` keeps the number from the sample file.
 If a server first responds on pass 2, its first row for that load is numbered 2. Run `python3 bench/test_report.py`
 to check these cases without running a benchmark.
 

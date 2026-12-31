@@ -33,12 +33,10 @@ from common import (
     tried,
     wrk,
 )
-from servers import FEWER, FIREWALLS, SERVERS, WARM, competitors, program
+from servers import FEWER, FIREWALLS, GUARDED_LIMITS, SERVERS, WARM, competitors, program
 
 APPLICATION, PORT = 38080, 38081
 STEPS = {0: (1, 4, 16, 64, 256), 10240: (1024, 4096, 10240)}
-#: The firewall of Traefik needs about 300 MB for every request that runs at the same time.
-MOST = {FEWER: 64}
 
 
 def main():
@@ -89,7 +87,7 @@ def main():
             room = int(os.getenv("BENCH_ROOM", room)) or 512 * (name == "Apache")
             if not (start := command(name, room)):
                 continue
-            most = MOST.get(name, max(steps)) if guarded else max(steps)
+            most = GUARDED_LIMITS.get(name, max(steps)) if guarded else max(steps)
             commands = {
                 APPLICATION: behind,
                 PORT: (server, start),

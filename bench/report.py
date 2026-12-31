@@ -18,8 +18,8 @@ from statistics import median
 
 import pictures
 from common import ATTACKS, guarded, split
-from evidence import cases_for
-from servers import FEWER, FIREWALLS, SERVERS
+from evidence import cases_for, not_there
+from servers import FEWER, FIREWALLS, GUARDED_LIMITS, SERVERS
 
 HERE = Path(__file__).resolve().parent
 DIFFERENT, SAME, FEW, LARGE = "every request different", "same request", "same request, 8 connections", "same request, 64 KB answer"
@@ -330,7 +330,22 @@ def field_tables(cores, field, samples, overloaded):
     return "\n\n".join(out)
 
 
-def field_samples(root):
+def check_participants(field, cores, attempted):
+    """In a published comparison even a server that could not answer must have a record of the attempt."""
+    servers = SERVERS.keys() - not_there(field).keys()
+    for case in sorted(cases_for(field, cores)):
+        expected = servers | {OURS}
+        if field == "guardedcurve":
+            connections = int(case.split()[0])
+            expected -= {name for name, limit in GUARDED_LIMITS.items() if connections > limit}
+        found = {name for load, name in attempted if load == case}
+        if missing := expected - found:
+            raise ValueError(f"missing results for {', '.join(sorted(missing))} at {case}. Check the run log before publishing.")
+        if extra := found - expected:
+            raise ValueError(f"unexpected results for {', '.join(sorted(extra))} at {case}. Check which servers ran.")
+
+
+def field_samples(root, *, publishing=False):
     """The checked passes of a field run: how many, the clock in MHz, and the samples and the servers without an answer by cores and workload."""
     path = root / "failed.txt"
     try:
@@ -381,6 +396,8 @@ def field_samples(root):
                 for number, path in sorted(paths.items()):
                     current, silent, disturbed = field_round(path, cores, field, clock, topology, reserved)
                     attempted = current.keys() | silent | disturbed
+                    if publishing:
+                        check_participants(field, cores, attempted)
                     if tested is not None and tested != attempted:
                         raise ValueError("the servers or cases differ between passes")
                     tested = attempted

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from evidence import every_sample, evidence, verdict
 from report import field_results, field_samples
+from servers import SERVERS
 
 
 class Field(unittest.TestCase):
@@ -65,6 +66,30 @@ class Field(unittest.TestCase):
         self.write(1)
         with self.assertRaisesRegex(SystemExit, "duplicate"):
             field_samples(self.root)
+
+    def test_publication_requires_every_server_that_can_run_the_load(self):
+        # A local comparison can select a few servers. Only the publisher needs all of them.
+        self.write(1)
+        field_samples(self.root)
+        with self.assertRaisesRegex(SystemExit, "missing results for .*Caddy"):
+            field_samples(self.root, publishing=True)
+        for row in self.rows[1::2]:
+            for name, (_, _, _, files) in SERVERS.items():
+                if files and name != row["server"]:
+                    self.rows.append(dict(row, server=name))
+        self.rows[1] = self.failed
+        self.rows[3]["disturbed"] = True
+        self.write(1)
+        field_samples(self.root, publishing=True)
+        self.rows.append(dict(self.rows[2], server="HAProxy"))
+        self.write(1)
+        with self.assertRaisesRegex(SystemExit, "unexpected results for HAProxy"):
+            field_samples(self.root, publishing=True)
+        self.rows.pop()
+        self.rows.pop(1)
+        self.write(1)
+        with self.assertRaisesRegex(SystemExit, "missing results for Angie at file, 1 KB"):
+            field_samples(self.root, publishing=True)
 
     def test_an_unrecognized_load_cannot_disappear_from_the_comparison(self):
         for row in self.rows[-2:]:

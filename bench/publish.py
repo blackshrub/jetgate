@@ -304,7 +304,7 @@ def main():
         output = target.resolve()
         if root in output.parents or output in root.parents or (target == raw and root == output):
             sys.exit(f"Publishing would overwrite the input in {root}. Copy the samples to a separate folder and use that folder instead.")
-    checked_runs = field_samples(root)
+    checked_runs = field_samples(root, publishing=True)
     passes, clock, measured = checked_runs
     running = still_running(FIELDS.keys() - {field for _, field in measured})
     repeated = more_passes(measured, passes)
