@@ -117,7 +117,8 @@ shop.example.com {
 - A client that disconnects gives up its place in the queue.
 - After a reload, waiting requests keep their original servers and limits. Each free place goes to the first request that can use it.
   For example, if the limit rises from 100 to 120, new requests can use the extra capacity. Earlier requests wait until fewer than 100
-  requests are active on that server. Removing `queue` stops new requests from joining the line. Those already waiting keep their place.
+  requests are active on that server. Removing `queue` stops new requests from joining the line. Those already waiting keep their place
+  even if you remove the last `limit` at the same time.
 - A `backup` server receives requests when all other servers have reached their limit.
 
 ## Sticky sessions

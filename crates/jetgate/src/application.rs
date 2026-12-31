@@ -123,7 +123,7 @@ pub struct Group {
     /// This worker reuses the same list. Selection never waits for I/O.
     available: RefCell<Vec<usize>>,
     turn: Cell<u64>,
-    /// Limited groups share the line across reloads, even when only one configuration admits waiters.
+    /// Keep the line across reloads even when the new configuration no longer admits waiters.
     queue: Option<Arc<Queue>>,
     /// How many new requests may wait, and for how long, in this configuration.
     queue_limit: Option<(usize, Duration)>,
@@ -756,6 +756,8 @@ impl Group {
             Rc::new(new)
         });
         let members: Vec<_> = members.collect();
+        // Removing the last limit still leaves earlier requests waiting for these members.
+        let queue = queue.or_else(|| members.iter().find_map(|member| member.health.queue.get().cloned()));
         let sticky = group.sticky.as_ref().map(|(name, time)| Sticky::new(name, *time, &members, key));
         Self {
             members,

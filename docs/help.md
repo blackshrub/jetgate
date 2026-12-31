@@ -123,8 +123,9 @@ $ sudo jetgate allow 4 821 093
     Nowhere                                        nothing changes
 ```
 
-The choice holds at once, for this rule and this field only. The same field stays protected against every other kind of attack, and the
-last line names the command that takes the exception back.
+The choice holds at once, for this rule and this field only. The same field stays protected against every other kind of attack.
+The last line shows how to undo the change on the same server. If no previous configuration was saved, remove the new lines
+from the file named in the message and run the suggested reload command.
 
 - When the request looks like a real attack, for example a path to the passwords of the server, the page says so and suggests `Nowhere`.
 - `--try` only shows the lines. `--yes` takes the first suggestion without a question, and `--json` is for scripts.

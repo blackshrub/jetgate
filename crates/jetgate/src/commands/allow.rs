@@ -115,7 +115,12 @@ pub fn allow(asked: &mut Asked) -> bool {
             } else {
                 "The visitor can try again now."
             };
-            println!("\n  {next} Take it back with: {}\n", screen.bold(format_args!("jetgate back {}", before.trim())));
+            let (before, pid) = (before.trim(), server.number());
+            if before.is_empty() {
+                println!("\n  {next} To undo this change, remove the new lines from {} and run jetgate reload {pid}\n", file.display());
+            } else {
+                println!("\n  {next} Take it back with: {}\n", screen.bold(format_args!("jetgate back {before} {pid}")));
+            }
             true
         }
         answer => {

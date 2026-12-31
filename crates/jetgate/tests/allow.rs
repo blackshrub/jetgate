@@ -92,7 +92,8 @@ fn an_exception_is_as_narrow_as_the_mistake() {
 
     let (is_done, said, wrong) = say(&server, &["allow", &number, "--yes"]);
     assert!(is_done, "{said}{wrong}");
-    has(&said, &["the field \"text\"", "This looks like a command for a database.", "Allowed", "Take it back with: jetgate back "]);
+    let undo = format!("Take it back with: jetgate back 1 {}", server.number);
+    has(&said, &["the field \"text\"", "This looks like a command for a database.", "Allowed", &undo]);
     let text = fs::read_to_string(&file).unwrap();
     has(&text, &["# What the firewall lets through", "\n# Refusal ", ", allowed on 20", "\nshop.test/comment/* 942100 ARGS:text\n"]);
 

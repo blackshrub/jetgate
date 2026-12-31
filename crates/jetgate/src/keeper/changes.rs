@@ -179,14 +179,15 @@ impl Keeper {
             previous == restored.before || history.list().is_ok_and(|(changes, _)| changes.iter().any(|change| change.number == previous))
         });
         let was_refused = self.is_refused;
+        let pid = std::process::id();
         match self.reload(&format!("{who}, back {number}")) {
             Ok(text) => {
                 let mut said = format!("The configuration from change {number} is now in use.\n");
                 if let Some(previous) = active.filter(|&previous| previous != number) {
-                    let _ = writeln!(said, "To restore the previous running configuration, run jetgate back {previous}");
+                    let _ = writeln!(said, "To restore the previous running configuration, run jetgate back {previous} {pid}");
                 }
                 if active != Some(restored.before) {
-                    let _ = writeln!(said, "To inspect the files saved before this change, run jetgate changes {}", restored.before);
+                    let _ = writeln!(said, "To inspect the files saved before this change, run jetgate changes {} {pid}", restored.before);
                 }
                 for path in &restored.different {
                     let _ = writeln!(said, "{} is not as it was then, and was left as it is.", path.display());
@@ -197,9 +198,9 @@ impl Keeper {
                 if let Err(trouble) = history.undo(&restored) {
                     let mut said = format!("{why}The server goes on as before, but the files are those of change {number}: {trouble}\n");
                     if let Some(previous) = active {
-                        let _ = writeln!(said, "To restore the running configuration on disk, run jetgate back {previous}");
+                        let _ = writeln!(said, "To restore the running configuration on disk, run jetgate back {previous} {pid}");
                     } else {
-                        let _ = writeln!(said, "To inspect the saved files, run jetgate changes {}", restored.before);
+                        let _ = writeln!(said, "To inspect the saved files, run jetgate changes {} {pid}", restored.before);
                     }
                     return Err(said);
                 }

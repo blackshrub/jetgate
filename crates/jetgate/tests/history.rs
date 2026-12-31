@@ -82,13 +82,13 @@ fn undo_after_a_rejected_reload_returns_to_the_last_working_change() {
     assert_eq!(answer(&server), "two");
 
     let (done, said) = say(&server, &["back", "1"]);
-    assert!(done && said.contains("jetgate back 2") && !said.contains("jetgate back 3"), "{said}");
+    assert!(done && said.contains(&format!("jetgate back 2 {}", server.number)) && !said.contains("jetgate back 3"), "{said}");
     assert_eq!(answer(&server), "one");
     // The operator can inspect the rejected edits without reloading them.
-    assert!(said.contains("jetgate changes 3"), "{said}");
-    let (done, edits) = say(&server, &["changes", "3"]);
+    assert!(said.contains(&format!("jetgate changes 3 {}", server.number)), "{said}");
+    let (done, edits) = server.say("changes 3");
     assert!(done && edits.contains("+respond typo two"), "{edits}");
-    assert!(say(&server, &["back", "2"]).0);
+    assert!(server.say("back 2").0);
     assert_eq!(answer(&server), "two");
 }
 

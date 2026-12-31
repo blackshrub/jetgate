@@ -60,7 +60,9 @@ are as before, and the server continues as before.
 
 If the files on disk differ from the running configuration, jetgate saves those edits before restoring the selected change.
 This backup can include edits that failed a reload. The command prints `jetgate changes` with the backup number for inspection
-and `jetgate back` with the number of the previous running configuration when available.
+and `jetgate back` with the number of the previous running configuration when available. Both commands include the process ID
+so they select the same server when several are running. For example, `jetgate back 11 4200` restores change 11 on process 4200.
+After a restart, use the new process ID or the configuration path in its place.
 
 jetgate always keeps the five newest changes. Older entries expire after 90 days or when the history exceeds 200 changes or
 100 MB of distinct file contents.

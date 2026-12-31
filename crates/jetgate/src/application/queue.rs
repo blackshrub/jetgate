@@ -355,6 +355,27 @@ mod reload {
     }
 
     #[test]
+    fn removing_the_last_limit_keeps_priority_when_a_waiter_can_run() {
+        let name = "last-limit";
+        let old = group(name, 8073, 0, false, None);
+        let busy = Busy::new(&old.members[0]).unwrap();
+        let limited = group(name, 8073, 1, true, Some(&old));
+        let queue = Queue::of(name);
+        let (place, called) = waiting(&queue, &limited);
+        let new = group(name, 8073, 0, false, Some(&limited));
+        // While the old limit is full, new requests may use the extra capacity.
+        let (_, extra) = new.choose(b"", &Tried::default(), None).unwrap();
+        drop(extra);
+        assert!(called.try_recv().is_err());
+        drop(busy);
+        assert_eq!(called.try_recv(), Ok(()));
+        // The first worker has been called but has not taken the place yet.
+        assert!(matches!(new.choose(b"", &Tried::default(), None), Err(Refused::Full)));
+        drop(place);
+        assert!(new.choose(b"", &Tried::default(), None).is_ok());
+    }
+
+    #[test]
     fn returning_a_place_calls_the_first_whose_limit_allows_it() {
         let name = "higher-limit";
         let queue = Queue::of(name);
