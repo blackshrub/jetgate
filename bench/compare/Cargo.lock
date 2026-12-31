@@ -207,13 +207,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "handshake"
+version = "1.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "zeroize",
+]
+
+[[package]]
 name = "http"
 version = "1.0.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
- "quinn-proto",
- "rustls",
+ "handshake",
+ "quic",
 ]
 
 [[package]]
@@ -285,6 +293,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "98498feb02bb59e43915480cf71e8e2f2fa2e787c29705f563aab7b4a7916263"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "quic"
+version = "1.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "bytes",
+ "handshake",
+ "zeroize",
 ]
 
 [[package]]

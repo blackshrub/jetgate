@@ -211,6 +211,13 @@ The archive created by [`packaging/source.sh`](../packaging/source.sh) includes 
 to build without downloading dependencies. When you create a program archive outside Git, `packaging/build.sh packages`
 uses the timestamp of the extracted `Cargo.toml`.
 
+The training client has its own lockfile in `bench/compare`. To check its dependencies before training, run the following
+command from the root of the extracted archive. It works offline and leaves both lockfiles unchanged.
+
+```sh
+cargo metadata --frozen --manifest-path bench/compare/Cargo.toml --format-version 1 >/dev/null
+```
+
 ## Removal
 
 `apt-get remove jetgate`, `dnf remove jetgate` and the like stop the server and keep the configuration you have changed, certificates and logs.
