@@ -138,7 +138,7 @@ def build(target, flags):
     # With it the counts also fit the programs that packaging/build.sh builds from them.
     names = {"RUSTC_WRAPPER": str(ROOT / "bench/same-names.sh")}
     more = {"RUSTFLAGS": f"{before} {flags}".strip(), "CARGO_TARGET_DIR": str(target), **names}
-    do("cargo", "build", "--release", "-p", "jetgate", cwd=ROOT, env={**os.environ, **more})
+    do("cargo", "build", "--release", "--locked", "-p", "jetgate", cwd=ROOT, env={**os.environ, **more})
     return target / KIND / "release/jetgate"
 
 
@@ -328,7 +328,7 @@ def main():
     shutil.rmtree(counts, ignore_errors=True)
     counts.mkdir(parents=True)
     counts.chmod(0o777)
-    do("cargo", "build", "--release", cwd=ROOT / "bench/compare", env={**os.environ, "CARGO_TARGET_DIR": str(folder / "compare")})
+    do("cargo", "build", "--release", "--locked", cwd=ROOT / "bench/compare", env={**os.environ, "CARGO_TARGET_DIR": str(folder / "compare")})
     server = build(folder / "counting", f"--cfg learning -Cprofile-generate={counts}")
     # What lies there now comes from the build.
     [file.unlink() for file in counts.iterdir()]

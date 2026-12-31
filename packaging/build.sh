@@ -102,6 +102,8 @@ case ${1:-} in
     done
     ;;
   packages)
+    # source.sh sets every file in the source archive to the commit time.
+    if [ -e .git ]; then stamp=$(git log -1 --format=%ct); else stamp=$(stat -c %Y Cargo.toml); fi
     rm -rf "${out:?}/files" && mkdir -p "$out/files"
     # The scripts for the Tab key are the same for every processor. A program for the one of this machine prints them.
     export COMPLETION="$out/completion"
@@ -129,7 +131,7 @@ case ${1:-} in
         cp crates/firewall/src/injection/LICENSE "$out/$name/LICENSE.libinjection"
         cp crates/firewall/crs/LICENSE "$out/$name/LICENSE.coreruleset"
         cp packaging/files/LICENSE.dependencies "$out/$name/"
-        tar -C "$out" --owner=0 --group=0 --sort=name --mtime="@$(git log -1 --format=%ct)" -czf "$out/files/$name.tar.gz" "$name"
+        tar -C "$out" --owner=0 --group=0 --sort=name --mtime="@$stamp" -czf "$out/files/$name.tar.gz" "$name"
         rm -rf "${out:?}/$name"
       done
     done

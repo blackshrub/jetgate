@@ -206,6 +206,11 @@ cargo build --locked --release -p jetgate
 ./target/release/jetgate --version
 ```
 
+The archive created by [`packaging/source.sh`](../packaging/source.sh) includes the locked dependencies for jetgate and the client used for
+[profile-guided optimization](numbers.md#test-method). From the extracted folder, use `cargo build --frozen --release -p jetgate`
+to build without downloading dependencies. When you create a program archive outside Git, `packaging/build.sh packages`
+uses the timestamp of the extracted `Cargo.toml`.
+
 ## Removal
 
 `apt-get remove jetgate`, `dnf remove jetgate` and the like stop the server and keep the configuration you have changed, certificates and logs.

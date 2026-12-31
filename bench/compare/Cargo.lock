@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "http"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",

@@ -5,6 +5,11 @@ within version 1.
 
 ## Changes since 1.0.0
 
+### Building from source
+
+- The [source archive](docs/install.md#build-from-source) now includes the exact dependencies of the client used to train the release build.
+  Packaging from the extracted archive preserves the commit time without Git.
+
 ### Measurements
 
 - [Throughput by workload](docs/numbers.md#throughput-by-workload) now labels the lowest ratio even when another server leads.

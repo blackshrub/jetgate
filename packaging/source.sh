@@ -13,8 +13,11 @@ tar -xf "$work/source.tar" -C "$work"
   cd "$work/$name"
   mkdir -p .cargo
   # Keep the build settings from the source tree, including the bundled regular expression library.
-  cargo vendor --locked --versioned-dirs vendor >> .cargo/config.toml
-  CARGO_HOME="$work/check" cargo metadata --frozen --format-version 1 >/dev/null
+  # The client that trains the release has its own lockfile.
+  cargo vendor --locked --sync bench/compare/Cargo.toml --versioned-dirs vendor >> .cargo/config.toml
+  for manifest in Cargo.toml bench/compare/Cargo.toml; do
+    CARGO_HOME="$work/check" cargo metadata --frozen --manifest-path "$manifest" --format-version 1 >/dev/null
+  done
 )
 mkdir -p "$out/files"
 tar -C "$work" --owner=0 --group=0 --sort=name --mtime="@$(git log -1 --format=%ct)" \
