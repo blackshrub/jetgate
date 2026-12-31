@@ -91,6 +91,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "certificates"
+version = "1.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "rustls",
+ "tls",
+ "tokens",
+ "webpki-roots",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -124,6 +135,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "compress"
+version = "1.0.0"
+dependencies = [
+ "brotli",
+ "zlib-rs",
+ "zstd-safe",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -131,6 +151,10 @@ checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "dav"
+version = "1.0.0"
 
 [[package]]
 name = "dunce"
@@ -217,12 +241,18 @@ dependencies = [
 name = "jetgate-fuzz"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
+ "certificates",
  "cluster",
+ "compress",
+ "dav",
  "fastcgi",
  "grpcweb",
  "http",
  "libfuzzer-sys",
  "tls",
+ "tokens",
+ "zstd-safe",
 ]
 
 [[package]]
@@ -490,6 +520,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokens"
+version = "1.0.0"
+dependencies = [
+ "aws-lc-rs",
+]
+
+[[package]]
 name = "tokio"
 version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -679,3 +716,22 @@ name = "zlib-rs"
 version = "0.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
+
+[[package]]
+name = "zstd-safe"
+version = "8.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f95732a2aa71ff534f91aeeab9563307c63f6cf74e84c6dac899e6bcdec8fcc"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.1+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2942abde77c8e89708627091e1001f664c8f50e4979ca99d0d30a4ee5f40127"
+dependencies = [
+ "cc",
+ "pkg-config",
+]

@@ -182,7 +182,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - The [source archive](docs/install.md#build-from-source) now includes the exact dependencies of the client used to train the release build.
   Packaging from the extracted archive preserves the commit time without Git.
 - [Fuzz targets](docs/security-testing.md#fuzzing) for cargo-fuzz are in `fuzz/`: HTTP/2 connections, HPACK, QPACK, gRPC-Web, FastCGI
-  responses, cluster messages and the first message of a TLS handshake.
+  responses, cluster messages, the first message of a TLS handshake, compressed bodies, WebDAV, signed tokens and the archive of a rule update.
 
 ### Measurements
 

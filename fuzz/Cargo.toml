@@ -11,12 +11,18 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
+certificates = { path = "../crates/certificates" }
 cluster = { path = "../crates/cluster" }
+compress = { path = "../crates/compress" }
+dav = { path = "../crates/dav" }
 fastcgi = { path = "../crates/fastcgi" }
 grpcweb = { path = "../crates/grpcweb" }
 http = { path = "../crates/http" }
 libfuzzer-sys = "0.4"
 tls = { path = "../crates/tls" }
+tokens = { path = "../crates/tokens" }
+zstd-safe = { version = "8", default-features = false, features = ["std"] }
 
 # A workspace of its own, so that the lock file and the checks of the server do not change.
 [workspace]
@@ -66,6 +72,34 @@ bench = false
 [[bin]]
 name = "client_hello"
 path = "fuzz_targets/client_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "unpack"
+path = "fuzz_targets/unpack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dav_body"
+path = "fuzz_targets/dav_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "token"
+path = "fuzz_targets/token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rules_archive"
+path = "fuzz_targets/rules_archive.rs"
 test = false
 doc = false
 bench = false

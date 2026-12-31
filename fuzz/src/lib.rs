@@ -19,3 +19,13 @@ pub fn pieces(input: &[u8]) -> (Vec<&[u8]>, &[u8]) {
 pub fn in_lower_case<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Vec<(Vec<u8>, Vec<u8>)> {
     fields.map(|(name, value)| (name.to_ascii_lowercase(), value.to_vec())).collect()
 }
+
+/// A text that grows: what stands between the first two bytes of 1 comes up to 32,768 times, as the first byte of the input says, but
+/// `most` bytes are the end. What takes ever longer with each repetition is a slow input that way, although the fuzzer makes short ones.
+pub fn grown(input: &[u8], most: usize) -> Vec<u8> {
+    let Some((&times, rest)) = input.split_first() else { return Vec::new() };
+    let mut parts = rest.splitn(3, |&byte| byte == 1);
+    let [head, middle, tail] = [(); 3].map(|()| parts.next().unwrap_or_default());
+    let room = most.saturating_sub(head.len() + tail.len()) / middle.len().max(1);
+    [head, &middle.repeat(room.min(1 << (times % 16))), tail].concat()
+}

@@ -106,9 +106,9 @@ Read the [custom rule limits](firewall.md#custom-rule-limits) before moving an e
 
 ## Fuzzing
 
-A fuzzer changes inputs at random and keeps those that reach new code. The folder [`fuzz/`](../fuzz) contains seven targets for
-[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz). They cover parts of the server that read data from clients, applications and other servers.
-Most of them also pass each input in several pieces and compare the results.
+A fuzzer changes inputs at random and keeps those that reach new code. The folder [`fuzz/`](../fuzz) contains eleven targets for
+[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz). They cover parts of the server that read data from clients, applications, other servers and rule updates.
+Most of them also check the result, for example by reading the same input in several pieces.
 
 On 31 December 2026, each target ran for about a minute with AddressSanitizer, the TLS target for two minutes.
 
@@ -121,8 +121,18 @@ On 31 December 2026, each target ran for about a minute with AddressSanitizer, t
 | `grpcweb` | Requests of browsers with gRPC-Web, and the responses to them | 433,544 |
 | `fastcgi` | Responses from applications over FastCGI, SCGI and uwsgi | 1,450,091 |
 | `cluster_message` | Messages between the servers of a cluster | 195,562 |
+| `unpack` | Compressed bodies: gzip, deflate, Brotli and Zstandard | 13,207 |
+| `dav_body` | Bodies and headers of WebDAV, and the responses that repeat them | 60,410 |
+| `token` | Signed tokens (JWT) and the key sets for them | 346,226 |
+| `rules_archive` | The archive of a rule update | 365,165 |
 
-The runs found one mistake, which is corrected: a client that sent something other than TLS in pieces was not refused at once.
+The runs found three mistakes, which are corrected:
+
+- A client that sent something other than TLS in pieces was not refused at once.
+- The firewall did not see the readable part of a [damaged response](https://github.com/blackshrub/jetgate/security/advisories/GHSA-r295-4pq8-f6qc)
+  in Brotli or Zstandard.
+- A file in a drive lost its WebDAV properties when it had 128 or more.
+
 The final runs ended without a crash or a difference. They are short and do not cover HTTP/3 frames yet.
 
 To repeat a run, install a nightly Rust and cargo-fuzz:
