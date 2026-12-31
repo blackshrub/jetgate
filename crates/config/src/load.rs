@@ -460,9 +460,13 @@ impl Loader {
             return Err(self.problems);
         }
         crate::methods::mark(&mut self.config, self.is_translated);
+        crate::spelling::mark(&mut self.config);
         self.notes.extend(crate::drives::mark(&mut self.config));
         self.notes.extend(crate::late::mark(&mut self.config));
         self.notes.extend(crate::visitor::mark(&mut self.config));
+        if !self.is_translated {
+            self.notes.extend(crate::passed::notes(&self.config));
+        }
         Ok((self.config, self.notes))
     }
 }
@@ -1664,6 +1668,7 @@ impl Loader {
             asks_who: false,
             judging: Vec::new(),
             by_method: ByMethod::No,
+            readings: None,
         };
         self.look_at_drives(&site);
         self.look_at_logins(&site);
@@ -5872,6 +5877,38 @@ mod tests {
         ] {
             assert_eq!(notes(fine).1, [""; 0], "{fine}");
         }
+    }
+
+    #[test]
+    fn a_rule_that_a_folder_keeps_from_its_paths_is_named() {
+        let notes = |lines: &str| {
+            let (_, notes) = read(&format!("example.com {{\nfiles /var/www\n{lines}\n}}")).unwrap();
+            // Whoever has such a file already can still start the server.
+            assert!(notes.iter().all(|note| matches!(note.fix, Fix::Nothing)), "{lines}");
+            notes.into_iter().map(|note| (note.at.line, note.text)).collect::<Vec<_>>()
+        };
+        for rule in ["deny all", "login /etc/users", "respond 403", "internal", "allow 10.0.0.0/8", "ask 127.0.0.1:1"] {
+            let said = notes(&format!("*.sec {rule}\n/dl/* expires 30d\n/open/* expires 1d"));
+            assert_eq!((said.len(), said[0].0), (1, 3), "{rule} {said:?}");
+            assert!(said[0].1.contains("the block /dl/*, /open/*, because"), "{said:?}");
+            assert!(said[0].1.ends_with("inside that block: /dl/* { ... }"), "{said:?}");
+        }
+        assert_eq!(notes("~* ^/(a|b)/x deny all\n/dl/* expires 30d").len(), 1);
+        for fine in [
+            "*.sec deny all",
+            "*.sec expires 1d\n/dl/* expires 30d",
+            "*.sec deny all\n/dl/* {\nexpires 30d\n*.sec deny all\n}",
+            "*.sec deny all\n/dl/* deny all",
+            "*.sec deny all\n/dl/* internal",
+            "*.sec deny all\n/dl/* respond 204",
+            "login /etc/users\n*.sec expires 1d\n/dl/* expires 30d",
+            "~ ^/other/.*[.]sec$ deny all\n/dl/* expires 30d",
+            "~* ^/other/.*[.]sec$ deny all\n/dl/* expires 30d",
+            "match like nginx\n~ [.]sec$ deny all\n/dl/* expires 30d",
+        ] {
+            assert_eq!(notes(fine), [], "{fine}");
+        }
+        assert_eq!(notes("~ ^/dl?/.*[.]sec$ deny all\n/dl/* expires 30d").len(), 1);
     }
 
     #[test]

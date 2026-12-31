@@ -187,7 +187,7 @@ impl<'s> Known<'s> {
         self.passed.clear();
         (self.behind, self.at_hand, self.pending, self.purge) = (None, None, None, None);
         (self.question, self.agreed) = (None, None);
-        (self.block, self.is_known_script) = ("", false);
+        (self.block, self.is_known_script, self.is_reread) = ("", false, false);
         let aim = start.aim.clone();
         self.start = Some(start);
         Some(aim)

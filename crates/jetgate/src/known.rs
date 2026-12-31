@@ -177,11 +177,22 @@ pub fn doors(settings: &Settings) -> Doors {
 }
 
 /// What a block does once other rules have let a request pass.
-pub enum AtHand {
+pub enum AtHand<'s> {
     /// It sends this file.
     File(Rc<Entry>),
-    /// It answers, for the path that it has found.
-    Answer,
+    /// This answers, for the path that it has found.
+    Answer(&'s Answer),
+}
+
+/// The path where a request is, and what comes with it.
+pub struct Place {
+    path: Option<Vec<u8>>,
+    query: Option<Vec<u8>>,
+    is_rewritten: bool,
+    is_inside: bool,
+    is_elsewhere: bool,
+    is_known_script: bool,
+    is_reread: bool,
 }
 
 pub struct Known<'s> {
@@ -239,11 +250,15 @@ pub struct Known<'s> {
     pub rules: Vec<&'s Area>,
     pub behind: Option<&'s Area>,
     /// What that one has found.
-    pub at_hand: Option<AtHand>,
+    pub at_hand: Option<AtHand<'s>>,
     /// The settings of those that had nothing against it. Their limits count as well.
     pub passed: Vec<&'s Settings>,
     /// The rules for the script have been looked for, although something follows its name in the path.
     pub is_known_script: bool,
+    /// The rules for other spellings of the path have been looked for.
+    pub is_reread: bool,
+    /// The paths from which the configuration has sent the request on, if a program may go by one of them in another way than the rules.
+    pub left: Vec<Vec<u8>>,
     /// The answer is the page for an error, and this is its status.
     pub is_page: bool,
     /// The configuration names this page, so nothing in its path comes from the visitor.
@@ -610,6 +625,8 @@ impl<'s> Known<'s> {
             at_hand: None,
             passed: Vec::new(),
             is_known_script: false,
+            is_reread: false,
+            left: Vec::new(),
             is_page: false,
             is_fixed_page: false,
             page_status: None,
@@ -765,6 +782,33 @@ impl<'s> Known<'s> {
         self.target().get(self.path_length + 1..)
     }
 
+    pub fn place(&self) -> Place {
+        Place {
+            path: self.path.clone(),
+            query: self.query.clone(),
+            is_rewritten: self.is_rewritten,
+            is_inside: self.is_inside,
+            is_elsewhere: self.is_elsewhere,
+            is_known_script: self.is_known_script,
+            is_reread: self.is_reread,
+        }
+    }
+
+    /// Puts the request to another place. Returns where it was.
+    pub fn move_to(&mut self, place: Place) -> Place {
+        let before = self.place();
+        (self.path, self.query, self.is_rewritten, self.is_inside) = (place.path, place.query, place.is_rewritten, place.is_inside);
+        (self.is_elsewhere, self.is_known_script, self.is_reread) = (place.is_elsewhere, place.is_known_script, place.is_reread);
+        before
+    }
+
+    /// Notes the path before the configuration sends the request on to another one. The program that gets it then may still go by this one.
+    pub fn leave(&mut self) {
+        if self.site.readings.is_some() && !self.left.iter().any(|left| left == self.path()) {
+            self.left.push(self.path().to_vec());
+        }
+    }
+
     /// Goes on with another path. Without a query of its own, the old one stays.
     pub fn go_to(&mut self, path: Vec<u8>, query: Option<Vec<u8>>) {
         self.path = Some(path);
@@ -772,7 +816,7 @@ impl<'s> Known<'s> {
         if query.is_some() {
             self.query = query;
         }
-        (self.is_rewritten, self.is_inside, self.is_known_script) = (true, true, false);
+        (self.is_rewritten, self.is_inside, self.is_known_script, self.is_reread) = (true, true, false, false);
         // nginx looks at the lines of a server again only if a request is sent on inside, see `route::go`.
         self.is_elsewhere = !self.site.area.settings.like_nginx;
     }

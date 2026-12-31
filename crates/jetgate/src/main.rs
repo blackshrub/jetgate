@@ -66,6 +66,7 @@ mod signin;
 mod slab;
 mod smaller;
 mod socket;
+mod spelling;
 mod spool;
 mod streams;
 mod systemd;

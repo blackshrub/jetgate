@@ -98,7 +98,7 @@ Within a site block, start a line with a path to apply the setting only to that 
 | Path | Requests |
 | --- | --- |
 | `/login` | Exactly this path |
-| `/api/*` | Every path that begins with `/api/`. `/api` itself is not included |
+| `/api/*` | Every path that begins with `/api/`. `/api` itself is not included, except for [access rules](access.md#other-spellings-of-a-path) in front of an application |
 | `*.png` | Every path that ends with `.png` or `.PNG` |
 | `*.{css,js}` | Every path with one of these endings |
 | `~ ^/user/([0-9]+)$` | Every path that matches this regular expression. `^` is the start of the path and `$` its end |
@@ -131,7 +131,11 @@ example.com {
 }
 ```
 
-In this example, every response includes the header. Only clients on `10.0.0.0/8` can access the reports. Because `/images/*` takes
+A rule for an ending or a pattern does not apply inside a block for a folder. With `*.key deny all` and `/downloads/* expires 30d`,
+`/downloads/a.key` can be read, until the block contains the line too: `/downloads/* { expires 30d; *.key deny all }`. `jetgate check` names such
+rules.
+
+In the example above, every response includes the header. Only clients on `10.0.0.0/8` can access the reports. Because `/images/*` takes
 precedence over any suffix, put the `*.svg` rule for this folder inside that block. Write paths in full even inside a block.
 
 ### Named blocks and internal paths
