@@ -66,8 +66,8 @@ jetgate retries for a few seconds and then reverses the move if the difference p
   It saves the list needed by `jetgate switch back` before it stops any service. A failed move restores the previous list.
 - **Sites that you do not tick go on.** With nginx, Angie and Caddy 2.7 or newer, jetgate takes ports 80 and 443 and hands these sites on by
   their names, still encrypted. The other server keeps their certificates and sees the address of the visitor. A change in its files is
-  live as soon as you save it, if that server finds no mistake in it. If jetgate refuses to reload the new site list, the previous
-  list is restored. Correct the reported error and repeat the `jetgate switch follow` command in the message.
+  live as soon as you save it, if that server finds no mistake in it. If jetgate cannot read the new site list or refuses to reload
+  it, the previous list stays in use. Correct the reported error and repeat the `jetgate switch follow` command in the message.
   With Apache, HAProxy and OpenResty, all sites move or none.
 - **A site that cannot move is in the list with the reason**, and with the line in its file.
 - **Certificates move along.** jetgate renews those of Let's Encrypt from then on.
@@ -80,6 +80,8 @@ sudo jetgate switch back
 
 The command saves the site files before it stops jetgate. If a copy fails, the active files and services stay in place.
 Correct the file permissions or free the disk space indicated by the error, then run the same command again.
+If the saved list of moved sites is empty or ends in the middle of an entry, restore the file named in the message from
+the last successful move before trying again.
 
 For scripts, `jetgate switch --json` prints the list, `jetgate switch shop.example.com --yes` moves one site, and `jetgate switch --all --yes`
 moves all of them. A server that does not run at the moment is read from its file: `jetgate switch /etc/nginx/nginx.conf`.

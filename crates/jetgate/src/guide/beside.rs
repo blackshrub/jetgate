@@ -218,20 +218,30 @@ pub fn follow(service: &str) -> bool {
         }
     }
     // The other server may already have the change while jetgate still has its previous list.
-    let source = found::of_file(&known.file);
-    if source.trouble.is_none() {
-        let rest: Vec<&One> = source.sites.iter().filter(|site| !record.has(service, &site.names)).collect();
-        let mut taken = record.names();
-        let text = hand_on(&known, &rest, &mut taken);
-        let file = hands_on(service);
-        if !is_same(&file, &text) {
-            let reload = || running().map_or_else(|| Ok(Ok(String::new())), |server| server.ask("reload"));
-            update_sites(&file, &text, reload)
-                .unwrap_or_else(|why| fail(format_args!("{why}\nCheck the configuration and run jetgate switch follow {service} again.")));
-        }
-    }
+    let reload = || running().map_or_else(|| Ok(Ok(String::new())), |server| server.ask("reload"));
+    follow_sites(&known, service, &record, &hands_on(service), reload)
+        .unwrap_or_else(|why| fail(format_args!("{why}\nCheck the configuration and run jetgate switch follow {service} again.")));
     println!("{} has taken over the change in its files.", known.name);
     true
+}
+
+fn follow_sites(
+    known: &Known,
+    service: &str,
+    record: &Record,
+    file: &Path,
+    reload: impl FnOnce() -> std::io::Result<Result<String, String>>,
+) -> Result<(), String> {
+    let source = found::of_file(&known.file);
+    if let Some(why) = source.trouble {
+        return Err(format!("jetgate cannot list the sites in {}: {why}\nThe previous site list stays in place.", known.file.display()));
+    }
+    let rest: Vec<&One> = source.sites.iter().filter(|site| !record.has(service, &site.names)).collect();
+    let text = hand_on(known, &rest, &mut record.names());
+    if !is_same(file, &text) {
+        update_sites(file, &text, reload)?;
+    }
+    Ok(())
 }
 
 fn update_sites(file: &Path, text: &str, reload: impl FnOnce() -> std::io::Result<Result<String, String>>) -> Result<(), String> {
@@ -647,6 +657,26 @@ fn end_of_lua(text: &[u8], mut at: usize) -> usize {
 mod tests {
     use super::*;
     use config::apart::Piece;
+
+    #[test]
+    fn a_failed_site_listing_is_reported_and_keeps_the_old_list() {
+        let folder = std::env::temp_dir().join(format!("jetgate-follow-list-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("sites.conf");
+        fs::write(&file, "old").unwrap();
+        let known = Known { file: folder.join("nginx.conf"), http: 1, https: 2, name: "nginx".to_owned() };
+        let record = Record::default();
+        let result = follow_sites(&known, "nginx", &record, &file, || panic!("no new list to load"));
+        let kept = fs::read_to_string(&file).unwrap();
+        fs::write(&known.file, "events {}\nhttp { server { listen 80; server_name active.test; return 200 active; } }\n").unwrap();
+        follow_sites(&known, "nginx", &record, &file, || Ok(Ok(String::new()))).unwrap();
+        let retried = fs::read_to_string(&file).unwrap();
+        follow_sites(&known, "nginx", &record, &file, || panic!("the list did not change")).unwrap();
+        fs::remove_dir_all(folder).unwrap();
+        assert_eq!(kept, "old");
+        assert!(result.is_err_and(|why| why.contains("nginx.conf")));
+        assert!(retried.contains("http://active.test"), "{retried}");
+    }
 
     #[test]
     fn a_refused_reload_restores_the_previous_site_list() {

@@ -629,16 +629,29 @@ impl Record {
                 return Err(format!("Cannot read {}: {why}. Check the saved file and its permissions before continuing.", path.display()));
             }
         };
-        for line in text.lines() {
-            match line.split_once(' ') {
+        let incomplete = |line: usize| {
+            format!(
+                "{}:{line}: The list of moved sites is incomplete or unreadable. Restore the file from the last successful move and try again.",
+                path.display()
+            )
+        };
+        // Every entry we write ends with a newline. A partial last entry can name a different file or service.
+        if !text.ends_with('\n') {
+            return Err(incomplete(text.lines().count().max(1)));
+        }
+        for (number, line) in text.lines().enumerate() {
+            match line.split_once(' ').filter(|(_, value)| !value.trim().is_empty()) {
                 Some(("made", path)) => record.made.push(path.into()),
                 Some(("stopped", service)) => record.stopped.push(service.to_owned()),
                 Some(("beside", service)) => record.beside.push(service.to_owned()),
                 Some(("moved", site)) => {
                     let (service, site) = site.split_once(' ').unwrap_or(("", site));
+                    if site.trim().is_empty() {
+                        return Err(incomplete(number + 1));
+                    }
                     record.moved.push((service.to_owned(), site.to_owned()));
                 }
-                _ => {}
+                _ => return Err(incomplete(number + 1)),
             }
         }
         Ok(record)
@@ -849,6 +862,22 @@ mod tests {
         let result = Record::load(&record);
         fs::remove_dir_all(folder).unwrap();
         assert!(result.is_err_and(|why| why.contains("switched")));
+    }
+
+    #[test]
+    fn an_incomplete_move_record_cannot_be_used_to_switch_back() {
+        let file = std::env::temp_dir().join(format!("jetgate-switch-incomplete-{}", std::process::id()));
+        for text in ["", "made /sites/a.conf\nstopped old", "stopped old\nmade \n", "stopped old\nbesi\n", "moved old \n"] {
+            fs::write(&file, text).unwrap();
+            let result = Record::load(&file);
+            fs::remove_file(&file).unwrap();
+            let line = text.lines().count().max(1);
+            assert!(result.is_err_and(|why| why.contains(&format!("{}:{line}:", file.display()))), "{text:?}");
+        }
+        fs::write(&file, "made /sites/a.conf\nstopped old\nmoved one.test\nmoved  two.test\n").unwrap();
+        let names = Record::load(&file).unwrap().names();
+        fs::remove_file(&file).unwrap();
+        assert!(names.contains("one.test") && names.contains("two.test"));
     }
 
     #[test]
