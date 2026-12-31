@@ -275,6 +275,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   inside. A file that a program sends as Base64 within JSON or XML passes.
 - **Forms in any body:** the engine also looks for a form in a body that starts like UTF-16 text and in one of the type `multipart/mixed`, because
   some applications read every body as a form.
+- **Drawings and documents:** the engine accepts an SVG drawing [with styles and animations](docs/firewall.md#what-is-checked), as programs for
+  drawing save it, and refuses an XML document with a script in it.
 - **Names of uploaded files:** the engine refuses a file whose [name leads out of its folder](docs/firewall.md#what-is-checked), such as
   `../../a.txt`, and a program behind a name such as `a.asp;.jpg`.
 - **Limit of work:** the engine spends a [limited number of steps](docs/firewall.md#how-the-engine-decides) on each value and each request.

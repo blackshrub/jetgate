@@ -36,6 +36,7 @@ const KINDS: &[(&str, &str, bool)] = &[
     ("202010", "This would put a program on the server.", false),
     ("202011", "This is what a program sends that searches servers for weak points.", false),
     ("202012", "The name of this file leads out of its folder.", false),
+    ("202013", "This is a document with a script in it, which would run in the browser of others.", true),
     ("202020", "This looks like a path to files that no visitor should read.", false),
     ("202021", "This looks like a path to files that no visitor should read.", false),
     ("202022", "This looks like a command for the operating system.", false),

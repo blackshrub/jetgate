@@ -214,6 +214,7 @@ fn without_tags(s: &[u8]) -> Option<Vec<u8>> {
 fn has_tag(s: &[u8], is_strict: bool) -> bool {
     // A whole page has styles, frames and a head of its own. In a piece of one somebody has put them.
     let is_whole = is_whole(s);
+    let is_drawing = is_drawing(s);
     let has_data = contains(s, "datasrc") || contains(s, "dataformatas");
     // Many tags may end at the same sign. So it is known where that is, and how far the values were read for each of the two ways in which the quotes
     // before it can belong together.
@@ -234,7 +235,8 @@ fn has_tag(s: &[u8], is_strict: bool) -> bool {
         // <x:script, < script and <?import
         let start = at + 1 + rest.iter().take_while(|c| !c.is_ascii_alphanumeric() && !matches!(c, b'<' | b'>')).take(64).count();
         let inside = &s[start..end.max(start)];
-        if is_active(&s[start..], inside, is_whole, has_data) && (!is_strict || is_script(&s[start..], inside)) {
+        let does_nothing = is_drawing && (is_own_style(&s[start..], inside.len()) || moves_only(inside));
+        if !does_nothing && is_active(&s[start..], inside, is_whole, has_data) && (!is_strict || is_script(&s[start..], inside)) {
             return true;
         }
         quotes += memchr_iter(b'"', &s[mem::replace(&mut from, start)..start]).count();
@@ -262,6 +264,73 @@ fn is_whole(s: &[u8]) -> bool {
     [&b"<!doctype html"[..], b"<html", b"<head", b"<body"]
         .iter()
         .any(|word| start.len() > word.len() && start[..word.len()].eq_ignore_ascii_case(word))
+}
+
+/// Whether the text is a drawing (SVG) from its beginning on, as programs for drawing save it.
+fn is_drawing(s: &[u8]) -> bool {
+    let mut rest = s.trim_ascii_start();
+    // <?xml version="1.0"?><!-- Generator: … --><!DOCTYPE svg PUBLIC "…" "…">
+    for _ in 0..8 {
+        let end: &[u8] = match rest {
+            [b'<', b'?', ..] => b"?>",
+            [b'<', b'!', b'-', b'-', ..] => b"-->",
+            [b'<', b'!', ..] => b">",
+            _ => break,
+        };
+        let Some(at) = memmem::find(rest, end) else { return false };
+        rest = rest[at + end.len()..].trim_ascii_start();
+    }
+    rest.len() > 4 && rest[..4].eq_ignore_ascii_case(b"<svg") && matches!(rest[4], b' ' | b'\t' | b'\r' | b'\n' | b'>')
+}
+
+/// Whether `rest` begins with a style that has no other tag in it and fetches nothing: `style>.a{fill:url(#b)}</style>`. Its tag ends at `begin`.
+fn is_own_style(rest: &[u8], begin: usize) -> bool {
+    if begin < 5 || begin >= rest.len() || !rest[..5].eq_ignore_ascii_case(b"style") || !matches!(rest[5], b'>' | b' ') {
+        return false;
+    }
+    let text = rest[begin + 1..].trim_ascii_start();
+    let text = text.strip_prefix(b"<![CDATA[").unwrap_or(text);
+    let Some(end) = memchr(b'<', text) else { return false };
+    if effort::spend(end / 8) {
+        return false;
+    }
+    // Its own part of the drawing, a file beside it, one that is written here, or a font: @font-face{src:url(…)}
+    let own = |at: usize| {
+        let address = text[at + 3..end].trim_ascii_start().strip_prefix(b"(").unwrap_or_default().trim_ascii_start();
+        let address = address.strip_prefix(b"\"").or_else(|| address.strip_prefix(b"'")).unwrap_or(address);
+        let address = &address[..address.iter().position(|c| matches!(c, b')' | b'"' | b'\'' | b',' | b';')).unwrap_or(address.len())];
+        address.starts_with(b"data:")
+            || text[..at].trim_ascii_end().ends_with(b"src:")
+            || !address.starts_with(b"/") && !address.is_empty() && memchr(b':', address).is_none()
+    };
+    text[end..].len() >= 7
+        && text[end..end + 7].eq_ignore_ascii_case(b"</style")
+        && !text[..end].contains(&b'\\')
+        && memchr2_iter(b'u', b'U', &text[..end])
+            .filter(|at| text[*at..end].len() >= 3 && text[*at..at + 3].eq_ignore_ascii_case(b"url"))
+            .all(own)
+}
+
+/// Whether this is a tag that moves a part of a drawing or changes its colour: `animate attributeName="r" values="1;5"`. An address and what happens
+/// on a click could be changed as well.
+fn moves_only(inside: &[u8]) -> bool {
+    let is = |name: &str| {
+        inside.len() > name.len() && inside[..name.len()].eq_ignore_ascii_case(name.as_bytes()) && inside[name.len()].is_ascii_whitespace()
+    };
+    if !is("animate") && !is("set") || effort::spend(inside.len() / 4) {
+        return false;
+    }
+    let low = inside.to_ascii_lowercase();
+    let mut names = memmem::find_iter(&low, b"attributename=").map(|at| &low[at + 14..]);
+    let Some([quote @ (b'"' | b'\''), rest @ ..]) = names.next() else { return false };
+    let name = &rest[..memchr(*quote, rest).unwrap_or(0)];
+    !name.is_empty()
+        && name.iter().all(|c| c.is_ascii_lowercase() || *c == b'-')
+        && memmem::find_iter(&low, b"on").all(|at| at > 0 && low[at - 1].is_ascii_lowercase())
+        && name != b"href"
+        && names.next().is_none()
+        && !low.contains(&b'&')
+        && memmem::find(&low, b"script").is_none()
 }
 
 /// Whether the tag whose name begins `rest` brings a script or takes the visitor away, whatever else is in the text.
@@ -723,6 +792,58 @@ fn in_style(s: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::runs;
+
+    #[test]
+    fn lets_a_drawing_have_styles_and_movement() {
+        let of = |inside: &str| {
+            format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 10 10\">{inside}</svg>"
+            )
+        };
+        let path = "<path class=\"a\" d=\"M0 0h10v10z\"/>";
+        let head = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!-- Generator: Drawing 27.0, SVG Export Plug-In . SVG Version: 6.00 Build 0)  -->\n";
+        let kind = "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n";
+        let honest = [
+            of(&format!("<style>.a{{fill:#000}}</style>{path}")),
+            format!(
+                "{head}{}",
+                of(&format!("<style type=\"text/css\">\n\t.st0{{fill:url(#SVGID_1_);}}\n\t.st1{{fill:#FFFFFF;}}\n</style>\n<g>{path}</g>"))
+            ),
+            format!(
+                "{head}{kind}{}",
+                of(&format!("<defs><style type=\"text/css\"><![CDATA[ .a {{stroke:#1F1A17;}} ]]></style></defs>{path}"))
+            ),
+            of("<style>@font-face{font-family:A;src:url('data:font/woff2;base64,d09GMgABAAAAA')}</style><text>Hi</text>"),
+            of("<style>@font-face{font-family:\"A\";src:url(\"data:font/woff2;base64,d09GMgABAAAAA\")}</style><text>Hi</text>"),
+            of(
+                "<defs><style class=\"style-fonts\">\n@font-face {\n font-family: \"A\";\n src: url(\"https://example.com/A.woff2\");\n}\n</style></defs>",
+            ),
+            of(
+                "<circle cx=\"5\" cy=\"5\" r=\"1\"><animate attributeName=\"r\" begin=\"0s\" dur=\"1s\" values=\"1;5;1\" repeatCount=\"indefinite\"/></circle>",
+            ),
+        ];
+        for text in &honest {
+            assert!(!runs(text.as_bytes()) && !super::surely_runs(text.as_bytes()), "{text}");
+        }
+        let attacks = [
+            of("<style>.a{fill:#000}</style><script>go()</script>"),
+            of("<style>.a{fill:#000}</style><path onclick=\"alert(document.cookie)\"/>"),
+            of("<style>@import url(https://example.com/a.css);</style>"),
+            of("<style>.a{fill:url(//example.com/a.svg#b)}</style>"),
+            of("<style>input[value^=a]{background:url( 'https://example.com/a')}</style>"),
+            of("<style>.a{fill:u\\rl(//example.com/a.svg#b)}</style>"),
+            of("<style><img src=x onerror=go()></style>"),
+            of("<style>.a{fill:#000}"),
+            of("<a><animate attributeName=\"href\" values=\"javascript:go()\"/><text>a</text></a>"),
+            of("<a><animate attributeName=\"xlink:href\" to=\"&#106;avascript:go()\"/><text>a</text></a>"),
+            of("<set attributeName=\"onmouseover\" to=\"go()\"/>"),
+            of("<animate attributeName=\"r\" onbegin=\"go()\" dur=\"1s\"/>"),
+            "<b>a</b><style>.a{fill:#000}</style>".into(),
+        ];
+        for text in &attacks {
+            assert!(runs(text.as_bytes()), "{text}");
+        }
+    }
 
     #[test]
     fn finds_what_a_browser_would_run() {

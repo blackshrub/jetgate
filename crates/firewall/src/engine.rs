@@ -1500,7 +1500,7 @@ impl Inspection {
                     Ok(())
                 });
                 if mode != xml::Mode::OnlyArgs {
-                    self.add(p, Xml, b"", body);
+                    self.add(p, Xml, b"", &guess::in_utf8(body));
                 }
                 if let Err(reason) = result {
                     self.body_error.get_or_insert(reason);
@@ -1657,7 +1657,7 @@ impl Inspection {
                     Ok(())
                 }) {
                     Ok(()) => {
-                        self.add(p, Xml, b"", body);
+                        self.add(p, Xml, b"", &guess::in_utf8(body));
                         self.add(p, XmlText, b"", &text);
                     }
                     // An application that opens such an entity reads a file of the machine. A drawing may declare names of its own.

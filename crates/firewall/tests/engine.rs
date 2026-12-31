@@ -231,6 +231,31 @@ fn an_object_of_a_program_is_found_in_every_type_and_a_long_file_passes() {
 }
 
 #[test]
+fn a_document_brings_no_script() {
+    let script = "<a><f>value 0</f><script>alert(document.cookie)</script></a>";
+    let wide = format!("\u{feff}{script}").encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let other = "<a xmlns:s=\"http://www.w3.org/2000/svg\"><f>value 0</f><s:Script href=\"/a.js\"/></a>";
+    let honest = "<a><description>value 0</description><scripts>a.js</scripts><transcript>Hi</transcript></a>";
+    let drawing = "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>.a{fill:#000}</style><path class=\"a\" d=\"M0 0h10v10z\"/></svg>";
+    check(
+        &[
+            ("POST /items", "application/xml", honest.as_bytes()),
+            ("POST /items", "image/svg+xml", drawing.as_bytes()),
+            ("POST /items", FORM, format!("logo={}", drawing.replace('#', "%23").replace('"', "%22")).as_bytes()),
+            ("PUT /files/a.svg", "image/svg+xml", script.as_bytes()),
+        ],
+        &[
+            ("POST /items", "application/xml", script.as_bytes(), 202013),
+            ("POST /items", "image/svg+xml", script.as_bytes(), 202013),
+            ("POST /items", "text/html", script.as_bytes(), 202013),
+            ("POST /items", "", script.as_bytes(), 202013),
+            ("POST /items", "application/xml", &wide, 202013),
+            ("POST /items", "application/xml", other.as_bytes(), 202013),
+        ],
+    );
+}
+
+#[test]
 fn the_name_of_a_file_stays_in_its_folder_and_is_no_program() {
     let form =
         |name: &str| format!("--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"{name}\"\r\n\r\nx\r\n--b--\r\n").into_bytes();

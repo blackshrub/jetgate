@@ -121,8 +121,9 @@ and the values of a JSON or XML document.
 - **GraphQL:** a query in the field `query` is recognized by its form. The rules that mistake its brackets and dollar signs for commands or
   code are not applied to it. All other rules check it, and every rule checks its variables.
 - **User submissions:** people can mention a system file in a sentence. The firewall accepts HTML from editors and email when its
-  tags and attributes cannot run code. It rejects scripts. With the engine, an embedded video passes, and a form that sends a password to another
-  server does not. If your users write about commands and programs, use [`profile markdown`](#interfaces-and-kinds-of-text).
+  tags and attributes cannot run code, and a drawing (SVG) with styles and animations. It rejects scripts, also in an XML document or a page that
+  is the whole body of a request. With the engine, an embedded video passes, and a form that sends a password to another server does not. If your
+  users write about commands and programs, use [`profile markdown`](#interfaces-and-kinds-of-text).
 - **Language models:** people ask them about code, commands and SQL. The texts of a call to `/v1/chat/completions`, `/v1/completions`,
   `/v1/embeddings` and the interfaces of Azure, Gemini, Vertex AI and Bedrock are therefore not taken for attacks. Neither are the arguments of
   a tool that is called over MCP at `/mcp` or `/messages`. Everything else in such a call is checked. Other addresses, such as `/api/chat`,
