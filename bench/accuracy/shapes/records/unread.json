@@ -1,0 +1,74 @@
+[
+ [
+  "json",
+  "comma before the end"
+ ],
+ [
+  "json",
+  "comment behind two slashes"
+ ],
+ [
+  "json",
+  "comment between stars"
+ ],
+ [
+  "json",
+  "last bracket is missing"
+ ],
+ [
+  "json",
+  "line against scripts before the document"
+ ],
+ [
+  "json",
+  "line break inside the quotes"
+ ],
+ [
+  "json",
+  "name with a zero byte"
+ ],
+ [
+  "json",
+  "name without quotes in json"
+ ],
+ [
+  "json",
+  "number with a zero in front"
+ ],
+ [
+  "json",
+  "text in single quotes"
+ ],
+ [
+  "json",
+  "two equal names and the text is first"
+ ],
+ [
+  "multipart",
+  "letters behind the boundary"
+ ],
+ [
+  "multipart",
+  "no type"
+ ],
+ [
+  "multipart",
+  "part in base64"
+ ],
+ [
+  "multipart",
+  "second type line with plain text above"
+ ],
+ [
+  "multipart",
+  "type of plain text"
+ ],
+ [
+  "xml",
+  "attribute given by the doctype"
+ ],
+ [
+  "xml",
+  "last element is not closed"
+ ]
+]

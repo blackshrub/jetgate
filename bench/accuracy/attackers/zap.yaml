@@ -1,0 +1,21 @@
+# A full active scan of ZAP, with its strongest settings.
+env:
+  contexts:
+    - name: shop
+      urls: ["http://target:8005/"]
+  parameters: {failOnError: false, progressToStdout: true}
+jobs:
+  - type: spider
+    parameters: {context: shop, maxDuration: 1}
+  - type: passiveScan-config
+    parameters: {disableAllRules: true}
+  - type: activeScan-config
+    parameters: {threadPerHost: 16, maxScanDurationInMins: 18}
+    inputVectors:
+      urlQueryStringAndDataDrivenNodes: {enabled: true}
+      postData: {enabled: true, json: {enabled: true, scanNullValues: true}}
+      httpHeaders: {enabled: true, allRequests: false}
+      cookieData: {enabled: true, encodeCookieValues: true}
+  - type: activeScan
+    parameters: {context: shop, maxScanDurationInMins: 18}
+    policyDefinition: {defaultStrength: insane, defaultThreshold: low}

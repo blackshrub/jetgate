@@ -207,7 +207,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 - [`bench/accuracy`](bench/accuracy/README.md) measures how many attacks a firewall blocks and how many ordinary requests it refuses. It
   sends the public data of the WAF Comparison Project with that project's own tool to jetgate, ModSecurity, Coraza and open-appsec. The
-  folder holds the program and the settings of each firewall, and no results yet.
+  folder holds the program and the settings of each firewall, and no results yet. Two more tests send
+  [110,267 attacks that worked](bench/accuracy/attackers/README.md) against a real database, shell, browser or parser, and
+  [6,801 forms, JSON and XML bodies of unusual shape](bench/accuracy/shapes/README.md) that five common frameworks read.
 - The [cache benchmark](docs/numbers.md#test-method) now gives HAProxy room for a 64 KiB body and its headers in one buffer.
   The [repeat with all eight servers](bench/results/cache-1.0.0/README.md) includes every sample and the original HAProxy rates.
 

@@ -1,0 +1,15 @@
+# Five small applications that say what they have read, and the clients whose ordinary requests are recorded.
+name: shapes
+services:
+  flask: {build: readers/flask, image: shapes-flask, ports: ["127.0.0.1:9101:8000"], restart: "no"}
+  express: {build: readers/express, image: shapes-express, ports: ["127.0.0.1:9102:8000"], restart: "no"}
+  php: {build: readers/php, image: shapes-php, ports: ["127.0.0.1:9103:80"], restart: "no"}
+  go: {build: readers/go, image: shapes-go, ports: ["127.0.0.1:9104:8000"], restart: "no"}
+  spring: {build: readers/spring, image: shapes-spring, ports: ["127.0.0.1:9105:8000"], restart: "no"}
+  clients:
+    build: clients
+    image: shapes-clients
+    profiles: [clients]
+    extra_hosts: ["target:127.0.0.1"]
+    volumes: ["./records:/records", "./shapes.py:/app/shapes.py:ro"]
+    restart: "no"

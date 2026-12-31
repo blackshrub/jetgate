@@ -1,0 +1,32 @@
+# The attacked application and its databases, in a network without a way out.
+name: attackers
+services:
+  target:
+    build: {context: ., target: target}
+    image: attackers-target
+    environment:
+      TOOLS: '{"8000": "none", "8001": "sqlmap", "8002": "commix", "8003": "dalfox", "8004": "nuclei", "8005": "zap", "8006": "wapiti", "8007": "sstimap", "8008": "lists"}'
+    volumes: ["${RECORDS:-./records}:/records"]
+    depends_on:
+      mysql: {condition: service_healthy}
+      postgres: {condition: service_healthy}
+    networks: [closed]
+    restart: "no"
+  mysql:
+    image: mariadb:11.8@sha256:2b25eed044d8a905fc485627cd479a424b44561ae5f5a39b63cc3e89edbb20d8
+    environment: {MARIADB_RANDOM_ROOT_PASSWORD: "1", MARIADB_DATABASE: shop, MARIADB_USER: shop, MARIADB_PASSWORD: shop}
+    command: --max-connections=2000
+    volumes: ["./items.sql:/docker-entrypoint-initdb.d/items.sql:ro"]
+    healthcheck: {test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"], interval: 1s, retries: 60}
+    networks: [closed]
+    restart: "no"
+  postgres:
+    image: postgres:18@sha256:6ffe8a1f493d046f17c6ba72238347d9b9c63bf90d1dd385ecee394942eaf8bc
+    environment: {POSTGRES_USER: shop, POSTGRES_PASSWORD: shop, POSTGRES_DB: shop}
+    command: -c max_connections=2000
+    volumes: ["./items.sql:/docker-entrypoint-initdb.d/items.sql:ro"]
+    healthcheck: {test: ["CMD-SHELL", "psql -U shop -c 'select 1 from items' shop"], interval: 1s, retries: 60}
+    networks: [closed]
+    restart: "no"
+networks:
+  closed: {internal: true}

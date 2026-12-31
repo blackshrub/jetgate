@@ -3,3 +3,6 @@ target/
 __pycache__/
 # May not be passed on with a security product, see bench/accuracy/compose.yaml
 open-appsec-advanced-model.tgz
+# What the tests in bench/accuracy record, kept compressed
+bench/accuracy/*/records/*.jsonl
+!bench/accuracy/shapes/records/clients.jsonl
