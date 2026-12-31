@@ -6,7 +6,7 @@ use std::{
     io::{self, IsTerminal, Read, Write},
     mem,
     os::fd::{AsRawFd, BorrowedFd, RawFd},
-    process, thread,
+    process, ptr, thread,
     time::{Duration, Instant},
 };
 
@@ -112,6 +112,40 @@ impl Whole {
 impl Drop for Whole {
     fn drop(&mut self) {
         put("\x1b[?25h\x1b[?1049l");
+    }
+}
+
+/// Signals that end this program wait until the terminal is as before. Then they do what they always do.
+struct Held(libc::sigset_t);
+
+impl Held {
+    const ALL: [i32; 4] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT];
+
+    fn new() -> Self {
+        // SAFETY: all zeros is a set, and both sets belong to us.
+        unsafe {
+            let (mut all, mut before) = (mem::zeroed(), mem::zeroed());
+            libc::sigemptyset(&raw mut all);
+            Self::ALL.iter().for_each(|signal| _ = libc::sigaddset(&raw mut all, *signal));
+            libc::pthread_sigmask(libc::SIG_BLOCK, &raw const all, &raw mut before);
+            Self(before)
+        }
+    }
+
+    fn has_come(&self) -> bool {
+        // SAFETY: as above.
+        unsafe {
+            let mut waiting = mem::zeroed();
+            libc::sigpending(&raw mut waiting);
+            Self::ALL.iter().any(|signal| libc::sigismember(&raw const waiting, *signal) == 1)
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // SAFETY: this is the set from before.
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const self.0, ptr::null_mut()) };
     }
 }
 
@@ -511,10 +545,12 @@ impl Screen {
     /// The picture gets to know whether it is time for new numbers, and how many signs and lines it may have.
     pub fn watch<E>(&self, every: Duration, mut picture: impl FnMut(bool, (usize, usize)) -> Result<Vec<String>, E>) -> Result<(), E> {
         let Some(mut keys) = self.keys.as_ref() else { return Ok(()) };
+        // The last one of these goes first.
+        let held = Held::new();
         let _raw = Raw::new(keys);
         let _whole = Whole::new();
         let (mut next, mut shown) = (Instant::now(), (0, 0));
-        loop {
+        while !held.has_come() {
             let (size, is_due) = (self.size(), Instant::now() >= next);
             if is_due {
                 next = Instant::now() + every;
@@ -534,10 +570,11 @@ impl Screen {
                 let length = keys.read(&mut bytes).unwrap_or(0);
                 // An arrow or another key with a name begins with this sign.
                 if length == 0 || bytes[0] != 0x1b && bytes[..length].iter().any(|byte| matches!(byte, 3 | 4 | b'q')) {
-                    return Ok(());
+                    break;
                 }
             }
         }
+        Ok(())
     }
 }
 

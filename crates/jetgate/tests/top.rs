@@ -2,7 +2,15 @@
 mod common;
 use common::{Application, Server, ask, has};
 use std::{
+    fs::File,
+    io::Read,
+    mem,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::process::ExitStatusExt,
+    },
     process::Command,
+    ptr,
     sync::atomic::{AtomicBool, Ordering::Relaxed},
     thread,
     time::Duration,
@@ -77,4 +85,46 @@ fn a_quiet_server_is_well() {
     let server = Server::start(&application, None);
     let (is_well, said) = shown(&server, &["/"], "--once");
     assert!(is_well && said.starts_with("All is well\n") && !said.contains("Refused lately"), "{said}");
+}
+
+/// "kill", or a connection over SSH that breaks: the shell behind it has to get its terminal back.
+#[test]
+fn a_signal_leaves_the_terminal_as_it_was() {
+    let server = Server::with("http:// {\n listen 127.0.0.1:0\n rules off\n respond 200\n}\n", &[]);
+    let size = libc::winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
+    let (mut ours, mut theirs) = (0, 0);
+    // SAFETY: both numbers and the size belong to us, and the new descriptors to nobody else.
+    let (mut ours, theirs) = unsafe {
+        assert_eq!(libc::openpty(&raw mut ours, &raw mut theirs, ptr::null_mut(), ptr::null(), &raw const size), 0);
+        (File::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs))
+    };
+    let state = || {
+        // SAFETY: the call fills it, and the descriptor is open.
+        let state = unsafe {
+            let mut state: libc::termios = mem::zeroed();
+            assert_eq!(libc::tcgetattr(theirs.as_raw_fd(), &raw mut state), 0);
+            state
+        };
+        (state.c_iflag, state.c_oflag, state.c_lflag)
+    };
+    let before = state();
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_jetgate"));
+        command.arg("top").arg(&server.folder).env("TERM", "xterm");
+        let mut top = command.stdin(theirs.try_clone().unwrap()).stdout(theirs.try_clone().unwrap()).spawn().unwrap();
+        let (mut said, mut bytes) = (String::new(), [0; 4096]);
+        let mut read_until = |sign: &str| {
+            while !said.contains(sign) {
+                let length = ours.read(&mut bytes).unwrap();
+                said.push_str(&String::from_utf8_lossy(&bytes[..length]));
+            }
+        };
+        read_until("q ends this");
+        assert_ne!(state(), before);
+        // SAFETY: the process is a child that nobody has waited for.
+        unsafe { libc::kill(top.id() as i32, signal) };
+        read_until("\x1b[?25h\x1b[?1049l");
+        assert_eq!(top.wait().unwrap().signal(), Some(signal));
+        assert_eq!(state(), before);
+    }
 }
