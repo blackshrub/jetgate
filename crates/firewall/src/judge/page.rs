@@ -319,7 +319,7 @@ fn is_embedded(inside: &[u8]) -> bool {
     let path = address.strip_prefix(b"https:").unwrap_or(address).strip_prefix(b"//");
     path.and_then(|rest| rest.splitn(2, |c| *c == b'/').nth(1)).is_some_and(|path| !path.is_empty())
         && ["width", "height", "allowfullscreen"].iter().any(|word| contains(inside, word))
-        && !["srcdoc", "opacity", "fixed", "<"].iter().any(|word| contains(inside, word))
+        && !["srcdoc", "opacity", "fixed", "z-index", "100vh", "<"].iter().any(|word| contains(inside, word))
 }
 
 /// `s`: begins with this word, and there are signs between its letters: s/cript, scr\ipt

@@ -586,8 +586,11 @@ impl Filter {
             }
             let is_worth_it = length >= 3 && judge::is_worth_reading(t.bytes_of(text), present);
             // A request that needs more than this is refused, so nobody has to read the rest of it.
-            let (kinds, work) =
-                if is_worth_it && t.work <= effort::MOST { judge::search(model, t.bytes_of(text)) } else { (Kinds::default(), 0) };
+            let (kinds, work) = if is_worth_it && t.work <= effort::MOST {
+                judge::search(model, t.bytes_of(text), t.holds_files(value))
+            } else {
+                (Kinds::default(), 0)
+            };
             t.work += work;
             wanted.iter().filter(|(_, kind)| !kinds.has(*kind)).for_each(|(r, _)| rules.unset(*r));
         }

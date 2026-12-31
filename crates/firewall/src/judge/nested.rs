@@ -139,11 +139,11 @@ pub fn may_be_base64(s: &[u8]) -> bool {
     s.len() >= SHORTEST && super::first(s, |c| !is_part(c)).is_none()
 }
 
-/// The texts that an application finds when it decodes a value in base64. What comes out of an ordinary word or number is no text, and neither is a
+/// The texts that an application finds when it decodes a value in base64, and whether they are the parts of a token for a login. What comes out of an ordinary word or number is no text, and neither is a
 /// packed record with some words in it, such as the beacons of advertisers.
-pub fn of_base64(s: &[u8]) -> Vec<Vec<u8>> {
+pub fn of_base64(s: &[u8]) -> (Vec<Vec<u8>>, bool) {
     if !may_be_base64(s) {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     // Authorization: Bearer eyJhbGciOi….eyJzdWIiOi….…
     let token = memchr(b' ', s).filter(|at| s[..*at].iter().all(u8::is_ascii_alphabetic)).map(|at| &s[at + 1..]);
@@ -155,8 +155,7 @@ pub fn of_base64(s: &[u8]) -> Vec<Vec<u8>> {
         base64_decode(part, true, &mut text);
         text
     });
-    // Lines are a file that somebody stores or sends: a script for a repository, a Secret of Kubernetes, something attached to a mail.
-    decoded.filter(|text| is_text(text) && (is_token || memchr(b'\n', text).is_none())).collect()
+    (decoded.filter(|text| is_text(text)).collect(), is_token)
 }
 
 fn is_text(s: &[u8]) -> bool {
