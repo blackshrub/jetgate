@@ -371,8 +371,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   1 MB, 19% less for an upload of 1 MB and 11% to 15% less for a response of 1 KB. A quiet connection takes 7.4 KB of memory, before it was
   24.7 KB. On a line that loses 1% of the packets, downloads are 35% faster. Your configuration stays as it is.
   [The measurement](docs/numbers.md#http3-in-version-11) shows how to repeat this.
-- **Many new HTTP/3 clients at once:** jetgate now collects their packets while it is busy with other handshakes. With the usual settings of
-  Linux, the kernel threw many of them away, and each cost its client a second or longer. Visitors who have a connection are served first.
+- **Many HTTP/3 clients at once:** jetgate now collects their packets while it is busy with others. With the usual settings of Linux, the
+  kernel threw many of them away, and each cost its client a second or longer. A worker that has more to do than it can handle reads the
+  packets in short turns and gives a third of its time to new visitors. All 2,000 clients of a full worker got responses in our test.
 - **HTTP/3 on many cores:** new clients are spread evenly over all workers. Before, some workers of a server with 96 cores received almost half
   as many again as others.
 - **io_uring on Ubuntu 24.04:** kernels from 6.8.0-136 on refuse a correct request for receive buffers

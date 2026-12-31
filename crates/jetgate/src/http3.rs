@@ -1,11 +1,11 @@
-//! Clients that speak HTTP/3. All those of a worker come in through one socket, which three tasks look after: one takes the
-//! datagrams, one goes on with the handshakes, and one sends what the answers and the protocol have made of them.
+//! Clients that speak HTTP/3. All those of a worker come in through one socket, which four tasks look after: one takes the
+//! datagrams, one reads them, one goes on with the handshakes, and one sends what the answers and the protocol have made of them.
 use crate::{
     buffers::Kind,
     datagram::{self, Message},
     doors::Ways,
     faults, http,
-    runtime::{Ask, Asked, Bell, Keep, Turn, here, received, sleep},
+    runtime::{Ask, Asked, Bell, Keep, Turn, give_way, here, received, sleep},
     say,
     server::{self, Guest},
     streams::{self, Carrier, Incoming},
@@ -39,13 +39,16 @@ const SLACK: Duration = Duration::from_millis(1);
 /// So much of a request's body is brought at once.
 const PIECE: usize = 64 * 1024;
 
-/// So many bytes of handshakes may wait for their turn. A kernel with its usual settings has room for a tenth of that.
+/// So many bytes may wait for their turn, and as many of handshakes. A kernel with its usual settings has room for a tenth of that.
 const WAITING: usize = 4 * 1024 * 1024;
-/// Handshakes go on for so long in one turn. One alone may take longer.
+/// What one that waits needs beside its bytes, more or less.
+const PLACE: usize = 128;
+/// Datagrams are read for so long in one turn, and handshakes go on for so long. One alone may take longer.
 const TURN: Duration = Duration::from_micros(250);
-
-/// So many messages of the kernel are taken between two handshakes.
-const AT_ONCE: usize = 256;
+/// Handshakes get a third of the time while others are at work, but no more than this in one turn.
+const LONGEST: Duration = Duration::from_millis(2);
+/// With fewer that wait, the kernel has none that did not come along with them.
+const MANY: usize = 8;
 
 /// What takes and sends the datagrams of a door.
 pub struct Shared {
@@ -53,6 +56,11 @@ pub struct Shared {
     streams: RefCell<Map<Stream, Rc<streams::Stream>>>,
     /// Rings when there may be something to send.
     bell: Bell,
+    /// What has come and is not read yet.
+    arrived: RefCell<Waiting>,
+    /// Rings when something waits there.
+    arrives: Bell,
+    /// What belongs to clients whose handshake is not over yet.
     waiting: RefCell<Waiting>,
     /// Rings when something waits there.
     waits: Bell,
@@ -101,6 +109,8 @@ pub fn start(
         http: RefCell::new(http),
         streams: RefCell::default(),
         bell: Bell::default(),
+        arrived: RefCell::default(),
+        arrives: Bell::default(),
         waiting: RefCell::default(),
         waits: Bell::default(),
         state: Cell::new(State::Open),
@@ -111,34 +121,38 @@ pub fn start(
         ways: RefCell::new(ways),
     });
     let (own, from) = (shared.clone(), socket.clone());
-    shared.receiver.set(here().spawn(faults::ever(move || receive(own.clone(), from.clone(), News::new(door)))));
+    shared.receiver.set(here().spawn(faults::ever(move || receive(own.clone(), from.clone()))));
+    let (own, from) = (shared.clone(), socket.clone());
+    here().spawn(faults::ever(move || read(own.clone(), from.clone(), News::new(door))));
     let own = shared.clone();
-    let from = socket.clone();
-    here().spawn(faults::ever(move || shake_hands(own.clone(), from.clone(), News::new(door))));
+    here().spawn(faults::ever(move || shake_hands(own.clone(), News::new(door))));
     let own = shared.clone();
     here().spawn(faults::ever(move || send(own.clone(), socket.clone(), News::new(door))));
     Some(shared)
 }
 
-/// Datagrams of clients whose handshake is not over yet. The kernel keeps few of them and throws away the others, and whoever loses its first
-/// one waits a second until it tries again.
+/// Datagrams that wait for their turn. The kernel keeps few of them and throws away the others. Whoever loses one waits until it tries again,
+/// and with its first one that takes a second.
 #[derive(Default)]
 struct Waiting {
     datagrams: VecDeque<Datagram>,
     bytes: usize,
 }
 
+/// One, or several of one client that came together.
 struct Datagram {
     from: SocketAddr,
     to: Option<IpAddr>,
     mark: Option<u8>,
+    segment: usize,
     bytes: BytesMut,
 }
 
 impl Waiting {
     fn add(&mut self, datagram: Datagram) {
-        if self.bytes + datagram.bytes.len() <= WAITING {
-            self.bytes += datagram.bytes.len();
+        let size = datagram.bytes.len() + PLACE;
+        if self.bytes + size <= WAITING {
+            self.bytes += size;
             self.datagrams.push_back(datagram);
         }
     }
@@ -149,7 +163,7 @@ impl Waiting {
             self.datagrams.shrink_to(64);
             return None;
         };
-        self.bytes -= next.bytes.len();
+        self.bytes -= next.bytes.len() + PLACE;
         Some(next)
     }
 }
@@ -193,7 +207,7 @@ impl Handler for News {
 }
 
 /// Takes in datagrams until all clients have left.
-async fn receive(shared: Rc<Shared>, socket: Arc<OwnedFd>, mut news: News) {
+async fn receive(shared: Rc<Shared>, socket: Arc<OwnedFd>) {
     while !shared.is_over() {
         let way = shared.way.borrow().clone();
         if shared.is_moving.replace(false) {
@@ -212,8 +226,7 @@ async fn receive(shared: Rc<Shared>, socket: Arc<OwnedFd>, mut news: News) {
             .await;
             let buffer = received(result, flags);
             if let Some(batch) = datagram::read(if way.is_some() { datagram::inner(&buffer) } else { &buffer }) {
-                // Otherwise one client could stop the door for all others.
-                faults::only(|| shared.take(&batch, &mut news));
+                shared.arrive(&batch);
             }
             if asked.is_over() {
                 break -result.min(0);
@@ -223,16 +236,45 @@ async fn receive(shared: Rc<Shared>, socket: Arc<OwnedFd>, mut news: News) {
     }
 }
 
+/// Reads what has arrived, a part of it in each round, so that the kernel is asked again before it has to throw something away.
+async fn read(shared: Rc<Shared>, socket: Arc<OwnedFd>, mut news: News) {
+    let mut room = Vec::new();
+    loop {
+        let is_called = || (shared.is_over() || !shared.arrived.borrow().datagrams.is_empty()).then_some(());
+        let _ = shared.arrives.wait(is_called).await;
+        if shared.is_over() {
+            return;
+        }
+        // What the kernel has handed over is there by now, so what it still has comes after it.
+        if shared.arrived.borrow().datagrams.len() >= MANY && shared.way.borrow().is_none() {
+            shared.empty(&socket, &mut room);
+        } else {
+            room = Vec::new();
+        }
+        let start = Instant::now();
+        while start.elapsed() < TURN {
+            let Some(next) = shared.arrived.borrow_mut().next() else { break };
+            // Otherwise one client could stop the door for all others.
+            faults::only(|| shared.take(next, &mut news));
+        }
+        if !shared.arrived.borrow().datagrams.is_empty() {
+            give_way().await;
+        }
+    }
+}
+
 /// Goes on with the handshakes that wait, a few in each round. In between those who have a connection are served.
-async fn shake_hands(shared: Rc<Shared>, socket: Arc<OwnedFd>, mut news: News) {
+async fn shake_hands(shared: Rc<Shared>, mut news: News) {
     loop {
         let is_called = || (shared.is_over() || !shared.waiting.borrow().datagrams.is_empty()).then_some(());
         let _ = shared.waits.wait(is_called).await;
+        let start = Instant::now();
         Turn::to_begin_heavy().await;
         if shared.is_over() {
             return;
         }
-        faults::only(|| shared.go_on(&socket, &mut news));
+        let turn = (start.elapsed() / 2).clamp(TURN, LONGEST);
+        faults::only(|| shared.go_on(turn, &mut news));
     }
 }
 
@@ -315,6 +357,7 @@ impl Sender {
             // Nobody calls it any more. Visitors who are known to it would count as if they were here.
             self.shared.http.borrow_mut().clear();
             here().wake(self.shared.receiver.get());
+            self.shared.arrives.ring();
             self.shared.waits.ring();
             return Poll::Ready(());
         }
@@ -441,24 +484,31 @@ impl Shared {
         self.state.get() == State::Over
     }
 
+    /// Has this wait until it is read, unless it is for a server before this one.
+    fn arrive(&self, batch: &datagram::Batch) {
+        let datagram::Batch { from, to, mark, segment, bytes, .. } = *batch;
+        let size = if self.ways.borrow().is_empty() { bytes.len() } else { segment };
+        for part in bytes.chunks(size.max(1)).filter(|part| !self.pass_on(batch, part)) {
+            self.arrived.borrow_mut().add(Datagram { from, to, mark, segment, bytes: part.into() });
+        }
+        self.arrives.ring();
+    }
+
     /// Takes in what one client has sent.
-    fn take(self: &Rc<Self>, batch: &datagram::Batch, news: &mut News) {
+    fn take(self: &Rc<Self>, datagram: Datagram, news: &mut News) {
         let now = Instant::now();
-        let mut rest = BytesMut::from(batch.bytes);
+        let Datagram { from, to, mark, segment, bytes: mut rest } = datagram;
         let mut http = self.http.borrow_mut();
         while !rest.is_empty() {
-            let one = rest.split_to(batch.segment.min(rest.len()));
-            if self.pass_on(batch, &one) {
-                continue;
-            }
+            let one = rest.split_to(segment.min(rest.len()));
             let mut waiting = self.waiting.borrow_mut();
             // What comes after a part of its handshake must not overtake it.
             if is_handshake(&one) || !waiting.datagrams.is_empty() && http.is_shaking_hands(&one) {
-                waiting.add(Datagram { from: batch.from, to: batch.to, mark: batch.mark, bytes: one });
+                waiting.add(Datagram { from, to, mark, segment: one.len(), bytes: one });
                 self.waits.ring();
                 continue;
             }
-            http.receive(now, batch.from, batch.to, batch.mark, one, news);
+            http.receive(now, from, to, mark, one, news);
         }
         drop(http);
         self.spread(news);
@@ -466,16 +516,12 @@ impl Shared {
     }
 
     /// Goes on with handshakes until the turn is over.
-    fn go_on(self: &Rc<Self>, socket: &OwnedFd, news: &mut News) {
-        let (start, mut room) = (Instant::now(), Vec::new());
+    fn go_on(self: &Rc<Self>, turn: Duration, news: &mut News) {
+        let start = Instant::now();
         let mut now = start;
-        while now - start < TURN {
-            let Some(Datagram { from, to, mark, bytes }) = self.waiting.borrow_mut().next() else { break };
+        while now - start < turn {
+            let Some(Datagram { from, to, mark, bytes, .. }) = self.waiting.borrow_mut().next() else { break };
             self.http.borrow_mut().receive(now, from, to, mark, bytes, news);
-            // While many come at once, the room that the kernel has is full after one handshake.
-            if !self.waiting.borrow().datagrams.is_empty() && self.way.borrow().is_none() {
-                self.empty(socket, &mut room, news);
-            }
             now = Instant::now();
         }
         self.spread(news);
@@ -483,13 +529,13 @@ impl Shared {
     }
 
     /// Takes what the kernel has at this moment.
-    fn empty(self: &Rc<Self>, socket: &OwnedFd, room: &mut Vec<u8>, news: &mut News) {
+    fn empty(&self, socket: &OwnedFd, room: &mut Vec<u8>) {
         room.resize(Kind::Wide.size(), 0);
-        for _ in 0..AT_ONCE {
+        while self.arrived.borrow().bytes < WAITING {
             // SAFETY: the bytes are ours, and there are so many of them.
             let length = unsafe { datagram::receive(socket.as_raw_fd(), room.as_mut_ptr(), room.len()) };
             let Some(batch) = usize::try_from(length).ok().and_then(|length| datagram::read(&room[..length])) else { break };
-            self.take(&batch, news);
+            self.arrive(&batch);
         }
     }
 
@@ -559,12 +605,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn handshakes_that_wait_take_no_more_room_than_they_may() {
-        let datagram = || Datagram { from: ([10, 0, 0, 1], 5000).into(), to: None, mark: None, bytes: BytesMut::zeroed(1200) };
+    fn datagrams_that_wait_take_no_more_room_than_they_may() {
+        let bytes = || BytesMut::zeroed(1200);
+        let datagram = || Datagram { from: ([10, 0, 0, 1], 5000).into(), to: None, mark: None, segment: 1200, bytes: bytes() };
         let mut waiting = Waiting::default();
         (0..5000).for_each(|_| waiting.add(datagram()));
-        let most = WAITING / 1200;
-        assert_eq!((waiting.datagrams.len(), waiting.bytes), (most, most * 1200));
+        let most = WAITING / (1200 + PLACE);
+        assert_eq!((waiting.datagrams.len(), waiting.bytes), (most, most * (1200 + PLACE)));
         // As soon as one has had its turn, there is room for another one.
         assert!(waiting.next().is_some());
         waiting.add(datagram());
