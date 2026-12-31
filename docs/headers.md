@@ -87,7 +87,7 @@ If an application reports the wrong encoding, use `charset utf-8 from windows-12
 | `header NAME VALUE ok` | Sets the header only for responses that are not errors. An error keeps the header of the application. |
 | `hide X-Debug-Token` | Removes a header of the application. `hide -X-Generator` allows it again. |
 | `expires 30d` | The browser may use its copy for 30 days. |
-| `expires at 03:00` | The browser may use its copy until this time of day comes next, in the time zone of the server. |
+| `expires at 03:00` | The browser may use its copy until the next 03:00 in the server's time zone. If the clock skips the chosen time, the copy expires the next day. If it occurs twice, the next occurrence counts. |
 | `expires never` | The browser may use its copy for 10 years. Intended for files that receive a new name when they change. |
 | `expires always` | The browser asks before every use whether the file has changed. |
 | `expires off` | jetgate adds no such header, for example in a path of a site with `expires 30d`. The header of the application remains. |

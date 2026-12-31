@@ -149,7 +149,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - Each site now has its own configuration file. Previously, `jetgate setup FILE` wrote one file for all sites.
 - In files of nginx, the last `map`, `geo` or `split_clients` of a variable counts, as in nginx. Programs that write a file for each site often
   repeat such a block in every file, and jetgate refused that.
-- [`expires at 03:00`](docs/headers.md) lets browsers use their copy until this time of day comes next. `expires @3h` in a file of nginx becomes this line.
+- [`expires at 03:00`](docs/headers.md) lets browsers use their copy until the next 03:00 in the server's time zone,
+  including days when the clocks change. `expires @3h` in a file of nginx becomes this line.
 
 ### Firewall
 

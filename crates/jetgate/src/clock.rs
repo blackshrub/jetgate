@@ -137,10 +137,23 @@ pub fn written(format: &str, second: u64, is_local: bool) -> Vec<u8> {
     out
 }
 
-/// How many seconds it takes until this second of the day comes next. At the second itself, that is tomorrow.
+/// Seconds until this time of day next appears on the server's clock.
 pub fn until(second: u32, now: u64) -> u64 {
-    let left = (u64::from(second) + 86_400 - now % 86_400) % 86_400;
-    if left == 0 { 86_400 } else { left }
+    until_in(second, now, local_offset)
+}
+
+fn until_in(second: u32, now: u64, offset: impl Fn(u64) -> i64) -> u64 {
+    let left = |zone: i64| (i64::from(second) - 1 - (now % 86_400) as i64 - zone).rem_euclid(86_400) as u64 + 1;
+    let here = offset(now);
+    let wait = left(here);
+    let there = offset(now + wait);
+    if here == there {
+        return wait;
+    }
+    // When the clock turns back, the same time may come again today. If the new offset would put
+    // the answer before the change, the clock skips that time or it has already passed today.
+    let changed = left(there);
+    if offset(now + changed) == there { changed } else { changed + 86_400 }
 }
 
 /// The seconds that local time is ahead of UTC, which change with summer time.
@@ -185,8 +198,20 @@ mod tests {
     #[test]
     fn a_time_of_day_comes_today_or_tomorrow() {
         let day = 20_000 * 86_400_u64;
-        let left = |second: u32, now: u64| until(second, day + now);
+        let left = |second: u32, now: u64| until_in(second, day + now, |_| 0);
         assert_eq!([left(10_800, 0), left(10_800, 10_799), left(10_800, 10_800), left(0, 1)], [10_800, 1, 86_400, 86_399]);
+    }
+
+    #[test]
+    fn the_next_local_time_can_be_skipped_or_repeated() {
+        let spring = |t| if t < 7200 { 0 } else { 3600 };
+        assert_eq!(until_in(10_800, 0, spring), 7200);
+        assert_eq!(until_in(9000, 0, spring), 86_400 + 5400);
+        let autumn = |t| if t < 10_800 { 0 } else { -3600 };
+        assert_eq!(until_in(10_800, 0, autumn), 14_400);
+        assert_eq!(until_in(9000, 0, autumn), 9000);
+        assert_eq!(until_in(9000, 9000, autumn), 3600);
+        assert_eq!(until_in(9000, 12_600, autumn), 86_400);
     }
 
     #[test]
