@@ -1,11 +1,11 @@
-//! Clients that speak HTTP/3. All those of a worker come in through one socket, which two tasks look after: one takes the
-//! datagrams, the other sends what the answers and the protocol have made of them.
+//! Clients that speak HTTP/3. All those of a worker come in through one socket, which three tasks look after: one takes the
+//! datagrams, one goes on with the handshakes, and one sends what the answers and the protocol have made of them.
 use crate::{
     buffers::Kind,
     datagram::{self, Message},
     doors::Ways,
     faults, http,
-    runtime::{Ask, Asked, Bell, Keep, here, received, sleep},
+    runtime::{Ask, Asked, Bell, Keep, Turn, here, received, sleep},
     say,
     server::{self, Guest},
     streams::{self, Carrier, Incoming},
@@ -15,13 +15,14 @@ use io_uring::types::Timespec;
 use protocols::{
     Fields,
     bytes::BytesMut,
-    http3::{Arrival, Body, Endpoint, Handler, Home, Limits, Map, Stream, home},
+    http3::{Arrival, Body, Endpoint, Handler, Home, Limits, Map, Stream, home, is_handshake},
 };
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     future::poll_fn,
     mem,
+    net::{IpAddr, SocketAddr},
     os::fd::{AsRawFd, OwnedFd},
     rc::Rc,
     sync::Arc,
@@ -38,12 +39,23 @@ const SLACK: Duration = Duration::from_millis(1);
 /// So much of a request's body is brought at once.
 const PIECE: usize = 64 * 1024;
 
+/// So many bytes of handshakes may wait for their turn. A kernel with its usual settings has room for a tenth of that.
+const WAITING: usize = 4 * 1024 * 1024;
+/// Handshakes go on for so long in one turn. One alone may take longer.
+const TURN: Duration = Duration::from_micros(250);
+
+/// So many messages of the kernel are taken between two handshakes.
+const AT_ONCE: usize = 256;
+
 /// What takes and sends the datagrams of a door.
 pub struct Shared {
     http: RefCell<Endpoint<Guest>>,
     streams: RefCell<Map<Stream, Rc<streams::Stream>>>,
     /// Rings when there may be something to send.
     bell: Bell,
+    waiting: RefCell<Waiting>,
+    /// Rings when something waits there.
+    waits: Bell,
     state: Cell<State>,
     /// The task that takes the datagrams.
     receiver: Cell<u32>,
@@ -89,6 +101,8 @@ pub fn start(
         http: RefCell::new(http),
         streams: RefCell::default(),
         bell: Bell::default(),
+        waiting: RefCell::default(),
+        waits: Bell::default(),
         state: Cell::new(State::Open),
         receiver: Cell::default(),
         is_left: Cell::default(),
@@ -99,8 +113,45 @@ pub fn start(
     let (own, from) = (shared.clone(), socket.clone());
     shared.receiver.set(here().spawn(faults::ever(move || receive(own.clone(), from.clone(), News::new(door)))));
     let own = shared.clone();
+    let from = socket.clone();
+    here().spawn(faults::ever(move || shake_hands(own.clone(), from.clone(), News::new(door))));
+    let own = shared.clone();
     here().spawn(faults::ever(move || send(own.clone(), socket.clone(), News::new(door))));
     Some(shared)
+}
+
+/// Datagrams of clients whose handshake is not over yet. The kernel keeps few of them and throws away the others, and whoever loses its first
+/// one waits a second until it tries again.
+#[derive(Default)]
+struct Waiting {
+    datagrams: VecDeque<Datagram>,
+    bytes: usize,
+}
+
+struct Datagram {
+    from: SocketAddr,
+    to: Option<IpAddr>,
+    mark: Option<u8>,
+    bytes: BytesMut,
+}
+
+impl Waiting {
+    fn add(&mut self, datagram: Datagram) {
+        if self.bytes + datagram.bytes.len() <= WAITING {
+            self.bytes += datagram.bytes.len();
+            self.datagrams.push_back(datagram);
+        }
+    }
+
+    fn next(&mut self) -> Option<Datagram> {
+        let Some(next) = self.datagrams.pop_front() else {
+            // After thousands of them, their places would stay for ever.
+            self.datagrams.shrink_to(64);
+            return None;
+        };
+        self.bytes -= next.bytes.len();
+        Some(next)
+    }
 }
 
 /// What the endpoint has to tell while nobody else can use it.
@@ -169,6 +220,19 @@ async fn receive(shared: Rc<Shared>, socket: Arc<OwnedFd>, mut news: News) {
             }
         };
         recover(error).await;
+    }
+}
+
+/// Goes on with the handshakes that wait, a few in each round. In between those who have a connection are served.
+async fn shake_hands(shared: Rc<Shared>, socket: Arc<OwnedFd>, mut news: News) {
+    loop {
+        let is_called = || (shared.is_over() || !shared.waiting.borrow().datagrams.is_empty()).then_some(());
+        let _ = shared.waits.wait(is_called).await;
+        Turn::to_begin_heavy().await;
+        if shared.is_over() {
+            return;
+        }
+        faults::only(|| shared.go_on(&socket, &mut news));
     }
 }
 
@@ -251,6 +315,7 @@ impl Sender {
             // Nobody calls it any more. Visitors who are known to it would count as if they were here.
             self.shared.http.borrow_mut().clear();
             here().wake(self.shared.receiver.get());
+            self.shared.waits.ring();
             return Poll::Ready(());
         }
         self.look_later(now);
@@ -366,11 +431,46 @@ impl Shared {
             if self.pass_on(batch, &one) {
                 continue;
             }
+            let mut waiting = self.waiting.borrow_mut();
+            // What comes after a part of its handshake must not overtake it.
+            if is_handshake(&one) || !waiting.datagrams.is_empty() && http.is_shaking_hands(&one) {
+                waiting.add(Datagram { from: batch.from, to: batch.to, mark: batch.mark, bytes: one });
+                self.waits.ring();
+                continue;
+            }
             http.receive(now, batch.from, batch.to, batch.mark, one, news);
         }
         drop(http);
         self.spread(news);
         self.bell.ring();
+    }
+
+    /// Goes on with handshakes until the turn is over.
+    fn go_on(self: &Rc<Self>, socket: &OwnedFd, news: &mut News) {
+        let (start, mut room) = (Instant::now(), Vec::new());
+        let mut now = start;
+        while now - start < TURN {
+            let Some(Datagram { from, to, mark, bytes }) = self.waiting.borrow_mut().next() else { break };
+            self.http.borrow_mut().receive(now, from, to, mark, bytes, news);
+            // While many come at once, the room that the kernel has is full after one handshake.
+            if !self.waiting.borrow().datagrams.is_empty() && self.way.borrow().is_none() {
+                self.empty(socket, &mut room, news);
+            }
+            now = Instant::now();
+        }
+        self.spread(news);
+        self.bell.ring();
+    }
+
+    /// Takes what the kernel has at this moment.
+    fn empty(self: &Rc<Self>, socket: &OwnedFd, room: &mut Vec<u8>, news: &mut News) {
+        room.resize(Kind::Wide.size(), 0);
+        for _ in 0..AT_ONCE {
+            // SAFETY: the bytes are ours, and there are so many of them.
+            let length = unsafe { datagram::receive(socket.as_raw_fd(), room.as_mut_ptr(), room.len()) };
+            let Some(batch) = usize::try_from(length).ok().and_then(|length| datagram::read(&room[..length])) else { break };
+            self.take(&batch, news);
+        }
     }
 
     /// Has the requests hear what is new.
@@ -431,5 +531,25 @@ impl Carrier for Shared {
             self.http.borrow_mut().reset(number.into());
         }
         self.bell.ring();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handshakes_that_wait_take_no_more_room_than_they_may() {
+        let datagram = || Datagram { from: ([10, 0, 0, 1], 5000).into(), to: None, mark: None, bytes: BytesMut::zeroed(1200) };
+        let mut waiting = Waiting::default();
+        (0..5000).for_each(|_| waiting.add(datagram()));
+        let most = WAITING / 1200;
+        assert_eq!((waiting.datagrams.len(), waiting.bytes), (most, most * 1200));
+        // As soon as one has had its turn, there is room for another one.
+        assert!(waiting.next().is_some());
+        waiting.add(datagram());
+        assert_eq!(waiting.datagrams.len(), most);
+        while waiting.next().is_some() {}
+        assert_eq!(waiting.bytes, 0);
     }
 }

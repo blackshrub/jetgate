@@ -19,7 +19,7 @@ use std::{
     collections::HashMap,
     io::{BufRead, BufReader, ErrorKind, Write},
     net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
-    os::fd::FromRawFd,
+    os::fd::{AsRawFd, FromRawFd},
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -74,6 +74,16 @@ impl Client {
 
     /// One that has its connection. Each answer may send this much before the client has read some of it.
     fn with_window(server: &Server, tls: &Arc<ClientConfig>, window: u32) -> Self {
+        let mut client = Self::coming(server, tls, window);
+        client.until(|client| !client.quic.is_handshaking());
+        // Its control stream, with settings that say nothing.
+        let control = client.quic.streams().open(Dir::Uni).unwrap();
+        client.quic.send_stream(control).write(&[0, 4, 0]).unwrap();
+        client
+    }
+
+    /// One that has not said anything yet.
+    fn coming(server: &Server, tls: &Arc<ClientConfig>, window: u32) -> Self {
         let mut tls = ClientConfig::clone(tls);
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let mut config = quinn_proto::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
@@ -84,22 +94,21 @@ impl Client {
         let (handle, quic) = endpoint.connect(Instant::now(), config, server.address, "site.test").unwrap();
         let (answers, rest) = (HashMap::new(), HashMap::new());
         let host = "site.test".to_owned();
-        let mut client =
-            Self { socket: socket(), to: server.address, host, endpoint, handle, quic, answers, rest, reads: true, left: None };
-        client.until(|client| !client.quic.is_handshaking());
-        // Its control stream, with settings that say nothing.
-        let control = client.quic.streams().open(Dir::Uni).unwrap();
-        client.quic.send_stream(control).write(&[0, 4, 0]).unwrap();
-        client
+        Self { socket: socket(), to: server.address, host, endpoint, handle, quic, answers, rest, reads: true, left: None }
     }
 
-    /// Sends what there is to send, and waits a little for the server.
-    fn step(&mut self) {
+    /// Sends what there is to send.
+    fn send(&mut self) {
         let mut buffer = Vec::new();
         while let Some(transmit) = self.quic.poll_transmit(Instant::now(), 1, &mut buffer) {
             self.socket.send_to(&buffer, transmit.destination).unwrap();
             buffer.clear();
         }
+    }
+
+    /// Sends what there is to send, and waits a little for the server.
+    fn step(&mut self) {
+        self.send();
         let due = self.quic.poll_timeout().map_or(Duration::MAX, |at| at.saturating_duration_since(Instant::now()));
         self.socket.set_read_timeout(Some(due.clamp(Duration::from_micros(100), Duration::from_millis(5)))).unwrap();
         let mut datagram = vec![0; 2000];
@@ -108,7 +117,7 @@ impl Client {
             Ok((_, from)) if from != self.to => {}
             Ok((length, from)) => {
                 let datagram = datagram[..length].into();
-                match self.endpoint.handle(Instant::now(), from, None, None, datagram, &mut buffer) {
+                match self.endpoint.handle(Instant::now(), from, None, None, datagram, &mut Vec::new()) {
                     Some(DatagramEvent::ConnectionEvent(_, event)) => self.quic.handle_event(event),
                     other => assert!(other.is_none()),
                 }
@@ -432,6 +441,44 @@ fn slow_visitors_over_tls_hold_up_nobody_over_http3() {
             scope.spawn(move || check(has_ring, more));
         }
     });
+}
+
+/// When the kernel got the datagram that was read last. The first question only makes it take notes.
+fn came(socket: &UdpSocket) -> Duration {
+    const SIOCGSTAMPNS: libc::c_ulong = 0x8907;
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: the call writes one time there.
+    unsafe { libc::ioctl(socket.as_raw_fd(), SIOCGSTAMPNS as _, &raw mut time) };
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+/// When many clients begin at once, their handshakes take long. Nobody who has a connection waits for all of them.
+#[test]
+fn visitors_go_before_the_handshakes_of_others_over_http3() {
+    const MANY: usize = 400;
+    for has_ring in [true, false] {
+        let server = two_sites("respond 200 here", "respond 200", &[], has_ring);
+        let (mut visitor, tls) = (Client::new(&server), client(false, false));
+        assert_eq!(visitor.text("/"), "here");
+        let mut others: Vec<_> = (0..MANY).map(|_| Client::coming(&server, &tls, 100_000)).collect();
+        came(&visitor.socket);
+        others.iter().for_each(|other| _ = came(&other.socket));
+        // They all come before the visitor asks, while the server cannot do anything.
+        server.signal(libc::SIGSTOP);
+        others.iter_mut().for_each(Client::send);
+        let stream = visitor.get("/");
+        visitor.send();
+        server.signal(libc::SIGCONT);
+        assert_eq!(visitor.answer(stream).body, b"here");
+        let answered = came(&visitor.socket);
+        let before = others.iter().filter(|other| {
+            other.socket.set_read_timeout(Some(PATIENCE)).unwrap();
+            other.socket.recv(&mut [0; 2000]).unwrap();
+            came(&other.socket) < answered
+        });
+        let before = before.count();
+        assert!(before < MANY / 2, "{before} of {MANY} were served first, with io_uring: {has_ring}");
+    }
 }
 
 #[test]

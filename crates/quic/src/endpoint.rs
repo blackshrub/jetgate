@@ -86,6 +86,11 @@ impl<I: Ids> Endpoint<I> {
         (self.settings, self.sites) = (settings, sites);
     }
 
+    /// The connection of a datagram that is not part of a handshake.
+    pub fn open(&self, datagram: &[u8]) -> Option<usize> {
+        self.ours.get(datagram.get(1..1 + SIZE)?.first_chunk()?).copied()
+    }
+
     pub fn find(&self, from: SocketAddr, datagram: &[u8], answer: &mut Vec<u8>) -> Arrived {
         answer.clear();
         let head = packet::read(datagram, 0, SIZE);

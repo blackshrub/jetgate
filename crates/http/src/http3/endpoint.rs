@@ -46,6 +46,11 @@ pub fn home(datagram: &[u8]) -> Option<Home> {
     (id[2..4] == check(id)).then_some(Home { worker: id[0], generation: id[1] })
 }
 
+/// Whether this datagram begins with a part of a handshake.
+pub fn is_handshake(datagram: &[u8]) -> bool {
+    datagram.first().is_some_and(|&first| first >= 0x80)
+}
+
 fn check(id: &[u8; ID]) -> [u8; 2] {
     let [worker, generation, _, _, random @ ..] = *id;
     let home = u64::from(u16::from_le_bytes([worker, generation])).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -178,6 +183,12 @@ impl<V> Endpoint<V> {
         self.limits = limits.widened();
         self.quic.set(self.limits.settings(), sites);
         self.leaving = false;
+    }
+
+    /// Whether this datagram is for a connection whose handshake is not over yet.
+    pub fn is_shaking_hands(&self, datagram: &[u8]) -> bool {
+        let known = self.quic.open(datagram).and_then(|number| self.connections.get(number)?.as_ref());
+        known.is_some_and(|connection| connection.handshaking)
     }
 
     pub fn receive(

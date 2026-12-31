@@ -6,7 +6,7 @@ pub mod qpack;
 mod table;
 
 pub use connection::{Arrival, Body, Handler, Map, Stream};
-pub use endpoint::{Endpoint, Home, home};
+pub use endpoint::{Endpoint, Home, home, is_handshake};
 pub use handshake::Found;
 pub use quic::Transmit;
 
