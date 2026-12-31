@@ -110,6 +110,8 @@ shop.example.com {
 ```
 
 - `limit 100` applies to all workers together. A WebSocket connection counts for as long as it is open.
+- When a reload adds a limit, requests already running on that server count toward it. For example, if 12 requests are running
+  when you set `limit 10`, all 12 continue. The server receives another request once fewer than 10 remain active.
 - When both servers have reached 100 requests, up to 50 more wait for a maximum of 10 seconds, in the order of their arrival. Any further
   request receives status 503 immediately, and so does a request whose waiting time has expired. Without `queue`, no new request waits.
 - A client that disconnects gives up its place in the queue.

@@ -1,11 +1,12 @@
 //! What is known about each application: whether it is well, and whether it may be asked at all. All workers share it, so what one of them
 //! finds out holds for the others at once.
+use super::Queue;
 use crate::clock;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     mem,
     sync::{
-        Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak,
+        Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{
             AtomicBool, AtomicU32, AtomicU64,
             Ordering::{Relaxed, SeqCst},
@@ -39,10 +40,13 @@ pub struct Health {
     back: AtomicU64,
     /// A reload and a failure on another worker must agree on who decides when it is back.
     about: Mutex<About>,
-    /// The requests under way, as each worker counts them for itself.
-    busy: Mutex<Vec<Arc<AtomicU32>>>,
-    /// The same in one number, only for one that has a limit.
+    /// Workers without a limit count locally. A later limit must include their outstanding requests.
+    unlimited: Mutex<Vec<Arc<AtomicU32>>>,
+    has_unlimited: AtomicBool,
+    /// Requests admitted under a limit, shared by all workers.
     taken: AtomicU32,
+    /// Even a request that started without a limit can free a place after a reload.
+    pub(super) queue: OnceLock<Arc<Queue>>,
 }
 
 #[derive(Default)]
@@ -115,28 +119,43 @@ impl Health {
         new
     }
 
-    /// A count of requests for one worker. Only that worker writes it.
-    pub fn count(&self) -> Arc<AtomicU32> {
+    /// Only the worker that owns this count writes it.
+    pub fn unlimited_count(&self) -> Arc<AtomicU32> {
         let count = Arc::default();
-        let mut all = lock(&self.busy);
+        let mut all = lock(&self.unlimited);
         // Nobody else holds those of a configuration that is gone.
         all.retain(|count| Arc::strong_count(count) > 1);
         all.push(Arc::clone(&count));
+        self.has_unlimited.store(true, SeqCst);
         count
+    }
+
+    /// A limited group only needs the lock while a configuration without a limit is still around.
+    fn without_limit(&self) -> u32 {
+        if !self.has_unlimited.load(SeqCst) {
+            return 0;
+        }
+        let mut all = lock(&self.unlimited);
+        all.retain(|count| Arc::strong_count(count) > 1);
+        if all.is_empty() {
+            self.has_unlimited.store(false, SeqCst);
+        }
+        all.iter().map(|count| count.load(Relaxed)).sum()
     }
 
     /// How many requests are under way in all workers.
     pub fn busy(&self) -> u32 {
-        lock(&self.busy).iter().map(|count| count.load(Relaxed)).sum()
+        self.taken.load(SeqCst).saturating_add(self.without_limit())
     }
 
     /// Whether there is one of so many places left. All workers share them.
     pub fn has_place(&self, limit: u32) -> bool {
-        self.taken.load(SeqCst) < limit
+        self.busy() < limit
     }
 
     pub fn take_place(&self, limit: u32) -> bool {
-        self.taken.fetch_update(SeqCst, SeqCst, |taken| (taken < limit).then_some(taken + 1)).is_ok()
+        let left = limit.saturating_sub(self.without_limit());
+        self.taken.fetch_update(SeqCst, SeqCst, |taken| (taken < left).then(|| taken + 1)).is_ok()
     }
 
     pub fn give_place_back(&self) {
@@ -478,11 +497,11 @@ mod tests {
     fn requests_are_counted_over_all_workers_and_groups() {
         let address = "192.0.2.2:7001";
         let [first, second] = ["health-c", "health-d"].map(|group| Health::of(group, address));
-        let counts = [first.count(), first.count(), second.count()];
+        let counts = [first.unlimited_count(), first.unlimited_count(), second.unlimited_count()];
         counts.iter().zip([1, 2, 4]).for_each(|(count, busy)| count.store(busy, Relaxed));
         assert_eq!((first.busy(), busy(address), busy("192.0.2.2:7009")), (3, 7, 0));
         drop(counts);
-        first.count();
-        assert_eq!((first.busy(), lock(&first.busy).len()), (0, 1), "counts that nobody writes any more are gone");
+        assert_eq!((first.busy(), lock(&first.unlimited).len()), (0, 0), "counts that nobody writes any more are gone");
+        assert!(!first.has_unlimited.load(SeqCst));
     }
 }

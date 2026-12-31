@@ -238,17 +238,11 @@ impl Group {
 
 #[test]
 fn a_periodic_check_does_not_pass_the_first_waiter() {
-    use super::{Names, single};
     use crate::runtime::tests::in_both;
-    use std::rc::Rc;
 
     in_both(|| async {
-        let mut group = single("127.0.0.1:8078", &Names::default()).unwrap();
-        let queue = Arc::new(Queue::default());
-        let member = Rc::get_mut(&mut group.members[0]).unwrap();
-        member.limit = 1;
-        member.queue = Some(queue.clone());
-        group.queue = Some(queue.clone());
+        let mut group = reload::group("periodic", 8078, 1, true, None);
+        let queue = group.queue.as_ref().unwrap();
         group.queue_limit = Some((2, LOOK_AGAIN + Duration::from_millis(20)));
         for own in [None, Some(0)] {
             let busy = Busy::new(&group.members[0]).unwrap();
@@ -269,7 +263,7 @@ mod reload {
     use config::model;
     use std::{net::Ipv4Addr, sync::mpsc};
 
-    fn group(name: &str, port: u16, limit: u32, queued: bool, before: Option<&Group>) -> Group {
+    pub(super) fn group(name: &str, port: u16, limit: u32, queued: bool, before: Option<&Group>) -> Group {
         let member = model::Member {
             address: model::Address::Ip(Ipv4Addr::LOCALHOST.into(), port),
             weight: 1,
@@ -295,6 +289,40 @@ mod reload {
             None,
         );
         (place, received)
+    }
+
+    #[test]
+    fn a_new_limit_counts_in_flight_requests_from_all_workers() {
+        let name = "first-limit";
+        let old = group(name, 8074, 0, false, None);
+        let other = group(name, 8074, 0, false, None);
+        let first = Busy::new(&old.members[0]).unwrap();
+        let second = Busy::new(&other.members[0]).unwrap();
+        let new = group(name, 8074, 2, false, Some(&old));
+        let member = &new.members[0];
+        assert_eq!(member.health.busy(), 2);
+        assert!(!member.has_room());
+        assert!(matches!(new.choose(b"", &Tried::default(), None), Err(Refused::Full)));
+        drop(first);
+        let third = Busy::new(member).unwrap();
+        assert_eq!(member.health.busy(), 2);
+        assert!(Busy::new(member).is_none());
+        drop(second);
+        drop(third);
+        assert_eq!(member.health.busy(), 0);
+        assert!(member.has_room());
+    }
+
+    #[test]
+    fn an_unlimited_request_releases_a_place_in_a_later_queue() {
+        let name = "first-limit-queue";
+        let old = group(name, 8075, 0, false, None);
+        let busy = Busy::new(&old.members[0]).unwrap();
+        let new = group(name, 8075, 1, true, Some(&old));
+        let queue = Queue::of(name);
+        let (_place, called) = waiting(&queue, &new);
+        drop(busy);
+        assert_eq!(called.try_recv(), Ok(()));
     }
 
     #[test]

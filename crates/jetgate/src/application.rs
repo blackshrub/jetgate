@@ -184,8 +184,6 @@ pub struct Member {
     slow_start: u64,
     /// Only where that decides who gets a request.
     usual: Option<Cell<Usual>>,
-    /// Who has to know when one of them ends.
-    queue: Option<Arc<Queue>>,
     /// What all workers know about it.
     pub health: Arc<Health>,
     credit: Cell<i64>,
@@ -388,6 +386,9 @@ impl Member {
         let name = written(&member.address);
         let health = Health::of(&group.name, &name);
         health.expect_checks(group.check.is_some());
+        if let Some(queue) = queue.filter(|_| member.limit > 0) {
+            health.queue.get_or_init(|| queue.clone());
+        }
         Self {
             name,
             place,
@@ -399,8 +400,7 @@ impl Member {
             limit: member.limit,
             slow_start: member.slow_start.as_millis() as u64,
             usual: matches!(group.pick, Pick::Fastest).then(Cell::default),
-            queue: queue.cloned(),
-            busy: health.count(),
+            busy: if member.limit == 0 { health.unlimited_count() } else { Arc::default() },
             health,
             credit: Cell::new(0),
             turn: Cell::new(0),
@@ -508,7 +508,7 @@ impl Member {
     fn is_like(&self, other: &Self) -> bool {
         let words =
             |member: &Self| (member.weight, member.is_backup, member.is_down, member.failures, member.pause, member.keep, member.keep_time);
-        let limits = |member: &Self| (member.limit, member.queue.is_some(), member.slow_start, member.is_timed());
+        let limits = |member: &Self| (member.limit, member.slow_start, member.is_timed());
         self.name == other.name && words(self) == words(other) && limits(self) == limits(other)
     }
 
@@ -732,7 +732,9 @@ impl Drop for Busy {
         member.busy.store(member.busy.load(Relaxed).saturating_sub(1), Relaxed);
         if member.limit > 0 {
             member.health.give_place_back();
-            member.queue.iter().for_each(|queue| queue.call(member));
+        }
+        if let Some(queue) = member.health.queue.get() {
+            queue.call(member);
         }
     }
 }
@@ -1034,6 +1036,10 @@ mod tests {
 
     /// A group with these members, and how to choose one of them.
     fn group(name: &str, pick: Pick, members: &[(u32, u64)]) -> Group {
+        with_limit(name, pick, members, 0)
+    }
+
+    fn with_limit(name: &str, pick: Pick, members: &[(u32, u64)], limit: u32) -> Group {
         // A pause is for an address in all groups, also in those of tests that run at the same time.
         let mut own = DefaultHasher::new();
         name.hash(&mut own);
@@ -1045,7 +1051,7 @@ mod tests {
             down: false,
             failures: 1,
             pause: Duration::from_secs(10),
-            limit: 0,
+            limit,
             slow_start: Duration::from_millis(slow),
         };
         let members = members.iter().enumerate().map(member).collect();
@@ -1196,10 +1202,9 @@ mod tests {
 
     #[test]
     fn a_probe_after_failures_goes_to_a_member_with_room() {
-        let mut group = group("probing", Pick::Turns, &[(1, 0), (1, 0)]);
-        for member in &mut group.members {
+        let group = with_limit("probing", Pick::Turns, &[(1, 0), (1, 0)], 1);
+        for member in &group.members {
             member.health.expect_checks(true);
-            Rc::get_mut(member).unwrap().limit = 1;
         }
         let _first = Busy::new(&group.members[0]).unwrap();
         group.members[1].health.leave_out("failed");
