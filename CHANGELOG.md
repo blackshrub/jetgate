@@ -47,7 +47,8 @@ within version 1.
 
 ### Changes of the configuration
 
-- `jetgate changes` lists every configuration that was in use, and `jetgate back` returns to an earlier one.
+- [`jetgate changes`](docs/running.md#returning-to-an-earlier-configuration) lists saved configurations and backups. After a rejected
+  reload, `jetgate back` gives separate commands to inspect the rejected edits and restore the previous running configuration.
 
 ### Reliability and HTTP
 
@@ -57,6 +58,8 @@ within version 1.
   `s-maxage`. A successful revalidation starts a new age calculation.
 - `respond` omits content for 204, 205 and 304. The configuration check rejects an interim status as a final response.
 - Enabling health checks during a failure no longer keeps a recovered application out of service.
+- Requests in the [queue](docs/applications.md#connection-limits-and-request-queue) keep their place when a reload changes
+  connection limits or disables the queue. Each free slot goes to the first request that can use it.
 - Imports from Caddy preserve upload and buffer limits in bytes. Configuration history shows when a link points to a different file with
   identical contents.
 - Certificate renewal checks calendar dates and time zone offsets. Request duration totals in metrics and `jetgate top` stay accurate on

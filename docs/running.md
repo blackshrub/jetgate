@@ -41,8 +41,8 @@ Changes to the lines `workers` and `user` take effect with the next `jetgate res
 
 ## Returning to an Earlier Configuration
 
-jetgate keeps every configuration that was in use. `jetgate changes` lists them with the time, the user and the files that changed, and
-`jetgate back` puts one of them back and takes it over at once:
+`jetgate changes` lists saved configurations with the time, user and files that changed. Use `jetgate back` to restore a configuration
+and put it into use immediately.
 
 ```text
 $ jetgate changes
@@ -56,7 +56,14 @@ $ jetgate back 11
 
 `jetgate changes 12` shows the lines that change 12 altered. With `--try`, `jetgate back` shows what it would alter and leaves everything as
 it is. If the earlier configuration no longer works, for example because a certificate is missing, the command states the reason, all files
-are as before, and the server continues as before. The return is a change of its own, so it can be reversed in the same way.
+are as before, and the server continues as before.
+
+If the files on disk differ from the running configuration, jetgate saves those edits before restoring the selected change.
+This backup can include edits that failed a reload. The command prints `jetgate changes` with the backup number for inspection
+and `jetgate back` with the number of the previous running configuration when available.
+
+jetgate always keeps the five newest changes. Older entries expire after 90 days or when the history exceeds 200 changes or
+100 MB of distinct file contents.
 
 The history contains the files of the configuration only. Keys, password files and files behind `secret file` are never copied: jetgate
 records only that they changed, and a return leaves them as they are. **A secret written directly into a configuration file is kept with that

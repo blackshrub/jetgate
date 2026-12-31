@@ -111,10 +111,11 @@ shop.example.com {
 
 - `limit 100` applies to all workers together. A WebSocket connection counts for as long as it is open.
 - When both servers have reached 100 requests, up to 50 more wait for a maximum of 10 seconds, in the order of their arrival. Any further
-  request receives status 503 immediately, and so does a request whose waiting time has expired. Without `queue`, no request waits.
+  request receives status 503 immediately, and so does a request whose waiting time has expired. Without `queue`, no new request waits.
 - A client that disconnects gives up its place in the queue.
 - After a reload, waiting requests keep their original servers and limits. Each free place goes to the first request that can use it.
-  For example, if the limit rises from 100 to 120, new requests can use the 20 extra places while earlier requests wait for one of the first 100.
+  For example, if the limit rises from 100 to 120, new requests can use the extra capacity. Earlier requests wait until fewer than 100
+  requests are active on that server. Removing `queue` stops new requests from joining the line. Those already waiting keep their place.
 - A `backup` server receives requests when all other servers have reached their limit.
 
 ## Sticky sessions

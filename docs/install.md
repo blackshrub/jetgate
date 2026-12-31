@@ -189,10 +189,21 @@ sha256sum --check --ignore-missing SHA256SUMS
 The program runs without installation: `./jetgate /var/www/shop` shows the files of a folder on `http://localhost:8080`.
 [Operation with systemd](running.md#operation-with-systemd) describes the service.
 
-**From source**, with [`cargo`](https://rustup.rs) 1.88 or later:
+## Build from source
+
+On Linux, install a C compiler, Git and [Cargo](https://rustup.rs) 1.88 or later. To install the latest changes from `main`
+between releases, run
 
 ```sh
 cargo install --locked --git https://github.com/blackshrub/jetgate jetgate
+```
+
+To build the revision you have checked out, run the following commands from the repository root. The second command checks the
+program in Cargo's default output directory.
+
+```sh
+cargo build --locked --release -p jetgate
+./target/release/jetgate --version
 ```
 
 ## Removal

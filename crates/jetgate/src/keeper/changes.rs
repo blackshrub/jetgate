@@ -1,4 +1,4 @@
-//! Keeps every configuration that was in use, shows what changed, and returns to an earlier one.
+//! Saves configurations and backups, shows what changed, and restores earlier configurations.
 use super::{Keeper, apps};
 use crate::{clock, commands::Found, numbers, say};
 use history::{Error, History, Number, Source};
@@ -74,10 +74,14 @@ impl Keeper {
     /// Writes down what is in use now. The disk may be slow, so nobody waits for it.
     pub(super) fn remember(&mut self, files: Option<Files>, who: String) {
         let Some(files) = files else { return };
+        self.active_change = None;
         let (path, time, before) = (self.place.path.clone(), SystemTime::now(), self.keeping.take());
         let work = move || {
             before.map(JoinHandle::join);
-            let Err(why) = open(&path).and_then(|history| history.keep(&files.sources(), time, &who)) else { return };
+            let why = match open(&path).and_then(|history| history.keep(&files.sources(), time, &who)) {
+                Ok(kept) => return Some(kept.number),
+                Err(why) => why,
+            };
             let cure = match &why {
                 Error::Disk(_, _, error) if error.kind() == ErrorKind::PermissionDenied => {
                     " Start jetgate as root, or with JETGATE_STATE=FOLDER for a folder of its own."
@@ -85,6 +89,7 @@ impl Keeper {
                 _ => "",
             };
             say::warning!("The configuration is in use, but was not kept for \"jetgate back\": {why}{cure}");
+            None
         };
         match thread::Builder::new().name("history".to_owned()).spawn(work) {
             Ok(keeping) => self.keeping = Some(keeping),
@@ -94,7 +99,9 @@ impl Keeper {
 
     /// The history, once the last change stands in it.
     fn history(&mut self) -> Result<History, String> {
-        self.keeping.take().map(JoinHandle::join);
+        if let Some(keeping) = self.keeping.take() {
+            self.active_change = keeping.join().ok().flatten();
+        }
         if !apps::file(STORE, &self.place.path).is_dir() {
             return Err("No configuration has been kept yet.\n".to_owned());
         }
@@ -155,8 +162,7 @@ impl Keeper {
 
     /// Takes over the exception that somebody has just written, and says which change is the one before it.
     pub(super) fn allow(&mut self, number: &str, who: &str) -> Result<String, String> {
-        let before = self.history().and_then(|history| history.list().map_err(|why| why.to_string()));
-        let before = before.ok().and_then(|(changes, _)| changes.first().map(|change| change.number.to_string()));
+        let before = self.history().ok().and(self.active_change).map(|number| number.to_string());
         self.reload(&format!("{who}, allow {number}"))?;
         Ok(before.unwrap_or_default() + "\n")
     }
@@ -169,11 +175,19 @@ impl Keeper {
         let restored = history
             .restore(number, &files.sources(), SystemTime::now(), &before)
             .map_err(|why| format!("{why}\nThe server goes on as before.\n"))?;
+        let active = self.active_change.filter(|&previous| {
+            previous == restored.before || history.list().is_ok_and(|(changes, _)| changes.iter().any(|change| change.number == previous))
+        });
         let was_refused = self.is_refused;
         match self.reload(&format!("{who}, back {number}")) {
             Ok(text) => {
-                let mut said =
-                    format!("The configuration of change {number} is in use again. The one before it: jetgate back {}\n", restored.before);
+                let mut said = format!("The configuration from change {number} is now in use.\n");
+                if let Some(previous) = active.filter(|&previous| previous != number) {
+                    let _ = writeln!(said, "To restore the previous running configuration, run jetgate back {previous}");
+                }
+                if active != Some(restored.before) {
+                    let _ = writeln!(said, "To inspect the files saved before this change, run jetgate changes {}", restored.before);
+                }
                 for path in &restored.different {
                     let _ = writeln!(said, "{} is not as it was then, and was left as it is.", path.display());
                 }
@@ -181,11 +195,13 @@ impl Keeper {
             }
             Err(why) => {
                 if let Err(trouble) = history.undo(&restored) {
-                    return Err(format!(
-                        "{why}The server goes on as before, but the files are those of change {number}: {trouble}\n\
-                         To have the ones before back: jetgate back {}\n",
-                        restored.before
-                    ));
+                    let mut said = format!("{why}The server goes on as before, but the files are those of change {number}: {trouble}\n");
+                    if let Some(previous) = active {
+                        let _ = writeln!(said, "To restore the running configuration on disk, run jetgate back {previous}");
+                    } else {
+                        let _ = writeln!(said, "To inspect the saved files, run jetgate changes {}", restored.before);
+                    }
+                    return Err(said);
                 }
                 self.is_refused = was_refused;
                 numbers::note_configuration(!was_refused);

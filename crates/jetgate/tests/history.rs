@@ -74,6 +74,25 @@ fn a_change_is_listed_and_taken_back() {
 }
 
 #[test]
+fn undo_after_a_rejected_reload_returns_to_the_last_working_change() {
+    let server = start();
+    assert!(server.change(&site("two")).0);
+    assert_eq!(changes(&server).len(), 2);
+    assert!(!server.change(&site("two").replace("respond 200", "respond typo")).0);
+    assert_eq!(answer(&server), "two");
+
+    let (done, said) = say(&server, &["back", "1"]);
+    assert!(done && said.contains("jetgate back 2") && !said.contains("jetgate back 3"), "{said}");
+    assert_eq!(answer(&server), "one");
+    // The operator can inspect the rejected edits without reloading them.
+    assert!(said.contains("jetgate changes 3"), "{said}");
+    let (done, edits) = say(&server, &["changes", "3"]);
+    assert!(done && edits.contains("+respond typo two"), "{edits}");
+    assert!(say(&server, &["back", "2"]).0);
+    assert_eq!(answer(&server), "two");
+}
+
+#[test]
 fn a_return_that_is_refused_changes_nothing() {
     // On an address of its own, so that the port of the site itself is never the same.
     let port = TcpListener::bind("127.0.0.2:0").unwrap().local_addr().unwrap();

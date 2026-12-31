@@ -199,7 +199,7 @@ impl Group {
     /// Waits until somebody has room, for as long as the group allows. A visitor who stays with one of them waits for that one, and goes
     /// elsewhere only when the time is over.
     pub async fn wait(&self, key: &[u8], tried: &Tried, own: Option<usize>) -> Result<(usize, Busy), Refused> {
-        let Some((queue, most, time)) = &self.queue else { return Err(Refused::Full) };
+        let (Some(queue), Some((most, time))) = (&self.queue, self.queue_limit) else { return Err(Refused::Full) };
         let own_now = || own.filter(|&own| self.answers_its_own(own, tried));
         let id = |own: usize| self.members[own].id();
         let elsewhere = || {
@@ -207,7 +207,7 @@ impl Group {
             let front = queue.front(self);
             if front.leaves(None) { self.look_behind(&front, key, tried) } else { Err(Refused::Full) }
         };
-        let Some(place) = queue.line_up(*most, own_now().map(id), self, tried) else { return elsewhere() };
+        let Some(place) = queue.line_up(most, own_now().map(id), self, tried) else { return elsewhere() };
         let until = here().now() + time.as_millis() as u64;
         loop {
             let (call, wake) = call();
@@ -248,7 +248,8 @@ fn a_periodic_check_does_not_pass_the_first_waiter() {
         let member = Rc::get_mut(&mut group.members[0]).unwrap();
         member.limit = 1;
         member.queue = Some(queue.clone());
-        group.queue = Some((queue.clone(), 2, LOOK_AGAIN + Duration::from_millis(20)));
+        group.queue = Some(queue.clone());
+        group.queue_limit = Some((2, LOOK_AGAIN + Duration::from_millis(20)));
         for own in [None, Some(0)] {
             let busy = Busy::new(&group.members[0]).unwrap();
             let first = queue.line_up(2, own.map(|_| group.members[0].id()), &group, &Tried::default()).unwrap();
@@ -264,15 +265,24 @@ fn a_periodic_check_does_not_pass_the_first_waiter() {
 #[cfg(test)]
 mod reload {
     use super::*;
-    use crate::application::{Names, single};
-    use std::{rc::Rc, sync::mpsc};
+    use crate::application::Names;
+    use config::model;
+    use std::{net::Ipv4Addr, sync::mpsc};
 
-    fn group(queue: &Arc<Queue>, address: &str, limit: u32) -> Group {
-        let mut group = single(address, &Names::default()).unwrap();
-        let member = Rc::get_mut(&mut group.members[0]).unwrap();
-        member.limit = limit;
-        member.queue = Some(queue.clone());
-        group
+    fn group(name: &str, port: u16, limit: u32, queued: bool, before: Option<&Group>) -> Group {
+        let member = model::Member {
+            address: model::Address::Ip(Ipv4Addr::LOCALHOST.into(), port),
+            weight: 1,
+            backup: false,
+            down: false,
+            failures: 0,
+            pause: Duration::ZERO,
+            limit,
+            slow_start: Duration::ZERO,
+        };
+        let queue = queued.then_some((3, Duration::from_secs(5)));
+        let config = model::Group { name: name.to_owned(), members: vec![member], queue, ..Default::default() };
+        Group::new(&config, &Names::default(), None, before)
     }
 
     fn waiting<'a>(queue: &'a Queue, group: &'a Group) -> (Place<'a>, mpsc::Receiver<()>) {
@@ -288,12 +298,42 @@ mod reload {
     }
 
     #[test]
+    fn enabling_the_queue_wakes_a_waiter_when_an_old_request_ends() {
+        let name = "queue-on";
+        let old = group(name, 8076, 1, false, None);
+        let busy = Busy::new(&old.members[0]).unwrap();
+        let new = group(name, 8076, 1, true, Some(&old));
+        let queue = Queue::of(name);
+        let (_place, called) = waiting(&queue, &new);
+        drop(busy);
+        assert_eq!(called.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn disabling_the_queue_keeps_the_place_of_somebody_already_waiting() {
+        let name = "queue-off";
+        let old = group(name, 8077, 1, true, None);
+        let busy = Busy::new(&old.members[0]).unwrap();
+        let queue = Queue::of(name);
+        let (place, called) = waiting(&queue, &old);
+        let new = group(name, 8077, 1, false, Some(&old));
+        assert!(!new.has_queue());
+        drop(busy);
+        assert_eq!(called.try_recv(), Ok(()));
+        // A new arrival cannot join the line or take the place before the earlier worker runs.
+        assert!(matches!(new.choose(b"", &Tried::default(), None), Err(Refused::Full)));
+        drop(place);
+        assert!(new.choose(b"", &Tried::default(), None).is_ok());
+    }
+
+    #[test]
     fn returning_a_place_calls_the_first_whose_limit_allows_it() {
-        let queue = Arc::new(Queue::default());
-        let old = group(&queue, "127.0.0.1:8079", 1);
+        let name = "higher-limit";
+        let queue = Queue::of(name);
+        let old = group(name, 8079, 1, true, None);
         let first = Busy::new(&old.members[0]).unwrap();
         let (_old, before) = waiting(&queue, &old);
-        let new = group(&queue, "127.0.0.1:8079", 2);
+        let new = group(name, 8079, 2, true, Some(&old));
         let second = Busy::new(&new.members[0]).unwrap();
         let (_new, after) = waiting(&queue, &new);
         drop(first);
@@ -305,11 +345,12 @@ mod reload {
 
     #[test]
     fn two_places_returned_together_reach_both_waiters_for_a_new_member() {
-        let queue = Arc::new(Queue::default());
-        let old = group(&queue, "127.0.0.1:8081", 1);
+        let name = "new-member";
+        let queue = Queue::of(name);
+        let old = group(name, 8081, 1, true, None);
         let _held = Busy::new(&old.members[0]).unwrap();
         let (_old, before) = waiting(&queue, &old);
-        let new = group(&queue, "127.0.0.1:8082", 2);
+        let new = group(name, 8082, 2, true, Some(&old));
         let busy = [0, 1].map(|_| Busy::new(&new.members[0]).unwrap());
         let (first, one) = waiting(&queue, &new);
         let (_second, two) = waiting(&queue, &new);

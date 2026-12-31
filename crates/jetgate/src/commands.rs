@@ -103,8 +103,8 @@ PATH is only needed if several servers run: it is the configuration of the one t
     (
         "changes",
         "[NUMBER] [PATH]",
-        "Lists the configurations that were in use, the newest first: when, by whom, and which files were different.
-With a number it shows what that change was: jetgate changes 12",
+        "Lists saved configurations and backups, newest first, with the time, user and files that changed.
+For example, jetgate changes 12 compares change 12 with the previous entry.",
         changes,
     ),
     (

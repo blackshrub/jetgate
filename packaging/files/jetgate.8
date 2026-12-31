@@ -101,15 +101,18 @@ Apply a changed configuration while clients stay connected.
 If the configuration contains a mistake, the command reports it and the server
 continues as before.
 .It Cm changes Oo Ar number Oc Oo Ar path Oc
-List the configurations that were in use, the newest first, with their time,
-their author and the changed files.
+List saved configurations and backups, newest first, with the time, user
+and files that changed.
 With
 .Ar number ,
-show the content of this change.
+compare that change with the previous entry.
 .It Cm back Ar number Oo Ar path Oc Oo Fl -try Oc
 Restore the files of an earlier configuration and apply it.
 .Cm changes
 lists the numbers.
+If the files on disk differ from the running configuration, jetgate saves
+them before restoring the selected change.
+The backup may include edits that failed a reload.
 If the earlier configuration no longer works, the files and the server stay as
 they are.
 Keys and password files are never copied and remain unchanged.

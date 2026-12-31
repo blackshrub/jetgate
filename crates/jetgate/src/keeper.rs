@@ -139,7 +139,9 @@ struct Trial {
 struct Keeper {
     place: Place,
     /// Writes down the configuration that went live last.
-    keeping: Option<thread::JoinHandle<()>>,
+    keeping: Option<thread::JoinHandle<Option<history::Number>>>,
+    /// The configuration in use. A backup of edits on disk may have a later number.
+    active_change: Option<history::Number>,
     program: Program,
     /// Where relative paths start.
     base: PathBuf,
@@ -304,6 +306,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     let mut keeper = Keeper {
         place,
         keeping: None,
+        active_change: None,
         program,
         base,
         live,

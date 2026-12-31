@@ -123,8 +123,10 @@ pub struct Group {
     /// This worker reuses the same list. Selection never waits for I/O.
     available: RefCell<Vec<usize>>,
     turn: Cell<u64>,
-    /// While all are at their limit, so many requests wait, for so long.
-    queue: Option<(Arc<Queue>, usize, Duration)>,
+    /// Limited groups share the line across reloads, even when only one configuration admits waiters.
+    queue: Option<Arc<Queue>>,
+    /// How many new requests may wait, and for how long, in this configuration.
+    queue_limit: Option<(usize, Duration)>,
     /// Shared by this worker's waiting requests, even across a change of configuration.
     queue_members: OnceCell<Arc<queue::Members>>,
     /// How a visitor stays with one of them.
@@ -377,7 +379,7 @@ impl Drop for Member {
 }
 
 impl Member {
-    fn new(member: &model::Member, group: &model::Group, names: &Names) -> Self {
+    fn new(member: &model::Member, group: &model::Group, names: &Names, queue: Option<&Arc<Queue>>) -> Self {
         let place = match &member.address {
             model::Address::Ip(ip, port) => Place::Fixed(SocketAddr::new(*ip, *port).into()),
             model::Address::Unix(path) => Address::unix(path).map_or_else(|| Place::Named(Found::default()), Place::Fixed),
@@ -397,7 +399,7 @@ impl Member {
             limit: member.limit,
             slow_start: member.slow_start.as_millis() as u64,
             usual: matches!(group.pick, Pick::Fastest).then(Cell::default),
-            queue: group.queue.map(|_| Queue::of(&group.name)),
+            queue: queue.cloned(),
             busy: health.count(),
             health,
             credit: Cell::new(0),
@@ -740,8 +742,9 @@ impl Group {
     /// one that is different now, only what was counted stays. `key` is that of the cluster, for sticky sessions.
     pub fn new(group: &model::Group, names: &Names, key: Option<&hmac::Key>, before: Option<&Self>) -> Self {
         let mut before = before.map_or_else(Vec::new, |before| before.members.clone());
+        let queue = group.members.iter().any(|member| member.limit > 0).then(|| Queue::of(&group.name));
         let members = group.members.iter().map(|member| {
-            let mut new = Member::new(member, group, names);
+            let mut new = Member::new(member, group, names, queue.as_ref());
             if let Some(place) = before.iter().position(|old| old.is_like(&new)) {
                 return before.swap_remove(place);
             }
@@ -751,7 +754,6 @@ impl Group {
             Rc::new(new)
         });
         let members: Vec<_> = members.collect();
-        let queue = group.queue.map(|(most, time)| (Queue::of(&group.name), most, time));
         let sticky = group.sticky.as_ref().map(|(name, time)| Sticky::new(name, *time, &members, key));
         Self {
             members,
@@ -759,6 +761,7 @@ impl Group {
             available: RefCell::default(),
             turn: Cell::new(0),
             queue,
+            queue_limit: group.queue,
             queue_members: OnceCell::new(),
             sticky,
         }
@@ -790,7 +793,7 @@ impl Group {
 
     /// Whether requests wait in a line while all are at their limit.
     pub fn has_queue(&self) -> bool {
-        self.queue.is_some()
+        self.queue_limit.is_some()
     }
 
     /// Whether there is somebody who has not been asked yet, and who has room.
@@ -811,18 +814,18 @@ impl Group {
     /// Chooses who gets a request. `tried` has one bit for each that has failed with it, and `own` is the one where the visitor stays.
     pub fn choose(&self, key: &[u8], tried: &Tried, own: Option<usize>) -> Result<(usize, Busy), Refused> {
         // Nobody overtakes those who wait.
-        let line = self.queue.as_ref().filter(|(queue, ..)| queue.length() > 0);
+        let line = self.queue.as_ref().filter(|queue| queue.length() > 0);
         if line.is_none() && own.is_none() {
             return self.look(key, tried);
         }
-        let front = line.map_or_else(Front::default, |(queue, ..)| queue.front(self));
+        let front = line.map_or_else(Front::default, |queue| queue.front(self));
         if let Some(own) = own.filter(|&own| self.answers_its_own(own, tried)) {
             if front.leaves(Some(self.members[own].id()))
                 && let Some(chosen) = self.take(own)
             {
                 return Ok(chosen);
             }
-            if self.queue.is_some() {
+            if self.has_queue() {
                 return Err(Refused::Full);
             }
         }
