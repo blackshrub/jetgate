@@ -375,6 +375,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   Linux, the kernel threw many of them away, and each cost its client a second or longer. Visitors who have a connection are served first.
 - **HTTP/3 on many cores:** new clients are spread evenly over all workers. Before, some workers of a server with 96 cores received almost half
   as many again as others.
+- **io_uring on Ubuntu 24.04:** kernels from 6.8.0-136 on refuse a correct request for receive buffers
+  ([a mistake in Ubuntu's kernel](https://bugs.launchpad.net/bugs/2162843)). jetgate therefore used epoll there and wrote "using epoll instead
+  of io_uring" at every start. It now gets its buffers on these kernels too.
 - A client that connects to an HTTPS port and sends something other than TLS is refused at once, even if its bytes arrive in pieces. Before,
   jetgate could wait for more until the time for the handshake was over.
 - A request in chunks whose last lines contain one without a name and a colon now receives 400. Before, jetgate ignored such a line. If an

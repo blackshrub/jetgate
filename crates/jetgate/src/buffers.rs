@@ -77,6 +77,17 @@ struct Registered {
 
 const REGISTER_BUFFERS: u32 = 22;
 
+impl Registered {
+    /// Gives the kernel the list. Ubuntu 24.04 checks the bytes at the end the wrong way round since its kernel 6.8.0-136: it refuses them
+    /// only when they are zero (<https://bugs.launchpad.net/bugs/2162843>). All other kernels refuse the second question like the first one.
+    fn give(mut self, mut ask: impl FnMut(&Self) -> io::Result<()>) -> io::Result<()> {
+        ask(&self).or_else(|error| {
+            self.rest[0] = 1;
+            if error.raw_os_error() == Some(libc::EINVAL) { ask(&self) } else { Err(error) }
+        })
+    }
+}
+
 /// Which units of the short buffers are free, and how many each one has taken.
 struct Units {
     free: [u64; PLACES / 64],
@@ -278,11 +289,15 @@ impl Pool {
             let list = memory.add(most * size).cast::<BufRingEntry>();
             if let Some(ring) = ring {
                 let about = Registered { list: list as u64, count: most as u32, group: kind as u16, flags: 0, rest: [0; 3] };
-                if libc::syscall(libc::SYS_io_uring_register, ring, REGISTER_BUFFERS, &raw const about, 1) < 0 {
-                    let error = io::Error::last_os_error();
-                    // Registration failed, so the kernel has no claim on this mapping.
+                let given =
+                    about.give(|about| match libc::syscall(libc::SYS_io_uring_register, ring, REGISTER_BUFFERS, &raw const *about, 1) {
+                        0.. => Ok(()),
+                        _ => Err(io::Error::last_os_error()),
+                    });
+                if given.is_err() {
+                    // The kernel has no claim on this mapping.
                     libc::munmap(memory.cast(), length);
-                    return Err(error);
+                    return given.map(|()| Self::NONE);
                 }
             }
             Ok(Self { ring: list, tail: 0, memory, size, count: 0, in_use: 0, most, units: None })
@@ -414,4 +429,22 @@ fn short_requests_share_their_pages() {
     ids.iter().for_each(|&id| buffers.give_back(id));
     let units = buffers.pools[Kind::Short as usize].units.as_ref().unwrap();
     assert_eq!((units.whole(), units.first()), (FIRST + 3, Some(0)));
+}
+
+#[test]
+fn a_kernel_that_checks_the_reserved_bytes_the_wrong_way_round_gets_the_list() {
+    let asked = |is_right: fn(u64) -> bool, code: i32| {
+        let mut asked = Vec::new();
+        let list = Registered { list: 4096, count: 256, group: 0, flags: 0, rest: [0; 3] };
+        let given = list.give(|about| {
+            asked.push(about.rest[0]);
+            if is_right(about.rest[0]) { Ok(()) } else { Err(io::Error::from_raw_os_error(code)) }
+        });
+        (asked, given.map_err(|error| error.raw_os_error().unwrap()))
+    };
+    assert_eq!(asked(|rest| rest == 0, libc::EINVAL), (vec![0], Ok(())));
+    assert_eq!(asked(|rest| rest != 0, libc::EINVAL), (vec![0, 1], Ok(())));
+    // One that has no such lists, and one without memory for them.
+    assert_eq!(asked(|_| false, libc::EINVAL), (vec![0, 1], Err(libc::EINVAL)));
+    assert_eq!(asked(|_| false, libc::ENOMEM), (vec![0], Err(libc::ENOMEM)));
 }
