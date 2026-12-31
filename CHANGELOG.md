@@ -73,6 +73,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   other paths that only hold settings, such as `/media/* expires 1h`. [One line](docs/php.md#handled-without-configuration) keeps scripts off.
 - **Error pages:** a page for an error did not ask for the login, the token or the authentication service of its own path. With
   `errors 404 /staff/lost`, everybody could see the response of the application behind `/staff/*`. The rules of the path now apply.
+- **Firewall and compressed responses:** with [`rules responses on`](docs/firewall.md#responses), a page in Brotli or Zstandard whose
+  compressed data was damaged or ended with an error was delivered although the firewall had not seen all of its text. An error message of a database could reach
+  the visitor in this way. The firewall now checks everything before the damage, as it did with gzip and deflate.
 - **Limits:** the limits of a path did not count requests that reached it through `try`, `errors`, an index page or `X-Accel-Redirect`.
 - **`file` with a value of the request:** `file /var/www/{query.name}` sent hidden files, backups and the source of PHP scripts. They now stay
   closed, as in every other folder.
@@ -223,7 +226,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - The [firewall](docs/firewall.md#what-is-checked) now accepts common application traffic without extra rules. Previously, you had to
   allow methods such as `PUT`, `PATCH` and `DELETE`, most content types, compressed request bodies and many header fields explicitly.
 - Of a compressed request body, jetgate checks both the text and the compressed bytes, because many applications read a body without
-  unpacking it. A compressed form receives status 415.
+  unpacking it. A compressed form receives status 415, and a body that jetgate cannot unpack completely status 400. Compressed messages of
+  Connect RPC are checked as well.
 - The firewall recognises legitimate requests to language models at the addresses of OpenAI, Azure, Gemini, Vertex AI and Bedrock, calls of MCP
   tools, and queries of Loki and OData that contain code or commands.
 - [Profiles for interfaces](docs/firewall.md#interfaces-and-kinds-of-text) that many applications share: `profile llm`, `profile markdown`,

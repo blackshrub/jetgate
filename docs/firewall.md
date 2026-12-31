@@ -67,6 +67,8 @@ and the values of a JSON or XML document.
 - **Compressed bodies:** a body in gzip, deflate, Brotli or Zstandard is unpacked for the check, up to 32 MB. The application receives it
   exactly as it was sent. Many applications ignore `Content-Encoding` and read the compressed bytes themselves, so jetgate checks these bytes as
   well. A compressed form (`application/x-www-form-urlencoded` or `multipart/…`) receives status 415. Send forms uncompressed, as browsers do.
+  A body that is damaged or that jetgate cannot unpack completely receives status 400, because an application could find more in it. Compressed
+  messages of Connect RPC are unpacked one by one. Of a method that jetgate does not know, such as Snappy, only the bytes as sent are checked.
 - **Files for a drive:** the content of files that [WebDAV](drive.md) stores is not inspected.
 
 A rule file raises both limits. This example is for an application that receives JSON documents of up to 20 MB:
@@ -97,7 +99,8 @@ receives a page only after the check, so the line is best placed at paths that d
 other limits with `SecResponseBodyLimit` and `SecResponseBodyMimeType`.
 
 A page that the application has already compressed with gzip, deflate, Brotli or Zstandard is unpacked for the check. The client receives it
-exactly as the application sent it.
+exactly as the application sent it. If the compressed data is damaged or incomplete, everything before that point is checked, because browsers
+display it.
 
 ### WebSocket messages
 

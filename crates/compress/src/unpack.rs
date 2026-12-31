@@ -1,6 +1,6 @@
 //! Reads what somebody else has packed, for whoever has to look at the text.
 use crate::{Coding, Unzip, unzip::ROOM};
-use std::io::Read;
+use brotli::{BrotliDecompressStream, BrotliResult, BrotliState, enc::StandardAlloc};
 use zstd_safe::{DCtx, InBuffer, OutBuffer};
 
 /// How an answer is packed.
@@ -19,47 +19,141 @@ impl Packing {
     }
 
     /// The first `most` bytes of the text, or what there is before the place where it is broken or cut off. However much a few bytes
-    /// stand for, it takes no more memory than that and the window of the method, which is 16 MB at most.
+    /// stand for, it takes no more memory than that and the window of the method, which is 128 MB at most.
     pub fn unpack(self, packed: &[u8], most: usize) -> Vec<u8> {
-        let mut text = Vec::new();
-        let take = |piece: &[u8]| {
-            text.extend_from_slice(piece);
-            text.len() >= most
-        };
-        match self {
-            Self::Known(Coding::Gzip) => unzip(packed, take),
-            // The head of zlib belongs to it, but some leave that out.
-            Self::Deflate => _ = Unzip::new(packed.first().is_some_and(|first| first & 15 == 8), 15).read(packed, take),
-            Self::Known(Coding::Zstd) => unpack_zstd(packed, take),
+        self.unpack_all(packed, most).0
+    }
+
+    /// The same, and whether nobody could find more in these bytes: the text has come to its end or is as long as `most`, nothing stands
+    /// behind it, and there is no second way to read it.
+    pub fn unpack_all(self, packed: &[u8], most: usize) -> (Vec<u8>, bool) {
+        let (mut text, is_all) = match self {
+            Self::Known(Coding::Zstd) => collect(most, |take| unpack_zstd(packed, take)),
             // This byte stands for a window of up to 1 GB, and no browser reads that.
-            Self::Known(Coding::Brotli) if packed.first() == Some(&0x11) => {}
-            Self::Known(Coding::Brotli) => _ = brotli::Decompressor::new(packed, ROOM).take(most as u64).read_to_end(&mut text),
-        }
+            Self::Known(Coding::Brotli) if packed.first() == Some(&0x11) => Default::default(),
+            Self::Known(Coding::Brotli) => unpack_brotli(packed, most),
+            // Many programs look at the head and not at the name to tell these two apart.
+            _ if packed.starts_with(&GZIP) => collect(most, |take| unzip(packed, take)),
+            Self::Deflate => inflate(packed, most),
+            Self::Known(Coding::Gzip) => Some(inflate(packed, most)).filter(|(_, is_all)| *is_all).unwrap_or_default(),
+        };
         text.truncate(most);
-        text
+        (text, is_all)
     }
 }
 
-/// Several files of gzip one after the other are one text, and most applications read all of them.
-fn unzip(mut packed: &[u8], mut take: impl FnMut(&[u8]) -> bool) {
-    let mut has_enough = false;
-    while packed.starts_with(&[0x1f, 0x8b]) && !has_enough {
+const GZIP: [u8; 2] = [0x1f, 0x8b];
+
+/// Gives `read` something that takes the pieces of a text and says when there is enough. `read` says whether it came to the end.
+fn collect(most: usize, read: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool) -> bool) -> (Vec<u8>, bool) {
+    let mut text = Vec::new();
+    let has_ended = read(&mut |piece| {
+        text.extend_from_slice(piece);
+        text.len() >= most
+    });
+    let is_all = has_ended || text.len() >= most;
+    (text, is_all)
+}
+
+/// Several files of gzip one after the other are one text, and most applications read all of them. Zeros may fill up the space behind them.
+fn unzip(mut packed: &[u8], take: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+    /// Nobody packs a text into more of them, and each one takes time, even with nothing in it.
+    const FILES: usize = 10_000;
+    let mut left = FILES;
+    while packed.starts_with(&GZIP) && left > 0 {
         let mut unzip = Unzip::default();
-        unzip.read(packed, |piece| {
-            has_enough = take(piece);
-            has_enough
-        });
-        packed = &packed[unzip.used().clamp(1, packed.len())..];
+        unzip.read(packed, &mut *take);
+        if !unzip.has_ended() {
+            return false;
+        }
+        (packed, left) = (&packed[unzip.used()..], left - 1);
+    }
+    packed.iter().all(|byte| *byte == 0)
+}
+
+/// The head of zlib belongs to deflate, but some leave it out, and some do not expect it.
+fn inflate(packed: &[u8], most: usize) -> (Vec<u8>, bool) {
+    let read = |has_head| {
+        let mut unzip = Unzip::new(has_head, 15);
+        let (text, _) = collect(most, |take| unzip.read(packed, take));
+        let is_over = unzip.has_ended() || text.len() >= most;
+        (text, is_over, unzip.used() == packed.len())
+    };
+    let has_head = packed.first().is_some_and(|first| first & 15 == 8);
+    let (text, is_over, is_used_up) = read(has_head);
+    let is_all = is_over && (is_used_up || text.len() >= most) && !(has_head && read(false).1);
+    (text, is_all)
+}
+
+/// The library gives nothing of what came before a mistake that it finds in the same call. So it gets one block at a time.
+fn unpack_zstd(packed: &[u8], take: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+    /// The library asks for the head of the next block together with a block.
+    const HEAD: usize = 3;
+    let (mut engine, mut room, mut at, mut wanted) = (DCtx::create(), Vec::with_capacity(ROOM), 0, 1);
+    loop {
+        let mut from = InBuffer::around(&packed[at..packed.len().min(at + wanted)]);
+        let result = engine.decompress_stream(&mut OutBuffer::around(&mut room), &mut from);
+        at += from.pos;
+        let Ok(more) = result else { return false };
+        // A full room may mean that there is more, also when all bytes are read.
+        if take(&room) || at == packed.len() && room.len() < room.capacity() {
+            return more == 0;
+        }
+        wanted = if more > HEAD { more - HEAD } else { more.max(1) };
     }
 }
 
-fn unpack_zstd(packed: &[u8], mut take: impl FnMut(&[u8]) -> bool) {
-    let (mut engine, mut room, mut from) = (DCtx::create(), Vec::with_capacity(ROOM), InBuffer::around(packed));
-    loop {
-        let is_broken = engine.decompress_stream(&mut OutBuffer::around(&mut room), &mut from).is_err();
-        // A full room may mean that there is more, also when all bytes are read.
-        if take(&room) || is_broken || from.pos == packed.len() && room.len() < room.capacity() {
-            return;
+fn unpack_brotli(packed: &[u8], most: usize) -> (Vec<u8>, bool) {
+    /// So many bytes the library may have read ahead when it finds a mistake.
+    const AHEAD: usize = 16;
+    let mut brotli = Brotli::default();
+    match brotli.read(packed, most) {
+        BrotliResult::ResultFailure => {
+            // It keeps what came right before the mistake, but not when that is all it knows of.
+            let (mut again, end) = (Brotli::default(), brotli.at);
+            for end in end.saturating_sub(AHEAD)..=end {
+                if matches!(again.read(&packed[..end], most), BrotliResult::ResultFailure) {
+                    break;
+                }
+            }
+            let is_all = again.text.len() >= most;
+            (again.text, is_all)
+        }
+        result => {
+            let is_all = matches!(result, BrotliResult::ResultSuccess) && brotli.at == packed.len() || brotli.text.len() >= most;
+            (brotli.text, is_all)
+        }
+    }
+}
+
+struct Brotli {
+    state: BrotliState<StandardAlloc, StandardAlloc, StandardAlloc>,
+    /// How much of the packed bytes it has read.
+    at: usize,
+    total: usize,
+    text: Vec<u8>,
+}
+
+impl Default for Brotli {
+    fn default() -> Self {
+        let state = BrotliState::new(StandardAlloc::default(), StandardAlloc::default(), StandardAlloc::default());
+        Self { state, at: 0, total: 0, text: Vec::new() }
+    }
+}
+
+impl Brotli {
+    /// Reads on in these bytes, which begin with those of the last time.
+    fn read(&mut self, packed: &[u8], most: usize) -> BrotliResult {
+        loop {
+            let mut end = self.text.len();
+            self.text.resize(end + ROOM, 0);
+            let (mut left, mut room) = (packed.len() - self.at, ROOM);
+            let (at, total, state) = (&mut self.at, &mut self.total, &mut self.state);
+            let result = BrotliDecompressStream(&mut left, at, packed, &mut room, &mut end, &mut self.text, total, state);
+            self.text.truncate(end);
+            if self.text.len() >= most || !matches!(result, BrotliResult::NeedsMoreOutput) {
+                return result;
+            }
         }
     }
 }
@@ -119,6 +213,63 @@ mod tests {
         let named =
             ["GZIP", "x-gzip", "deflate", "br", "zstd", "identity", "gzip, br"].map(|name| Packing::named(name.as_bytes()).is_some());
         assert_eq!(named, [true, true, true, true, true, false, false]);
+    }
+
+    #[test]
+    fn keeps_what_came_before_a_mistake() {
+        let zstd = b"\x28\xb5\x2f\xfd\x20\x01\x08\x00\x00a\x07\x00\x00";
+        assert_eq!(Packing::Known(Coding::Zstd).unpack_all(zstd, 100), (b"a".to_vec(), false));
+        // Whatever comes behind them, the first bytes stand for the same text.
+        let text: Vec<u8> = (0..9_000u32).flat_map(|number| (number * 7919 % 10_007).to_string().into_bytes()).collect();
+        for (packing, bytes) in packed(&text) {
+            for length in (1..bytes.len()).step_by(bytes.len() / 60) {
+                let (start, noise) = (packing.unpack(&bytes[..length], usize::MAX), [&bytes[..length], &[0xff; 40]].concat());
+                let (more, is_all) = packing.unpack_all(&noise, usize::MAX);
+                assert!(text.starts_with(&start) && more.starts_with(&start) && !is_all, "{packing:?} after {length} bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn says_whether_somebody_could_find_more() {
+        let text = b"a text of a few words, a text of a few words";
+        let text_of = |files: usize| files * text.len();
+        let is_all = |packing: Packing, bytes: &[u8]| packing.unpack_all(bytes, 1000).1;
+        for (packing, bytes) in packed(text) {
+            assert_eq!(packing.unpack_all(&bytes, 1000), (text.to_vec(), true), "{packing:?}");
+            assert_eq!(packing.unpack_all(&bytes, 9), (text[..9].to_vec(), true), "{packing:?} with a limit");
+            assert!(!is_all(packing, &bytes[..bytes.len() - 1]), "{packing:?} without its end");
+            assert!(!is_all(packing, &[&bytes[..], b"more"].concat()), "{packing:?} with more behind it");
+            assert!(!is_all(packing, b"") && !is_all(packing, b"{\"name\": \"a text\"}"), "{packing:?} of something else");
+        }
+        let (gzip, zlib) = (Packing::Known(Coding::Gzip), compress_to_vec_zlib(text, 6));
+        let whole = packed(text).into_iter().find(|(packing, _)| matches!(packing, Packing::Known(Coding::Gzip))).unwrap().1;
+        assert!(is_all(gzip, &[&whole[..], &whole, &[0; 100]].concat()) && is_all(Packing::Deflate, &whole) && is_all(gzip, &zlib));
+        // Some read a file with a sign that the standard keeps for later, and some do not.
+        let mut signed = whole.clone();
+        signed[3] |= 0x80;
+        assert!(!is_all(gzip, &signed) && !is_all(gzip, &[&whole[..], &signed].concat()));
+        // Each of many files takes time, and nobody needs that many.
+        let (text, is_all) = gzip.unpack_all(&whole.repeat(10_001), usize::MAX);
+        assert_eq!((text.len(), is_all), (text_of(10_000), false));
+    }
+
+    #[test]
+    fn two_ways_to_read_it_are_a_doubt() {
+        // With the head of zlib these are 65,506 bytes as they are. Without it, a first piece of 29 bytes and a second one with another text.
+        let mut inner = vec![b'z'; 65_506];
+        let hidden = compress_to_vec(b"hidden", 6);
+        inner[27..27 + hidden.len()].copy_from_slice(&hidden);
+        let (a, b) = inner.iter().fold((1u32, 0u32), |(a, b), byte| ((a + u32::from(*byte)) % 65_521, (b + a + u32::from(*byte)) % 65_521));
+        let bytes = [&[8, 29, 0, 0xe2, 0xff, 0x1d, 0][..], &inner, &[3, 0], &(b << 16 | a).to_be_bytes()].concat();
+        let (text, is_all) = Packing::Deflate.unpack_all(&bytes, usize::MAX);
+        assert!(text == inner && !is_all);
+        let (mut unzip, mut other) = (Unzip::new(false, 15), Vec::new());
+        unzip.read(&bytes, |piece| {
+            other.extend_from_slice(piece);
+            false
+        });
+        assert!(other.ends_with(b"hidden") && unzip.has_ended());
     }
 
     #[test]

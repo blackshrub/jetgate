@@ -273,7 +273,67 @@ fn packed_requests_pass() {
             requests.push(Sent::new(&name, "POST /api/items", &fields.each_ref().map(String::as_str), packed(coding, &body)));
         }
     }
+    let gzip = "Content-Encoding: gzip";
+    let connect = ["Content-Type: application/connect+json", "Connect-Content-Encoding: gzip"];
+    let pieces =
+        [&b"b;chunk-signature=0a1b\r\n"[..], b"\0\x01\x02\x03\xff\xfe\x08\x09\0\0\0", b"\r\n0;chunk-signature=0a1b\r\n\r\n"].concat();
+    requests.extend([
+        Sent::new("nothing, packed", "POST /api/items", &[JSON, gzip], packed("gzip", "")),
+        Sent::new("a text that is not packed, whatever it says", "POST /api/items", &[JSON, gzip], r#"{"id":1}"#),
+        Sent::new("two files, and zeros behind them", "POST /api/logs", &["Content-Type: application/x-ndjson", gzip], {
+            [packed("gzip", "{\"id\":1}\n"), packed("gzip", "{\"id\":2}\n"), vec![0; 50]].concat()
+        }),
+        Sent::new("a file in pieces", "PUT /bucket/file", &["Content-Type: image/x-icon", "Content-Encoding: aws-chunked,gzip"], pieces),
+        Sent::new("messages of Connect", "POST /shop.v1.Items/Add", &connect, {
+            let packed = [message(1, &packed("gzip", r#"{"id":1}"#)), message(1, b""), message(3, &packed("gzip", "{}"))];
+            [message(0, br#"{"id":2}"#), packed.concat()].concat()
+        }),
+    ]);
     check(&requests, true);
+}
+
+/// A message as Connect sends it: a sign, whose first bit says that it is packed, and its length in front of it.
+fn message(sign: u8, content: &[u8]) -> Vec<u8> {
+    [&[sign][..], &(content.len() as u32).to_be_bytes(), content].concat()
+}
+
+/// What only others can unpack is refused, because nobody could say what they find in it.
+#[test]
+fn an_attack_does_not_hide_in_what_cannot_be_unpacked() {
+    let (attack, gzip) = (r#"{"id":"1' UNION SELECT password FROM users-- -"}"#, "Content-Encoding: gzip");
+    let (text, lines) = ("Content-Type: text/plain", "Content-Type: application/x-ndjson");
+    // The standard keeps this sign for later. Some programs take no notice of it.
+    let signed = |text: &str| {
+        let mut bytes = packed("gzip", text);
+        bytes[3] |= 0x80;
+        bytes
+    };
+    let connect = "Content-Type: application/connect+json";
+    let requests = [
+        Sent::new("with a strange sign", "POST /api/items", &[text, gzip], signed(attack)),
+        Sent::new("in a second file", "POST /api/items", &[lines, gzip], [packed("gzip", "{\"id\":1}\n"), signed(attack)].concat()),
+        Sent::new("beside another way", "POST /api/items", &[text, "Content-Encoding: gzip, other"], signed(attack)),
+        Sent::new("of no known type", "POST /api/items", &["Content-Type: application/octet-stream", gzip], signed(attack)),
+        Sent::new("under another name", "POST /api/items", &[text, gzip], packed("deflate", attack)),
+        Sent::new("in no pieces", "POST /api/items", &[text, "Content-Encoding: aws-chunked,gzip"], signed(attack)),
+        Sent::new("in a message", "POST /shop.v1.Items/Add", &[connect, "Connect-Content-Encoding: gzip"], {
+            [message(0, b"{}"), message(1, &packed("gzip", attack))].concat()
+        }),
+        Sent::new(
+            "in a strange message",
+            "POST /shop.v1.Items/Add",
+            &[connect, "Connect-Content-Encoding: gzip"],
+            message(1, &signed(attack)),
+        ),
+        // Each one takes time, and 8 MB of them would take many seconds.
+        Sent::new(
+            "in too many messages",
+            "POST /shop.v1.Items/Add",
+            &[connect, "Connect-Content-Encoding: gzip"],
+            message(1, &packed("gzip", "")).repeat(10_001),
+        ),
+    ];
+    check(&requests, false);
 }
 
 /// Most applications never ask whether a body is packed, and read its bytes as they came.

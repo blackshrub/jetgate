@@ -111,7 +111,7 @@ POST /v1/traces
 Content-Type: application/x-protobuf
 Content-Encoding: gzip
 
-hex 1f8b080000000000000093e2602e492d2e6197e2cfc8cc4b2d5748cd2b2e2d4a51280000
+hex 1f8b0800000000000203e3f2e392e012e3e2294e2d2acb4c4ed5cb4bcc4d1562e36229cec82f1032e202b2324a4a0a8434b804040485844544c5c42524a5a46564e5e485381899985958d9d839b4b8dc5d4314f4334b52738b01a71aa26a50000000
 
 ### Sentry
 POST /api/7/envelope/?sentry_key=4a5b6c&sentry_version=7&sentry_client=sentry.javascript.react%2F9.1.0
@@ -194,7 +194,7 @@ Content-Type: application/x-git-upload-pack-request
 Content-Encoding: gzip
 User-Agent: git/2.47.0
 
-hex 1f8b0800000000000003333030343033494fce4d57c8cc4b49ad50c82f2de1020047f1a4bb11000000
+hex 1f8b0800000000000203158b410ec3200c04ef7d453f90d4065af0218f313624511ba8144bfd7ec94a23cd1c160051fa7170d3a516930d0003afa5d9b2eef6707388338ce1406ddbdbf465795fd1eb3969f9180378f7e36677a6c0a996a74846cafc420902297af5848552a4e46aceea6fe34eda5bb904fe800eb37082000000
 
 ### git LFS
 POST /ann/shop.git/info/lfs/objects/batch

@@ -6,6 +6,7 @@ pub const ROOM: usize = 16 * 1024;
 
 pub struct Unzip {
     engine: Inflate,
+    has_ended: bool,
     room: Vec<u8>,
 }
 
@@ -19,12 +20,17 @@ impl Default for Unzip {
 impl Unzip {
     /// For a text with the head that these bits of the window stand for, or with none.
     pub fn new(has_head: bool, window: u8) -> Self {
-        Self { engine: Inflate::new(has_head, window), room: vec![0; ROOM] }
+        Self { engine: Inflate::new(has_head, window), has_ended: false, room: vec![0; ROOM] }
     }
 
     /// How many bytes it has read.
     pub fn used(&self) -> usize {
         usize::try_from(self.engine.total_in()).unwrap_or(usize::MAX)
+    }
+
+    /// Whether the text came to its end, and the sum behind it is right.
+    pub fn has_ended(&self) -> bool {
+        self.has_ended
     }
 
     /// Hands over the text of these bytes, piece by piece, until `take` has enough. Returns whether it wants more bytes.
@@ -34,6 +40,7 @@ impl Unzip {
             let status = self.engine.decompress(bytes, &mut self.room, InflateFlush::NoFlush);
             let length = (self.engine.total_out() - written) as usize;
             bytes = &bytes[(self.engine.total_in() - read) as usize..];
+            self.has_ended = matches!(status, Ok(Status::StreamEnd));
             // What came out before a mistake is text as well.
             if length > 0 && take(&self.room[..length]) || matches!(status, Ok(Status::StreamEnd) | Err(_)) {
                 return false;

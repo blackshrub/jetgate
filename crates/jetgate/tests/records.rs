@@ -5,6 +5,7 @@ use common::{
     origin::{Origin, reply},
     packed, request,
 };
+use compress::{Coding, Encoder, Then};
 use std::{
     fs,
     io::Write,
@@ -163,6 +164,32 @@ fn answers_are_checked_where_a_line_says_so() {
     // The rule that found it, and that which added up.
     let record = lines(&server.folder.join("firewall.log"), 1).remove(0);
     has(&record, &["\"uri\":\"/shop\"", "\"http_code\":403", "\"ruleId\":\"951230\""]);
+}
+
+/// Browsers show what came before a mistake, so the rules have to see that too.
+#[test]
+fn a_compressed_answer_that_breaks_off_is_checked_as_far_as_it_goes() {
+    let broken = |head: &str| {
+        let coding = Coding::ALL.into_iter().find(|coding| head.contains(&format!("/{}/", coding.name()))).unwrap();
+        let (mut encoder, mut out) = (Encoder::new(coding, 5), Vec::new());
+        encoder.begin(None);
+        encoder.add(if head.contains("/leak") { LEAK } else { "<p>Good morning</p>" }.as_bytes(), Then::Pause, &mut out);
+        // No coding goes on with these.
+        out.extend([0x0e; 8]);
+        (coding, out)
+    };
+    let origin = Origin::new(move |head, _, stream| {
+        let (coding, bytes) = broken(head);
+        reply(stream, 200, &format!("Content-Type: text/html\r\nContent-Encoding: {}\r\n", coding.name()), &bytes);
+    });
+    let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\napp {}\nrules responses on\n}}\n", origin.address), &[]);
+    let status = |target: &str| Coding::ALL.map(|coding| (coding.name(), server.get(&format!("/{}/{target}", coding.name())).0));
+    assert_eq!(
+        (status("leak").map(|(_, status)| status), status("fine").map(|(_, status)| status)),
+        ([403; 3], [200; 3]),
+        "{:?}",
+        status("leak")
+    );
 }
 
 #[test]

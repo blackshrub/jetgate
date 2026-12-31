@@ -32,6 +32,7 @@ use cache::{Fill, Stale, Stored};
 use compress::{Codings, Packing, Then};
 use config::model::{App, Config, Dialect, Fits, Hosts, IN_MEMORY, Limit, NewPath, Settings, Site, Target, To};
 use firewall::{
+    body::guess::is_text,
     engine::{self, Inspection, Purpose, Verdict},
     program::{Program, Rule},
     template::Piece,
@@ -42,7 +43,7 @@ use std::{
     cell::{Cell, RefCell},
     future::{Future, poll_fn},
     io::{self, ErrorKind, Write},
-    mem,
+    iter, mem,
     ops::Range,
     os::fd::AsRawFd,
     pin::pin,
@@ -138,7 +139,7 @@ pub struct Plan<'s> {
     /// The number of the rules that watch it, and what they have seen.
     inspection: Option<(usize, Box<Inspection>)>,
     /// How the body that is held is packed.
-    packings: Vec<Packing>,
+    packed: Packed,
     /// Where the record about it goes, if they find something.
     records: records::Target,
     /// What memcached was asked for.
@@ -248,7 +249,7 @@ impl<'s> Plan<'s> {
             hint: None,
             upgrade: None,
             inspection: None,
-            packings: Vec::new(),
+            packed: Packed::default(),
             records: records::Target::default(),
             key: Vec::new(),
             read_back: None,
@@ -655,7 +656,7 @@ impl<'s> Plan<'s> {
         let (firewall, watch) = self.known.setup.firewall(before);
         let mut watch = watch.borrow_mut();
         if second == Verdict::Pass && is_whole {
-            second = judge_body(firewall, &mut watch, &mut t, self.seen(), &self.packings);
+            second = judge_body(firewall, &mut watch, &mut t, self.seen(), &self.packed);
         }
         if second == Verdict::Pass {
             second = answer(&self.known, firewall, &mut watch, &mut t);
@@ -1619,9 +1620,9 @@ thread_local! {
 /// What the rules with this number say about the body that is held, or nothing if there is no time for it.
 async fn judge(plan: &mut Plan<'_>, number: usize, mut t: Box<Inspection>) -> Option<(Verdict, Box<Inspection>)> {
     let setup = plan.known.setup;
-    if plan.seen().len() <= AT_ONCE && plan.packings.is_empty() || !t.wants_request_body() {
+    if plan.seen().len() <= AT_ONCE && !plan.packed.is_packed() || !t.wants_request_body() {
         let (firewall, watch) = setup.firewall(number);
-        let verdict = judge_body(firewall, &mut watch.borrow_mut(), &mut t, plan.seen(), &plan.packings);
+        let verdict = judge_body(firewall, &mut watch.borrow_mut(), &mut t, plan.seen(), &plan.packed);
         return Some((verdict, t));
     }
     let (mut left, mut pause) = (PATIENCE, Duration::from_millis(1));
@@ -1635,12 +1636,12 @@ async fn judge(plan: &mut Plan<'_>, number: usize, mut t: Box<Inspection>) -> Op
         sleep(pause).await;
         (left, pause) = (left.saturating_sub(pause), (pause * 2).min(Duration::from_millis(50)));
     };
-    let (judge, packings) = (setup.live.judge(number), plan.packings.clone());
+    let (judge, packed) = (setup.live.judge(number), plan.packed.clone());
     let read_back = plan.read_back.take();
     let is_read_back = read_back.is_some();
     let body = read_back.unwrap_or_else(|| mem::replace(&mut plan.held, Part::EMPTY).into_bytes());
     let work = move || {
-        let verdict = REMEMBERED.with_borrow_mut(|watch| judge_body(judge.firewall(), watch, &mut t, &body, &packings));
+        let verdict = REMEMBERED.with_borrow_mut(|watch| judge_body(judge.firewall(), watch, &mut t, &body, &packed));
         drop(place);
         (verdict, t, body)
     };
@@ -1654,36 +1655,113 @@ async fn judge(plan: &mut Plan<'_>, number: usize, mut t: Box<Inspection>) -> Op
 }
 
 /// Shows a body to the rules as the application will read it.
-fn judge_body(firewall: &engine::Firewall, watch: &mut engine::Worker, t: &mut Inspection, body: &[u8], packings: &[Packing]) -> Verdict {
-    let most = firewall.program.settings.request_limit_without_files.saturating_mul(PACKED);
-    let layers = unpacked(packings, body, most);
-    let Some((text, between)) = layers.split_last() else { return firewall.request_body(watch, t, body) };
-    let is_cut = text.len() > most || packings.len() > LAYERS;
-    // Most applications never ask whether a body is packed, and some ask only once.
-    let packed: Vec<_> = std::iter::once(body).chain(between.iter().map(Vec::as_slice)).collect();
-    firewall.unpacked_body(watch, t, &text[..text.len().min(most)], is_cut, &packed)
-}
-
-/// How this body is packed, the last way first.
-fn packings(known: &Known) -> Vec<Packing> {
-    let names = known.header(b"content-encoding").flat_map(|line| line.split(|byte| *byte == b',')).map(<[u8]>::trim_ascii);
-    let mut packings: Vec<_> = names.filter_map(Packing::named).collect();
-    packings.reverse();
-    packings
-}
-
-/// What comes out of a packed body with each layer, the text last. Nothing if it is not packed, or cannot be unpacked: then it is looked at as
-/// it is. Of a longer text comes one byte more than `most`.
-fn unpacked(packings: &[Packing], body: &[u8], most: usize) -> Vec<Vec<u8>> {
-    let mut layers: Vec<Vec<u8>> = Vec::new();
-    for packing in packings.iter().take(LAYERS) {
-        let inner = packing.unpack(layers.last().map_or(body, Vec::as_slice), most.saturating_add(1));
-        if inner.is_empty() {
-            break;
-        }
-        layers.push(inner);
+fn judge_body(firewall: &engine::Firewall, watch: &mut engine::Worker, t: &mut Inspection, body: &[u8], packed: &Packed) -> Verdict {
+    if !packed.is_packed() {
+        return firewall.request_body(watch, t, body);
     }
-    layers
+    let most = firewall.program.settings.request_limit_without_files.saturating_mul(PACKED);
+    let (layers, has_secrets) = packed.unpack(body, most);
+    // Most applications never ask whether a body is packed, and some ask only once.
+    let mut all: Vec<_> = iter::once(body).chain(layers.iter().map(Vec::as_slice)).collect();
+    let mut text = all.pop().unwrap_or_default();
+    let mut is_cut = packed.ways.len() > LAYERS;
+    if text.len() > most && !layers.is_empty() {
+        (text, is_cut) = (&text[..most], true);
+    }
+    firewall.unpacked_body(watch, t, &engine::Unpacked { text, is_cut, has_secrets, packed: &all })
+}
+
+/// How a body is packed.
+#[derive(Clone, Default)]
+struct Packed {
+    /// The ways, the last one first.
+    ways: Vec<Packing>,
+    /// Whether it comes in pieces with a line before each, as clients of S3 send it. They name that beside the ways.
+    is_in_pieces: bool,
+    /// The way of the messages in it that say they are packed. Connect puts several into a body, and each one says it for itself.
+    messages: Option<Packing>,
+}
+
+impl Packed {
+    fn of(known: &Known) -> Self {
+        let names = known.header(b"content-encoding").flat_map(|line| line.split(|byte| *byte == b',')).map(<[u8]>::trim_ascii);
+        let mut packed = Self::default();
+        for name in names {
+            packed.ways.extend(Packing::named(name));
+            packed.is_in_pieces |= name.eq_ignore_ascii_case(b"aws-chunked");
+        }
+        packed.ways.reverse();
+        let mut kinds = known.header(b"content-type").map(<[u8]>::trim_ascii);
+        if kinds.any(|kind| kind.get(..CONNECT.len()).is_some_and(|start| start.eq_ignore_ascii_case(CONNECT))) {
+            packed.messages = known.header(b"connect-content-encoding").find_map(|name| Packing::named(name.trim_ascii()));
+        }
+        packed
+    }
+
+    fn is_packed(&self) -> bool {
+        !self.ways.is_empty() || self.messages.is_some()
+    }
+
+    /// What comes out of this body with each layer, the text last, and whether somebody else could find more in it. No layer if it is not
+    /// packed, whatever it says. Of a longer text comes one byte more than `most`.
+    fn unpack(&self, body: &[u8], most: usize) -> (Vec<Vec<u8>>, bool) {
+        let (mut layers, mut has_secrets) = (Vec::<Vec<u8>>::new(), false);
+        for way in self.ways.iter().take(LAYERS) {
+            let outer = layers.last().map_or(body, Vec::as_slice);
+            let (inner, is_all) = way.unpack_all(outer, most.saturating_add(1));
+            // Some say that a text is packed, and it is not. Nobody finds anything else in that.
+            has_secrets |= !is_all && !is_text(outer) && !(self.is_in_pieces && starts_with_length(outer));
+            if inner.is_empty() && !is_all {
+                break;
+            }
+            layers.push(inner);
+        }
+        if let Some(way) = self.messages {
+            let (messages, is_all) = unpack_messages(layers.last().map_or(body, Vec::as_slice), way, most.saturating_add(1));
+            has_secrets |= !is_all;
+            layers.push(messages);
+        }
+        (layers, has_secrets)
+    }
+}
+
+/// What the content type of a stream of Connect begins with.
+const CONNECT: &[u8] = b"application/connect+";
+
+/// The same messages, none of them packed, and whether nobody could find more in them. Each one has a sign and its length in front of it, and
+/// the first bit of the sign says that it is packed.
+fn unpack_messages(mut body: &[u8], way: Packing, most: usize) -> (Vec<u8>, bool) {
+    /// Nobody sends more packed ones in one body, and each one takes time, even with nothing in it.
+    const MESSAGES: usize = 10_000;
+    let (mut out, mut left) = (Vec::new(), MESSAGES);
+    while let [sign, a, b, c, d, rest @ ..] = body {
+        let (message, next) = rest.split_at(rest.len().min(u32::from_be_bytes([*a, *b, *c, *d]) as usize));
+        let (mut inner, mut is_whole) = (Vec::new(), true);
+        let is_packed = sign & 1 == 1 && !message.is_empty();
+        if is_packed {
+            if left == 0 {
+                return (out, false);
+            }
+            left -= 1;
+            (inner, is_whole) = way.unpack_all(message, most.saturating_sub(out.len()));
+        }
+        let text = if is_packed { &inner } else { message };
+        out.push(sign & !1);
+        out.extend_from_slice(&u32::try_from(text.len()).unwrap_or(u32::MAX).to_be_bytes());
+        out.extend_from_slice(text);
+        if out.len() >= most || !is_whole {
+            out.truncate(most);
+            return (out, is_whole);
+        }
+        body = next;
+    }
+    (out, true)
+}
+
+/// Whether these bytes begin with a length, as each piece does that a client of S3 signs.
+fn starts_with_length(bytes: &[u8]) -> bool {
+    let digits = bytes.iter().take_while(|byte| byte.is_ascii_hexdigit()).count();
+    (1..=16).contains(&digits) && matches!(bytes.get(digits), Some(b';' | b'\r'))
 }
 
 /// Holds a request until its body is here and judged, as far as the rules want to see it.
@@ -1700,7 +1778,7 @@ async fn inspect_body(client: &mut Client<'_>, plan: &mut Plan<'_>) -> io::Resul
             (plan.is_spent, plan.known.read_by, plan.next) = (true, None, refusal);
             return Ok(());
         }
-        plan.packings = packings(&plan.known);
+        plan.packed = Packed::of(&plan.known);
     }
     let Some((number, t)) = plan.inspection.take() else { return Ok(()) };
     let Some((verdict, t)) = judge(plan, number, t).await else {

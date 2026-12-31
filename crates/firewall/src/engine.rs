@@ -424,6 +424,17 @@ pub struct Firewall {
     memory: Option<(Arc<Memory>, u64)>,
 }
 
+/// A body that came packed.
+pub struct Unpacked<'a> {
+    pub text: &'a [u8],
+    /// Whether this is only the start of the text, because nobody unpacks more of one.
+    pub is_cut: bool,
+    /// Whether some of it cannot be unpacked here, and perhaps elsewhere.
+    pub has_secrets: bool,
+    /// What the applications read that do not unpack it, or not as often: the bytes as they came, and what is between them and the text.
+    pub packed: &'a [&'a [u8]],
+}
+
 impl Firewall {
     pub fn new(program: Program) -> Self {
         static COUNT: AtomicU64 = AtomicU64::new(1);
@@ -561,13 +572,15 @@ impl Firewall {
         self.phase(w, t, 2)
     }
 
-    /// The same for a body that was packed. `is_cut` says that this is only the start of the text, because nobody unpacks more of one. `packed`
-    /// is what the applications read that do not unpack it, or not as often: the bytes as they came, and what is between them and the text.
-    pub fn unpacked_body(&self, w: &mut Worker, t: &mut Inspection, text: &[u8], is_cut: bool, packed: &[&[u8]]) -> Verdict {
-        if is_cut && self.program.settings.refuse_long_request && t.mode == Mode::On && t.reads(text) {
+    /// The same for a body that was packed.
+    pub fn unpacked_body(&self, w: &mut Worker, t: &mut Inspection, body: &Unpacked) -> Verdict {
+        if body.is_cut && self.program.settings.refuse_long_request && t.mode == Mode::On && t.reads(body.text) {
             return t.refuse(413, "the request body is too long once it is unpacked");
         }
-        self.body_and_others(w, t, text, packed)
+        if body.has_secrets && t.wants_request_body() {
+            t.complain("The body is packed, and not all of it can be unpacked. An application could find more in it.");
+        }
+        self.body_and_others(w, t, body.text, body.packed)
     }
 
     /// Judges a message of a WebSocket connection. For the rules it is the body of `r`, the request that has opened the connection. They have
@@ -2625,7 +2638,8 @@ mod tests {
                 is_counted: false,
             };
             assert_eq!(f.request_head(&mut w, &mut t, &head), Verdict::Pass);
-            let verdict = f.unpacked_body(&mut w, &mut t, text.as_bytes(), false, &[&packed]);
+            let verdict =
+                f.unpacked_body(&mut w, &mut t, &Unpacked { text: text.as_bytes(), is_cut: false, has_secrets: false, packed: &[&packed] });
             assert_eq!(verdict, expected, "{kind}: {text} in {}", packed.escape_ascii());
         }
     }
