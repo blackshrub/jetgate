@@ -316,6 +316,7 @@ fn a_page_is_made_smaller_once_for_all() {
         for path in ["/page", "/parts", "/slow"] {
             for (number, (wanted, coding)) in [
                 ("gzip, br, zstd", "zstd"),
+                ("", ""), // The first cache hit only needs the original page.
                 ("gzip, br, zstd", "zstd"),
                 ("br", "br"),
                 ("br", "br"),

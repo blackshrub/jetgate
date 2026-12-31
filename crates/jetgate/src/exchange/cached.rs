@@ -55,20 +55,35 @@ pub fn pieces_of(page: &Arc<Stored>) -> Pieces {
     (0..page.pieces().len()).map(|number| Rc::new(Piece(page.clone(), number, Own::default())) as Bytes).collect()
 }
 
+/// The start of the response for one configuration block.
+type SavedHead = OnceCell<(usize, Box<[u8]>)>;
+
 /// What this worker has made of a page, for the next one who asks for it.
 #[derive(Default)]
 pub struct Made {
-    /// The part of the head that is the same for everybody in the block with this number: for the page as it is, and for a smaller form.
-    heads: [OnceCell<(usize, Vec<u8>)>; 2],
+    head: SavedHead,
     /// Whether it can get smaller in that block.
     fits: OnceCell<(usize, bool)>,
     pieces: OnceCell<Pieces>,
+    /// Only a worker asked for a compressed answer needs the other head and the two versions of each coding.
+    compressed: OnceCell<Box<Compressed>>,
+}
+
+#[derive(Default)]
+struct Compressed {
+    head: SavedHead,
     forms: [[OnceCell<Bytes>; 2]; KINDS],
     /// How often this worker has sent a smaller form.
     uses: Cell<u32>,
 }
 
 impl Made {
+    fn compressed(&self) -> &Compressed {
+        self.compressed.get_or_init(Box::default)
+    }
+}
+
+impl Compressed {
     fn form(&self, page: &Arc<Stored>, which: Which) -> Bytes {
         self.forms[which.kind][usize::from(which.is_better)].get_or_init(|| form_of_page(page, which)).clone()
     }
@@ -329,11 +344,11 @@ pub fn at_hand(plan: &mut Plan, app: &App, page: &Arc<Stored>, made: Option<&Mad
         let Some(which) = smallest(page.forms(), sender.codings) else {
             return Way::Made(Whole::Page(page.clone(), store(known).cloned()), sender);
         };
-        let form = made.map_or_else(|| form_of_page(page, which), |made| made.form(page, which));
+        let form = made.map_or_else(|| form_of_page(page, which), |made| made.compressed().form(page, which));
         let (length, mut head) = (form.bytes().len(), sender.head.take().unwrap_or_else(Text::new));
         if length > 0 {
             if let Some(store) = store(known).filter(|_| !which.is_better) {
-                known.setup.live.improver.look_at_page(made.map(|made| &made.uses), sender.codings, page, store, known);
+                known.setup.live.improver.look_at_page(made.map(|made| &made.compressed().uses), sender.codings, page, store, known);
             }
             sender.tell(known, &mut head, Some(Coding::ALL[which.kind]), Some(length as u64));
             return Way::Here(head, sender.body, Part::shared(form, 0, length));
@@ -384,7 +399,8 @@ fn usual(known: &mut Known, page: &Stored, made: Option<&Made>, age: u64) -> (Te
         head
     };
     let mut head = Text::new();
-    match made.map(|made| made.heads[usize::from(is_smaller)].get_or_init(|| (block, start()))) {
+    let saved = made.map(|made| if is_smaller { &made.compressed().head } else { &made.head });
+    match saved.map(|saved| saved.get_or_init(|| (block, start().into_boxed_slice()))) {
         Some((whose, start)) if *whose == block => head.extend_from_slice(start),
         _ => head.extend_from_slice(&start()),
     }

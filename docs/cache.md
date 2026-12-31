@@ -33,6 +33,10 @@ Add `cache` to enable these features.
   `X-Original-URL`, `X-Forwarded-Prefix` or `Forwarded`, are not forwarded if the response is intended for all clients. The OWASP rules evaluate
   a request before the cache is consulted, and a response before it is stored.
 
+Workers keep response headers ready for pages they serve frequently. Each worker reserves space for the headers and references
+to [compressed versions](compression.md) of a page only when it needs them. For example, clients that request the original
+response can use the cache without reserving space for the gzip, Brotli and Zstandard versions on every worker.
+
 ## Time to live
 
 To determine how long a response stays fresh, jetgate uses the first available setting in this list.

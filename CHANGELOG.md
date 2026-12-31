@@ -303,6 +303,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   jetgate could wait for more until the time for the handshake was over.
 - **UDP services:** a [server](docs/udp.md) that does not answer in time now stops receiving questions at once. Before, some could still go
   there after the log had reported it.
+- Each worker now allocates space for the headers and references to [compressed versions of a cached page](docs/cache.md#default-functions)
+  only when it needs them.
 - The [compression exception for event streams](docs/compression.md#content-types) now matches the full media type.
   It no longer excludes other text types whose names start with `text/event-stream`.
 - jetgate now honors `Cache-Control: no-transform` in a request when it chooses whether to
