@@ -45,7 +45,7 @@ fn a_site_with_files() {
     let all = write(&checked.lines);
     assert!(checked.config.is_some(), "{:#?}\n{all}", checked.problems);
     assert!(all.starts_with("# Caddy did not check requests here."), "{all}");
-    let site = "example.com, www.example.com {\n    files /var/www\n    index index.html index.txt\n    list on\n}";
+    let site = "example.com, www.example.com {\n    files /var/www\n    index index.html index.txt\n    list on\n    charset utf-8\n}";
     assert_eq!(all.split_once("upload unlimited\n").unwrap().1.trim(), site);
 }
 
@@ -178,12 +178,25 @@ fn paths_become_blocks() {
     let text = "\troot * /var/www\n\tfile_server\n\treverse_proxy /api/* 127.0.0.1:3000\n\trespond /health OK\n\
         \t@old {\n\t\tpath /old\n\t\tpath /older/*\n\t}\n\trespond @old 410\n";
     let old = ["~* ^/older/ {", "respond 410", "}", "~* ^/old$ {", "respond 410", "}"];
-    let others = ["/health {", "respond 200 OK", "}", "/api/* {", "app 127.0.0.1:3000", FOR, LONG, "}"];
-    assert_eq!(inside("paths", text), [&["files /var/www", INDEX][..], &old, &others].concat());
+    let others = ["/health {", "respond 200 OK", "}", "/api/* {", "app 127.0.0.1:3000", FOR, LONG, "charset off", "}"];
+    assert_eq!(inside("paths", text), [&["files /var/www", INDEX, "charset utf-8"][..], &old, &others].concat());
     // The folder of a block is the one for its path.
     let text = "\troot * /var/www/\n\t@some path /docs/* /a/b.txt /img*\n\tfile_server @some\n";
-    let docs = ["/docs/* {", "files /var/www/docs", INDEX, "}"];
-    let others = ["/a/b.txt {", "files /var/www/a", INDEX, "}", "/img* {", "~ ^/ {", "files /var/www/", INDEX, "}", "}"];
+    let docs = ["/docs/* {", "files /var/www/docs", INDEX, "charset utf-8", "}"];
+    let others = [
+        "/a/b.txt {",
+        "files /var/www/a",
+        INDEX,
+        "charset utf-8",
+        "}",
+        "/img* {",
+        "~ ^/ {",
+        "files /var/www/",
+        INDEX,
+        "charset utf-8",
+        "}",
+        "}",
+    ];
     assert_eq!(inside("folders", text), [&["respond 200"][..], &docs, &others].concat());
 }
 
@@ -192,9 +205,22 @@ fn a_block_can_take_the_start_of_the_path_away() {
     let text = "\thandle_path /api/* {\n\t\treverse_proxy /v1/* 127.0.0.1:3000\n\t\treverse_proxy unix//run/api.sock\n\t}\n\
         \thandle_path /static* {\n\t\troot * /var/www/files\n\t\tfile_server\n\t}\n\
         \thandle {\n\t\troot * /var/www\n\t\tfile_server browse\n\t}\n";
-    let site = ["files /var/www", INDEX, "list on"];
-    let files = ["/static/* {", "files /var/www/files", INDEX, "list off", "}", "/static {", "redirect 308 /static/", "}"];
-    let api = ["/api/* {", "app unix:/run/api.sock:/", FOR, LONG, "}", "/api/v1/* {", "app 127.0.0.1:3000/v1/", FOR, LONG, "}"];
+    let site = ["files /var/www", INDEX, "list on", "charset utf-8"];
+    let files = ["/static/* {", "files /var/www/files", INDEX, "list off", "charset utf-8", "}", "/static {", "redirect 308 /static/", "}"];
+    let api = [
+        "/api/* {",
+        "app unix:/run/api.sock:/",
+        FOR,
+        LONG,
+        "charset off",
+        "}",
+        "/api/v1/* {",
+        "app 127.0.0.1:3000/v1/",
+        FOR,
+        LONG,
+        "charset off",
+        "}",
+    ];
     assert_eq!(inside("cut", text), [&site[..], &files, &api].concat());
 }
 
@@ -610,7 +636,7 @@ fn headers_of_blocks_stay_there() {
     assert_eq!(inside("headers-handle", text), [&["header -Server", "respond 200 OK"][..], &blocks].concat());
 
     let text = "\t@assets path *.css *.js\n\theader @assets Cache-Control max-age=3600\n\troot * /srv\n\tfile_server\n";
-    let files = ["files /srv", "index index.html index.txt"];
+    let files = ["files /srv", "index index.html index.txt", "charset utf-8"];
     let cache = "header Cache-Control max-age=3600";
     let found = [&files[..], &["*.css {", cache], &files, &["}", "*.js {", cache], &files, &["}"]].concat();
     assert_eq!(inside("headers-assets", text), found);
@@ -629,7 +655,7 @@ fn headers_for_the_security_of_a_site() {
     let block = "# enable HSTS\n\t\tStrict-Transport-Security max-age=31536000;\n\n\t\t# keep the type\n\t\tX-Content-Type-Options nosniff\n\t\t-Server\n";
     let text = format!("\theader {{\n\t\t{block}\t}}\n\tredir /old /new\n\troot * /var/www\n\tfile_server\n");
     let headers = ["header Strict-Transport-Security \"max-age=31536000;\"", "header X-Content-Type-Options nosniff", "header -Server"];
-    let files = ["files /var/www", "index index.html index.txt", "/old {", "redirect 302 /new", "}"];
+    let files = ["files /var/www", "index index.html index.txt", "charset utf-8", "/old {", "redirect 302 /new", "}"];
     assert_eq!(inside("headers-security", &text), [&headers[..], &files].concat());
 }
 
@@ -677,6 +703,7 @@ fn files_that_are_looked_for() {
     try exact {path} /index.html
     files /var/www/app
     index index.html index.txt
+    charset utf-8
 }"
     );
 }
@@ -690,17 +717,20 @@ fn files_in_blocks() {
     try exact {path} {path}.html {path}/ 404
     files /var/www
     index index.html index.txt
+    charset utf-8
 
     /static/* {
         try {path} {path}/ 404
         files /var/www/static
         index index.html index.txt
+        charset utf-8
     }
 
     /app/* {
         try exact {path} /app/index.html
         files /var/www
         index index.html index.txt
+        charset utf-8
     }
 }"
     );
@@ -714,6 +744,7 @@ fn php_for_a_whole_site() {
         r"example.com {
     compress zstd gzip
     files /var/www/wordpress
+    charset utf-8
     php /run/php/php-fpm.sock
 }"
     );
@@ -723,6 +754,7 @@ fn php_for_a_whole_site() {
         sites("php-below-a-path", text),
         r"example.com {
     files /var/www
+    charset utf-8
 
     php 127.0.0.1:9000 {
         root /app
@@ -731,6 +763,7 @@ fn php_for_a_whole_site() {
     /media/* {
         header X-Kind media
         files /var/www/media
+        charset utf-8
 
         php 127.0.0.1:9000 {
             root /app/media
@@ -748,6 +781,7 @@ fn php_next_to_files() {
         r"example.com {
     files /var/www
     index index.html index.txt
+    charset utf-8
 
     *.php {
         respond 404
@@ -755,6 +789,7 @@ fn php_next_to_files() {
 
     /blog/* {
         files /var/www/blog
+        charset utf-8
         try {path} {path}/ /blog/index.php{?query}
 
         php localhost:9000, 10.0.0.5:9000 {
@@ -774,6 +809,7 @@ fn other_paths() {
         r"example.com {
     files /var/www
     index index.html index.txt
+    charset utf-8
 
     /docs/* {
         rewrite ^ /docs/index.html
@@ -782,6 +818,7 @@ fn other_paths() {
     /docs/index.html {
         files /var/www/docs
         index index.html index.txt
+        charset utf-8
     }
 
     /old {
@@ -792,6 +829,7 @@ fn other_paths() {
         app app:3000/
         app-header X-Forwarded-For {client}
         timeout answer 1h
+        charset off
     }
 }"
     );
@@ -913,13 +951,13 @@ fn a_matcher_decides_who_answers() {
         (
             "files",
             "root * /var/www\nfile_server\nrespond @a 405",
-            "if {method} is POST { respond 405 } else { files /var/www index index.html index.txt }",
+            "if {method} is POST { respond 405 } else { files /var/www index index.html index.txt charset utf-8 }",
         ),
         // All of these answer in the same way on every path, or not at once.
         (
             "doors",
             "handle_path /in/* {\n\trespond @a 403\n\trespond /b 201\n\tfile_server {\n\t\troot /srv\n\t}\n}\nrespond 204",
-            "respond 204 /in/* { if {method} is POST { respond 403 } else { files /srv index index.html index.txt } } \
+            "respond 204 /in/* { if {method} is POST { respond 403 } else { files /srv index index.html index.txt charset utf-8 } } \
              /in/b { if {method} is POST { respond 403 } else { respond 201 } }",
         ),
         (
@@ -1104,8 +1142,8 @@ fn errors_have_pages_and_texts() {
         (
             "handle_errors 404 5xx {\nroot * /var/www/errors\nrewrite * /{err.status_code}.html\nfile_server\n}",
             "errors 404 /404.html errors 500 /500.html errors 502 /502.html errors 503 /503.html errors 504 /504.html files /var/www/shop \
-             /404.html { files /var/www/errors } /500.html { files /var/www/errors } /502.html { files /var/www/errors } \
-             /503.html { files /var/www/errors } /504.html { files /var/www/errors }",
+             /404.html { files /var/www/errors charset utf-8 } /500.html { files /var/www/errors charset utf-8 } /502.html { files /var/www/errors charset utf-8 } \
+             /503.html { files /var/www/errors charset utf-8 } /504.html { files /var/www/errors charset utf-8 }",
         ),
         ("handle_errors {\nrespond \"{err.status_code} {err.status_text}\"\n}", "files /var/www/shop"),
         (
@@ -1117,7 +1155,7 @@ fn errors_have_pages_and_texts() {
             "errors 404 410 /lost.html files /var/www/shop",
         ),
     ] {
-        let ours = ours.replace("files /var/www/shop", "files /var/www/shop index index.html index.txt");
+        let ours = ours.replace("files /var/www/shop", "files /var/www/shop index index.html index.txt charset utf-8");
         assert_eq!(row("errors", &format!("{files}{caddy}")), ours, "{caddy}");
     }
 }

@@ -137,9 +137,13 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Moving from another web server
 
+- [`jetgate try`](docs/switching.md#try-it-first) shows before the move how jetgate would answer. It starts beside the current server, on
+  ports that only this machine reaches, and compares status, headers and content for each site. It changes nothing.
 - [`jetgate switch`](docs/switching.md#change-over) lists the sites it finds on this machine. Choose which ones to move.
   The rest continue to run on nginx, Angie or Caddy behind jetgate. jetgate compares responses before and after the move
   and rolls back if the comparison fails. To return to the previous servers, run `jetgate switch back`.
+- Text files from the folders of a Caddyfile are sent with `charset=utf-8`, as Caddy does. Without it, a page that does not name its
+  encoding could show wrong characters.
 - Each site now has its own configuration file. Previously, `jetgate setup FILE` wrote one file for all sites.
 
 ### Firewall

@@ -177,6 +177,11 @@ impl Screen {
         println!("  {} {what:<NAMES$}{how}", self.paint("32", self.signs.done));
     }
 
+    /// Something that is as it should be, in one piece.
+    pub fn good(&self, text: impl Display) {
+        println!("  {} {text}", self.paint("32", self.signs.done));
+    }
+
     /// Something to know about the line before.
     pub fn note(&self, text: impl Display) {
         text.to_string().lines().for_each(|line| println!("    {:<NAMES$}{}", "", self.quiet(line)));
@@ -410,6 +415,16 @@ impl Screen {
         };
         println!();
         self.choose("", question, &[choice(yes), choice(no)]) == 0
+    }
+
+    /// Shows what it works on, for as long as that takes.
+    pub fn during<T>(&self, text: impl Display, work: impl FnOnce() -> T) -> T {
+        if self.is_able {
+            println!("  {} {text}", self.strong(self.signs.turning[0]));
+        }
+        let made = work();
+        self.forget(1);
+        made
     }
 
     /// Looks again and again until something is there, or the time is over.

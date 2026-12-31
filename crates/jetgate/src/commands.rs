@@ -247,6 +247,18 @@ off ends the daily asking, and on begins it again. --json is for scripts.",
         rules,
     ),
     (
+        "try",
+        "[FILE | SITE...] [--json]",
+        "Shows how jetgate would answer for the sites of nginx, Apache, Caddy and other web servers of this machine. It changes nothing.
+It finds these servers by itself, answers for their sites beside them on ports that only this machine reaches, and compares status,
+headers and content of the first page, of the files and pages that it names, and of what visitors have asked for most.
+The answer is 0 if all of it is the same, and 1 if not. --json lists every address, for scripts.",
+        |asked| {
+            let words: Vec<_> = asked.free.iter().map(|word| word.to_string_lossy().into_owned()).collect();
+            guide::attempt::run(&words, asked.json)
+        },
+    ),
+    (
         "switch",
         "[FILE | SITE...] [--all] [--yes] [--json], switch back",
         "Moves sites from nginx, Apache, Caddy and other web servers of this machine to jetgate.
@@ -389,6 +401,7 @@ pub fn run() -> Start {
     let place = asked.place();
     changes::finish(&place.path);
     let mut found = place.read();
+    found.checked.config.iter_mut().for_each(guide::attempt::settle);
     if let Some(live) = found.prepare(false, None) {
         let files = Files::of(&found, &live.config.secrets);
         // systemd wants to hear from the process that it has started, and a container ends with its first one.

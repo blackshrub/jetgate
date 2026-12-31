@@ -557,6 +557,8 @@ fn folder(answers: &[Answer], found: &Found, block: Option<(&String, bool)>, fro
     if lists || answers.iter().any(|answer| matches!(answer, Answer::Files { lists: true, .. })) {
         lines.push(make(from, "list", vec![own(if lists { "on" } else { "off" }.to_owned())]));
     }
+    // Caddy says so for each text out of a folder, but not for those of an application.
+    lines.push(make(from, "charset", vec![own("utf-8".to_owned())]));
     lines
 }
 
@@ -985,7 +987,11 @@ impl Sites<'_> {
             }
             Answer::App(app) => {
                 let by = (found.cut > 0).then_some(if rest.is_empty() { "/" } else { rest });
-                app.lines(by, answers.iter().any(|answer| matches!(answer, Answer::App(app) if app.host.is_some())))
+                let mut lines = app.lines(by, answers.iter().any(|answer| matches!(answer, Answer::App(app) if app.host.is_some())));
+                if answers.iter().any(|answer| matches!(answer, Answer::Files { .. } | Answer::Php(_))) {
+                    lines.push(Line::new(answer.at(), ["charset", "off"]));
+                }
+                lines
             }
             Answer::Files { index, lists, .. } => folder(answers, found, block, index, *lists),
             Answer::Php(php) => {

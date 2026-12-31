@@ -51,6 +51,15 @@ do, and changes nothing without consent.
 is a port, an address or a folder.
 .Fl -yes
 agrees to every step, for use in scripts.
+.It Cm try Oo Ar file | site ... Oc Oo Fl -json Oc
+Compare the responses of jetgate with those of the other web servers of this
+machine, and change nothing.
+The command answers for their sites on ports that only this machine reaches.
+It compares status, headers and content of the first page, of the files and
+pages that it names, and of the addresses that visitors request most.
+The exit status is 0 if all of them are the same, and 1 otherwise.
+.Fl -json
+lists every address.
 .It Cm switch Oo Ar file | site ... Oc Oo Fl -all Oc Oo Fl -yes Oc Oo Fl -json Oc
 Move sites from other web servers of this machine to jetgate.
 The command finds these servers and lists their sites, moves the chosen ones,

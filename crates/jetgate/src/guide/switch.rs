@@ -1,7 +1,8 @@
 //! `jetgate switch`: moves sites of the other web servers here, those that somebody ticks, and back again.
 use super::{
     Changes, DOCS,
-    around::{self, Care},
+    around::{self, Care, Listener},
+    asking,
     beside::{self, Beside},
     check, fail,
     found::{self, One, Source},
@@ -16,8 +17,7 @@ use config::{report::count, tree};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{Read, Write as _},
-    net::{Ipv4Addr, TcpStream},
+    net::SocketAddr,
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -50,18 +50,8 @@ pub fn run(wish: &Wish) -> bool {
     if wish.words == ["back"] {
         return back(&screen, wish.is_agreed);
     }
-    let (files, names): (Vec<&String>, Vec<&String>) = wish.words.iter().partition(|word| word.contains('/') || Path::new(word).is_file());
-    let files: Vec<_> = files
-        .into_iter()
-        .map(|file| {
-            std::path::absolute(file)
-                .unwrap_or_else(|why| fail(format_args!("Cannot locate {file}: {why}. Give the full path to the file.")))
-        })
-        .collect();
-    let mut sources = found::all();
-    if !files.is_empty() {
-        sources = files.iter().map(|file| of(&mut sources, file)).collect();
-    }
+    let (sources, names) = wanted(wish.words);
+    let has_files = names.len() < wish.words.len();
     if wish.json {
         println!("{}", json(&sources));
         return true;
@@ -73,12 +63,12 @@ pub fn run(wish: &Wish) -> bool {
     let mut rows = rows(&sources);
     if !names.is_empty() {
         select(&sources, &mut rows, &names).unwrap_or_else(|why| fail(why));
-    } else if !wish.all && files.is_empty() && screen.is_there() {
+    } else if !wish.all && !has_files && screen.is_there() {
         let twins = twins(&sources, &rows);
         let (mut shown, places): (Vec<Row>, Vec<_>) = rows.into_iter().unzip();
         screen.tick("Which sites should jetgate take over?", &mut shown, |at| twins[at].clone());
         rows = shown.into_iter().zip(places).collect();
-    } else if !wish.all && files.is_empty() {
+    } else if !wish.all && !has_files {
         list(&screen, &rows);
         screen.warn(
             "Nobody can choose here, so nothing was changed. Say it in one line: jetgate switch --all --yes, or with the names of sites",
@@ -94,6 +84,23 @@ pub fn run(wish: &Wish) -> bool {
     move_them(&screen, &sources, &chosen, wish.is_agreed)
 }
 
+/// The servers that these words name with a file, or all of them, and the words that name a site.
+pub fn wanted(words: &[String]) -> (Vec<Source>, Vec<&String>) {
+    let (files, names): (Vec<&String>, Vec<&String>) = words.iter().partition(|word| word.contains('/') || Path::new(word).is_file());
+    let files: Vec<_> = files
+        .into_iter()
+        .map(|file| {
+            std::path::absolute(file)
+                .unwrap_or_else(|why| fail(format_args!("Cannot locate {file}: {why}. Give the full path to the file.")))
+        })
+        .collect();
+    let mut sources = found::all();
+    if !files.is_empty() {
+        sources = files.iter().map(|file| of(&mut sources, file)).collect();
+    }
+    (sources, names)
+}
+
 /// The server with these files, or only the files if none runs with them.
 fn of(sources: &mut Vec<Source>, file: &Path) -> Source {
     match sources.iter().position(|source| source.path == file) {
@@ -103,7 +110,7 @@ fn of(sources: &mut Vec<Source>, file: &Path) -> Source {
 }
 
 /// Nobody has a site that could move.
-fn nothing(screen: &Screen, sources: &[Source]) -> bool {
+pub fn nothing(screen: &Screen, sources: &[Source]) -> bool {
     for source in sources {
         let place = if source.path.as_os_str().is_empty() { String::new() } else { format!(" ({})", source.path.display()) };
         match &source.trouble {
@@ -191,7 +198,7 @@ fn rows(sources: &[Source]) -> Vec<Placed> {
     rows
 }
 
-fn names(all: &str) -> impl Iterator<Item = &str> {
+pub fn names(all: &str) -> impl Iterator<Item = &str> {
     all.split(", ").filter(|name| *name != "*")
 }
 
@@ -200,7 +207,7 @@ fn names_at(sources: &[Source], (source, site): (usize, Option<usize>)) -> impl 
 }
 
 /// The names of a site as people say them.
-fn shown(site: &One) -> String {
+pub fn shown(site: &One) -> String {
     match site.names.strip_suffix(", *") {
         Some(named) => format!("{named} and all other names"),
         None if site.names == "*" => "all other names".to_owned(),
@@ -411,7 +418,8 @@ fn move_them(screen: &Screen, sources: &[Source], chosen: &[(usize, usize)], is_
 
     // How each site answers until now.
     let staying = fates.iter().filter_map(Fate::rest).flat_map(|(source, _, rest)| rest.iter().map(move |site| (source, *site)));
-    let asked: Vec<Asked> = sites.iter().copied().chain(staying).flat_map(|(source, site)| Asked::all(source, site)).collect();
+    let open = around::listeners();
+    let asked: Vec<Asked> = sites.iter().copied().chain(staying).flat_map(|(source, site)| Asked::all(source, site, &open)).collect();
     // Someone may have edited a file while the question was on the screen or a site was slow to answer.
     for (number, source) in sources.iter().enumerate() {
         if !is_touched(source) && !chosen.iter().any(|&(at, _)| at == number) {
@@ -591,12 +599,14 @@ struct Asked<'a> {
     server: &'a str,
     site: &'a str,
     host: String,
+    /// Where it is reached on this machine.
+    to: SocketAddr,
     port: u16,
     is_encrypted: bool,
     before: Option<u16>,
 }
 
-fn web_ports(site: &One) -> Vec<(bool, u16)> {
+pub fn web_ports(site: &One) -> Vec<(bool, u16)> {
     // A site left with its previous server may have no details in the report.
     if site.piece.is_none() {
         return vec![(false, 80), (true, 443)];
@@ -611,14 +621,19 @@ fn web_ports(site: &One) -> Vec<(bool, u16)> {
         .collect()
 }
 
+/// A name with which a visitor reaches a site.
+pub fn host(site: &One) -> String {
+    let first = names(&site.names).find(|name| !name.starts_with('~')).unwrap_or("localhost");
+    let host = first.split(':').next().unwrap_or(first).replace('*', "www");
+    host.strip_prefix('.').map_or_else(|| host.clone(), str::to_owned)
+}
+
 impl<'a> Asked<'a> {
     /// Each port of a site, asked now.
-    fn all(source: &'a Source, site: &'a One) -> Vec<Self> {
-        let first = names(&site.names).find(|name| !name.starts_with('~')).unwrap_or("localhost");
-        let host = first.split(':').next().unwrap_or(first).replace('*', "www");
-        let host = host.strip_prefix('.').map_or_else(|| host.clone(), str::to_owned);
+    fn all(source: &'a Source, site: &'a One, open: &[Listener]) -> Vec<Self> {
         let ask = |(is_encrypted, port)| {
-            let mut one = Self { server: &source.name, site: &site.names, host: host.clone(), port, is_encrypted, before: None };
+            let to = asking::reached(open, port);
+            let mut one = Self { server: &source.name, site: &site.names, host: host(site), to, port, is_encrypted, before: None };
             one.before = one.look();
             one
         };
@@ -631,56 +646,18 @@ impl<'a> Asked<'a> {
 
     /// The status with which it answers on this machine.
     fn look(&self) -> Option<u16> {
-        let mut stream = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, self.port).into(), Duration::from_secs(1)).ok()?;
-        stream.set_read_timeout(Some(PATIENCE)).ok()?;
         let authority = match (self.is_encrypted, self.port) {
             (false, 80) | (true, 443) => self.host.clone(),
             _ => format!("{}:{}", self.host, self.port),
         };
         let request = format!("GET / HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: jetgate switch\r\nConnection: close\r\n\r\n");
-        if self.is_encrypted {
-            return ask_encrypted(&mut stream, &self.host, request.as_bytes());
-        }
-        stream.write_all(request.as_bytes()).ok()?;
-        let mut answer = Vec::new();
-        let mut part = [0; 4096];
-        loop {
-            let length = stream.read(&mut part).ok().filter(|&length| length > 0)?;
-            answer.extend_from_slice(&part[..length]);
-            match http::final_status(&mut answer) {
-                Head::Ok(status) => return Some(status),
-                Head::Bad => return None,
-                Head::Partial => {}
-            }
-        }
-    }
-}
-
-/// The final status over TLS. Both servers are on this machine.
-fn ask_encrypted(stream: &mut TcpStream, name: &str, request: &[u8]) -> Option<u16> {
-    let mut session = ::tls::Client::any().connect(name).ok()?;
-    let (mut input, mut plain, mut out, mut answer) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut is_asked = false;
-    session.receive(&mut [], &mut plain, &mut out).ok()?;
-    loop {
-        stream.write_all(&out).ok()?;
-        out.clear();
-        match http::final_status(&mut answer) {
-            Head::Ok(status) => return Some(status),
-            Head::Bad => return None,
-            Head::Partial => {}
-        }
-        let start = input.len();
-        input.resize(start + 20_000, 0);
-        let length = stream.read(&mut input[start..]).ok().filter(|&length| length > 0)?;
-        input.truncate(start + length);
-        let received = session.receive(&mut input, &mut plain, &mut out).ok()?;
-        plain.iter().for_each(|part| answer.extend_from_slice(&input[part.clone()]));
-        input.drain(..received.used);
-        if received.ready && !is_asked {
-            session.send(&[request], &mut out).ok()?;
-            is_asked = true;
-        }
+        let name = self.is_encrypted.then_some(&*self.host);
+        let status = |answer: &mut Vec<u8>, _| match http::final_status(answer) {
+            Head::Ok(status) => Some(Some(status)),
+            Head::Bad => Some(None),
+            Head::Partial => None,
+        };
+        asking::ask(self.to, PATIENCE, b"", name, request.as_bytes(), status).flatten()
     }
 }
 
@@ -885,8 +862,8 @@ fn keep_sites(made: &[&PathBuf], keep: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::{
-        io::{BufRead, BufReader, Write},
-        net::TcpListener,
+        io::{BufRead, BufReader, Read, Write},
+        net::{Ipv4Addr, TcpListener},
         sync::Arc,
     };
 
@@ -911,7 +888,8 @@ mod tests {
 
     fn asked(is_encrypted: bool, reply: &'static [u8]) -> (Option<u16>, String, u16) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let to = listener.local_addr().unwrap();
+        let port = to.port();
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             stream.set_read_timeout(Some(PATIENCE)).unwrap();
@@ -934,7 +912,7 @@ mod tests {
                 answer(stream, reply)
             }
         });
-        let site = Asked { server: "old", site: "shop.test", host: "shop.test".to_owned(), port, is_encrypted, before: None };
+        let site = Asked { server: "old", site: "shop.test", host: "shop.test".to_owned(), to, port, is_encrypted, before: None };
         let status = site.look();
         (status, server.join().unwrap(), port)
     }

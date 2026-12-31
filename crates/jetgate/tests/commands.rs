@@ -108,6 +108,37 @@ fn switching_reads_each_relative_file_from_the_callers_folder() {
 }
 
 #[test]
+fn a_site_is_tried_beside_its_server() {
+    let origin = common::origin::Origin::new(|head, _, stream| match common::origin::target(head) {
+        "/" => common::origin::reply(
+            stream,
+            200,
+            "Content-Type: text/html\r\nX-Own: 1\r\n",
+            b"<a href=\"/more\">more</a><a href=\"/logout\">bye</a>",
+        ),
+        _ => common::origin::reply(stream, 200, "Content-Type: text/plain\r\n", b"more"),
+    });
+    // SAFETY: this call only reads the effective user ID.
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    // What answers now is the application itself, and jetgate would stand in front of it.
+    let port = origin.address.port();
+    let site = |lines: &str| format!("http://example.org:{port} {{\n    rules off\n    app {}\n{lines}}}\n", origin.address);
+    let folder = Folder::with(&[("same.conf", &site("")), ("other.conf", &site("    header X-New 1\n"))]);
+    let (code, out, errors) = folder.run(&["try", "--json", "./same.conf"]);
+    assert_eq!((code, &*errors), (0, ""), "{out}");
+    has(&out, &["\"result\":\"same\"", "example.org", "/more\"", "/jetgate-try/not-there"]);
+    assert!(json(&out).trim().is_empty() && !out.contains("logout"), "{out}");
+    let (code, out, _) = folder.run(&["try", "./other.conf"]);
+    assert_eq!(code, 1, "{out}");
+    has(&out, &["different at 3 of 3 addresses", "the header x-new is new: 1", "Nothing was changed, all sites stay with "]);
+    let (code, out, errors) = folder.run(&["try", "./same.conf", "nobody.test"]);
+    assert_ne!(code, 0, "{out}");
+    has(&errors, &["No server here has a site with the name nobody.test"]);
+}
+
+#[test]
 fn a_good_configuration_is_fine() {
     let folder = Folder::with(&[("jetgate.conf", GOOD)]);
     for args in [&["check"][..], &["check", "jetgate.conf"], &["check", "-c", "jetgate.conf"]] {
@@ -400,7 +431,7 @@ fn a_wrong_command_gets_one_line_that_helps() {
         (&["convert"], "Which configuration? For example: jetgate convert /etc/nginx/nginx.conf"),
         (
             &["words", "--json"],
-            "\"jetgate words\" does not take --json. This belongs to \"jetgate check\", \"jetgate why\", \"jetgate allow\", \"jetgate top\", \"jetgate apps\", \"jetgate rules\" and \"jetgate switch\".",
+            "\"jetgate words\" does not take --json. This belongs to \"jetgate check\", \"jetgate why\", \"jetgate allow\", \"jetgate top\", \"jetgate apps\", \"jetgate rules\", \"jetgate try\" and \"jetgate switch\".",
         ),
         (&["--force"], "A start does not take --force. This belongs to \"jetgate pause\"."),
         (&["pause", "8004", "--wait", "30"], "A time needs its unit: --wait 30s."),

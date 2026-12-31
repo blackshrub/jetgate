@@ -38,6 +38,49 @@ The check also names what is risky in the existing configuration, for example a 
 [source of PHP scripts](access.md#files-that-stay-closed) in no case. After the change to the language of jetgate, backups and keys stay closed
 too.
 
+## Try it first
+
+This command shows how jetgate would answer for the sites of this machine, without moving any of them.
+
+```text
+$ sudo jetgate try
+
+  nginx  /etc/nginx/nginx.conf
+  ✓ blog.example.com                         the same, 14 addresses compared
+  ! shop.example.com, www.shop.example.com   different at 1 of 18 addresses
+      https://shop.example.com/version
+        the header content-type is "text/plain; charset=utf-8", nginx says "application/octet-stream"
+
+  2 sites: 1 the same, 1 different. Nothing was changed, all sites stay with nginx.
+  Move what is the same: jetgate switch blog.example.com
+  The way back, at any time: jetgate switch back
+  What each result means: https://jetgate.io/docs/switching/#try-it-first
+```
+
+jetgate finds the servers and their configuration files by itself. It starts a second time beside each of them, on ports that only this
+machine reaches, and requests the same addresses from both:
+
+- the first page, and the files and pages of the site that it links to,
+- the addresses that visitors requested most, according to the access log,
+- an address that does not exist.
+
+It compares the status, the headers and the content. Values that change with every response, such as `date` or a session cookie, do not
+count. Pages that differ between two requests to the current server are compared by the parts that stay the same.
+
+All requests are `GET` requests without cookies. Addresses with a query, and those with words such as `logout`, `delete` or `confirm`, are
+left out, except for files such as images and scripts. The requests appear in the access log of the current server with the name
+`jetgate try`. While it compares, jetgate orders no certificates and writes neither logs nor cached pages.
+
+| Result | Meaning |
+| --- | --- |
+| the same | Every address had the same response. The site can move. |
+| different | The lines below the site name the address and what differs. The site can move, but first look at each line: a header that is missing or has another value can be [set with `header`](headers.md) afterwards. A different status or content needs a correction of the configuration. |
+| cannot move | jetgate cannot apply a line of the configuration. The message names the line. |
+| does not answer here | The current server is stopped, or it does not serve this site on this machine. There is nothing to compare with. |
+
+To compare single sites, name them: `jetgate try shop.example.com`. A file works as well, for example `jetgate try /etc/caddy/Caddyfile`.
+For scripts, `--json` lists every address, and the exit status is 0 if everything is the same and 1 if not.
+
 ## Change over
 
 Run the following command to find web servers on this machine and list their sites. Choose which sites to move.

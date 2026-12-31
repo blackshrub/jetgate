@@ -90,13 +90,17 @@ impl Sites<'_> {
                 let mut words = vec!["errors".to_owned()];
                 words.extend(codes.iter().map(u16::to_string));
                 let (name, inside) = match shown {
-                    Shown::Page(page, folder) => (page, folder.map(|folder| Line::new(line.at(), ["files", &folder]))),
-                    Shown::Answer(answer) => (format!("@error-{}", codes[0]), Some(answer)),
+                    Shown::Page(page, folder) => {
+                        let lines =
+                            |folder: String| vec![Line::new(line.at(), ["files", &folder]), Line::new(line.at(), ["charset", "utf-8"])];
+                        (page, folder.map(lines))
+                    }
+                    Shown::Answer(answer) => (format!("@error-{}", codes[0]), Some(vec![answer])),
                 };
                 words.push(name.clone());
                 names.push(Line::new(line.at(), words.iter().map(|word| &**word)));
                 if let Some(inside) = inside.filter(|_| !blocks.iter().any(|block| block.name() == name)) {
-                    blocks.push(Line::new(line.at(), [&*name]).with_block(vec![inside]));
+                    blocks.push(Line::new(line.at(), [&*name]).with_block(inside));
                 }
             }
         }

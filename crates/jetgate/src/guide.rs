@@ -1,5 +1,7 @@
 //! `jetgate setup`: leads somebody from a fresh installation to a site that answers, without a word of the configuration.
 mod around;
+mod asking;
+pub mod attempt;
 mod beside;
 mod found;
 pub mod screen;
