@@ -34,7 +34,7 @@ const SLOW: u64 = 250;
 /// A body up to this size is copied behind its head and leaves with it.
 const SMALL: usize = 16 * 1024;
 /// This much of a file is read at once when it has to be encrypted: a few records.
-const PIECE: u64 = 64 * 1024;
+pub const PIECE: u64 = 64 * 1024;
 
 thread_local! {
     static PIPES: RefCell<Vec<Pipe>> = const { RefCell::new(Vec::new()) };

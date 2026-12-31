@@ -76,6 +76,21 @@ impl Reserved {
 }
 
 impl Visitor {
+    /// Somebody of whom nothing more is known yet.
+    pub fn new(peer: SocketAddr, server: SocketAddr) -> Self {
+        Self {
+            peer,
+            server,
+            told: None,
+            door: 0,
+            number: 1,
+            requests: Cell::new(0),
+            secure: None,
+            told_quic: Cell::new(u32::MAX),
+            seat: Reserved::default(),
+        }
+    }
+
     /// Between whom the connection is: what the server in front has said with the PROXY protocol, if it is one of the `trusted`. Whoever
     /// reaches such a door is believed if no line is about that.
     pub fn way(&self, trusted: Option<&Vec<Net>>) -> Told {

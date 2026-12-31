@@ -235,6 +235,9 @@ jetgate buffers requests and responses so a slow client does not tie up a proces
   excludes gRPC. With `buffer requests off`, only the interval between consecutive chunks counts.
 - **Responses** are buffered, up to 1 MB, when a client reads more slowly than the application server sends. The application server is
   released within 250 milliseconds. A fast client receives the response directly.
+- **Responses that a client does not accept** end after `timeout send`, which is 60 seconds by default. Over HTTP/2 and HTTP/3, a client has to
+  accept at least 100 bytes per second on average from then on. A response that waits behind others of the same connection keeps its time as
+  long as those move.
 
 Larger requests and responses can be buffered in temporary files:
 

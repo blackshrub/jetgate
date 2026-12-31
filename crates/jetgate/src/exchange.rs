@@ -1758,13 +1758,18 @@ async fn take_body<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, limit: usiz
     Ok(Ok(()))
 }
 
-/// So many bytes of a body have to come in each second, on average.
+/// So many bytes have to pass in each second for which somebody waits, on average.
 const CRAWLS: u64 = 100;
 
-/// Notices somebody who sends a byte now and then, only to keep the connection and whoever waits for the body.
+/// What has to pass in so many thousandths of a second.
+pub fn least(time: u64) -> u64 {
+    time * CRAWLS / 1000
+}
+
+/// Notices somebody who sends or takes a byte now and then, only to keep the connection and whoever waits.
 #[derive(Default)]
 pub struct Crawl {
-    /// How many thousandths of a second somebody has waited for the body, and what came.
+    /// How many thousandths of a second somebody has waited, and how many bytes came or were taken.
     waited: u64,
     came: u64,
 }
@@ -1779,11 +1784,11 @@ impl Crawl {
         Ok(part)
     }
 
-    /// Something has come for which somebody has waited since then.
-    fn note(&mut self, from: u64, size: usize, time: Duration) -> io::Result<()> {
+    /// Something has come, or was taken, for which somebody has waited since then.
+    pub fn note(&mut self, from: u64, size: usize, time: Duration) -> io::Result<()> {
         self.waited += here().now().saturating_sub(from);
         self.came += size as u64;
-        let is_crawling = size > 0 && u128::from(self.waited) > time.as_millis() && self.came < self.waited * CRAWLS / 1000;
+        let is_crawling = size > 0 && u128::from(self.waited) > time.as_millis() && self.came < least(self.waited);
         if is_crawling { Err(ErrorKind::TimedOut.into()) } else { Ok(()) }
     }
 }

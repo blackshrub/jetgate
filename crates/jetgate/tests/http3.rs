@@ -4,8 +4,8 @@ mod common;
 use common::{authority::*, calls::Calls, origin::*, provider::House, *};
 use protocols::http3::qpack;
 use quinn_proto::{
-    Connection, ConnectionError, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig, Event, ReadError, StreamId, VarInt,
-    WriteError, crypto::rustls::QuicClientConfig,
+    Connection, ConnectionError, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig, Event, ReadError, StreamId,
+    TransportConfig, VarInt, WriteError, crypto::rustls::QuicClientConfig,
 };
 use rustls::{
     ClientConfig, ClientConnection, StreamOwned,
@@ -68,11 +68,18 @@ impl Client {
         Self::with(server, &client(false, false))
     }
 
-    /// One that has its connection.
     fn with(server: &Server, tls: &Arc<ClientConfig>) -> Self {
+        Self::with_window(server, tls, 1_250_000)
+    }
+
+    /// One that has its connection. Each answer may send this much before the client has read some of it.
+    fn with_window(server: &Server, tls: &Arc<ClientConfig>, window: u32) -> Self {
         let mut tls = ClientConfig::clone(tls);
         tls.alpn_protocols = vec![b"h3".to_vec()];
-        let config = quinn_proto::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+        let mut config = quinn_proto::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+        let mut transport = TransportConfig::default();
+        transport.stream_receive_window(window.into());
+        config.transport_config(Arc::new(transport));
         let mut endpoint = Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
         let (handle, quic) = endpoint.connect(Instant::now(), config, server.address, "site.test").unwrap();
         let (answers, rest) = (HashMap::new(), HashMap::new());
@@ -346,6 +353,26 @@ fn an_application_does_not_wait_for_a_visitor_over_http3() {
     }
 }
 
+/// A client says how much it wants of each answer, and could keep one for ever that it does not want.
+#[test]
+fn an_answer_that_its_client_does_not_take_ends_over_http3() {
+    let files = [("www/large", &*"x".repeat(1 << 20)), ("www/small", "little")];
+    for has_ring in [true, false] {
+        let server = two_sites("files www\ntimeout send 1s", "respond 200", &files, has_ring);
+        let mut client = Client::with_window(&server, &client(false, false), 1000);
+        client.reads = false;
+        let large = client.get("/large");
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(4) {
+            client.step();
+        }
+        client.reads = true;
+        assert!(client.answer(large).reset.is_some());
+        // Only this answer has ended. The connection goes on.
+        assert_eq!(client.text("/small"), "little");
+    }
+}
+
 /// A visitor whose packets are as small as those from the internet. The kernel keeps little for such a connection, so the server soon
 /// has to wait when nobody reads.
 fn far_visitor(to: SocketAddr) -> TcpStream {
@@ -441,6 +468,46 @@ fn the_key_exchange_is_safe_from_quantum_computers() {
     let suites = [cipher_suite::TLS13_CHACHA20_POLY1305_SHA256, cipher_suite::TLS13_AES_128_GCM_SHA256];
     let phone = client_from(CryptoProvider { cipher_suites: suites.to_vec(), ..default_provider() }, false, false);
     has(&Client::with(&server, &phone).text("/"), &["TLSv1.3 X25519MLKEM768 yes TLS_CHACHA20_POLY1305_SHA256 "]);
+}
+
+/// Whoever has seen the id of a connection can ask for it at another door, and hears that it is not there. This may not be what ends it.
+#[test]
+fn a_door_does_not_say_how_to_end_a_connection_of_another() {
+    for has_ring in [true, false] {
+        let config =
+            "site.test {\nlisten 127.0.0.1:0 tls\nlisten 127.0.0.2:0 tls\nrules off\ncertificate a.pem a.key\nrespond 200 fine\n}\n";
+        let server = Server::begin(config, &certificates(), has_ring);
+        let start = Instant::now();
+        let other: SocketAddr = loop {
+            let log = server.log.lock().unwrap().clone();
+            if let Some((_, address)) = log.split_once("listening on 127.0.0.2") {
+                break format!("127.0.0.2{}", address.split(',').next().unwrap()).parse().unwrap();
+            }
+            assert!(start.elapsed() < PATIENCE, "{log}");
+            thread::sleep(Duration::from_millis(5));
+        };
+        let mut client = Client::new(&server);
+        assert_eq!(client.text("/"), "fine");
+        let mut datagram = Vec::new();
+        client.quic.ping();
+        assert!(client.quic.poll_transmit(Instant::now(), 1, &mut datagram).is_some());
+        // The first byte and the id are the same, and the rest is nothing that anybody could read.
+        datagram.truncate(13);
+        datagram.resize(200, 7);
+        let (stranger, mut answer) = (socket(), vec![0; 2000]);
+        stranger.set_read_timeout(Some(PATIENCE)).unwrap();
+        stranger.send_to(&datagram, other).unwrap();
+        let (length, from) = stranger.recv_from(&mut answer).unwrap();
+        assert!(from == other && length < 200, "{length} bytes from {from}");
+        let answer = answer[..length].into();
+        if let Some(DatagramEvent::ConnectionEvent(_, event)) =
+            client.endpoint.handle(Instant::now(), server.address, None, None, answer, &mut Vec::new())
+        {
+            client.quic.handle_event(event);
+        }
+        assert!(!client.quic.is_closed(), "the answer has ended the connection: {:?}", client.quic.poll());
+        assert_eq!(client.text("/"), "fine");
+    }
 }
 
 #[test]

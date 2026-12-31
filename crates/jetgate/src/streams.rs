@@ -1,6 +1,6 @@
 //! Clients that ask for many things at once over one connection, with HTTP/2 or HTTP/3. Every request has a task of its own.
 use crate::{
-    exchange::{self, Plan},
+    exchange::{self, Crawl, Plan},
     http::{self, Body},
     known::Visitor,
     pace::Pace,
@@ -8,30 +8,122 @@ use crate::{
     reuse::Reused,
     runtime::{Bell, Turn, here},
     server,
-    socket::{self, End},
+    socket::{self, End, PIECE},
 };
 use protocols::Fields;
 use std::{
     cell::{Cell, LazyCell, RefCell},
+    collections::VecDeque,
     fs::File,
+    future::poll_fn,
     hash::{BuildHasher, RandomState},
     io::{self, ErrorKind},
     mem,
     ops::Range,
     rc::Rc,
     sync::Arc,
+    task::Poll,
     time::Duration,
 };
+
+/// Heads of one connection may have so many bytes together while they wait for their turn among all others. A single one may be longer.
+const MOST_WAITING: usize = 32 * 1024;
+/// It can take as long to judge a head with more bytes than this as to answer many requests.
+const LONG: usize = 4 * 1024;
+/// So many bytes of files may wait in memory for a client before it has taken anything, and so few more for each further answer.
+const TRUST: u64 = 256 * 1024;
+const LITTLE: u64 = 4 * 1024;
 
 /// Shared by all the streams of one HTTP/2 or HTTP/3 connection.
 pub struct Connection {
     pub visitor: Visitor,
     active: Cell<u32>,
+    line: Line,
+    /// The bytes that the client has taken of all bodies, and those of files that wait in memory until it does.
+    moved: Cell<u64>,
+    held: Cell<u64>,
 }
 
 impl Connection {
     pub fn new(visitor: Visitor) -> Rc<Self> {
-        Rc::new(Self { visitor, active: Cell::new(0) })
+        Rc::new(Self { visitor, active: Cell::new(0), line: Line::default(), moved: Cell::new(0), held: Cell::new(0) })
+    }
+
+    /// Takes memory for the next piece of a file. A client can ask for many files at once and take none of them, so all of them together get no more
+    /// than it has taken before.
+    fn hold(&self, wanted: u64) -> Piece<'_> {
+        let held = self.held.get();
+        let size = wanted.min(if held < self.moved.get().max(TRUST) { PIECE } else { LITTLE });
+        self.held.set(held + size);
+        Piece { connection: self, size }
+    }
+}
+
+/// A piece of a file that is in memory until the client has taken it.
+struct Piece<'a> {
+    connection: &'a Connection,
+    size: u64,
+}
+
+impl Drop for Piece<'_> {
+    fn drop(&mut self) {
+        self.connection.held.set(self.connection.held.get() - self.size);
+    }
+}
+
+/// The requests of one connection that wait until few enough others of it wait for their turn. HTTP/2 can say a long head in a few bytes, so without
+/// this one connection could put seconds of work in front of everybody else with a single packet.
+#[derive(Default)]
+struct Line {
+    /// The bytes of the heads that wait for their turn.
+    ahead: Cell<usize>,
+    /// The tasks that wait here.
+    behind: RefCell<VecDeque<u32>>,
+}
+
+/// The place of a request among those that wait for their turn. The next one of its connection gets it afterwards.
+struct Place<'a> {
+    line: &'a Line,
+    size: usize,
+}
+
+impl Line {
+    /// Waits for a place for a head with so many bytes.
+    async fn enter(&self, size: usize) -> Place<'_> {
+        let mut has_come = false;
+        poll_fn(|_| {
+            let mut behind = self.behind.borrow_mut();
+            let is_first = if has_come { behind.front() == Some(&here().current()) } else { behind.is_empty() };
+            let ahead = self.ahead.get();
+            if is_first && (ahead == 0 || ahead + size <= MOST_WAITING) {
+                if has_come {
+                    behind.pop_front();
+                }
+                self.ahead.set(ahead + size);
+                return Poll::Ready(());
+            }
+            if !mem::replace(&mut has_come, true) {
+                behind.push_back(here().current());
+            }
+            Poll::Pending
+        })
+        .await;
+        // There may be room for one more.
+        self.call();
+        Place { line: self, size }
+    }
+
+    fn call(&self) {
+        if let Some(&next) = self.behind.borrow().front() {
+            here().wake(next);
+        }
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.line.ahead.set(self.line.ahead.get() - self.size);
+        self.line.call();
     }
 }
 
@@ -95,6 +187,10 @@ pub trait Carrier {
     fn begin(&self, number: u128, status: u16, head: &[u8], is_last: bool) -> usize;
     /// Takes what it can of a body. If that is not all, the bell of the stream rings when it is worth to try again.
     fn send(&self, number: u128, stream: &Rc<Stream>, bytes: &[u8], is_last: bool) -> usize;
+    /// Whether it is known that the client wants no more of this body at the moment, however much it takes of others.
+    fn is_shut(&self, _number: u128) -> bool {
+        false
+    }
     /// Ends an answer with fields after its body, all of which has been taken. Returns how many bytes that takes.
     fn trailers(&self, number: u128, lines: &[u8]) -> usize;
     /// It will not come back with the rest.
@@ -126,6 +222,7 @@ pub struct Incoming {
 /// Whoever waits for the answer to one request.
 pub struct Client {
     carrier: Rc<dyn Carrier>,
+    connection: Rc<Connection>,
     number: u128,
     stream: Rc<Stream>,
     /// It waits for permission before it sends the body.
@@ -150,19 +247,23 @@ pub fn start(carrier: Rc<dyn Carrier>, connection: Rc<Connection>, number: u128,
     let stream = Rc::new(Stream::default());
     stream.is_whole.set(request.is_whole);
     stream.left.set(request.length.filter(|_| !request.is_whole));
-    let client = Client::new(carrier, number, stream.clone());
-    stream.task.set(here().spawn(answer(client, connection, request)));
+    let client = Client::new(carrier, connection, number, stream.clone());
+    stream.task.set(here().spawn(answer(client, request)));
     stream
 }
 
 /// What it is given lies in it once. In an `async fn` there would be two places for each of these.
 #[expect(clippy::manual_async_fn, reason = "see above")]
-fn answer(client: Client, connection: Rc<Connection>, request: Incoming) -> impl Future<Output = ()> {
+fn answer(client: Client, request: Incoming) -> impl Future<Output = ()> {
     async move {
-        Turn::to_begin().await;
+        let connection = &*client.connection;
+        let size = request.fields.size();
+        let place = connection.line.enter(size).await;
+        if size > LONG { Turn::to_begin_long() } else { Turn::to_begin() }.await;
+        drop(place);
         let Some(setup) = server::current() else { return };
         // Every request of a connection that is not done yet has the visitor.
-        client.may_stay.set(Rc::strong_count(&connection) <= MOST_RUNNING);
+        client.may_stay.set(Rc::strong_count(&client.connection) <= MOST_RUNNING);
         let visitor = &connection.visitor;
         let mut plan = {
             visitor.requests.set(visitor.requests.get() + 1);
@@ -203,9 +304,10 @@ fn websocket_key() -> [u8; 24] {
 }
 
 impl Client {
-    pub fn new(carrier: Rc<dyn Carrier>, number: u128, stream: Rc<Stream>) -> Self {
+    pub fn new(carrier: Rc<dyn Carrier>, connection: Rc<Connection>, number: u128, stream: Rc<Stream>) -> Self {
         Self {
             carrier,
+            connection,
             number,
             stream,
             expects: Cell::new(false),
@@ -269,11 +371,13 @@ impl Client {
     pub async fn send(&self, mut part: Part, is_last: bool) -> io::Result<()> {
         let unfinished = Unfinished(self);
         let mut open = self.step(part.len()).await;
+        let (mut wait, mut is_late) = (Wait::default(), false);
         loop {
             self.is_here()?;
             let taken = self.carrier.send(self.number, &self.stream, &part[..open], is_last && open == part.len());
             let (all, head) = self.sent.get();
             self.sent.set((all + taken as u64, head));
+            self.connection.moved.set(self.connection.moved.get() + taken as u64);
             if taken == part.len() {
                 self.is_answered.set(is_last);
                 mem::forget(unfinished);
@@ -281,12 +385,13 @@ impl Client {
             }
             part.skip(taken);
             open -= taken;
+            wait.end(self, taken, is_late)?;
             if open == 0 {
                 open = self.step(part.len()).await;
                 continue;
             }
-            here().limit(self.patience.get());
-            self.stream.bell.next().await?;
+            wait.begin(self);
+            is_late = self.stream.bell.next().await.is_err();
         }
     }
 
@@ -318,7 +423,8 @@ impl Client {
         let (mut at, mut head) = (range.start, Some(head));
         while at < range.end {
             // The next piece is read while the last one leaves.
-            let part = socket::read(file, at..range.end).await?;
+            let piece = self.connection.hold(range.end - at);
+            let part = socket::read(file, at..at + piece.size).await?;
             at += part.len() as u64;
             match head.take() {
                 Some(head) => self.answer(head, part, at == range.end).await?,
@@ -377,7 +483,6 @@ impl End for Client {
     }
 }
 
-/// A part of an answer that has not left whole. If it is dropped, nobody waits for the rest.
 impl Client {
     /// Has the visitor ask again over HTTP/1.1, where a connection carries one request at a time. Returns whether that can be said here.
     pub fn send_back(&self) -> bool {
@@ -385,6 +490,40 @@ impl Client {
     }
 }
 
+/// How long a part of an answer waits for the client. It has its time anew when some of it was taken.
+#[derive(Default)]
+struct Wait {
+    crawl: Crawl,
+    /// When this time began, and what the client had taken over the connection by then.
+    since: Option<(u64, u64)>,
+}
+
+impl Wait {
+    /// Begins to wait, or goes on with the time that is left. A ring may bring no room, and then it gives no time either.
+    fn begin(&mut self, client: &Client) {
+        if self.since.is_none() {
+            here().limit(client.patience.get());
+            self.since = Some((here().now(), client.connection.moved.get()));
+        }
+    }
+
+    /// So much was taken after a wait. An error if that is too little for all the time.
+    fn end(&mut self, client: &Client, taken: usize, is_late: bool) -> io::Result<()> {
+        let Some((from, moved)) = self.since else { return Ok(()) };
+        // Another answer may go first, for as long as it leaves.
+        let is_behind =
+            client.connection.moved.get() - moved > exchange::least(here().now() - from) && !client.carrier.is_shut(client.number);
+        if !is_behind && taken > 0 {
+            self.crawl.note(from, taken, client.patience.get())?;
+        } else if !is_behind {
+            return if is_late { Err(ErrorKind::TimedOut.into()) } else { Ok(()) };
+        }
+        self.since = None;
+        Ok(())
+    }
+}
+
+/// A part of an answer that has not left whole. If it is dropped, nobody waits for the rest.
 struct Unfinished<'a>(&'a Client);
 
 impl Drop for Unfinished<'_> {
@@ -402,8 +541,15 @@ impl Drop for Client {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::tests::in_both;
-    use std::{future::poll_fn, pin::pin, task::Poll};
+    use crate::runtime::{give_way, tests::in_both};
+    use std::{net::SocketAddr, pin::pin};
+
+    impl Connection {
+        pub fn stand_in() -> Rc<Self> {
+            let nobody = SocketAddr::from(([127, 0, 0, 1], 1));
+            Self::new(Visitor::new(nobody, nobody))
+        }
+    }
 
     /// Takes as much of an answer as there is room for.
     #[derive(Default)]
@@ -440,7 +586,7 @@ mod tests {
         let mut seen = Vec::new();
         for is_body_first in [true, false] {
             let (carrier, stream) = (Rc::new(Narrow::default()), Rc::new(Stream::default()));
-            let client = Client::new(carrier.clone(), 1, stream.clone());
+            let client = Client::new(carrier.clone(), Connection::stand_in(), 1, stream.clone());
             client.hurry(Duration::from_secs(20));
             let (asked, calls) = (Rc::new(Cell::new(0)), Rc::new(Bell::default()));
             let (mine, own) = (asked.clone(), calls.clone());
@@ -488,7 +634,7 @@ mod tests {
             for has_fields in [false, true] {
                 let stream = Rc::new(Stream::default());
                 stream.left.set(length);
-                let client = Client::new(Rc::new(Narrow::default()), 1, stream.clone());
+                let client = Client::new(Rc::new(Narrow::default()), Connection::stand_in(), 1, stream.clone());
                 for (number, piece) in pieces.iter().enumerate() {
                     stream.add(piece.as_bytes(), !has_fields && number + 1 == pieces.len());
                 }
@@ -507,6 +653,41 @@ mod tests {
             }
         }
         wrong
+    }
+
+    /// Heads of these sizes wait for their turn. Returns which of them went on in each step.
+    async fn wait_in_line() -> Vec<Vec<usize>> {
+        let (line, steps) = (Rc::new(Line::default()), Rc::new(RefCell::new(vec![Vec::new()])));
+        let places = Rc::new(RefCell::new(VecDeque::new()));
+        for size in [100, MOST_WAITING - 100, 1, 2 * MOST_WAITING, 5, 6] {
+            let (line, steps, places) = (line.clone(), steps.clone(), places.clone());
+            here().spawn(async move {
+                let place = line.enter(size).await;
+                steps.borrow_mut().last_mut().unwrap().push(size);
+                let turn = Rc::new(Bell::default());
+                places.borrow_mut().push_back(turn.clone());
+                turn.next().await.unwrap();
+                drop(place);
+            });
+        }
+        loop {
+            for _ in 0..20 {
+                give_way().await;
+            }
+            // Those who have a place have their turn, one after the other.
+            let Some(turn) = places.borrow_mut().pop_front() else { return steps.take() };
+            steps.borrow_mut().push(Vec::new());
+            turn.ring();
+        }
+    }
+
+    #[test]
+    fn heads_of_one_connection_wait_in_a_line() {
+        let long = 2 * MOST_WAITING;
+        let steps = [vec![100, MOST_WAITING - 100], vec![1], vec![], vec![long], vec![5, 6], vec![], vec![]];
+        for seen in in_both(wait_in_line) {
+            assert_eq!(seen, steps);
+        }
     }
 
     #[test]

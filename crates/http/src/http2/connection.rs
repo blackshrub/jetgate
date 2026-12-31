@@ -247,7 +247,8 @@ pub struct Connection {
     queue: Vec<u32>,
     /// The unread pieces of all bodies together.
     pieces: u32,
-    patience: usize,
+    /// Less than nothing is left if one frame led to more work than the client had earned. The next one of no use then ends the connection.
+    patience: isize,
     /// How many more streams may end by a reset that the client sent or caused.
     resets: u32,
     closing: Closing,
@@ -289,7 +290,7 @@ impl Connection {
             first_window: FIRST_WINDOW as i32,
             queue: Vec::new(),
             pieces: 0,
-            patience: PATIENCE,
+            patience: PATIENCE as isize,
             resets: limits.streams.saturating_mul(4),
             closing: Closing::No,
             late: 0,
@@ -353,6 +354,16 @@ impl Connection {
         self.find(stream).map_or(usize::MAX, |index| self.room(index))
     }
 
+    /// Whether the client has no room for more of this body, whatever it has for others.
+    pub fn is_shut(&self, stream: u32) -> bool {
+        self.find(stream).is_some_and(|index| self.streams[index].window <= 0)
+    }
+
+    /// Whether the client takes anything at all at the moment.
+    pub fn has_room(&self) -> bool {
+        self.window > 0
+    }
+
     /// Sends a part of the body and returns how much of it fits into the windows of the client. If that is not all, there comes a
     /// `writable` for the rest. `end` counts only if everything was taken. A stream that is gone takes everything.
     pub fn send(&mut self, stream: u32, bytes: &[u8], end: bool) -> usize {
@@ -365,8 +376,9 @@ impl Connection {
         }
         self.window -= taken as i32;
         self.streams[index].window -= taken as i32;
-        // Not for a part, or a client that opens its window byte by byte would never tire us.
+        // Not for a part, or a client that opens its window byte by byte would never tire us. One frame of it can do so for all streams.
         self.earn(taken / 512 + if all { 2 } else { 0 });
+        self.patience -= isize::from(!all && (1..512).contains(&taken));
         if end {
             self.finish(index);
             return taken;
@@ -733,12 +745,12 @@ impl Connection {
 
     /// Takes a frame that is of no use for a request or an answer. A flood of them ends the connection.
     fn tire(&mut self) -> Result<(), Error> {
-        self.patience = self.patience.checked_sub(1).ok_or(error(Code::EnhanceYourCalm, "too many frames without use"))?;
-        Ok(())
+        self.patience -= 1;
+        if self.patience < 0 { Err(error(Code::EnhanceYourCalm, "too many frames without use")) } else { Ok(()) }
     }
 
     fn earn(&mut self, patience: usize) {
-        self.patience = (self.patience + patience).min(MAX_PATIENCE);
+        self.patience = (self.patience + patience as isize).min(MAX_PATIENCE as isize);
     }
 
     /// Every reset may leave work behind in the server, so there cannot be many more of them than answers.
@@ -1447,6 +1459,24 @@ pub(super) mod tests {
                 client.receive(&window_update(1, step).repeat(10))
             });
             assert_eq!(updates.all(|result| result.is_ok()), fine);
+        }
+    }
+
+    #[test]
+    fn a_frame_that_moves_all_answers_by_a_byte_tires() {
+        for (width, step, fine) in [(100, 1, false), (1, 100, true), (100, 1000, true)] {
+            let mut client = Client::new(Limits { streams: width, ..LIMITS });
+            client.give(&[setting(INITIAL_WINDOW_SIZE, 0), window_update(0, 1 << 30)].concat());
+            let streams: Vec<_> = (0..width).map(|number| 2 * number + 1).collect();
+            for &stream in &streams {
+                client.open(stream, "GET", &[]);
+                client.server.respond(stream, 200, NONE, false);
+            }
+            let mut frames = (1..=1000).map(|time| {
+                streams.iter().for_each(|&stream| _ = client.server.send(stream, &[0; 50_000], false));
+                client.receive(&setting(INITIAL_WINDOW_SIZE, time * step))
+            });
+            assert_eq!(frames.all(|result| result.is_ok()), fine, "{width} answers, {step} bytes");
         }
     }
 

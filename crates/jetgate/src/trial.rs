@@ -5,7 +5,7 @@ use crate::{
     doors::Door,
     exchange,
     http::{self, Head},
-    known::{Reserved, Visitor},
+    known::Visitor,
     route::Next,
     runtime,
     setup::{Live, Setup},
@@ -82,17 +82,8 @@ pub fn of(mut live: Live, place: &dyn Fn(At) -> String, asked: &Asked) -> Result
         false => None,
     };
     live.doors = vec![Some(Door { address: Some(server), listener, has_quic: false })];
-    let visitor = Visitor {
-        peer: SocketAddr::new(asked.from, 50_000),
-        server,
-        told: None,
-        door: 0,
-        number: 1,
-        requests: Cell::new(1),
-        secure: secure.map(Box::new),
-        told_quic: Cell::default(),
-        seat: Reserved::default(),
-    };
+    let peer = SocketAddr::new(asked.from, 50_000);
+    let visitor = Visitor { requests: Cell::new(1), secure: secure.map(Box::new), ..Visitor::new(peer, server) };
     runtime::stand_in().map_err(|e| format!("The request cannot be tried: {e}"))?;
     let setup = Rc::new(Setup::new(Arc::new(live), None, 0));
     let mut fields = http::Fields::new();

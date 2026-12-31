@@ -692,7 +692,9 @@ pub fn request_of<'a>(
         match name {
             b":method" => method = value,
             b":path" => target = value,
-            b":protocol" => upgrade = Some(value),
+            b":protocol" if value.eq_ignore_ascii_case(b"websocket") => upgrade = Some(value),
+            // Nothing else can be spoken here instead of HTTP, and an application would answer a question that nobody has asked.
+            b":protocol" => return Err(501),
             // It is the same as this one.
             b"host" if lines.hosts > 0 => {}
             b":authority" | b"host" => {

@@ -83,6 +83,16 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   application that answers before it has read the body then took the start of the next request for the missing bytes. A stranger could hide
   a request from the firewall this way, and other visitors could receive responses that were not meant for them. jetgate now refuses such a
   request, and a connection to an application is not used again after it. HTTP/1.1 and HTTP/2 were not affected.
+- **HTTP/2 and HTTP/3:** `timeout send` did not end a response that its client did not accept. A client could request 100 large files over one
+  connection, accept nothing, and keep 8 MB of memory occupied for as long as it liked. Such a response now ends
+  [after `timeout send`](docs/applications.md#slow-clients), also if the client accepts a byte now and then. For files, one connection holds
+  as much in memory as its client has accepted before, and at least 256 KB.
+- **HTTP/2 and HTTP/3:** a client can repeat a long header field with one byte, and the firewall read all of it each time. With 48 KB, eight
+  connections could make other visitors wait for more than three seconds. Only a few long requests of one connection now wait for a worker at
+  a time. Requests with short header fields go first, also those that arrive meanwhile.
+- **HTTP/3:** somebody who could read the packets of a visitor was able to end the connection of this visitor. The value for it was in the
+  response to a packet that arrived at another address of the same server. IPv4 and IPv6 count as two addresses, so most servers are
+  affected. Each address now has a key of its own.
 - **Cache:** a page that the application made for one user could be delivered to another user of the same site. This was possible if jetgate
   told the application who the user is, for example with `ask … { pass Remote-User }`, with `app-header X-User {user}` or with the name in a
   client certificate, and if the application did not mark the page as `private`. jetgate now stores such a page only if the key of the cache
@@ -272,6 +282,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   identical contents.
 - Certificate renewal checks calendar dates and time zone offsets. Request duration totals in metrics and `jetgate top` stay accurate on
   busy servers that run for weeks.
+- When an HTTP/2 client accepts data again after a pause, the response with the highest priority goes first. Before, a picture could go before
+  a style sheet.
+- A request over HTTP/2 or HTTP/3 for a protocol other than WebSocket receives status 501. Before, the application received a `GET` request that
+  named this protocol in `upgrade`.
 - During a graceful shutdown, jetgate finishes complete HTTP/1.1 requests it has already read on the same connection.
 - An interim response from an application lets an upload continue. If the application sends its final response in parts, the
   remaining headers use the configured response timeout.

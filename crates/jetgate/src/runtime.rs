@@ -34,7 +34,7 @@ use std::{
         },
     },
     task::{Context, Poll, Waker},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const NOBODY: u32 = u32::MAX;
@@ -65,8 +65,12 @@ const NEW: u32 = 128;
 /// While no more than so many handshakes wait, one begins in each round. With more, one for each so many of them, up to `MOST_HEAVY`.
 const FEW_HEAVY: usize = 64;
 const MOST_HEAVY: usize = 16;
+/// Requests with long heads begin in one round until so much time has passed.
+const MOMENT: Duration = Duration::from_millis(1);
 /// How many rounds may pass without a free buffer.
 const PATIENCE: u8 = 2;
+/// `IORING_ENTER_GETEVENTS`. A call without it that hands nothing over does not make the kernel say what has come.
+const HEAR: u32 = 1;
 /// How exact time limits are, in milliseconds.
 const TICK: u64 = 250;
 const SLOTS: u64 = 256;
@@ -318,6 +322,8 @@ pub struct Runtime {
     newcomers: RefCell<VecDeque<u32>>,
     /// Those whose beginning takes long, such as a handshake.
     heavies: RefCell<VecDeque<u32>>,
+    /// Those whose beginning may take long: requests with a long head.
+    longs: RefCell<VecDeque<u32>>,
     called: Cell<u32>,
     places: Cell<u32>,
     operations: RefCell<Slab<Operation>>,
@@ -373,6 +379,7 @@ fn begin(buffers: Buffers, jobs: Option<&'static RefCell<Vec<Job>>>, listen: Lis
         current: Cell::new(NOBODY),
         newcomers: RefCell::default(),
         heavies: RefCell::default(),
+        longs: RefCell::default(),
         called: Cell::new(NOBODY),
         places: Cell::new(NEW),
         operations: RefCell::default(),
@@ -426,20 +433,23 @@ pub fn run(listen: Listen, start: impl FnOnce() -> io::Result<()>) -> io::Result
     net::forget_stack();
     loop {
         let is_idle = runtime.go_round(|| ());
-        let wanted = {
+        let (has_work, wanted) = {
             let mut queue = runtime.queue.borrow_mut();
             let now = queue.len().min(submissions.capacity() - submissions.len());
             // SAFETY: what the entries point to is kept until they are finished.
             unsafe { submissions.push_multiple(&queue[..now]) }.map_err(io::Error::other)?;
             submissions.sync();
             queue.drain(..now);
-            usize::from(queue.is_empty() && is_idle)
+            (!submissions.is_empty(), usize::from(queue.is_empty() && is_idle))
         };
-        match submitter.submit_and_wait(wanted) {
-            Err(e) if ![libc::EINTR, libc::EBUSY, libc::EAGAIN].contains(&e.raw_os_error().unwrap_or(0)) => return Err(e),
-            _ => {}
+        let is_called = has_work || wanted > 0;
+        if is_called {
+            go_on(submitter.submit_and_wait(wanted))?;
         }
-        runtime.begin_heavy();
+        if runtime.begin_heavy() || !is_called {
+            // SAFETY: there is nothing to read.
+            go_on(unsafe { submitter.enter::<()>(0, 0, HEAR, None) })?;
+        }
         submissions.sync();
         completions.sync();
         runtime.resume();
@@ -448,6 +458,14 @@ pub fn run(listen: Listen, start: impl FnOnce() -> io::Result<()>) -> io::Result
             runtime.complete(event.user_data(), event.result(), event.flags());
         }
         runtime.rest();
+    }
+}
+
+/// Whether to go on after a call of the kernel. Some of them only have to be repeated.
+fn go_on(result: io::Result<usize>) -> io::Result<()> {
+    match result {
+        Err(e) if ![libc::EINTR, libc::EBUSY, libc::EAGAIN].contains(&e.raw_os_error().unwrap_or(0)) => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -589,7 +607,7 @@ impl Runtime {
         }
         self.called.set(NOBODY);
         self.places.set(NEW);
-        let is_done = self.feed() && self.newcomers.borrow().is_empty() && self.heavies.borrow().is_empty();
+        let is_done = self.feed() && [&self.newcomers, &self.longs, &self.heavies].iter().all(|waiting| waiting.borrow().is_empty());
         is_done && self.ready.borrow().is_empty() && self.later.borrow().is_empty()
     }
 
@@ -600,15 +618,27 @@ impl Runtime {
     /// Has those begin that take long. Returns whether there was one. What was asked of the kernel should be on its way by then, and
     /// afterwards the kernel has to be asked what has come meanwhile: a handshake takes as long as ten requests, so a request must not
     /// wait for more than one. Only when many have come at once do several begin, or the last of them would wait for thousands of rounds.
+    /// Nobody knows how long it takes to judge a long head. Many are judged quickly, and of the others one begins in each round.
     fn begin_heavy(&self) -> bool {
         let many = self.heavies.borrow().len().div_ceil(FEW_HEAVY).min(MOST_HEAVY);
         for _ in 0..many {
-            let Some(task) = self.heavies.borrow_mut().pop_front() else { break };
-            self.called.set(task);
-            self.poll(task);
-            self.called.set(NOBODY);
+            self.call_first(&self.heavies);
         }
-        many > 0
+        let has_long = !self.longs.borrow().is_empty();
+        if has_long {
+            let since = Instant::now();
+            while self.call_first(&self.longs) && since.elapsed() < MOMENT {}
+        }
+        many > 0 || has_long
+    }
+
+    /// Has the task go on that has waited longest here, if there is one.
+    fn call_first(&self, waiting: &RefCell<VecDeque<u32>>) -> bool {
+        let Some(task) = waiting.borrow_mut().pop_front() else { return false };
+        self.called.set(task);
+        self.poll(task);
+        self.called.set(NOBODY);
+        true
     }
 
     /// Lets those go on that have waited for a call of the kernel.
@@ -971,19 +1001,31 @@ impl Runtime {
 /// Waits for the turn to begin something new. What has begun before goes first: it is over sooner then, and others can have its memory
 /// and its connection to the application. However many come at once, only a few are under way.
 pub struct Turn {
-    is_heavy: bool,
+    weight: Weight,
     is_waiting: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Weight {
+    Light,
+    Long,
+    Heavy,
 }
 
 impl Turn {
     /// For a request.
     pub fn to_begin() -> Self {
-        Self { is_heavy: false, is_waiting: false }
+        Self { weight: Weight::Light, is_waiting: false }
+    }
+
+    /// For a request with a long head. The others go first.
+    pub fn to_begin_long() -> Self {
+        Self { weight: Weight::Long, is_waiting: false }
     }
 
     /// For what takes as long as many requests. All of them go first.
     pub fn to_begin_heavy() -> Self {
-        Self { is_heavy: true, is_waiting: false }
+        Self { weight: Weight::Heavy, is_waiting: false }
     }
 }
 
@@ -993,8 +1035,13 @@ impl Future for Turn {
     fn poll(mut self: Pin<&mut Self>, _: &mut Context) -> Poll<()> {
         let runtime = here();
         let current = runtime.current.get();
-        let mut waiting = if self.is_heavy { &runtime.heavies } else { &runtime.newcomers }.borrow_mut();
-        let is_free = !self.is_heavy && !self.is_waiting && runtime.places.get() > 0 && waiting.is_empty();
+        let waiting = match self.weight {
+            Weight::Light => &runtime.newcomers,
+            Weight::Long => &runtime.longs,
+            Weight::Heavy => &runtime.heavies,
+        };
+        let mut waiting = waiting.borrow_mut();
+        let is_free = self.weight == Weight::Light && !self.is_waiting && runtime.places.get() > 0 && waiting.is_empty();
         if is_free || runtime.called.get() == current {
             runtime.called.set(NOBODY);
             runtime.places.set(runtime.places.get().saturating_sub(1));
@@ -1220,10 +1267,21 @@ impl Bell {
         self.0.set(Some(here().current()));
     }
 
-    /// Waits for the next ring.
+    /// Waits for the next ring, as long as the task may wait.
     pub async fn next(&self) -> io::Result<()> {
         let mut has_waited = false;
-        self.wait(|| mem::replace(&mut has_waited, true).then_some(())).await
+        poll_fn(|_| {
+            // The end of that time calls the task too, and is no ring.
+            if here().is_late() {
+                return Poll::Ready(Err(ErrorKind::TimedOut.into()));
+            }
+            if mem::replace(&mut has_waited, true) {
+                return Poll::Ready(Ok(()));
+            }
+            self.listen();
+            Poll::Pending
+        })
+        .await
     }
 
     /// Waits until this returns something. It is asked again after each ring.
@@ -1321,6 +1379,72 @@ pub mod tests {
             (is_in_order.get(), most, most_of_few)
         }
         assert_eq!(in_both(begin_all), [(true, 10, 1); 2]);
+    }
+
+    #[test]
+    fn a_short_head_goes_before_long_ones() {
+        async fn begin_all() -> (usize, usize) {
+            const MANY: usize = 40;
+            let begun = Rc::new(Cell::new(0));
+            for _ in 0..MANY {
+                let begun = begun.clone();
+                here().spawn(async move {
+                    Turn::to_begin_long().await;
+                    thread::sleep(Duration::from_millis(2));
+                    begun.set(begun.get() + 1);
+                });
+            }
+            give_way().await;
+            Turn::to_begin().await;
+            let before = begun.get();
+            while begun.get() < MANY {
+                give_way().await;
+            }
+            (before, begun.get())
+        }
+        for (before, all) in in_both(begin_all) {
+            assert!(before < 5 && all == 40, "{before} of {all}");
+        }
+    }
+
+    #[test]
+    fn what_comes_in_is_heard_between_long_heads() {
+        async fn begin_all() -> usize {
+            let begun = Rc::new(Cell::new(0));
+            for _ in 0..100 {
+                let begun = begun.clone();
+                here().spawn(async move {
+                    Turn::to_begin_long().await;
+                    thread::sleep(Duration::from_millis(2));
+                    begun.set(begun.get() + 1);
+                });
+            }
+            let (mut other, own) = pair();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(20));
+                other.write_all(b"What?").unwrap();
+                other
+            });
+            own.receive().await.unwrap();
+            begun.get()
+        }
+        for before in in_both(begin_all) {
+            assert!(before < 50, "{before} of 100");
+        }
+    }
+
+    #[test]
+    fn a_wait_for_a_ring_has_an_end() {
+        async fn wait() -> (bool, bool) {
+            let bell = Rc::new(Bell::default());
+            here().limit(Duration::from_millis(20));
+            let is_late = bell.next().await.is_err_and(|e| e.kind() == ErrorKind::TimedOut);
+            here().limit(Duration::from_secs(20));
+            let own = bell.clone();
+            here().spawn(async move { own.ring() });
+            (is_late, bell.next().await.is_ok())
+        }
+        assert_eq!(in_both(wait), [(true, true); 2]);
     }
 
     #[test]

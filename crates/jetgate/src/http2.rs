@@ -177,8 +177,9 @@ impl Shared {
 
     /// Tells the one that is wanted first that there is room.
     fn call(&self) {
-        let mut crowd = self.crowd.borrow_mut();
-        if crowd.is_empty() || self.called.get() != 0 || self.http.borrow_mut().output().len() >= AHEAD {
+        let (mut crowd, mut http) = (self.crowd.borrow_mut(), self.http.borrow_mut());
+        // As long as the client takes nothing at all, nobody has a turn. Otherwise it could be that of the least important one when it does again.
+        if crowd.is_empty() || self.called.get() != 0 || http.output().len() >= AHEAD || !http.has_room() {
             return;
         }
         let next = (0..crowd.len()).min_by_key(|&i| crowd[i].1.place.get()).unwrap_or(0);
@@ -269,6 +270,10 @@ impl Carrier for Shared {
         http.output().len() - before
     }
 
+    fn is_shut(&self, number: u128) -> bool {
+        self.http.borrow().is_shut(number as u32)
+    }
+
     fn send(&self, number: u128, stream: &Rc<Stream>, bytes: &[u8], is_last: bool) -> usize {
         let number = number as u32;
         let is_called = self.called.get() == number;
@@ -278,12 +283,13 @@ impl Carrier for Shared {
         let mut http = self.http.borrow_mut();
         let (mut piece, mut taken) = (0, 0);
         // The end alone always leaves, as nobody would come back with it.
-        if bytes.is_empty() || http.output().len() < AHEAD && (is_called || !self.has_to_wait(bytes.len())) {
+        let has_room = http.output().len() < AHEAD && http.has_room();
+        if bytes.is_empty() || has_room && (is_called || !self.has_to_wait(bytes.len())) {
             piece = bytes.len().min(AHEAD);
             taken = http.send(number, &bytes[..piece], is_last && piece == bytes.len());
         }
         drop(http);
-        // Without room at the client it hears from there when to go on.
+        // If the client takes nothing more of this one, it hears from there when to go on.
         if taken == piece && piece < bytes.len() {
             let mut crowd = self.crowd.borrow_mut();
             if crowd.iter().all(|(own, _)| *own != number) {
@@ -415,7 +421,7 @@ mod tests {
         let number = visitor.request(CALL, false).unwrap();
         visitor.send(number, b"question", false);
         visitor.trailers(number, [(&b"sum"[..], &b"1"[..])]);
-        let client = Client::new(shared.clone(), number.into(), stream.clone());
+        let client = Client::new(shared.clone(), streams::Connection::stand_in(), number.into(), stream.clone());
         client.hurry(Duration::from_secs(20));
         let (all, ring) = (heard.clone(), news.clone());
         here().spawn(async move {

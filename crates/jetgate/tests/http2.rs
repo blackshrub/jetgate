@@ -318,6 +318,140 @@ fn a_slow_visitor_learns_that_the_answer_is_over() {
     assert_eq!(client.answer(small).body, b"hello");
 }
 
+/// Files, an answer from memory and an application, for clients who take the answers slowly or not at all.
+fn start_for_slow_clients(more: &str, has_ring: bool) -> (Application, Server) {
+    let application = Application::start();
+    let lines = format!("listen 127.0.0.1:0\nrules off\n{more}\n/bytes/* app http://{}\nfiles www", application.address);
+    let files = [("www/large", &*"x".repeat(1 << 20)), ("www/small", "little")];
+    let server = Server::begin(&format!("workers 1\nexample.org {{\n{lines}\n}}"), &files, has_ring);
+    (application, server)
+}
+
+/// Over HTTP/2 a client says how much it wants of each answer, and could keep one for ever that it does not want.
+#[test]
+fn an_answer_that_its_client_does_not_take_ends() {
+    for has_ring in [true, false] {
+        let (_application, server) = start_for_slow_clients("timeout send 1s", has_ring);
+        let mut client = Client::with_window(&server, 0);
+        let start = Instant::now();
+        let asked = ["/large", "/small", "/bytes/100000"].map(|path| client.get(path));
+        for stream in asked {
+            let answer = client.answer(stream);
+            assert_eq!((answer.status(), answer.body.len(), answer.reset.is_some()), ("200", 0, true));
+        }
+        assert!(start.elapsed() > Duration::from_millis(900));
+        // Only these answers end. The connection goes on.
+        client.frame(SETTINGS, 0, 0, &[0, 4, 0, 0, 255, 255]);
+        let small = client.get("/small");
+        assert_eq!(client.answer(small).body, b"little");
+    }
+}
+
+#[test]
+fn an_answer_that_leaves_byte_by_byte_ends() {
+    let (_application, server) = start_for_slow_clients("timeout send 1s", true);
+    let mut client = Client::with_window(&server, 1);
+    client.reads = false;
+    for path in ["/large", "/bytes/100000"] {
+        let large = client.get(path);
+        client.until(|client| client.answers[&large].body.len() == 1);
+        while !client.answers[&large].is_over {
+            let length = client.answers[&large].body.len();
+            assert!(length < 100);
+            thread::sleep(Duration::from_millis(100));
+            client.allow(large, 1);
+            client.until(|client| client.answers[&large].is_over || client.answers[&large].body.len() > length);
+        }
+        assert!(client.answers[&large].reset.is_some());
+    }
+}
+
+/// An answer can wait much longer for others of its connection than for its client.
+#[test]
+fn an_answer_may_wait_behind_another_one() {
+    let (_application, server) = start_for_slow_clients("timeout send 1s", true);
+    let mut client = Client::with_window(&server, 1 << 30);
+    client.reads = false;
+    let asked = ["u=1", "u=5"].map(|priority| client.ask("GET", "/large", &[("priority", priority)], true));
+    let length = |client: &Client| asked.iter().map(|stream| client.answers[stream].body.len()).sum::<usize>();
+    let is_over = |client: &Client| asked.iter().all(|stream| client.answers[stream].is_over);
+    let start = Instant::now();
+    while !is_over(&client) {
+        let before = length(&client);
+        client.allow(0, 40_000);
+        client.until(|client| is_over(client) || length(client) >= before + 40_000);
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(start.elapsed() > Duration::from_secs(3));
+    for stream in asked {
+        let answer = &client.answers[&stream];
+        assert_eq!((answer.reset, answer.body.len()), (None, 1 << 20));
+    }
+}
+
+/// A client can ask for many files at once and take none of them.
+#[test]
+fn answers_that_nobody_takes_hold_little_memory() {
+    let (_application, server) = start_for_slow_clients("", true);
+    let mut ready = Client::new(&server);
+    let large = ready.get("/large");
+    ready.answer(large);
+    let before = server.memory();
+    let all: Vec<Client> = (0..4)
+        .map(|_| {
+            let mut client = Client::with_window(&server, 0);
+            let asked: Vec<u32> = (0..100).map(|_| client.get("/large")).collect();
+            client.until(|client| asked.iter().all(|stream| !client.answers[stream].head.is_empty()));
+            client
+        })
+        .collect();
+    let held = server.memory() - before;
+    assert!(held < 16_000, "{held} KB for {} clients", all.len());
+}
+
+/// A few bytes of HTTP/2 can say a head of 28 kB, which takes long to judge. Whoever sends many of them has to wait, and nobody else.
+#[test]
+fn long_heads_made_of_few_bytes_hold_up_nobody_else() {
+    const EACH: u32 = 120;
+    let lines = "listen 127.0.0.1:0\n/numbers {\nrules off\nmetrics\n}\nrespond 200";
+    let server = Server::with(&format!("workers 1\nexample.org {{\n{lines}\n}}"), &[]);
+    let cookies: Vec<String> = (0..500).map(|i| format!("{}{}=1", char::from(b'a' + (i % 26) as u8), i)).collect();
+    let cookies = cookies.join("; ");
+    let mut last = Client::new(&server);
+    let mut many: Vec<Client> = (0..4).map(|_| Client::new(&server)).collect();
+    for client in &mut many {
+        // The first one leaves the cookies in the table of the connection. Each of the others names them seven times.
+        let first = client.ask("GET", "/", &[("cookie", &cookies)], true);
+        assert_eq!(client.answer(first).status(), "200");
+        client.reads = false;
+    }
+    let mut block = vec![0x82, 0x86, 0x84, 1, 11];
+    block.extend_from_slice(b"example.org");
+    let mut first = block.clone();
+    first.extend_from_slice(&[0x60, 0x7f]);
+    let left = cookies.len() - 127;
+    first.extend_from_slice(&[(left % 128) as u8 | 128, (left / 128) as u8]);
+    first.extend_from_slice(cookies.as_bytes());
+    block.extend_from_slice(&[0xbe; 7]);
+    for client in &mut many {
+        for number in 0..EACH {
+            client.last += 2;
+            client.answers.insert(client.last, Answer::default());
+            client.frame(HEADERS, 5, client.last, if number == 0 { &first } else { &block });
+        }
+    }
+    let numbers = last.get("/numbers");
+    let page = String::from_utf8(last.answer(numbers).body.clone()).unwrap();
+    let line = page.lines().find(|line| line.starts_with("jetgate_requests_total") && line.contains("\"200\"")).unwrap();
+    let done: u32 = line.rsplit(' ').next().unwrap().parse().unwrap();
+    assert!(done < 4 * EACH / 2, "{done} of {} went first", 4 * EACH);
+    // All of them get their answer.
+    for client in &mut many {
+        client.until(|client| client.answers.values().all(|answer| answer.is_over));
+        assert!(client.answers.values().all(|answer| answer.status() == "200"));
+    }
+}
+
 /// Each request adds to what waits for it, so it could fill the memory with answers that it never takes.
 #[test]
 fn a_client_that_never_reads_is_not_listened_to_for_ever() {
@@ -511,6 +645,19 @@ fn websockets_open_over_http2() {
     assert_eq!(client.answer(stream).body, b"HI THERE, BYE");
     assert!(application.saw("GET /upgrade HTTP/1.1\r\n") && application.saw("\r\nupgrade: websocket\r\n"));
     assert!(application.saw("\r\nsec-websocket-key: "));
+}
+
+/// A client can ask for something else in the same way. No application may take that for a question over HTTP.
+#[test]
+fn only_a_websocket_is_spoken_instead_of_http() {
+    let (application, server) = start(Some(RULES));
+    let mut client = Client::new(&server);
+    for protocol in ["h2c", "connect-udp", "webtransport"] {
+        let to = [(":scheme", "http"), (":authority", "example.org"), (":path", "/upgrade")];
+        let stream = client.start(&[&[(":method", "CONNECT"), (":protocol", protocol)], &to[..]].concat(), true);
+        assert_eq!(client.answer(stream).status(), "501", "{protocol}");
+    }
+    assert!(!application.saw("/upgrade"));
 }
 
 #[test]

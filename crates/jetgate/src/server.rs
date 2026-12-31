@@ -4,7 +4,7 @@ use crate::{
     clock,
     doors::{Door, Ear, Ways},
     faults, http1, http2, http3,
-    known::{Reserved, Visitor},
+    known::Visitor,
     mail::Mailbox,
     net,
     numbers::Handshakes,
@@ -17,6 +17,7 @@ use crate::{
     socket::Socket,
     streams, tcp, told, udp,
 };
+use aws_lc_rs::hmac;
 use protocols::http3::{Arrival, Home};
 use std::{
     cell::{Cell, RefCell},
@@ -200,6 +201,14 @@ pub fn let_go_here(name: &str) {
 /// The configuration that holds from now on.
 pub fn current() -> Option<Rc<Setup>> {
     with_worker(|worker| worker.setup.clone())
+}
+
+/// What a door answers with to datagrams of a connection that it does not know ends this connection, if it is one of its own. With the same
+/// secret for all doors it would also end one at another door, and a stranger could ask for it.
+fn secret_of(shared: &[u8; 32], door: SocketAddr) -> [u8; 32] {
+    let mut secret = [0; 32];
+    secret.copy_from_slice(hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, shared), door.to_string().as_bytes()).as_ref());
+    secret
 }
 
 /// The number of this worker, and what it shares with the others.
@@ -472,30 +481,21 @@ impl Worker {
     fn visitor(&self, door: usize, peer: SocketAddr, server: SocketAddr, secure: Option<Box<Secure>>) -> Visitor {
         self.visitors.set(self.visitors.get() + 1);
         let number = self.visitors.get() * self.shared.loads.len() as u64 + self.number as u64;
-        Visitor {
-            peer,
-            server,
-            told: None,
-            door: door as u32,
-            number,
-            requests: Cell::new(0),
-            secure,
-            told_quic: Cell::new(u32::MAX),
-            seat: Reserved::default(),
-        }
+        Visitor { door: door as u32, number, secure, ..Visitor::new(peer, server) }
     }
 
     /// Has the datagrams of a door looked after.
     fn take_datagrams(&mut self, socket: Arc<OwnedFd>, ways: Ways, door: usize, place: usize) {
         let live = &self.setup.live;
-        let Some(listener) = live.door_at(door).map(|door| door.listener) else { return };
+        let Some(&Door { address: Some(address), listener, .. }) = live.door_at(door) else { return };
         // Whoever has the door already goes on.
         if self.endpoints.get(&(door, place)).is_some_and(|endpoint| !endpoint.is_over()) {
             return;
         }
         let home = Home { worker: place as u8, generation: self.shared.generation };
+        let secret = secret_of(&self.shared.secret, address);
         if let Some(port) = live.ports.at(listener)
-            && let Some(endpoint) = http3::start(socket, ways, door, port.tls.quic(), self.setup.times(listener), home, self.shared.secret)
+            && let Some(endpoint) = http3::start(socket, ways, door, port.tls.quic(), self.setup.times(listener), home, secret)
         {
             self.endpoints.insert((door, place), endpoint);
         }
