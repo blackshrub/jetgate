@@ -17,7 +17,7 @@ use crate::{
     records,
     reuse::Reused,
     route::{self, Next},
-    runtime::{give_way, here, sleep},
+    runtime::{all_heard, give_way, here, sleep},
     say::{self, Level},
     setup::Setup,
     shares::Shares,
@@ -2542,6 +2542,9 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
         plan.known.place = group.cookie(&plan.known, own, number, &tried);
         let since = (plan.known.setup.counts() || member.is_timed()).then(Instant::now);
         plan.known.reply = Reply { member: Some(member.clone()), since, ..Reply::default() };
+        if !is_again {
+            all_heard().await;
+        }
         let used =
             if is_again { None } else { seat.as_ref().and_then(|seat| seat.take(member, &contact)).or_else(|| member.used(&contact)) };
         let is_fresh = used.is_none();

@@ -300,6 +300,12 @@ impl Connected {
         self.is_for_one.set(true);
         self.seat.replace(seat.map_or_else(Weak::new, Rc::downgrade));
     }
+
+    /// Whether it can carry one more request: it is open, and nothing has come that nobody has asked for. That would be taken for the answer
+    /// to this request. The worker may not have looked for a while, so the socket is asked too.
+    fn is_ready(&self) -> bool {
+        !self.is_disturbed() && self.is_empty()
+    }
 }
 
 /// Keeps the connection that an application has signed in as a whole, for as long as the visitor's own one is open.
@@ -324,7 +330,7 @@ impl Seat {
     /// The connection, if it leads to this server and is still open.
     pub fn take(&self, member: &Rc<Member>, contact: &Contact) -> Option<Box<Connected>> {
         let (_, link) = self.link.borrow_mut().take_if(|(own, link)| Rc::ptr_eq(own, member) && member.fits(link, contact))?;
-        (!link.is_disturbed()).then_some(link)
+        link.is_ready().then_some(link)
     }
 }
 
@@ -525,7 +531,7 @@ impl Member {
         self.name == other.name && words(self) == words(other) && limits(self) == limits(other)
     }
 
-    /// A connection that is still open, and that has carried requests before. One that is encrypted belongs to its name and its kind of
+    /// A connection that is still open, and that has carried requests before. Ask for it after `all_heard`. One that is encrypted belongs to its name and its kind of
     /// check.
     pub fn used(&self, contact: &Contact) -> Option<Box<Connected>> {
         // A new one shows first whether the application is there.
@@ -535,7 +541,7 @@ impl Member {
         let mut idle = self.idle.borrow_mut();
         while let Some(place) = idle.iter().rposition(|(link, _)| self.fits(link, contact)) {
             let (link, _) = idle.remove(place);
-            if !link.is_disturbed() {
+            if link.is_ready() {
                 return Some(link);
             }
         }
@@ -1106,6 +1112,60 @@ mod tests {
             (before, task_count())
         }
         assert_eq!(in_both(replace), [(1, 1); 2]);
+    }
+
+    #[test]
+    fn a_connection_with_something_in_it_is_not_used_again() {
+        use crate::runtime::{all_heard, give_way, tests::in_both};
+        use std::{io::Write, os::fd::IntoRawFd, os::unix::net::UnixStream};
+
+        /// A connection that is kept, and the application at its other end.
+        async fn kept(member: &Rc<Member>) -> UnixStream {
+            let (peer, own) = UnixStream::pair().unwrap();
+            own.set_nonblocking(true).unwrap();
+            let link = Connected {
+                socket: Socket::accepted(own.into_raw_fd()),
+                from: None,
+                is_for_one: Cell::default(),
+                seat: RefCell::default(),
+                translated: None,
+            };
+            member.keep(Box::new(link));
+            give_way().await;
+            peer
+        }
+        async fn use_again() -> [bool; 5] {
+            let group = single("127.0.0.1:8077", &Names::default()).unwrap();
+            let member = &group.members[0];
+            let is_there = || member.used(&Contact::default()).is_some();
+            let _quiet = kept(member).await;
+            let quiet = is_there();
+            // The loop has had no chance to look at either of these two.
+            let mut late = kept(member).await;
+            late.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            let late = is_there();
+            drop(kept(member).await);
+            let closed = is_there();
+            // A visitor's request and an answer too many come at the same time, in either order. The kernel tells both at once.
+            let mut both = [false; 2];
+            for (is_first, is_used) in [true, false].into_iter().zip(&mut both) {
+                let mut peer = kept(member).await;
+                let (mut visitor, own) = UnixStream::pair().unwrap();
+                own.set_nonblocking(true).unwrap();
+                let own = Socket::accepted(own.into_raw_fd());
+                own.receive_later();
+                give_way().await;
+                let mut say =
+                    |is_visitor: bool| if is_visitor { visitor.write_all(b"GET").unwrap() } else { peer.write_all(b"HTTP").unwrap() };
+                say(is_first);
+                say(!is_first);
+                own.receive().await.unwrap();
+                all_heard().await;
+                *is_used = is_there();
+            }
+            [quiet, late, closed, both[0], both[1]]
+        }
+        assert_eq!(in_both(use_again), [[true, false, false, false, false]; 2]);
     }
 
     /// How many of so many requests each gets that end before the next one comes.

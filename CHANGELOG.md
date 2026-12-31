@@ -26,6 +26,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   body. Requests that the firewall has refused are not copied.
 - **Responses without a body:** some applications send a body after the response to a `HEAD` request, although none may follow. If it arrived
   late, the next visitor received it as the response to another request. A connection on which such a body can still arrive is not used again.
+- **Idle connections to applications:** if an application sent a second response, or closed the connection, while a worker was busy, the worker
+  used this connection for the next request before it noticed. The next visitor could receive the second response, and a `POST` could fail
+  with status 502. jetgate now asks the system before it uses a connection again.
 - **Files of nginx with `satisfy any`:** a list without `deny all`, such as `allow 10.0.0.0/8;`, admitted every address, so the password or the
   authentication service next to it was not asked for. One of the conditions now has to be met, as in nginx. This also applies to files that
   version 1.0.0 converted. They contain `allow all` in this place, and `jetgate check` names the line.

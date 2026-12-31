@@ -360,6 +360,8 @@ pub struct Runtime {
     much: Cell<usize>,
     /// The first ones have one step, the next ones two, and so on.
     rooms: RefCell<[Rooms; STEPS]>,
+    /// Whether the kernel has told of more than was looked at until now.
+    has_more: Cell<bool>,
     /// How often bytes have come in, and whether what is kept for the next ones can go.
     received: Cell<u64>,
     has_to_rest: Cell<bool>,
@@ -411,6 +413,7 @@ fn begin(buffers: Buffers, jobs: Option<&'static RefCell<Vec<Job>>>, listen: Lis
         heavy: Cell::new(0),
         much: Cell::new(LITTLE),
         rooms: RefCell::new([Rooms::NONE; STEPS]),
+        has_more: Cell::new(false),
         received: Cell::new(0),
         has_to_rest: Cell::new(false),
         lacked: Cell::new(0),
@@ -472,7 +475,8 @@ pub fn run(listen: Listen, start: impl FnOnce() -> io::Result<()>) -> io::Result
         completions.sync();
         runtime.resume();
         runtime.look_at_clocks();
-        for event in &mut completions {
+        while let Some(event) = completions.next() {
+            runtime.has_more.set(!completions.is_empty());
             runtime.complete(event.user_data(), event.result(), event.flags());
         }
         runtime.rest();
@@ -1029,6 +1033,7 @@ impl Runtime {
         let (mut next, most) = (0, done.len() + EARLY);
         while let Some(&(tag, result, flags)) = done.get(next) {
             next += 1;
+            self.has_more.set(next < done.len());
             self.complete(tag, result, flags);
             if self.heavy.get() >= self.much.get() && done.len() < most {
                 self.do_jobs(epoll, jobs, done);
@@ -1341,6 +1346,19 @@ pub async fn give_way() {
             return Poll::Ready(());
         }
         here().later.borrow_mut().push(here().current());
+        Poll::Pending
+    })
+    .await;
+}
+
+/// Goes on once everything that the kernel has told by now has reached those it is for. It tells of many things at once, and a task may go on
+/// with one of them before the others are looked at.
+pub async fn all_heard() {
+    poll_fn(|_| {
+        if !here().has_more.get() {
+            return Poll::Ready(());
+        }
+        here().wake(here().current());
         Poll::Pending
     })
     .await;
