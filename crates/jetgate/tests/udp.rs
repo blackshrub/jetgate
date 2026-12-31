@@ -487,7 +487,9 @@ fn a_server_that_has_gone_silent_is_left_out() {
         let nobody = UdpSocket::bind("127.0.0.1:0").unwrap();
         // It answers questions, and nothing else.
         let picky = behind(|socket, bytes, from| _ = (bytes == b"question").then(|| socket.send_to(b"picky 1 question", from).unwrap()));
-        let site = |app| format!("udp://127.0.0.1:{port} {{\n app {app}, {}\n answers 1\n timeout idle 1s\n}}\n", named("two"));
+        let site = |app| {
+            format!("udp://127.0.0.1:{port} {{\n app {app} pause 10m, {} failures 0\n answers 1\n timeout idle 1s\n}}\n", named("two"))
+        };
         let begin_to_ask = || {
             let client = client("127.0.0.1", "127.0.0.1", port);
             client.send(b"question").unwrap();
@@ -497,9 +499,15 @@ fn a_server_that_has_gone_silent_is_left_out() {
         // Whoever comes to the silent one gets nothing, and the others hear of it.
         let clients: Vec<_> = (0..8).map(|_| begin_to_ask()).collect();
         assert!(server.logged("no answer within 1s"));
+        nobody.set_nonblocking(true).unwrap();
+        let is_asked = || nobody.recv(&mut [0; 64]).is_ok();
+        while is_asked() {}
         for _ in 0..16 {
-            assert_eq!(ask(&client("127.0.0.1", "127.0.0.1", port)).0, "two");
+            // On a busy machine an answer may take longer than the second that a session waits for it. Then the client asks again.
+            let answer = (0..12).find_map(|_| hear(&begin_to_ask()).ok()).expect("there is no answer");
+            assert!(answer.starts_with(b"two "));
         }
+        assert!(!is_asked(), "the silent server got another question");
         let has_answer = |client: &&UdpSocket| client.set_nonblocking(true).is_ok() && hear(client).is_ok();
         assert!(clients.iter().filter(has_answer).count() < 8);
         drop(server);

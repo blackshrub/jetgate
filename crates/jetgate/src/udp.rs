@@ -455,8 +455,8 @@ impl Session {
                             if self.awaited.get() > 0 && self.is_silent() && member.health.is_silent_since(self.since) {
                                 let why = format!("no answer within {}. Is this machine there?", said(stream.idle));
                                 member.count_failure(Reason::Timeout, false);
+                                member.has_failed(|| why.clone());
                                 complain(stream, &member.name, &why);
-                                member.has_failed(|| why);
                             }
                             return ended;
                         }

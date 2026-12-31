@@ -248,6 +248,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Reliability and HTTP
 
+- **UDP services:** a [server](docs/udp.md) that does not answer in time now stops receiving questions at once. Before, some could still go
+  there after the log had reported it.
 - The [compression exception for event streams](docs/compression.md#content-types) now matches the full media type.
   It no longer excludes other text types whose names start with `text/event-stream`.
 - jetgate now honors `Cache-Control: no-transform` in a request when it chooses whether to
