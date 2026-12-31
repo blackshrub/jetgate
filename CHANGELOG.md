@@ -58,6 +58,11 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   line had no effect, the folder stayed open, and `jetgate check` called the file valid. It is now a pattern, as in nginx. If a line contains
   a path that no request can have, such as `/my%20files/*`, `/a//b` or `/page?id=1`, `jetgate check` says
   [what to write instead](docs/configuration.md#paths).
+- **Rules by method:** many applications carry out the method that a header names, such as `X-HTTP-Method-Override: DELETE`. `except GET, POST
+  { deny all }` and conditions such as `if {method} is DELETE { deny all }` went by the first line of the request only, so a `POST` with this
+  header passed and the application deleted the entry. Both methods [now have to be allowed](docs/access.md#methods-named-in-a-header). If you
+  use such rules for WordPress, list `PUT`, `PATCH` and `DELETE`, because its editor saves in this way. In files of nginx, this applies to `GET`,
+  `HEAD` and `OPTIONS` requests that name another method.
 - **`try` with another name:** with `try {path} {path}.html`, `/secret` delivered the file `/secret.html` without the login, the refusal or
   the limit that the block for `/secret.html` contains. These rules now apply. Files of Caddy with `try_files` had the same gap.
 - **External authentication:** the service received the path as the client had written it, while jetgate selects the file by the resolved

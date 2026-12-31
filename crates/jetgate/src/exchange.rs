@@ -522,8 +522,7 @@ fn limit_in<'s>(plan: &mut Plan<'s>, settings: &'s Settings, is_open: bool) -> O
 
 /// Refuses a request that is over a limit, or notes how long it has to wait.
 fn limit<'s>(plan: &mut Plan<'s>, settings: &'s Settings, limits: Limits) -> Option<Next<'s>> {
-    let known = &plan.known;
-    let setup = known.setup;
+    let setup = plan.known.setup;
     let is_meant = |text| match limits {
         Limits::All => true,
         Limits::None => false,
@@ -532,15 +531,19 @@ fn limit<'s>(plan: &mut Plan<'s>, settings: &'s Settings, limits: Limits) -> Opt
     };
     for limit in &settings.limits {
         let (counter, text) = (&setup.live.counters[limit.counter], &setup.config().counters[limit.counter].key);
-        if !is_meant(text) || !plan.judges.leave(known, limit) {
+        if !is_meant(text) || !plan.judges.leave(&plan.known, limit) {
             continue;
         }
-        let key = known.filled(text);
+        let mut key = plan.known.filled(text);
+        if key.is_empty() && !plan.known.named_methods().is_empty() {
+            // The limit may be for the method that the visitor names for the application.
+            key = plan.known.with_named(|known| known.filled(text));
+        }
         // Whoever has no key is not meant.
         if key.is_empty() {
             continue;
         }
-        if known.site.asks_who {
+        if plan.known.site.asks_who {
             plan.judges.counted.push(limit.counter);
         }
         if counter.counts_connections() {
@@ -551,7 +554,7 @@ fn limit<'s>(plan: &mut Plan<'s>, settings: &'s Settings, limits: Limits) -> Opt
             continue;
         }
         if !limit.statuses.is_empty() {
-            let (key, came, is_deed) = (counter.number(&key), here().now(), !matches!(known.sent(), b"GET" | b"HEAD" | b"OPTIONS"));
+            let (key, came, is_deed) = (counter.number(&key), here().now(), !matches!(plan.known.sent(), b"GET" | b"HEAD" | b"OPTIONS"));
             let has_place = match counter.attempt(key, limit.burst, is_deed, came) {
                 limits::Verdict::Pass => is_deed,
                 limits::Verdict::Wait(_) => false,
@@ -1484,8 +1487,8 @@ fn add_lines(known: &mut Known, status: u16, is_own: bool, head: &mut Vec<u8>) {
     if is_own {
         head.extend_from_slice(&known.extra);
         setup.write_date(head);
-    } else if known.signed_in.is_some() && http::values(head, b"cache-control").next().is_none() {
-        // The application may not know that only some people get this. A cache on the way has to hear it.
+    } else if known.may_do_more() || known.signed_in.is_some() && http::values(head, b"cache-control").next().is_none() {
+        // The application may not know that only some people get this, or that a cache on the way does not see which method it has gone by.
         write_field(b"cache-control", b"private", head);
     }
     head.extend_from_slice(&known.cookies);

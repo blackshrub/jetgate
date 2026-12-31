@@ -18,7 +18,7 @@ use config::{
 };
 use std::{
     io::Write,
-    mem,
+    iter, mem,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     ptr,
     rc::Rc,
@@ -284,6 +284,9 @@ fn find<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
         // With `stop`, the new path is only for this block.
         known.is_elsewhere = false;
         note_site(known, block);
+        if let Some(refused) = judge_named(known, None) {
+            return Some(refused);
+        }
         return if let Turn::Done(reply) = turn { reply.after_access(known) } else { allowed(known) };
     }
 }
@@ -338,9 +341,9 @@ fn judge<'s>(known: &mut Known<'s>, block: &'s Area, steps: &'s [Step], look: Lo
 
 /// Has the rules for another path judge the request as well, because the file or the script that answers it lies there: it is as closed as at its
 /// own address. Returns the answer if they refuse the request without asking for anything.
-fn judge_at<'s>(known: &mut Known<'s>, path: Vec<u8>) -> Option<Next<'s>> {
+fn judge_at<'s>(known: &mut Known<'s>, path: Vec<u8>, called: Option<&'s Area>) -> Option<Next<'s>> {
     let (area, case) = (known.area, known.case);
-    let refused = stand_at(known, path);
+    let refused = stand_at(known, path, called);
     let there = known.area;
     let refused = match (refused, &there.answer) {
         (Ok(()), Answer::Respond(respond)) if respond.status >= 400 => Err(Pending::Respond(respond)),
@@ -354,10 +357,32 @@ fn judge_at<'s>(known: &mut Known<'s>, path: Vec<u8>) -> Option<Next<'s>> {
     None
 }
 
-/// Has the request stand in the block of another path, in the case that holds there. An answer comes back if a condition refuses the path.
-fn stand_at<'s>(known: &mut Known<'s>, path: Vec<u8>) -> Result<(), Pending<'s>> {
+/// Has the rules judge the request as well as if it had the method that the visitor names in it for the application. Nobody knows which one of the two
+/// the application goes by, so both have to pass. `called`: the block, if not the path has led to it.
+fn judge_named<'s>(known: &mut Known<'s>, called: Option<&'s Area>) -> Option<Next<'s>> {
+    match known.named_methods() {
+        [] => None,
+        [_] => {
+            let path = known.path().to_vec();
+            known.with_named(|known| judge_at(known, path, called))
+        }
+        _ => {
+            why::because(
+                known,
+                why::Kind::Access,
+                None,
+                "The request names several methods for the application, and only one can be meant.",
+            );
+            Some(Next::Refuse(400))
+        }
+    }
+}
+
+/// Has the request stand in the block of another path or in the one that was called by its name, in the case that holds there. An answer comes back if a
+/// condition refuses the request.
+fn stand_at<'s>(known: &mut Known<'s>, path: Vec<u8>, called: Option<&'s Area>) -> Result<(), Pending<'s>> {
     let mut patterns: Vec<&Pattern> = Vec::new();
-    let block = known.site.find_by(&path, |pattern| patterns.push(pattern));
+    let block = called.unwrap_or_else(|| known.site.find_by(&path, |pattern| patterns.push(pattern)));
     known.with_path(path.clone(), |known| {
         let case = case_here(known, Look::Refusals)?;
         stand_in(known, block, case);
@@ -371,7 +396,7 @@ fn stand_at<'s>(known: &mut Known<'s>, path: Vec<u8>) -> Result<(), Pending<'s>>
 /// Whether this visitor may do the same at another path as at the one where the request is, by what the conditions say about both.
 pub fn is_same_at(known: &mut Known, path: Vec<u8>) -> bool {
     let (area, case) = (known.area, known.case);
-    let is_let_in = known.with_goal(|known| stand_at(known, path).is_ok());
+    let is_let_in = known.with_goal(|known| stand_at(known, path, None).is_ok());
     let (here, there) = (&area.settings, &known.area.settings);
     let is_same = is_let_in && there.asks_like(here) && there.drive == here.drive;
     be_in(known, area, case);
@@ -401,7 +426,7 @@ fn note_site<'s>(known: &mut Known<'s>, block: &'s Area) {
 /// Answers with what was found under another path, once the rules there have let the request pass.
 fn found_there<'s>(known: &mut Known<'s>, found: AtHand) -> Next<'s> {
     known.is_inside = true;
-    if let Some(refused) = judge_at(known, known.path().to_vec()) {
+    if let Some(refused) = judge_at(known, known.path().to_vec(), None) {
         return refused;
     }
     known.at_hand = Some(found);
@@ -592,13 +617,17 @@ pub fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
             }
         }
     }
-    let method = known.method();
-    let is_listed = |methods: &Vec<String>| methods.iter().any(|one| one.as_bytes() == method || one == "GET" && method == b"HEAD");
-    let others = settings.other_methods.as_ref().filter(|(methods, _)| !is_listed(methods));
-    if let Some(&(false, _, at)) = others.and_then(|(_, access)| first(access, known.client.ip())) {
-        let detail = format!("This address may not send {} here.", String::from_utf8_lossy(method));
-        why::because(known, why::Kind::Access, Some(at.0), detail);
-        return Some(Next::Refuse(403));
+    if let Some((methods, access)) = &settings.other_methods {
+        let is_other = |method: &&[u8]| !methods.iter().any(|one| one.as_bytes() == *method || one == "GET" && *method == b"HEAD");
+        let own = known.method();
+        let other = iter::once(own).chain(known.named_methods().iter().map(Vec::as_slice)).find(is_other);
+        if let Some((method, &(false, _, at))) = other.zip(first(access, known.client.ip())) {
+            let is_named =
+                if method == own { "" } else { " Some applications carry out this method, because the request names it for them." };
+            let detail = format!("This address may not send {} here.{is_named}", String::from_utf8_lossy(method));
+            why::because(known, why::Kind::Access, Some(at.0), detail);
+            return Some(Next::Refuse(403));
+        }
     }
     let rule = first(&settings.access, known.client.ip());
     let said = rule.map(|rule| rule.0);
@@ -804,6 +833,9 @@ fn entered<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
             if known.is_settling() {
                 note_site(known, block);
             }
+            if let Some(refused) = judge_named(known, Some(block)) {
+                return Some(refused);
+            }
             if let Turn::Done(reply) = turn { reply.after_access(known) } else { allowed(known) }
         }
     }
@@ -1001,7 +1033,7 @@ fn in_its_block<'s>(known: &mut Known<'s>, script: &[u8]) -> Option<Next<'s>> {
         if mem::replace(&mut known.is_known_script, true) {
             return None;
         }
-        return judge_at(known, script.to_vec()).or_else(|| (!known.rules.is_empty() || known.is_unsettled()).then(|| answer(known)));
+        return judge_at(known, script.to_vec(), None).or_else(|| (!known.rules.is_empty() || known.is_unsettled()).then(|| answer(known)));
     }
     known.turns += 1;
     if known.turns >= TURNS {

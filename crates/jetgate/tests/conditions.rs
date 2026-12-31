@@ -440,6 +440,105 @@ fn a_file_with_another_name_keeps_its_rules() {
 }
 
 /// nginx goes through the lines of a server again if a request is sent on inside, but not after a "rewrite" in a location.
+/// Asks with a method, and says what comes back.
+fn does(server: &Server, method: &str, target: &str, more: &str) -> (u16, String) {
+    let head = format!("{method} {target} HTTP/1.1\r\nHost: example.org\r\nContent-Length: 0\r\nConnection: close\r\n{more}\r\n");
+    let answer = String::from_utf8_lossy(&server.send(&head)).into_owned();
+    (answer[9..12].parse().unwrap(), answer)
+}
+
+/// Some applications carry out the method that a header or the query names, and not the one that the request begins with.
+#[test]
+fn a_rule_for_a_method_holds_for_one_that_the_request_names() {
+    let application = Application::start();
+    let app = format!("app http://{}/head{{uri}}", application.address);
+    let config = format!(
+        "map {{kind}} from {{method}} {{\nGET reads\nHEAD reads\nelse writes\n}}\nmap {{who}} from {{method}} {{\nPOST {{client}}\n}}\n\
+         example.org {{\nlisten 127.0.0.1:0\nrules off\n{app}\napp-underscore on\n\
+         /few/* {{ except GET, POST {{ deny all }} }}\n\
+         /if/* {{ if {{method}} is DELETE {{ deny all }} }}\n\
+         /line/* {{ if {{request}} ~ ^DELETE {{ respond 403 }} }}\n\
+         /map/* {{ if {{kind}} is writes {{ deny all }} }}\n\
+         /set/* {{\nset {{what}} \"a {{method}}\"\nif {{what}} is \"a DELETE\" {{ deny all }}\n}}\n\
+         /login/* {{ if {{method}} is not GET HEAD {{ login ./users Staff }} }}\n\
+         /limit/* {{ if {{method}} is POST {{ limit 1/h per client burst 0 }} }}\n\
+         /key/* {{ limit 1/h per {{who}} burst 0 }}\n\
+         /try/* {{\nfiles www\ntry {{path}} @app\n}}\n\
+         @app {{\n{app}\nif {{method}} is DELETE {{ deny all }}\n}}\n}}\n"
+    );
+    let server = Server::with(&config, &[("users", USERS), ("www/other", "text")]);
+    let say = |method: &str, target: &str, more: &str| does(&server, method, target, more).0;
+    // Whatever carries the name, and however it is written.
+    for name in ["X-HTTP-Method-Override", "x-http-method", "X-Method-Override", "X_HTTP_Method_Override"] {
+        for value in ["DELETE", "delete", " Delete "] {
+            let more = format!("{name}: {value}\r\n");
+            assert_eq!(["GET", "POST"].map(|method| say(method, "/few/a", &more)), [403; 2], "{more}");
+        }
+        assert_eq!(["GET", "POST"].map(|method| say(method, "/few/a", &format!("{name}: POST\r\n"))), [200; 2], "{name}");
+    }
+    let delete = "X-HTTP-Method-Override: DELETE\r\n";
+    for query in ["_method=DELETE", "a=1&%5fmethod=%44elete", ".method=DELETE", "+_method=DELETE", "a;_method=DELETE"] {
+        assert_eq!(say("POST", &format!("/few/a?{query}"), ""), 403, "{query}");
+    }
+    for query in ["method=DELETE", "x_method=DELETE", "_method", "_method=", "_method=get"] {
+        assert_eq!(say("POST", &format!("/few/a?{query}"), ""), 200, "{query}");
+    }
+    // Every kind of rule that goes by the method.
+    for block in ["few", "if", "line", "map", "set", "try"] {
+        let target = format!("/{block}/a");
+        let seen = [say("GET", &target, ""), say("DELETE", &target, ""), say("GET", &target, delete)];
+        assert_eq!(seen, [200, 403, 403], "{block}");
+    }
+    let post = "X-HTTP-Method-Override: POST\r\n";
+    let bob = format!("{post}Authorization: {}\r\n", basic("bob:bobs"));
+    assert_eq!([say("GET", "/login/a", ""), say("GET", "/login/a", post), say("GET", "/login/a", &bob)], [200, 401, 200]);
+    for block in ["limit", "key"] {
+        let target = format!("/{block}/a");
+        let seen = [say("GET", &target, ""), say("GET", &target, post), say("GET", &target, post), say("POST", &target, "")];
+        assert_eq!(seen, [200, 200, 429, 429], "{block}");
+    }
+    // Nobody can say which one of two an application goes by.
+    assert_eq!(say("POST", "/few/a", "X-HTTP-Method: GET\r\nX-HTTP-Method-Override: DELETE\r\n"), 400);
+    assert_eq!(say("POST", "/if/a", "X-HTTP-Method: GET, DELETE\r\n"), 400);
+    assert_eq!(say("POST", "/few/a", "X-HTTP-Method: GET\r\nX-HTTP-Method-Override: get\r\n"), 200);
+}
+
+/// Without rules by the method, nobody has to know. But a cache on the way would keep what the application says to another method.
+#[test]
+fn a_method_that_the_request_names_goes_to_the_application() {
+    let application = Application::start();
+    let server = Server::answering(&format!("app http://{}/head{{uri}}", application.address), None);
+    let more = "X-HTTP-Method: GET\r\nX-HTTP-Method-Override: DELETE\r\n";
+    for (method, is_private) in [("GET", true), ("POST", false)] {
+        let (status, answer) = does(&server, method, "/a?_method=PUT", more);
+        assert_eq!(status, 200);
+        assert!(answer.to_ascii_lowercase().contains("x-http-method-override: delete\r\n"), "{answer}");
+        assert_eq!(all(&answer, "cache-control"), if is_private { &["private"][..] } else { &[] }, "{answer}");
+    }
+    assert!(all(&does(&server, "GET", "/a?_method=PUT", "").1, "cache-control").is_empty());
+}
+
+/// With nginx, such a rule goes by the first line only, and the editor of WordPress saves with POST and names PUT.
+#[test]
+fn files_of_nginx_let_a_post_name_another_method() {
+    let application = Application::start();
+    let to = application.address;
+    let config = format!(
+        "events {{}}\nhttp {{\nmap $request_method $who {{ default \"\"; POST $binary_remote_addr; }}\nlimit_req_zone $who zone=posts:1m rate=1r/m;\n\
+         server {{\nlisten 127.0.0.1:0;\n\
+         location /few/ {{ limit_except GET POST {{ deny all; }} proxy_pass http://{to}/head/; }}\n\
+         location /if/ {{ if ($request_method !~ ^(GET|HEAD|POST)$) {{ return 405; }} proxy_pass http://{to}/head/; }}\n\
+         location /key/ {{ limit_req zone=posts; proxy_pass http://{to}/head/; }}\n}} }}"
+    );
+    let server = Server::with(&config, &[]);
+    let say = |method: &str, target: &str, named: &str| does(&server, method, target, &format!("X-HTTP-Method-Override: {named}\r\n")).0;
+    for (target, refused) in [("/few/a", 403), ("/if/a", 405)] {
+        assert_eq!([say("PUT", target, "PUT"), say("POST", target, "PUT"), say("GET", target, "PUT")], [refused, 200, refused], "{target}");
+        assert_eq!([say("GET", target, "POST"), say("GET", target, "")], [200; 2], "{target}");
+    }
+    assert_eq!([say("GET", "/key/a", ""), say("GET", "/key/a", "POST"), say("GET", "/key/a", "POST")], [200, 200, 503]);
+}
+
 /// Whoever comes from nginx may leave out the space between the sign of a pattern and the pattern.
 #[test]
 fn a_pattern_needs_no_space() {

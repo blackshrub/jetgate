@@ -16,14 +16,14 @@ use crate::{
     why::Why,
 };
 use config::{
-    model::{Answer, Area, Ask, CopyTo, Links, Net, Purge, Settings, Signed, Site, To, Token},
+    model::{Answer, Area, Ask, ByMethod, CopyTo, Links, Net, Purge, Settings, Signed, Site, To, Token},
     pattern::Pattern,
     tree::At,
     value::{Piece, Text, Value},
 };
-use firewall::{engine::Purpose, memory::network};
+use firewall::{engine::Purpose, memory::network, transform::url_decode};
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     hash::{BuildHasher, Hasher, RandomState},
     io::Write,
     mem,
@@ -198,6 +198,10 @@ pub struct Known<'s> {
     pub is_rewritten: bool,
     /// The path is one that a program has named in a header. It is judged as if the visitor had asked for it.
     is_goal: bool,
+    /// The methods that the visitor names beside the own one of the request, in capital letters, where rules go by the method.
+    named_methods: OnceCell<Vec<Vec<u8>>>,
+    /// It is judged as if it had the first of them.
+    is_named: bool,
     /// The same, and nothing else may change it any more.
     pub is_final: bool,
     /// The method is GET, whatever the visitor has sent.
@@ -316,14 +320,32 @@ pub fn is_condition(name: &str) -> bool {
     CONDITIONS.iter().any(|condition| condition.eq_ignore_ascii_case(name))
 }
 
-const CONDITION_MARKS: u64 = {
+const CONDITION_MARKS: u64 = marks(&CONDITIONS);
+
+/// With these a visitor chooses the method that the application carries out. That is fine as long as nobody else gets the answer, and as long as no rule
+/// goes by the method.
+pub const OTHER_METHODS: [&str; 3] = ["x-http-method-override", "x-http-method", "x-method-override"];
+
+const METHOD_MARKS: u64 = marks(&OTHER_METHODS);
+
+const fn marks(names: &[&str]) -> u64 {
     let (mut marks, mut n) = (0, 0);
-    while n < CONDITIONS.len() {
-        marks |= http::mark(CONDITIONS[n].as_bytes());
+    while n < names.len() {
+        marks |= http::mark(names[n].as_bytes());
         n += 1;
     }
     marks
-};
+}
+
+/// What a field of the query says about the method. Programs decode its name as well, and PHP takes a dot or a space in it for an underscore.
+fn method_field(field: &[u8]) -> Option<Vec<u8>> {
+    let end = field.iter().position(|&c| c == b'=')?;
+    let (mut name, mut value) = (Vec::new(), Vec::new());
+    url_decode(&field[..end], &mut name);
+    let is_it = name.trim_ascii_start().iter().map(|&c| if c == b'.' || c == b' ' { b'_' } else { c }).eq(b"_method".iter().copied());
+    url_decode(&field[end + 1..], &mut value);
+    is_it.then_some(value)
+}
 
 /// The path without `//`, `/./`, `/../` and `%XX`. The inner one is nothing if it was like that. Nothing at all: it leads out of the
 /// site, or has something in it that no path may have.
@@ -557,6 +579,8 @@ impl<'s> Known<'s> {
             query: None,
             is_rewritten: false,
             is_goal: false,
+            named_methods: OnceCell::new(),
+            is_named: false,
             is_final: false,
             gets: false,
             turns: 0,
@@ -752,6 +776,66 @@ impl<'s> Known<'s> {
         let result = work(self);
         self.is_goal = false;
         result
+    }
+
+    /// Does something as if the request had the method that the visitor names in it for the application.
+    pub fn with_named<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        let before = self.by_maps.take();
+        self.is_named = true;
+        let result = work(self);
+        self.is_named = false;
+        self.by_maps = before.into();
+        result
+    }
+
+    /// The methods that the visitor names for the application beside the own one of the request, if they count for the rules here.
+    pub fn named_methods(&self) -> &[Vec<u8>] {
+        self.named_methods.get_or_init(|| {
+            let is_meant = match self.site.by_method {
+                ByMethod::No => false,
+                ByMethod::Reading => matches!(self.sent(), b"GET" | b"HEAD" | b"OPTIONS"),
+                ByMethod::Always => true,
+            };
+            let mut names: Vec<Vec<u8>> = Vec::new();
+            if is_meant {
+                let mut note = |name: &[u8]| {
+                    let name = name.trim_ascii().to_ascii_uppercase();
+                    if !name.is_empty() && name != self.sent() && !names.contains(&name) {
+                        names.push(name);
+                    }
+                };
+                self.other_methods().for_each(|line| line.split(|&c| c == b',').for_each(&mut note));
+                let query = self.target().splitn(2, |&c| c == b'?').nth(1).unwrap_or_default();
+                query.split(|c| b"&;".contains(c)).filter_map(method_field).for_each(|name| note(&name));
+            }
+            names
+        })
+    }
+
+    /// The headers with which the visitor names another method for the application. Where names with an underscore may pass, programs take them for the
+    /// same ones, and so do the marks.
+    fn other_methods(&self) -> impl Iterator<Item = &[u8]> {
+        let is_there = self.names & METHOD_MARKS != 0;
+        let is_same = |(&one, &other): (&u8, &u8)| one.to_ascii_lowercase() == other || one == b'_' && other == b'-';
+        let is_one = move |name: &[u8]| {
+            OTHER_METHODS.iter().any(|other| name.len() == other.len() && name.iter().zip(other.as_bytes()).all(is_same))
+        };
+        let lines = if is_there { self.lines() } else { &[] };
+        http::lines(lines).filter(move |(name, _)| is_one(name)).map(|(_, value)| value)
+    }
+
+    /// Whether the application may take this request for one that does more than read. What it answers is for nobody else then.
+    pub fn may_do_more(&self) -> bool {
+        matches!(self.method(), b"GET" | b"HEAD") && self.other_methods().next().is_some()
+    }
+
+    /// The method that the conditions go by.
+    fn judged_method(&self) -> &[u8] {
+        match (self.named_methods.get().and_then(|names| names.first()), self.stands_for) {
+            (Some(name), _) if self.is_named => name,
+            (_, Some((method, _))) => method,
+            _ => self.method(),
+        }
     }
 
     /// Fills in where a request goes on: its path, and its query if it has one. What comes out of the path of the visitor is decoded, so
@@ -1338,7 +1422,7 @@ impl<'s> Known<'s> {
                 return;
             }
             Value::Mark if self.query().is_some() => b"?",
-            Value::Method => self.stands_for.map_or_else(|| self.method(), |(method, _)| method),
+            Value::Method => self.judged_method(),
             Value::Scheme if self.is_secure() => b"https",
             Value::Scheme => b"http",
             Value::Https if self.is_secure() => b"on",
@@ -1357,8 +1441,8 @@ impl<'s> Known<'s> {
             Value::TlsClientSerial => self.identity(|identity| &identity.serial),
             Value::TlsClientPrint => self.identity(|identity| &identity.fingerprint),
             Value::Protocol => self.protocol(),
-            Value::Request if self.is_goal => {
-                out.extend_from_slice(self.method());
+            Value::Request if self.is_goal || self.is_named => {
+                out.extend_from_slice(self.judged_method());
                 out.push(b' ');
                 self.value(&Value::Uri, out);
                 out.push(b' ');

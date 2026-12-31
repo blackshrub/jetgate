@@ -14,6 +14,7 @@ pub mod glob;
 pub mod haproxy;
 mod late;
 pub mod load;
+mod methods;
 pub mod model;
 pub mod nginx;
 pub mod pattern;

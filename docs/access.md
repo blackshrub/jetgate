@@ -544,6 +544,33 @@ example.com {
 }
 ```
 
+### Methods named in a header
+
+Some applications carry out another method than the one that a request begins with. A `POST` with the header `X-HTTP-Method-Override: DELETE`
+deletes the entry. `X-HTTP-Method`, `X-Method-Override` and `_method=DELETE` in the query have the same effect.
+
+If a site has rules by method, jetgate checks such a request against the rules for both methods, and it passes only if both are allowed. This
+applies to `except` and to `deny`, `login`, `token`, `limit` and refusals inside a condition about `{method}` or `{request}`. A request that
+names two different methods receives 400. All other lines, such as `app` or `rules`, follow the method that the request begins with.
+
+List every method that visitors need. The editor of WordPress saves with `POST` and names `PUT`, `PATCH` or `DELETE`:
+
+```jetgate
+blog.example.com {
+  app 127.0.0.1:8080
+  except GET, POST, PUT, PATCH, DELETE, OPTIONS { deny all }
+}
+```
+
+Two cases are left to the application:
+
+- Laravel, Rails and others also read `_method` from the body of a form. The rules are applied before the body arrives, so allowing `POST`
+  allows such forms too.
+- The service of an `ask` line receives the method that the request begins with, and the header along with it.
+
+An application may also respond to a `GET` that names another method. jetgate marks this response `Cache-Control: private`, so that a cache in
+front of it does not give it to other visitors.
+
 ## Conditions
 
 `if` applies its lines to the requests that meet a condition. This example is a filter in front of the Docker socket. A program that
@@ -819,8 +846,13 @@ A listing has at most 10,000 entries. If the folder contains more, the page says
 ## Migrating from nginx
 
 jetgate reads `auth_request`, `auth_request_set`, `satisfy`, `allow`, `deny`, `limit_except`, `limit_req`, `limit_conn`, `secure_link` and
-`disable_symlinks` unchanged and responds with the same status codes as nginx. Links that were signed for nginx remain valid. One difference
-applies: a request that passes from one `location` to another is sent to the authentication service only once.
+`disable_symlinks` unchanged and responds with the same status codes as nginx. Links that were signed for nginx remain valid. Two differences
+apply:
+
+- A request that passes from one `location` to another is sent to the authentication service only once.
+- `limit_except` and conditions about `$request_method` or `$request` also check a method that a `GET`, `HEAD` or `OPTIONS` request
+  [names in a header or in the query](#methods-named-in-a-header). For `POST` they go by the first line of the request, as in nginx, because the
+  editor of WordPress saves in this way.
 
 In nginx, a list without `deny all` admits every address that it does not name. `jetgate convert` writes `deny none` for this. With
 `satisfy any`, a client that no line names still has to log in, as in nginx. Files that version 1.0.0 converted contain `allow all` instead,

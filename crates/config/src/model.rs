@@ -307,6 +307,17 @@ pub struct Site {
     /// The blocks that open as a drive while a condition judges the path, and where it stands. It has to be looked at for each path that a program
     /// means.
     pub judging: Vec<(usize, At)>,
+    pub by_method: ByMethod,
+}
+
+/// Whether rules of a site go by the method, and then for which requests a method counts too that a header or the query names for the application.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ByMethod {
+    #[default]
+    No,
+    /// For those that say that they only read.
+    Reading,
+    Always,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

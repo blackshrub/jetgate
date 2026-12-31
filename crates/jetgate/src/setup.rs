@@ -10,7 +10,7 @@ use crate::{
     files::{Entry, Files, Shelf},
     http::{Dropped, Names, has_word, write_field},
     issuers::{self, Issuers},
-    known::{CONDITIONS, Visitor},
+    known::{CONDITIONS, OTHER_METHODS, Visitor},
     learned::Learner,
     limits::Counter,
     links::Rule,
@@ -241,9 +241,6 @@ pub const OF_PROXIES: [&str; 29] = [
     "x-rewrite-url",
     "x-url-scheme",
 ];
-
-/// With these a visitor chooses the method that the application sees, which is fine as long as nobody else gets the answer.
-const OTHER_METHODS: [&str; 3] = ["x-http-method-override", "x-http-method", "x-method-override"];
 
 /// Whether nobody knows a value before the application has answered.
 fn comes_later(value: &Value) -> bool {

@@ -453,6 +453,7 @@ impl Loader {
         if !self.problems.is_empty() {
             return Err(self.problems);
         }
+        crate::methods::mark(&mut self.config, self.is_translated);
         self.notes.extend(crate::drives::mark(&mut self.config));
         self.notes.extend(crate::late::mark(&mut self.config));
         self.notes.extend(crate::visitor::mark(&mut self.config));
@@ -1630,8 +1631,18 @@ impl Loader {
         let patterns = hosts.iter().filter_map(|host| host.pattern.clone());
         let patterns = patterns.filter(|pattern| area.keeps_parts || !pattern.names().is_empty()).collect();
         let area = Arc::new(area);
-        let site =
-            Site { at: line.at(), names, tls: draft.tls, steps, area, named: draft.named, patterns, asks_who: false, judging: Vec::new() };
+        let site = Site {
+            at: line.at(),
+            names,
+            tls: draft.tls,
+            steps,
+            area,
+            named: draft.named,
+            patterns,
+            asks_who: false,
+            judging: Vec::new(),
+            by_method: ByMethod::No,
+        };
         self.look_at_drives(&site);
         self.look_at_logins(&site);
         self.look_at_front(line.at(), &draft.listens, site.area.settings.trust_front.as_ref());
