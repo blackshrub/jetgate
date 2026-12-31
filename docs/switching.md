@@ -40,14 +40,43 @@ too.
 
 ## Change over
 
-The guided setup does the change in one step, with your consent. If jetgate does not start, the previous server comes back:
+One command finds the web servers of the machine and lists their sites. You choose which ones move:
 
-```sh
-sudo jetgate setup /etc/nginx/nginx.conf
+```text
+$ sudo jetgate switch
+
+  ? Which sites should jetgate take over?
+    Arrows: move. Space: tick. A: all or none. Enter: go on.
+    nginx  /etc/nginx/nginx.conf
+  › [x] shop.example.com, www.shop.example.com   app on port 3000
+    [x] blog.example.com                         files /var/www/blog
+    [ ] intern.example.com                       app on port 8000
+    Caddy  /etc/caddy/Caddyfile
+    [x] docs.example.com                         files /var/www/docs
+
+    3 of 4 ticked
 ```
 
-It writes the sites as one file in the language of jetgate, `/etc/jetgate/sites/nginx.conf`. To keep the file of the previous server in use
-instead:
+Before anything changes, the command says which server stops and which one goes on, and asks for your consent. Then it asks every site for
+its first page, before and after the move. If one of them answers worse than before, it takes all of it back.
+
+- **The files of the other servers stay as they are.** jetgate writes a file for each site to `/etc/jetgate/sites`.
+- **Sites that you do not tick go on.** With nginx, Angie and Caddy 2.7 or newer, jetgate takes ports 80 and 443 and hands these sites on by
+  their names, still encrypted. The other server keeps their certificates and sees the address of the visitor. A change in its files is
+  live as soon as you save it, if that server finds no mistake in it. With Apache, HAProxy and OpenResty, all sites move or none.
+- **A site that cannot move is in the list with the reason**, and with the line in its file.
+- **Certificates move along.** jetgate renews those of Let's Encrypt from then on.
+
+Return to the previous servers at any time, with their files as they are now:
+
+```sh
+sudo jetgate switch back
+```
+
+For scripts, `jetgate switch --json` prints the list, `jetgate switch shop.example.com --yes` moves one site, and `jetgate switch --all --yes`
+moves all of them. A server that does not run at the moment is read from its file: `jetgate switch /etc/nginx/nginx.conf`.
+
+To keep the file of the previous server in use instead:
 
 1. Correct the lines that `jetgate check` reports as mistakes.
 2. Stop the previous server. Both use ports 80 and 443, so only one of them can run.
@@ -72,7 +101,7 @@ http {
 }
 ```
 
-If a rule matches a request that belongs to an application, exclude it with [a rule file](firewall.md#custom-rules-and-exceptions).
+If a rule matches a request that belongs to an application, let it through with [`jetgate allow`](help.md#the-firewall-was-wrong).
 `modsecurity_rules_file` is read as well, and rules written in SecRule need no change.
 
 A configuration of Apache starts in detection mode too. There, this line switches the firewall on, for the whole server or for one
@@ -144,6 +173,15 @@ jetgate reads virtual hosts, folders, access rules, logins, redirects, headers, 
   but no line for PHP, scripts are refused with status 403, so that nobody sees their source.
 - **Rules for some methods:** `<Limit>`, `<LimitExcept>`, `AllowMethods` and `SSLRequireSSL` are read, also in `.htaccess` files. If a
   `<Limit>` keeps nobody out because a line beside it admits everybody, a note says how to change it.
+- **Patterns and shared settings:** `ProxyPassMatch` with a pattern about beginnings, such as `^/(app|api)/(.*)$`, `ProxySet`, and the
+  rules and settings in `<Proxy>` count for the addresses that lead to the application. A pattern about endings needs lines of its own.
+- **Health checks:** `hcmethod`, `hcuri`, `hcinterval`, `hcpasses`, `hcfails` and `hcexpr` behind `BalancerMember`, also from a
+  `ProxyHCTemplate`, become the `check` of the group.
+- **Server status:** a `<Location>` with `SetHandler server-status` shows the [metrics](metrics.md) of jetgate. The access rules around it
+  stay. `server-info` answers with 404, because the configuration is not shown to visitors.
+- **Servers in front:** `RemoteIPHeader`, the lists of internal and trusted proxies and `RemoteIPProxyProtocol` become
+  [`trust` and `listen ... proxy`](behind.md). Without a list, Apache accepts the address from every client. jetgate keeps this, and a note
+  recommends naming the servers.
 - **Files that can be changed:** `Dav On` opens the folder as a [Shared Drive](drive.md#migrating-from-apache).
 
 Balancers (`balancer://`) are translated if the site has `ProxyPreserveHost On`. Rewrite rules (`RewriteRule`, `RewriteCond`) become steps

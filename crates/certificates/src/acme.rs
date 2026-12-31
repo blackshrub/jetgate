@@ -1,10 +1,14 @@
 //! Orders certificates from an issuer (RFC 8555) and asks it when to renew them (RFC 9773).
 use crate::{
-    Answers, Control, Issuer,
+    Answers, Control, Event, Issuer,
     client::{Answer, Client},
     der::{Certificate, Key},
     json::{Value, quote},
     text::{base64url, from_base64, from_date, from_pem},
+};
+use crate::{
+    der::covers,
+    dns::{Dns, Records},
 };
 use aws_lc_rs::{
     digest::{SHA256, digest},
@@ -19,6 +23,7 @@ use rustls::{
 };
 use std::{
     net::IpAddr,
+    slice,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -52,6 +57,8 @@ pub struct Issued {
 pub struct Account {
     client: Client,
     control: Arc<Control>,
+    /// The way to prove names in the DNS, if they are proven there.
+    pub dns: Option<Dns>,
     /// What messages call the issuer.
     issuer: String,
     directory: Value,
@@ -145,7 +152,7 @@ impl Account {
         let directory = Value::read(&answer.body).filter(|directory| answer.status == 200 && directory.get("newOrder").text().is_some());
         let directory =
             directory.ok_or_else(|| format!("{} is not the address of an issuer, or it has a problem of its own.", issuer.directory))?;
-        let mut account = Self { client, control, issuer: name, directory, key, url: String::new(), nonce: None };
+        let mut account = Self { client, control, dns: issuer.dns.clone(), issuer: name, directory, key, url: String::new(), nonce: None };
         let url = account.place("newAccount")?;
         let mut wish = String::from("{\"termsOfServiceAgreed\":true");
         if let Some(email) = &issuer.email {
@@ -255,8 +262,12 @@ impl Account {
         replaces: Option<&str>,
         answers: &Answers,
         now: u64,
-        tell: &mut dyn FnMut(String),
+        tell: &mut dyn FnMut(Event),
     ) -> Result<Issued, Problem> {
+        // An issuer refuses a name that a star in the same order stands for.
+        let has_star = |name: &String| names.iter().any(|star| star != name && covers(slice::from_ref(star), name));
+        let names: Vec<String> = names.iter().filter(|name| !has_star(name)).cloned().collect();
+        let names = &names[..];
         let addresses = names.iter().any(|name| name.parse::<IpAddr>().is_ok());
         let short = addresses && self.directory.get("meta").get("profiles").get("shortlived") != &Value::Null;
         let identifiers = names.iter().map(|name| {
@@ -288,7 +299,9 @@ impl Account {
             if refused.is_empty() {
                 return self.finish(&url, names);
             }
-            let is_new = |refused: &Refused| refused.has_another_way() && over_tls.iter().all(|earlier| earlier.name != refused.name);
+            let is_new = |refused: &Refused| {
+                self.dns.is_none() && refused.has_another_way() && over_tls.iter().all(|earlier| earlier.name != refused.name)
+            };
             if refused.iter().all(is_new) {
                 over_tls.append(&mut refused);
                 continue;
@@ -296,6 +309,9 @@ impl Account {
             refused.retain(|refused| !is_new(refused));
             // The first attempt tells more than the second.
             let tell = |refused: &Refused| match over_tls.iter().find(|earlier| earlier.name == refused.name) {
+                _ if self.dns.is_some() && refused.kind != "caa" => {
+                    format!("{} did not accept the record in the DNS of {}: {}", self.issuer, refused.name, refused.detail)
+                }
                 Some(earlier) => earlier.explain(&self.issuer, "80 or 443"),
                 None => refused.explain(&self.issuer, "80"),
             };
@@ -312,32 +328,66 @@ impl Account {
         over_tls: &[Refused],
         answers: &Answers,
         now: u64,
-        tell: &mut dyn FnMut(String),
+        tell: &mut dyn FnMut(Event),
+    ) -> Result<Vec<Refused>, Problem> {
+        let (dns, control) = (self.dns.clone(), self.control.clone());
+        let mut records = dns.as_ref().map(|dns| Records::new(dns, &control));
+        let proven = self.prove_with(records.as_mut(), order, over_tls, answers, now, tell);
+        records.iter_mut().flat_map(Records::remove).for_each(|why| tell(Event::Left(why)));
+        proven
+    }
+
+    /// The same with these records in the DNS, if names are proven there.
+    #[allow(clippy::too_many_arguments)]
+    fn prove_with(
+        &mut self,
+        mut records: Option<&mut Records>,
+        order: &Value,
+        over_tls: &[Refused],
+        answers: &Answers,
+        now: u64,
+        tell: &mut dyn FnMut(Event),
     ) -> Result<Vec<Refused>, Problem> {
         let thumb = base64url(digest(&SHA256, self.public().as_bytes()).as_ref());
         let mut proofs = Proofs { answers, tokens: Vec::new(), names: Vec::new() };
-        let mut started = Vec::new();
+        let (mut started, mut shown) = (Vec::new(), Vec::new());
         for url in order.get("authorizations").list().iter().filter_map(Value::text) {
             let check = Value::read(&self.post(url, "")?.body).unwrap_or(Value::Null);
             if check.get("status").text() == Some("valid") {
                 continue;
             }
-            let name = check.get("identifier").get("value").text().unwrap_or_default().to_string();
+            let domain = check.get("identifier").get("value").text().unwrap_or_default();
+            let name = if check.get("wildcard") == &Value::Null { domain.to_string() } else { format!("*.{domain}") };
+            let records = records.as_deref_mut().filter(|_| domain.parse::<IpAddr>().is_err());
             let find = |kind: &str| check.get("challenges").list().iter().find(|challenge| challenge.get("type").text() == Some(kind));
             let (http, tls) = (find("http-01"), find("tls-alpn-01"));
             let failed = over_tls.iter().any(|earlier| earlier.name == name);
-            let Some(challenge) = (if failed { tls.or(http) } else { http.or(tls) }) else {
-                let why = format!("{} checks {name} only over DNS, and that is not possible here yet.", self.issuer);
+            let challenge = match records {
+                Some(_) => find("dns-01"),
+                None if failed => tls.or(http),
+                None => http.or(tls),
+            };
+            let Some(challenge) = challenge else {
+                let why = match records {
+                    Some(_) => format!("{} does not check {name} over DNS.", self.issuer),
+                    None => format!("{} checks {name} only over DNS. Add \"dns\" to the line \"certificates\".", self.issuer),
+                };
                 return Err(Problem { names: vec![name], why, wait: 0 });
             };
             let (Some(token), Some(answer_at)) = (challenge.get("token").text(), challenge.get("url").text()) else {
                 return Err(format!("{} asks for a proof that this server does not know.", self.issuer).into());
             };
             let authorization = format!("{token}.{thumb}");
+            if let Some(records) = records {
+                let value = base64url(digest(&SHA256, authorization.as_bytes()).as_ref());
+                records.add(domain, value).map_err(|why| Problem { names: vec![name.clone()], why, wait: 0 })?;
+                shown.push((name, url.to_string(), answer_at.to_string()));
+                continue;
+            }
             if challenge.get("type").text() == Some("http-01") {
                 proofs.tokens.push(token.to_string());
                 answers.add_token(token, authorization.clone());
-                tell(authorization);
+                tell(Event::Proof(authorization));
             } else {
                 let key = Key::new()?;
                 let certificate = key.challenge(&name, &authorization, now)?;
@@ -349,6 +399,13 @@ impl Account {
             }
             self.post(answer_at, "{}")?;
             started.push((name, url.to_string()));
+        }
+        if let Some(records) = &records {
+            records.wait()?;
+        }
+        for (name, url, answer_at) in shown {
+            self.post(&answer_at, "{}")?;
+            started.push((name, url));
         }
         let mut refused = Vec::new();
         for (name, url) in started {
@@ -379,7 +436,7 @@ impl Account {
         let answer = self.post(place, "")?;
         let chain = std::str::from_utf8(&answer.body).ok().and_then(|text| from_pem("CERTIFICATE", text)).unwrap_or_default();
         let certificate = chain.first().and_then(|first| Certificate::read(first));
-        if !certificate.is_some_and(|certificate| names.iter().all(|name| certificate.names.contains(name))) {
+        if !certificate.is_some_and(|certificate| names.iter().all(|name| covers(&certificate.names, name))) {
             return Err(format!("{} sent something else than the certificate for {}.", self.issuer, names.join(", ")).into());
         }
         Ok(Issued { chain, key: PrivatePkcs8KeyDer::from(key.pkcs8).into() })

@@ -171,6 +171,46 @@ fn read(messages: &mut Messages, bytes: &[u8], size: usize) -> (Found, usize, Op
 }
 
 #[test]
+fn heartbeats_inside_a_message_are_released_exactly_once() {
+    for client in [true, false] {
+        let mask = client.then_some([1, 2, 3, 4]);
+        let (mut start, mut ping, mut pong, mut end) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        frame(&mut start, 0x01, b"hi", mask);
+        frame(&mut ping, 0x89, &[7; 125], mask);
+        frame(&mut pong, 0x8a, b"", mask);
+        frame(&mut end, 0x80, b"!", mask);
+        let middle = [ping.as_slice(), pong.as_slice()].concat();
+        for split in 0..=middle.len() {
+            let mut messages = side(client, None, 100);
+            let mut controls = Vec::new();
+            let mut sent = Vec::new();
+            let mut waiting = Vec::new();
+            for part in [&start[..], &middle[..split], &middle[split..]] {
+                waiting.extend_from_slice(part);
+                let next = messages.read_with_controls(part, &mut |_| panic!("incomplete message"), Some(&mut controls));
+                assert_eq!(next.may_go, 0);
+                for range in &controls {
+                    sent.extend_from_slice(&waiting[range.clone()]);
+                }
+                for range in controls.iter().rev() {
+                    waiting.drain(range.clone());
+                }
+            }
+            assert_eq!(sent, middle);
+            assert_eq!(waiting, start);
+            let next = messages.read_with_controls(&end, &mut |message| message.content == b"hi!", Some(&mut controls));
+            assert_eq!(next.may_go, start.len() + end.len());
+            assert!(controls.is_empty());
+        }
+        let whole = [start, middle, end].concat();
+        let mut controls = Vec::new();
+        let next = side(client, None, 100).read_with_controls(&whole, &mut |_| true, Some(&mut controls));
+        assert_eq!(next.may_go, whole.len());
+        assert!(controls.is_empty());
+    }
+}
+
+#[test]
 fn the_examples_of_the_standards_come_out_right() {
     let hello = || vec![(Kind::Text, b"Hello".to_vec(), false)];
     let binary = |length: usize| vec![(Kind::Binary, vec![7; length], false)];

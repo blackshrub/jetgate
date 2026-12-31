@@ -13,10 +13,19 @@ const LEFT_OUT: &str = " .??* *~ *# header* readme* header.html readme.html rcs 
 const FOR_SCRIPTS: &str = " stdenvvars exportcertdata legacydnstringformat optrenegotiate ";
 const TEXTS: &str = " html htm txt text css js mjs json xml svg csv md php shtml xhtml rss atom ";
 
-/// Whether this is the page of Apache about itself.
+/// Whether this is the page of Apache about itself, for clients that only a name describes.
 pub(super) fn is_own_page(section: &Line) -> bool {
     let is_one = |line: &Line| line.name() == "sethandler" && is_in(" server-status server-info ", &values(line).to_ascii_lowercase());
-    section.block.iter().flatten().any(is_one)
+    section.block.iter().flatten().any(is_one) && names_hosts(section)
+}
+
+/// Whether the names of clients say who gets in. Nobody can translate that, so such a page stays closed.
+fn names_hosts(section: &Line) -> bool {
+    let is_one = |line: &Line| {
+        line.name() == "require"
+            && is_in(" host forward-dns ", &line.words.get(1).map_or_else(String::new, |word| word.text.to_ascii_lowercase()))
+    };
+    section.block.iter().flatten().any(|line| is_one(line) || names_hosts(line))
 }
 
 /// The name of a folder with `*` and `?` as a pattern for its path.

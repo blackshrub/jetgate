@@ -47,6 +47,11 @@ struct Words {
     soon: &'static str,
     /// Stands before the number of the status.
     error: &'static str,
+    /// For a 403 whose event was noted: with the number, the people who run the site find the cause.
+    opened_noted: &'static str,
+    sent_noted: &'static str,
+    /// Stands before the number of the event.
+    reference: &'static str,
 }
 
 const ENGLISH: Words = Words {
@@ -57,6 +62,11 @@ const ENGLISH: Words = Words {
     refused: "The site did not accept what you sent.",
     soon: "Try again in a few minutes.",
     error: "Error",
+    opened_noted: "A safety check may have stopped you by mistake. If you need this page, give the people who run the site the number \
+                   below. It shows them why.",
+    sent_noted: "A safety check may have stopped it by mistake. If you think so, give the people who run the site the number below. It \
+                 shows them why.",
+    reference: "Reference number",
 };
 
 const GERMAN: Words = Words {
@@ -67,6 +77,11 @@ const GERMAN: Words = Words {
     refused: "Die Website hat nicht angenommen, was Sie gesendet haben.",
     soon: "Versuchen Sie es in ein paar Minuten erneut.",
     error: "Fehler",
+    opened_noted: "Möglicherweise hat eine Sicherheitsprüfung Sie irrtümlich aufgehalten. Wenn Sie diese Seite brauchen, nennen Sie den \
+                   Personen, die die Website betreiben, die Nummer unten. Sie zeigt ihnen den Grund.",
+    sent_noted: "Möglicherweise hat eine Sicherheitsprüfung Sie irrtümlich aufgehalten. Wenn Sie den Eindruck haben, nennen Sie den \
+                 Personen, die die Website betreiben, die Nummer unten. Sie zeigt ihnen den Grund.",
+    reference: "Referenznummer",
 };
 
 const fn words(lang: Lang) -> &'static Words {
@@ -76,10 +91,28 @@ const fn words(lang: Lang) -> &'static Words {
     }
 }
 
+/// The number of an event in groups of three, as people read it out: 4 821 093. The spaces do not break a line.
+pub fn grouped(event: u64) -> String {
+    let digits = event.to_string();
+    let mut text = String::with_capacity(digits.len() * 2);
+    for (n, digit) in digits.chars().enumerate() {
+        if n > 0 && (digits.len() - n).is_multiple_of(3) {
+            text.push('\u{a0}');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+/// What the page says about the event that was noted. Only the number: why somebody was refused is for the people who run the site.
+fn noted(words: &Words, event: Option<u64>) -> String {
+    event.map(|event| format!("<p>{}: <b>{}</b></p>", words.reference, grouped(event))).unwrap_or_default()
+}
+
 /// The page for somebody whose sign-in did not work, or who signs out. The words of its `link` lead `to` the place where it goes on.
-pub fn signed_out(status: u16, what: &str, now: &str, link: &str, to: &str) -> Vec<u8> {
+pub fn signed_out(status: u16, what: &str, now: &str, link: &str, to: &str, event: Option<u64>) -> Vec<u8> {
     let to = to.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
-    let (number, link) = (status.to_string(), format!("<p><a href=\"{to}\">{link}</a></p>"));
+    let (number, event, link) = (status.to_string(), noted(&ENGLISH, event), format!("<p><a href=\"{to}\">{link}</a></p>"));
     // The link comes last, because nothing in it stands for something else.
     let parts = [
         ("{lang}", "en"),
@@ -89,10 +122,11 @@ pub fn signed_out(status: u16, what: &str, now: &str, link: &str, to: &str) -> V
         ("{now}", now),
         ("{error}", ENGLISH.error),
         ("{number}", number.as_str()),
+        ("{event}", event.as_str()),
         ("{link}", link.as_str()),
     ];
     // Where nothing went wrong, the page names no error.
-    let page = if status == 200 { PAGE.replace("<footer>{error} {number}</footer>", "") } else { PAGE.to_owned() };
+    let page = if status == 200 { PAGE.replace("<footer>{error} {number}{event}</footer>", "") } else { PAGE.to_owned() };
     parts.iter().fold(page, |page, (mark, text)| page.replace(mark, text)).into_bytes()
 }
 
@@ -350,22 +384,24 @@ fn pick<'a>(lists: impl Iterator<Item = &'a [u8]>) -> Lang {
     best.map_or(Lang::En, |(_, lang)| lang)
 }
 
-/// The type and the text of an error, in the form that somebody has asked for.
-pub fn text(known: &Known, status: u16) -> (&'static str, String) {
+/// The type and the text of an error, in the form that somebody has asked for, with the number of the `event` if it was noted.
+pub fn text(known: &Known, status: u16, event: Option<u64>) -> (&'static str, String) {
     let reason = http::reason(status);
     // Behind a request that cannot be read there is mostly a browser, with cookies that have become too large.
     if known.method().is_empty() || known.accepts(|kind| kind.eq_ignore_ascii_case(b"text/html")) {
-        return ("text/html; charset=utf-8", page(known, status));
+        return ("text/html; charset=utf-8", page(known, status, event));
     }
     if known.accepts(|kind| kind.to_ascii_lowercase().ends_with(b"json")) {
         // RFC 9457.
-        return ("application/problem+json", format!("{{\"title\":\"{reason}\",\"status\":{status}}}\n"));
+        let event = event.map(|event| format!(",\"number\":\"{event}\"")).unwrap_or_default();
+        return ("application/problem+json", format!("{{\"title\":\"{reason}\",\"status\":{status}{event}}}\n"));
     }
     let line = format!("{status} {reason}");
-    ("text/plain; charset=utf-8", line.trim_end().to_owned() + "\n")
+    let event = event.map(|event| format!("Reference number: {event}\n")).unwrap_or_default();
+    ("text/plain; charset=utf-8", format!("{}\n{event}", line.trim_end()))
 }
 
-fn page(known: &Known, status: u16) -> String {
+fn page(known: &Known, status: u16, event: Option<u64>) -> String {
     let lang = accepted(known);
     let w = words(lang);
     let (what, now, link) = if known.sends() {
@@ -385,7 +421,12 @@ fn page(known: &Known, status: u16) -> String {
             page => page,
         }
     };
-    let number = status.to_string();
+    let now = match status {
+        403 if event.is_some() && known.sends() => w.sent_noted,
+        403 if event.is_some() => w.opened_noted,
+        _ => now,
+    };
+    let (number, event) = (status.to_string(), noted(w, event));
     let parts = [
         ("{lang}", lang.code()),
         ("{dir}", direction(lang.code())),
@@ -395,6 +436,7 @@ fn page(known: &Known, status: u16) -> String {
         ("{link}", link),
         ("{error}", w.error),
         ("{number}", &number),
+        ("{event}", &event),
     ];
     parts.iter().fold(PAGE.to_owned(), |page, (name, text)| page.replacen(name, text, 1))
 }
@@ -424,7 +466,7 @@ mod tests {
         let statuses = [400u16, 401, 403, 404, 405, 408, 410, 413, 414, 418, 429, 431, 451, 500, 502, 503, 504, 599];
         for lang in Lang::ALL {
             let w = words(lang);
-            for text in [w.home, w.again, w.later, w.elsewhere, w.refused, w.soon, w.error] {
+            for text in [w.home, w.again, w.later, w.elsewhere, w.refused, w.soon, w.error, w.opened_noted, w.sent_noted, w.reference] {
                 assert!(!text.is_empty(), "{lang:?} has an empty text");
             }
             for status in statuses {
@@ -437,5 +479,18 @@ mod tests {
             }
         }
         assert_eq!((direction("ar"), direction("he"), direction("de")), ("rtl", "rtl", "ltr"));
+    }
+
+    #[test]
+    fn a_number_is_read_in_groups_of_three() {
+        assert_eq!([7, 821, 4821, 4_821_093].map(grouped), ["7", "821", "4\u{a0}821", "4\u{a0}821\u{a0}093"]);
+    }
+
+    #[test]
+    fn a_page_names_the_number_of_its_event_and_nothing_where_there_is_none() {
+        let page = |status, event| String::from_utf8(signed_out(status, "What.", "Now.", "Go", "/", event)).unwrap();
+        assert!(page(403, Some(4821)).contains("<footer>Error 403<p>Reference number: <b>4\u{a0}821</b></p></footer>"));
+        assert!(page(403, None).contains("<footer>Error 403</footer>"));
+        assert!(!page(200, None).contains("<footer>"));
     }
 }

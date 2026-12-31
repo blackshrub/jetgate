@@ -404,6 +404,14 @@ fn begin(buffers: Buffers, jobs: Option<&'static RefCell<Vec<Job>>>, listen: Lis
 
 /// Runs a worker until something fails that cannot be mended. `start` begins the first tasks. `listen` gets what other workers
 /// tell this one, and, with `false`, what this one could not tell another.
+/// A runtime for a thread that is no worker and only looks at what would happen. Nothing that is begun with it goes on.
+pub fn stand_in() -> io::Result<()> {
+    if HERE.get().is_none() {
+        begin(Buffers::new(None)?, None, |_, _, _| {}, -1);
+    }
+    Ok(())
+}
+
 pub fn run(listen: Listen, start: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     if epoll::is_needed() {
         return run_with_epoll(listen, start);

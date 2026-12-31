@@ -178,6 +178,10 @@ pub struct Event {
     pub(crate) data: Span,
     /// What matched, in words. Only the audit log needs it.
     pub(crate) found: Span,
+    /// The parts of the request in which it found something, each in a line. An exception names them.
+    pub(crate) fields: Span,
+    /// The first signs of what it found there, without secrets.
+    pub(crate) piece: Span,
     /// The rule ended the request.
     pub(crate) denies: bool,
 }
@@ -379,6 +383,12 @@ const FULL: usize = if cfg!(test) { 1 << 20 } else { u32::MAX as usize };
 const KEPT: usize = 1 << 22;
 /// Longer messages are cut in the log.
 const LONGEST_MESSAGE: usize = 512;
+/// So many parts of a request are named for a rule, and so long a name may be.
+const FIELDS: usize = 8;
+const LONGEST_FIELD: usize = 120;
+/// So much is kept of what a rule has found, and so much of it stands before that place.
+const LONGEST_PIECE: usize = 100;
+const BEFORE: usize = 30;
 /// What `MODSEC_BUILD` says: ModSecurity 3.0.19, the version whose tests this engine runs.
 const BUILD: &[u8] = b"030019100";
 
@@ -745,6 +755,7 @@ impl Firewall {
     pub(crate) fn run(&self, t: &mut Inspection, index: usize, rule: &Rule, links: usize, by_filter: bool) -> bool {
         t.matches.clear();
         let mut event = None;
+        let mut fields = Vec::new();
         // The link whose matches the filter knows.
         let filtered = by_filter.then(|| if t.folded { self.fold.first[index] } else { 0 });
         for (n, link) in rule.links[..links].iter().enumerate() {
@@ -755,6 +766,9 @@ impl Firewall {
                     return false;
                 }
                 matched = true;
+                if rule.log {
+                    t.note_field(&self.program, item, &mut fields);
+                }
                 if last && event.is_none() {
                     event = Some(self.describe(t, index, rule));
                 }
@@ -818,6 +832,7 @@ impl Firewall {
             e.denies = t.mode == Mode::On && matches!(rule.outcome, Outcome::Deny(_) | Outcome::Drop | Outcome::Redirect(..));
             t.is_denied |= e.denies;
             if rule.log {
+                e.fields = store(&mut t.arena, &fields);
                 t.events.push(e);
             } else if rule.audit {
                 t.quiet.push((t.events.len(), e));
@@ -930,7 +945,7 @@ impl Firewall {
     fn describe(&self, t: &mut Inspection, index: usize, rule: &Rule) -> Event {
         let nothing = Span::default();
         if !rule.log && !rule.audit {
-            return Event { rule: index, message: nothing, data: nothing, found: nothing, denies: false };
+            return Event { rule: index, message: nothing, data: nothing, found: nothing, fields: nothing, piece: nothing, denies: false };
         }
         t.find_secrets(&self.program);
         let mut write = |template: &Template| {
@@ -944,7 +959,33 @@ impl Firewall {
         };
         let (message, data) = (write(&rule.message), write(&rule.data));
         let found = if rule.audit { self.found(t, rule) } else { nothing };
-        Event { rule: index, message, data, found, denies: false }
+        let piece = if rule.log { self.piece(t) } else { nothing };
+        Event { rule: index, message, data, found, fields: nothing, piece, denies: false }
+    }
+
+    /// The place in the request at which a rule has matched just now, with a little of what stands around it. A cookie or a line of the
+    /// head may be the key to an account, so of these there is none.
+    fn piece(&self, t: &mut Inspection) -> Span {
+        let Some(item) = t.matched.filter(|item| is_of_request(item.var) && !item.var.name().starts_with("REQUEST_COOKIES")) else {
+            return Span::default();
+        };
+        if item.var == Var::RequestHeaders
+            && !matches!(item.name, Label::Text(name) if t.arena[name.range()].eq_ignore_ascii_case(b"user-agent"))
+        {
+            return Span::default();
+        }
+        let mut digits = [0; 20];
+        let value = t.shown(&self.program, item, &mut digits);
+        // The value may be long, and the pattern says where in it to look.
+        let hit = match t.slots.first() {
+            Some(Data::Text(hit)) if hit.len() > 0 => memchr::memmem::find(&value, &t.arena[hit.range()]).unwrap_or(0),
+            _ => 0,
+        };
+        let from = hit.saturating_sub(BEFORE);
+        let mut piece = Vec::new();
+        let concealed = t.concealed.iter().map(|s| &t.arena[s.range()]);
+        secret::copy_without(&value[from..value.len().min(from + LONGEST_PIECE)], concealed, LONGEST_PIECE, &mut piece);
+        store(&mut t.arena, &piece)
     }
 
     /// Says what the last link of a rule matched just now.
@@ -964,6 +1005,13 @@ impl Link {
     pub(crate) fn covering(&self, source: Source, name: &[u8]) -> impl Iterator<Item = &Target> {
         self.targets.iter().filter(move |t| source.is(t.var) && picks(t, name) && !lists(&self.hidden, t.var, name))
     }
+}
+
+/// Whether the visitor has sent this, and no rule or server has made it. Only of such a part an exception can speak.
+fn is_of_request(var: Var) -> bool {
+    let name = var.name();
+    ["ARGS", "REQUEST_", "FILES", "XML", "QUERY_STRING", "PATH_INFO", "MULTIPART_PART_HEADERS"].iter().any(|start| name.starts_with(start))
+        && !name.ends_with("_SIZE")
 }
 
 fn lists(targets: &[Target], var: Var, name: &[u8]) -> bool {
@@ -1889,6 +1937,22 @@ impl Inspection {
         }
     }
 
+    /// Notes a part of the request in which a rule has found something, once.
+    fn note_field(&self, p: &Program, item: Item, out: &mut Vec<u8>) {
+        if !is_of_request(item.var) || memchr::memchr_iter(b'\n', out).count() >= FIELDS {
+            return;
+        }
+        let start = out.len();
+        self.write_name(p, item, out);
+        // The end of a line in a name would look like the next name.
+        out[start..].iter_mut().filter(|c| c.is_ascii_control()).for_each(|c| *c = b'*');
+        let (before, new) = out.split_at(start);
+        if new.len() > LONGEST_FIELD || before.split(|&c| c == b'\n').any(|known| known == new) {
+            return out.truncate(start);
+        }
+        out.push(b'\n');
+    }
+
     /// Remembers the values that no log shows, because rules may have put one of them into a variable of their own.
     fn find_secrets(&mut self, p: &Program) {
         let secrets = &p.settings.secrets;
@@ -2035,6 +2099,22 @@ impl Inspection {
 
     pub fn events(&self) -> &[Event] {
         &self.events
+    }
+
+    /// Whether a rule has only noticed what it would have refused, because the rules watch.
+    pub fn would_refuse(&self, p: &Program) -> bool {
+        let refuses = |e: &Event| matches!(p.rules[e.rule].outcome, Outcome::Deny(_) | Outcome::Drop | Outcome::Redirect(..));
+        !self.is_denied && self.events.iter().any(refuses)
+    }
+
+    /// The parts of the request in which a rule has found something, for example `ARGS:comment`.
+    pub fn fields(&self, e: &Event) -> impl Iterator<Item = &[u8]> {
+        self.arena[e.fields.range()].split(|&c| c == b'\n').filter(|name| !name.is_empty())
+    }
+
+    /// What the rule has found in the first of them, without secrets. Nothing: it may be a secret, or is none of what the visitor has sent.
+    pub fn piece(&self, e: &Event) -> &[u8] {
+        &self.arena[e.piece.range()]
     }
 
     /// What the audit log shows of the rules, in the order in which they matched.
@@ -2376,6 +2456,44 @@ mod tests {
             );
             check(settings, &headers, body.as_bytes(), &[(2, "FULL_REQUEST_LENGTH", length)]);
         }
+    }
+
+    #[test]
+    fn names_the_parts_in_which_a_rule_has_found_something() {
+        let found = |rules: &str, target: &str| {
+            let mut program = load_text(rules, Path::new("t.conf")).unwrap();
+            program.settings.secrets.add_usual();
+            let program = Firewall::new(program);
+            let (mut w, mut t) = (program.worker(), Inspection::default());
+            let head = Request {
+                method: b"GET",
+                target: target.as_bytes(),
+                protocol: b"HTTP/1.1",
+                headers: &[(b"Cookie", b"sid=evil-1")],
+                client: NOWHERE,
+                server: NOWHERE,
+                watch: false,
+                purpose: Purpose::Page,
+                is_counted: false,
+            };
+            program.request_head(&mut w, &mut t, &head);
+            let e = &t.events()[0];
+            let parts: Vec<_> = t.fields(e).map(|part| String::from_utf8_lossy(part).into_owned()).collect();
+            (parts.join(" "), String::from_utf8_lossy(t.piece(e)).into_owned())
+        };
+        let own = |parts: &str, piece: &str| (parts.to_owned(), piece.to_owned());
+        let on = "SecRuleEngine On\n";
+        let rule = format!("{on}SecRule ARGS|REQUEST_COOKIES \"@rx evil\" \"id:1,phase:1,pass,capture,log\"");
+        assert_eq!(found(&rule, "/?a=1&b=so%20evil&c=evil&b=evil"), own("ARGS:b ARGS:c REQUEST_COOKIES:sid", "so evil"));
+        // A long text is shown where the pattern has found something. A password and a cookie are not shown at all.
+        let long = format!("/?a={}evil{}", "x".repeat(500), "y".repeat(500));
+        assert_eq!(found(&rule, &long), own("ARGS:a REQUEST_COOKIES:sid", &format!("{}evil{}", "x".repeat(30), "y".repeat(66))));
+        assert_eq!(found(&rule, "/?password=evil").1, "***");
+        assert_eq!(found(&rule, "/"), own("REQUEST_COOKIES:sid", ""));
+        // The whole chain counts, and what rules have written themselves does not.
+        let chain = "SecRule REQUEST_METHOD \"@streq GET\" \"id:1,phase:1,pass,log,setvar:tx.x=1,chain\"\nSecRule ARGS:a \"@rx .\" \"chain\"\n\
+                     SecRule TX:x \"@eq 1\"";
+        assert_eq!(found(&format!("{on}{chain}"), "/?a=1&b=2"), own("REQUEST_METHOD ARGS:a", ""));
     }
 
     #[test]

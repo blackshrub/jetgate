@@ -3,7 +3,7 @@
 //! `PEBBLE` is a folder with the programs `pebble` and `pebble-challtestsrv` of a release of github.com/letsencrypt/pebble, and with
 //! `pebble.minica.pem`, `cert.pem` and `key.pem` from `test/certs` there. It also takes `curl`, `openssl` and `setpriv`.
 //! Run it with `PEBBLE=/the/folder cargo test -p certificates --test pebble -- --ignored`.
-use certificates::{Answers, Control, Event, Issuer, Settings, Wanted, run};
+use certificates::{Answers, Control, Dns, Event, Issuer, Settings, Wanted, Way, run};
 use rustls::{
     ServerConfig, ServerConnection,
     crypto::aws_lc_rs::default_provider,
@@ -11,6 +11,7 @@ use rustls::{
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
 };
+use std::os::unix::fs::PermissionsExt;
 use std::{
     fmt, fs,
     io::{BufRead, BufReader, ErrorKind, Write},
@@ -41,6 +42,7 @@ struct Lab {
     /// Where the test may change what Pebble and the DNS say.
     pebble: u16,
     dns: u16,
+    questions: u16,
     answers: Arc<Answers>,
 }
 
@@ -62,7 +64,7 @@ impl Lab {
             6 * DAY
         );
         fs::write(folder.join("pebble.json"), config).unwrap();
-        let mut lab = Self { programs, folder, running: Vec::new(), issuer, pebble, dns, answers: Arc::default() };
+        let mut lab = Self { programs, folder, running: Vec::new(), issuer, pebble, dns, questions, answers: Arc::default() };
         let (config, questions, dns) = (lab.folder.join("pebble.json"), format!("{HOME}:{questions}"), format!("{HOME}:{dns}"));
         // A name without an address of its own has none at all.
         let none = ["-defaultIPv4", "", "-defaultIPv6", "", "-doh", "", "-http01", "", "-https01", "", "-tlsalpn01", ""];
@@ -117,7 +119,8 @@ impl Lab {
 
     fn wanted(&self, names: &[&str]) -> Wanted {
         let directory = format!("https://{HOME}:{}/dir", self.issuer);
-        let issuer = Issuer { staging: Some(directory.clone()), directory, email: Some("owner@a.example".into()), binding: None };
+        let issuer =
+            Issuer { staging: Some(directory.clone()), directory, email: Some("owner@a.example".into()), binding: None, dns: None };
         Wanted { names: names.iter().map(ToString::to_string).collect(), issuer, profile: None, files: Vec::new() }
     }
 
@@ -288,6 +291,33 @@ fn two_names_over_http() {
     ["a.example", "b.example"].iter().for_each(|name| lab.address(name, HOME));
     let server = lab.run(lab.wanted(&["B.example", "a.example"]), now());
     lab.check(&server, "DNS:b.example, DNS:a.example");
+}
+
+#[test]
+#[ignore = "needs Pebble"]
+fn a_name_with_a_star_over_dns() {
+    let lab = Lab::new(false, "");
+    let (program, calls) = (lab.folder.join("my-dns"), lab.folder.join("calls"));
+    let script = format!(
+        r#"#!/bin/sh
+echo "$1 $2 $3" >> {}
+[ "$1" = add ] && way=set-txt || way=clear-txt
+exec curl -sSf -d "{{\"host\": \"$2.\", \"value\": \"$3\"}}" http://{HOME}:{}/$way
+"#,
+        calls.display(),
+        lab.dns
+    );
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    // The star stands for the last one, and issuers refuse both in one order.
+    let mut wanted = lab.wanted(&["*.b.example", "b.example", "www.b.example"]);
+    wanted.issuer.dns = Some(Dns { way: Way::Run(program), seen_at: Some(format!("{HOME}:{}", lab.questions).parse().unwrap()) });
+    lab.check(&lab.run(wanted, now()), "DNS:*.b.example, DNS:b.example");
+    let calls = fs::read_to_string(calls).unwrap();
+    let of = |what: &str| calls.lines().filter_map(|line| line.strip_prefix(what)).collect::<Vec<_>>();
+    assert_eq!(of("add ").len(), 2, "{calls}");
+    assert!(of("add ").iter().all(|record| record.starts_with("_acme-challenge.b.example ")), "{calls}");
+    assert_eq!(of("add "), of("remove "));
 }
 
 #[test]

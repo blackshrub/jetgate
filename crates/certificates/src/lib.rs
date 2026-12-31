@@ -3,12 +3,18 @@
 mod acme;
 mod client;
 mod der;
+mod dns;
+mod hosts;
+mod local;
 mod store;
 mod text;
 
 use acme::{Account, Issued, Problem};
-pub use client::Client;
+pub use client::{Client, Timed};
 pub use der::{Certificate, covers};
+pub use dns::{Dns, Way};
+pub use hosts::DnsHost;
+pub use local::{Authority, Leaf};
 use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer},
     sign::CertifiedKey,
@@ -26,7 +32,7 @@ use std::{
 };
 use store::Tries;
 pub use store::{entry, write};
-pub use text::{day, from_base64};
+pub use text::{base64, day, from_base64};
 use tokens::json;
 
 /// Who gives the certificates.
@@ -39,6 +45,8 @@ pub struct Issuer {
     pub email: Option<String>,
     /// ID and key of an account that was made on its website, for the issuers that want it.
     pub binding: Option<(String, String)>,
+    /// The way to prove names in the DNS. Without one they are proven over HTTP and TLS, and names with a star not at all.
+    pub dns: Option<Dns>,
 }
 
 impl Default for Issuer {
@@ -48,6 +56,7 @@ impl Default for Issuer {
             staging: Some("https://acme-staging-v02.api.letsencrypt.org/directory".to_string()),
             email: None,
             binding: None,
+            dns: None,
         }
     }
 }
@@ -238,6 +247,8 @@ pub enum Event {
     Failed { names: Vec<String>, why: String, again: u64 },
     /// The issuer is about to ask for this answer. Other servers for the same names have to have it before the call returns.
     Proof(String),
+    /// A record that could not be taken out of the DNS, and why.
+    Left(String),
 }
 
 /// Seconds after the first failure, the second and so on. The last one repeats.
@@ -291,6 +302,13 @@ struct Accounts<'a> {
 }
 
 impl Accounts<'_> {
+    /// The account, set to prove names in the way of this issuer.
+    fn over(&mut self, issuer: &Issuer) -> Result<&mut Account, Problem> {
+        let account = self.get(issuer)?;
+        account.dns.clone_from(&issuer.dns);
+        Ok(account)
+    }
+
     fn get(&mut self, issuer: &Issuer) -> Result<&mut Account, Problem> {
         if !self.open.contains_key(&issuer.directory) {
             let (settings, control) = (self.settings, &self.settings.control);
@@ -432,7 +450,7 @@ impl<'a> Task<'a> {
             task.held.as_ref().is_some_and(|held| held.lasts(now) && names.iter().all(|name| covers(&held.names, name)))
         };
         while !names.is_empty() && !(failed.is_some() && can_wait(self, &names)) {
-            match self.order(&names, accounts, answers, now, &mut |answer| tell(Event::Proof(answer))) {
+            match self.order(&names, accounts, answers, now, &mut *tell) {
                 Ok((certificate, issued)) => {
                     let saved = store::save(&settings.folder, &self.entry, &issued);
                     tell(ready(&certificate, &issued));
@@ -522,15 +540,15 @@ impl<'a> Task<'a> {
         accounts: &mut Accounts,
         answers: &Answers,
         now: u64,
-        tell: &mut dyn FnMut(String),
+        tell: &mut dyn FnMut(Event),
     ) -> Result<(Certificate, Issued), Problem> {
         let (issuer, profile) = (&self.wanted.issuer, self.wanted.profile.as_deref());
         if let Some(staging) = issuer.staging.clone().filter(|_| self.tries.failures > 0) {
             let staging = Issuer { directory: staging, staging: None, binding: None, ..issuer.clone() };
-            accounts.get(&staging)?.order(names, profile, None, answers, now, tell)?;
+            accounts.over(&staging)?.order(names, profile, None, answers, now, tell)?;
         }
         let replaces = self.held.as_ref().and_then(Certificate::id);
-        let issued = accounts.get(issuer)?.order(names, profile, replaces.as_deref(), answers, now, tell)?;
+        let issued = accounts.over(issuer)?.order(names, profile, replaces.as_deref(), answers, now, tell)?;
         let certificate = issued.chain.first().and_then(|first| Certificate::read(first)).ok_or("The new certificate is broken.")?;
         // Issuing a certificate can take time. Its start can be later than the start of the order.
         let received = (accounts.settings.clock)();
@@ -590,7 +608,7 @@ mod tests {
     }
 
     fn wanted(names: &str, listener: &str) -> Wanted {
-        let issuer = Issuer { directory: format!("https://{listener}/dir"), staging: None, email: None, binding: None };
+        let issuer = Issuer { directory: format!("https://{listener}/dir"), staging: None, email: None, binding: None, dns: None };
         Wanted { names: names.split(' ').map(str::to_string).collect(), issuer, profile: None, files: Vec::new() }
     }
 
@@ -598,7 +616,7 @@ mod tests {
     fn pauses_grow_and_a_stop_is_prompt() {
         let folder = store::tests::Folder::new("run");
         let (time, control) = (Arc::new(AtomicU64::new(1_800_000_000)), Arc::new(Control::default()));
-        let issuer = Issuer { directory: "https://127.0.0.1:1/dir".into(), staging: None, email: None, binding: None };
+        let issuer = Issuer { directory: "https://127.0.0.1:1/dir".into(), staging: None, email: None, binding: None, dns: None };
         let wanted = |name: &str| Wanted { names: vec![name.into()], issuer: issuer.clone(), profile: None, files: Vec::new() };
         let wanted = [wanted("Kept.example"), wanted("new.example")];
         let entry = Task::new(&wanted[0]).entry;

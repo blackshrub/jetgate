@@ -20,7 +20,7 @@ use std::{
     mem, path,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
-        atomic::Ordering,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Sender},
     },
     thread,
@@ -41,6 +41,8 @@ type Replies = Vec<(Sender<Answer>, Answer)>;
 
 /// What commands want from the thread, because nobody else writes to its folder.
 static WISHES: Mutex<Vec<(Wish, Sender<Answer>)>> = Mutex::new(Vec::new());
+/// The thread has other rules for the server.
+static IS_NEW: AtomicBool = AtomicBool::new(false);
 /// The answers to them. They speak of rules that the server may have to load first.
 static PENDING: Mutex<Replies> = Mutex::new(Vec::new());
 
@@ -86,6 +88,7 @@ pub fn start(live: &Live, before: Option<Running>) -> Option<Running> {
                 let is_new = updates.look(now, DISAGREED.swap(0, Ordering::Relaxed), &mut |text| say::info!("{text}"));
                 if is_new {
                     all(&PENDING).extend(replies);
+                    IS_NEW.store(true, Ordering::Relaxed);
                     // SAFETY: the server waits for this signal, and whoever does not know it ignores it.
                     unsafe { libc::kill(libc::getpid(), NEWS) };
                 } else {
@@ -111,8 +114,14 @@ pub fn wish(running: &Running, wish: Wish, call: Call) {
     });
 }
 
+/// Whether somebody waits for rules that the server has to load.
+pub fn has_news() -> bool {
+    !all(&PENDING).is_empty() || IS_NEW.swap(false, Ordering::Relaxed)
+}
+
 /// Take only this batch before starting the next updater. Its first check can finish before the workers change rules.
 pub fn apply(change: impl FnOnce() -> Result<(), String>) {
+    IS_NEW.store(false, Ordering::Relaxed);
     let pending = mem::take(&mut *all(&PENDING));
     reply(pending, change());
 }

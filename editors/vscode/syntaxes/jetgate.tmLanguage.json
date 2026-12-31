@@ -1,0 +1,260 @@
+{
+  "name": "jetgate",
+  "scopeName": "source.jetgate",
+  "fileTypes": ["jetgate", "jetgate.conf"],
+  "patterns": [
+    { "include": "#comment" },
+    { "include": "#separator" },
+    { "include": "#block" },
+    { "include": "#control" },
+    { "include": "#server" },
+    { "include": "#site" },
+    { "include": "#request" },
+    { "include": "#pattern" },
+    { "include": "#block-path" },
+    { "include": "#string" },
+    { "include": "#site-name" }
+  ],
+  "repository": {
+    "comment": {
+      "name": "comment.line.number-sign.jetgate",
+      "match": "(?<!\\S)#.*$"
+    },
+    "separator": {
+      "name": "punctuation.separator.jetgate",
+      "match": "[,;](?=\\s|$)"
+    },
+    "block": {
+      "begin": "\\{(?=[\\s;}]|$)",
+      "end": "\\}(?=[\\s;]|$)",
+      "beginCaptures": { "0": { "name": "punctuation.section.block.begin.jetgate" } },
+      "endCaptures": { "0": { "name": "punctuation.section.block.end.jetgate" } },
+      "patterns": [
+        { "include": "#comment" },
+        { "include": "#separator" },
+        { "include": "#block" },
+        { "include": "#control" },
+        { "include": "#server" },
+        { "include": "#site" },
+        { "include": "#request" },
+        { "include": "#option-line" },
+        { "include": "#pattern" },
+        { "include": "#ending" },
+        { "include": "#block-path" },
+        { "include": "#other-line" }
+      ]
+    },
+    "control": {
+      "begin": "(?:else[ \\t]+if|break|else|if)(?=[,;}]?(?:\\s|$))",
+      "beginCaptures": { "0": { "name": "keyword.control.jetgate" } },
+      "end": "(?=;(?:\\s|$)|\\}(?:[\\s;]|$)|\\{(?:[\\s;}]|$))|$",
+      "patterns": [
+        { "include": "#test" },
+        { "include": "#words" }
+      ]
+    },
+    "server": {
+      "begin": "(?:cache-store|cluster|countries|dns|docker|finish-within|group|include|log-format|map|messages|pid-file|temporary-files|user|workers)(?=[,;}]?(?:\\s|$))",
+      "beginCaptures": { "0": { "name": "keyword.other.server.jetgate" } },
+      "end": "(?=;(?:\\s|$)|\\}(?:[\\s;]|$)|\\{(?:[\\s;}]|$))|$",
+      "patterns": [
+        { "include": "#words" }
+      ]
+    },
+    "site": {
+      "begin": "(?:answers|certificate|client-certificates|http3|idle|listen|match|tls|tls-ciphers)(?=[,;}]?(?:\\s|$))",
+      "beginCaptures": { "0": { "name": "keyword.other.site.jetgate" } },
+      "end": "(?=;(?:\\s|$)|\\}(?:[\\s;]|$)|\\{(?:[\\s;}]|$))|$",
+      "patterns": [
+        { "include": "#words" }
+      ]
+    },
+    "request": {
+      "begin": "(?:allow|app|app-certificate|app-client-certificate|app-cookie|app-finishes|app-from|app-header|app-proxy|app-redirect|app-underscore|ask|buffer|cache|cache-ignore|cache-key|cache-leave-out|cache-parts|cache-private|cache-purge|cache-skip|cache-stale|cache-together|cache-uses|certificates|charset|compress|compress-learn|copy|default-type|deny|early-hints|errors|errors-from-app|except|expires|fastcgi|file|files|guard-files|header|hide|includes|index|internal|limit|limit-status|links|list|log|login|memcached|metrics|need|php|profile|purge|ready-made|redirect|replace|respond|retry|rewrite|rules|scgi|set|signed|speed|timeout|token|trust|try|type|upload|uwsgi|webdav)(?=[,;}]?(?:\\s|$))",
+      "beginCaptures": { "0": { "name": "keyword.other.request.jetgate" } },
+      "end": "(?=;(?:\\s|$)|\\}(?:[\\s;]|$)|\\{(?:[\\s;}]|$))|$",
+      "patterns": [
+        { "include": "#words" }
+      ]
+    },
+    "option-line": {
+      "begin": "(?:as|audience|backup|burst|by|check|client|every|failures|fails|flags|for|from|in|issuer|keep|key|limit|of|over|param|parents|pass|passes|password|pause|per|pick|port|queue|renew|root|scope|secret|share|slow-start|split|sticky|tries|until|weight|with|within|without)(?=[,;}]?(?:\\s|$))",
+      "beginCaptures": { "0": { "name": "variable.parameter.option.jetgate" } },
+      "end": "(?=;(?:\\s|$)|\\}(?:[\\s;]|$)|\\{(?:[\\s;}]|$))|$",
+      "patterns": [
+        { "include": "#words" }
+      ]
+    },
+    "other-line": {
+      "begin": "(?=[^\\s;}])",
+      "end": "(?=;(?:\\s|$)|\\}(?:[\\s;]|$)|\\{(?:[\\s;}]|$))|$",
+      "patterns": [
+        { "include": "#words" }
+      ]
+    },
+    "site-name": {
+      "name": "entity.name.section.site.jetgate",
+      "match": "[^\\s{},;\"\\'#][^\\s{},;]*"
+    },
+    "block-path": {
+      "name": "entity.name.function.path.jetgate",
+      "begin": "(?<!\\S)(?=[/@])",
+      "end": "(?=[,;}]?(?:\\s|$))",
+      "patterns": [
+        { "include": "#escape" },
+        { "include": "#value" },
+        {
+          "match": "\\{[^\\s{}]*\\}"
+        }
+      ]
+    },
+    "ending": {
+      "name": "entity.name.function.path.jetgate",
+      "begin": "(?<!\\S)(?=\\*)",
+      "end": "(?=[,;}]?(?:\\s|$))",
+      "patterns": [
+        { "include": "#escape" },
+        { "include": "#value" },
+        {
+          "match": "\\{[^\\s{}]*\\}"
+        }
+      ]
+    },
+    "words": {
+      "patterns": [
+        { "include": "#continuation" },
+        { "include": "#comment" },
+        { "include": "#separator" },
+        { "include": "#string" },
+        { "include": "#pattern" },
+        { "include": "#escape" },
+        { "include": "#value" },
+        { "include": "#address" },
+        { "include": "#quantity" },
+        { "include": "#switch" },
+        { "include": "#option" },
+        { "include": "#path" }
+      ]
+    },
+    "continuation": {
+      "patterns": [
+        {
+          "begin": ",(?=[ \\t]*(?:$|#))",
+          "beginCaptures": { "0": { "name": "punctuation.separator.jetgate" } },
+          "end": "(?=[^\\s#])",
+          "patterns": [
+            { "include": "#comment" }
+          ]
+        },
+        {
+          "begin": "\\\\(?=[ \\t]*$)",
+          "beginCaptures": { "0": { "name": "constant.character.escape.jetgate" } },
+          "end": "^"
+        }
+      ]
+    },
+    "string": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.jetgate",
+          "begin": "(?<!\\S)\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.jetgate",
+              "match": "\\\\[\\\\\"{]"
+            },
+            { "include": "#value" }
+          ]
+        },
+        {
+          "name": "string.quoted.single.jetgate",
+          "begin": "(?<!\\S)'",
+          "end": "'",
+          "patterns": [
+            {
+              "name": "constant.character.escape.jetgate",
+              "match": "\\\\[\\\\'{]"
+            },
+            { "include": "#value" }
+          ]
+        }
+      ]
+    },
+    "pattern": {
+      "match": "(?<!\\S)(!?~\\*?)(?:[ \\t]+(?=[^\\s\"\\']))?((?![\"\\'])(?:\\{[^\\s{}]*\\}|[^\\s{}]|[{}](?=\\S))*?)(?=[,;}]?(?:\\s|$))",
+      "captures": {
+        "1": { "name": "keyword.operator.pattern.jetgate" },
+        "2": { "name": "string.regexp.jetgate" }
+      }
+    },
+    "escape": {
+      "name": "constant.character.escape.jetgate",
+      "match": "\\\\\\{"
+    },
+    "value": {
+      "patterns": [
+        {
+          "name": "variable.language.value.jetgate",
+          "match": "\\{(?:host|path|path\\.raw|uri|query|\\?query|\\?|method|scheme|https|protocol|request|request\\.size|id|client|client\\.network|client\\.port|client\\.country|client\\.country-name|client\\.continent|client\\.region|client\\.region-name|client\\.city|client\\.postcode|client\\.time-zone|client\\.latitude|client\\.longitude|client\\.network-number|client\\.network-owner|peer|forwarded-for|user|signed|signed\\.until|server\\.address|port|front\\.address|front\\.port|front\\.client|front\\.client\\.port|server\\.name|site|file|script|script\\.rest|root|root\\.real|status|sent|sent\\.body|seconds|time|time\\.iso|time\\.unix|connection|connection\\.requests|app|app\\.port|app\\.address|app\\.status|app\\.seconds|app\\.connect|app\\.head|app\\.size|cache|tls|tls\\.cipher|tls\\.name|tls\\.group|tls\\.quantum|tls\\.resumed|tls\\.early|tls\\.client|tls\\.client\\.name|tls\\.client\\.issuer|tls\\.client\\.serial|tls\\.client\\.print|http2|http3|version|process)\\}"
+        },
+        {
+          "name": "variable.language.named-value.jetgate",
+          "match": "\\{(?:header|cookie|query|answer|app\\.header|login|token|token-header|defined)\\.[^\\s{}]+\\}"
+        },
+        {
+          "name": "variable.language.group.jetgate",
+          "match": "\\{[1-9]\\}"
+        },
+        {
+          "name": "variable.other.own-value.jetgate",
+          "match": "\\{[A-Za-z_][\\w-]*\\}"
+        }
+      ]
+    },
+    "address": {
+      "patterns": [
+        {
+          "name": "constant.other.address.jetgate",
+          "match": "(?<!\\S)(?:[a-z][a-z0-9+.-]*://|unix:)[^\\s{},;]*"
+        },
+        {
+          "name": "constant.other.address.jetgate",
+          "match": "(?<!\\S)(?:\\d{1,3}(?:\\.\\d{1,3}){3}|\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9*._-]*(?=:\\d))(?::\\d+(?:-\\d+)?)?(?:/[^\\s{},;]*)?"
+        },
+        {
+          "name": "constant.other.address.jetgate",
+          "match": "(?<!\\S)(?=[0-9A-Fa-f]*:[0-9A-Fa-f:]*:)[0-9A-Fa-f:.]+(?:/\\d+)?(?=[,;}]?(?:\\s|$))"
+        }
+      ]
+    },
+    "quantity": {
+      "name": "constant.numeric.jetgate",
+      "match": "(?<!\\S)-?\\d+(?:\\.\\d+)?(?:(?:ms|[smhdwMy])(?:\\d+(?:ms|[smhdwMy]))*|[kKmMgGtT][bB]?|%|r?/[smhd])?(?=[,;}]?(?:\\s|$))"
+    },
+    "switch": {
+      "name": "constant.language.jetgate",
+      "match": "(?<!\\S)(?:all|always|any|default|never|none|off|on|private|unlimited)(?=[,;}]?(?:\\s|$))"
+    },
+    "option": {
+      "name": "variable.parameter.option.jetgate",
+      "match": "(?<!\\S)(?:as|audience|backup|burst|by|check|client|every|failures|fails|flags|for|from|in|issuer|keep|key|limit|of|over|param|parents|pass|passes|password|pause|per|pick|port|queue|renew|root|scope|secret|share|slow-start|split|sticky|tries|until|weight|with|within|without)(?=[,;}]?(?:\\s|$))"
+    },
+    "test": {
+      "name": "keyword.operator.word.jetgate",
+      "match": "(?<!\\S)(?:and|exists|file|folder|is|not|or|program)(?=[,;}]?(?:\\s|$))"
+    },
+    "path": {
+      "name": "string.unquoted.path.jetgate",
+      "begin": "(?<!\\S)(?=\\.{0,2}/|@)",
+      "end": "(?=[,;}]?(?:\\s|$))",
+      "patterns": [
+        { "include": "#escape" },
+        { "include": "#value" },
+        {
+          "match": "\\{[^\\s{}]*\\}"
+        }
+      ]
+    }
+  }
+}

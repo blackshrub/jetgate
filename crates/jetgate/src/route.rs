@@ -4,12 +4,12 @@ use crate::{
     files::{Entry, What},
     http::write_field,
     known::{Known, clean, encode},
-    login, signin,
+    login, signin, why,
 };
 use config::{
     model::{
-        Access, Answer, App, Area, Ask, Beside, Drive, Guard, Kind, List, Login, NewPath, NewStatus, Otherwise, Respond, Settings, Step,
-        TakeOut, Test, Then, To,
+        Access, Answer, App, Area, Ask, Beside, Drive, Guard, Kind, List, Login, Net, NewPath, NewStatus, Otherwise, Respond, Settings,
+        Step, TakeOut, Test, Then, To, Written,
     },
     pattern::Pattern,
     types,
@@ -80,7 +80,7 @@ pub enum Pending<'s> {
 }
 
 impl<'s> Pending<'s> {
-    fn answer(self, known: &Known<'s>) -> Next<'s> {
+    fn answer(self, known: &mut Known<'s>) -> Next<'s> {
         match self {
             Self::Respond(response) => say(known, response),
             Self::Redirect(status, to) => Next::Move(status, to),
@@ -112,7 +112,12 @@ pub fn begin<'s>(known: &mut Known<'s>, https: Option<u16>) -> Option<Next<'s>> 
         if known.is_secure() {
             // They have TLS up to the server in front and would come back the same way, in a circle. A certificate that they have to show
             // has stayed there as well.
-            return matches!(site.tls.clients, Some((_, true))).then_some(Next::Refuse(403));
+            if !matches!(site.tls.clients, Some((_, true))) {
+                return None;
+            }
+            let detail = "The site wants a certificate from its visitors, and this one came without TLS, through a server in front.";
+            why::because(known, why::Kind::Access, None, detail);
+            return Some(Next::Refuse(403));
         }
         let mut to = b"https://".to_vec();
         known.value(&Value::Host, &mut to);
@@ -331,17 +336,26 @@ pub fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
     if settings.signed.as_ref().is_some_and(|rule| !rule.lets_pass) && !known.is_page {
         match known.signed() {
             b"1" => {}
-            b"0" => return Some(Next::Refuse(410)),
-            _ => return Some(Next::Refuse(403)),
+            b"0" => {
+                why::because(known, why::Kind::Signed, settings.lines.signed, "The time of this link is over.");
+                return Some(Next::Refuse(410));
+            }
+            _ => {
+                why::because(known, why::Kind::Signed, settings.lines.signed, "The signature of this link is missing or wrong.");
+                return Some(Next::Refuse(403));
+            }
         }
     }
     let method = known.method();
     let is_listed = |methods: &Vec<String>| methods.iter().any(|one| one.as_bytes() == method || one == "GET" && method == b"HEAD");
     let others = settings.other_methods.as_ref().filter(|(methods, _)| !is_listed(methods));
-    if others.is_some_and(|(_, access)| says(access, known.client.ip()) == Some(false)) {
+    if let Some(&(false, _, at)) = others.and_then(|(_, access)| first(access, known.client.ip())) {
+        let detail = format!("This address may not send {} here.", String::from_utf8_lossy(method));
+        why::because(known, why::Kind::Access, Some(at.0), detail);
         return Some(Next::Refuse(403));
     }
-    let said = says(&settings.access, known.client.ip());
+    let rule = first(&settings.access, known.client.ip());
+    let said = rule.map(|rule| rule.0);
     // Everybody may see the page for an error, but not with a site like nginx.
     let ask = settings.ask.as_ref().filter(|ask| ask.is_short || !known.is_page);
     let has_token = settings.token.is_some() && (settings.like_nginx || !known.is_page);
@@ -350,6 +364,7 @@ pub fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
     let is_off = |login: &Login| settings.like_nginx && known.filled(&login.realm) == b"off";
     let login = settings.login.as_ref().filter(|login| (settings.like_nginx || !known.is_page) && !is_off(login));
     if said == Some(false) && !(settings.any && (ask.is_some() || has_token || login.is_some() || sign_in.is_some())) {
+        why::because(known, why::Kind::Access, rule.map(|rule| rule.2.0), "This address may not come in here.");
         return Some(Next::Refuse(403));
     }
     if let Some(purge) = &settings.cache.purge {
@@ -379,6 +394,9 @@ pub fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
             // Whoever is asked next may still let them in.
             Some(Err(401)) if settings.any && (has_token || ask.is_some()) => {}
             Some(Err(status)) => {
+                if let Some(detail) = login::wrong(known, login, status) {
+                    why::because(known, why::Kind::Login, settings.lines.login, detail);
+                }
                 if status == 401 {
                     want_password(known, login);
                 }
@@ -391,7 +409,10 @@ pub fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
             None => is_enough = settings.any,
             // Whoever is asked next may still let them in.
             Some(_) if settings.any && (ask.is_some() || sign_in.is_some()) => {}
-            Some((status, name, how)) => {
+            Some((status, name, how, wrong)) => {
+                if matches!(status, 401 | 403) && !wrong.is_empty() {
+                    why::because(known, why::Kind::Token, settings.token.as_ref().map(|token| token.at), format!("{wrong}."));
+                }
                 if !known.is_page {
                     write_field(name, how.as_bytes(), &mut known.extra);
                 }
@@ -576,6 +597,7 @@ fn by_drive<'s>(known: &mut Known<'s>, area: &'s Area) -> Option<Next<'s>> {
         return Some(Next::Refuse(405));
     }
     if is_kept_back(known.path()) {
+        why::because(known, why::Kind::File, None, "The name belongs to jetgate or begins with .ht, and such files are never open.");
         return Some(Next::Refuse(403));
     }
     Some(Next::Drive(drive, method))
@@ -587,10 +609,26 @@ fn by<'s>(known: &mut Known<'s>, answer: &'s Answer) -> Next<'s> {
             let Some(found) = lies_at(known, known.path()) else { return Next::Refuse(404) };
             match &found.what {
                 What::File(_) => Next::File(found),
-                What::Closed | What::Link => Next::Refuse(403),
+                What::Closed => {
+                    let detail = "The user of jetgate may not read what lies there, or it is neither a file nor a folder.";
+                    why::because(known, why::Kind::File, None, detail);
+                    Next::Refuse(403)
+                }
+                What::Link => {
+                    let detail = "A symbolic link leads there, and the line \"links\" does not allow it.";
+                    why::because(known, why::Kind::File, None, detail);
+                    Next::Refuse(403)
+                }
                 _ => {
                     let path = known.path().to_vec();
-                    folder(known, path).unwrap_or(Next::Refuse(if known.area.settings.like_nginx { 403 } else { 404 }))
+                    if let Some(next) = folder(known, path) {
+                        return next;
+                    }
+                    if !known.area.settings.like_nginx {
+                        return Next::Refuse(404);
+                    }
+                    why::because(known, why::Kind::File, None, "The folder has no index file, and nothing allows a list of it.");
+                    Next::Refuse(403)
                 }
             }
         }
@@ -638,10 +676,14 @@ fn numbers<'s>(known: &Known<'s>, is_short: bool) -> Next<'s> {
     Next::Say(403, "text/plain", format!("Only this machine may read the numbers of the server. {then}").into_bytes())
 }
 
-/// What the first rule says that fits an address, if there is one.
+/// The first rule that fits an address, if there is one.
+fn first(access: &Access, client: IpAddr) -> Option<&(bool, Option<Net>, Written)> {
+    access.iter().find(|(_, net, _)| net.is_none_or(|net| net.holds(client)))
+}
+
+/// What that rule says.
 pub fn says(access: &Access, client: IpAddr) -> Option<bool> {
-    let rule = access.iter().find(|(_, net)| net.is_none_or(|net| net.holds(client)));
-    rule.map(|&(allow, _)| allow)
+    first(access, client).map(|&(allow, ..)| allow)
 }
 
 /// What lies at a path. Nothing if nobody may know.
@@ -721,7 +763,15 @@ fn index(known: &Known, names: &[Text], folder: &[u8]) -> Option<(Vec<u8>, Optio
     })
 }
 
-fn say<'s>(known: &Known<'s>, respond: &'s Respond) -> Next<'s> {
+fn say<'s>(known: &mut Known<'s>, respond: &'s Respond) -> Next<'s> {
+    let detail = match respond.status {
+        401 | 403 | 410 | 413 | 429 if !known.is_page => "Whoever comes here gets this answer.",
+        444 => "The connection is closed without an answer.",
+        _ => "",
+    };
+    if !detail.is_empty() {
+        why::because(known, why::Kind::Fixed, Some(respond.at.0), detail);
+    }
     // Only who runs the site decides that a text is a page. What a visitor has sent may be in it.
     let is_page =
         respond.text.as_ref().is_some_and(|text| matches!(text.0.first(), Some(Piece::Fixed(text)) if text.trim_start().starts_with('<')));

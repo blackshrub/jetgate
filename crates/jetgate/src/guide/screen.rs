@@ -44,9 +44,28 @@ pub struct Choice {
     pub more: String,
 }
 
+/// A line of a list in which somebody ticks what they want.
+pub struct Row {
+    pub what: String,
+    pub more: String,
+    pub tick: Tick,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tick {
+    /// The name of those below it.
+    Title,
+    On,
+    Off,
+    /// It is only shown, with the reason.
+    Never,
+}
+
 enum Key {
     Up,
     Down,
+    Space,
+    All,
     Number(usize),
     Enter,
     End,
@@ -78,6 +97,28 @@ impl Drop for Raw {
         // SAFETY: this is the state from before, and the file outlives this.
         unsafe { libc::tcsetattr(self.0, libc::TCSANOW, &raw const self.1) };
     }
+}
+
+/// The whole terminal for one picture. What it has shown before comes back at the end.
+struct Whole;
+
+impl Whole {
+    fn new() -> Self {
+        put("\x1b[?1049h\x1b[?25l");
+        Self
+    }
+}
+
+impl Drop for Whole {
+    fn drop(&mut self) {
+        put("\x1b[?25h\x1b[?1049l");
+    }
+}
+
+/// Writes all of it at once, so that nobody sees half a picture.
+fn put(text: &str) {
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
 }
 
 impl Screen {
@@ -124,6 +165,11 @@ impl Screen {
     /// The name of the program, in its colors.
     pub fn badge(&self, text: impl Display) -> String {
         self.paint("1;38;5;232;48;5;220", text)
+    }
+
+    /// For what is wrong. The words say so too.
+    pub fn alarm(&self, text: impl Display) -> String {
+        self.paint("1;31", text)
     }
 
     /// Something that is settled.
@@ -216,9 +262,127 @@ impl Screen {
                 Key::Number(number) if (1..=all.len()).contains(&number) => at = number - 1,
                 Key::Enter => return Some(at),
                 Key::End => return None,
-                Key::Number(_) | Key::Other => {}
+                Key::Number(_) | Key::Space | Key::All | Key::Other => {}
             }
             self.forget(all.len());
+        }
+    }
+
+    /// Lets somebody tick as many of these as they want. `twins` says which others go off when one goes on.
+    pub fn tick(&self, question: &str, rows: &mut [Row], twins: impl Fn(usize) -> Vec<usize>) {
+        self.question(question);
+        let raw = self.keys.as_ref().filter(|_| self.is_able).and_then(|keys| Some((Raw::new(keys).ok()?, keys)));
+        match raw {
+            Some((raw, keys)) => {
+                let help = "Arrows: move. Space: tick. A: all or none. Enter: go on.";
+                println!("    {}", self.quiet(help));
+                print!("\x1b[?25l");
+                let is_done = self.pick_many(keys, rows, twins);
+                print!("\x1b[?25h");
+                drop(raw);
+                if !is_done {
+                    self.leave();
+                }
+                self.forget(self.rows(help, 4));
+            }
+            None => self.numbers(rows, twins),
+        }
+        self.forget(self.rows(question, 4));
+    }
+
+    fn pick_many(&self, mut keys: &File, rows: &mut [Row], twins: impl Fn(usize) -> Vec<usize>) -> bool {
+        let width = rows
+            .iter()
+            .filter(|row| row.tick != Tick::Title)
+            .map(|row| row.what.chars().count())
+            .max()
+            .unwrap_or(0)
+            .min(44)
+            .min(self.size().1 / 2);
+        let can = |row: &Row| matches!(row.tick, Tick::On | Tick::Off);
+        let (mut at, mut top) = (rows.iter().position(can).unwrap_or(0), 0);
+        loop {
+            // A list that is longer than the terminal moves with the cursor.
+            let (columns, height) = (self.columns(), self.height().saturating_sub(7).clamp(3, rows.len().max(3)));
+            top = if at < top + 2 { at.saturating_sub(2) } else { top.max((at + 2).saturating_sub(height)) }
+                .min(rows.len().saturating_sub(height));
+            for (number, row) in rows.iter().enumerate().skip(top).take(height) {
+                let what: String = match row.what.chars().count() > width && row.tick != Tick::Title {
+                    true => row.what.chars().take(width - 1).chain(['…']).collect(),
+                    false => row.what.clone(),
+                };
+                let room = columns.saturating_sub(match row.tick {
+                    Tick::Title => 5 + what.chars().count(),
+                    _ => 11 + width,
+                });
+                let more: String = row.more.chars().take(room).collect();
+                let sign = if number == at { self.strong(self.signs.here) } else { " ".to_owned() };
+                match row.tick {
+                    Tick::Title => println!("    {}  {}", self.bold(&what), self.quiet(more)),
+                    Tick::On if number == at => {
+                        println!("  {sign} {} {}   {}", self.strong("[x]"), self.strong(format!("{what:<width$}")), self.quiet(more))
+                    }
+                    Tick::On => println!("  {sign} {} {what:<width$}   {}", self.strong("[x]"), self.quiet(more)),
+                    Tick::Off if number == at => println!("  {sign} [ ] {}   {}", self.strong(format!("{what:<width$}")), self.quiet(more)),
+                    Tick::Off => println!("  {sign} [ ] {what:<width$}   {}", self.quiet(more)),
+                    Tick::Never => println!("     -  {}   {}", self.quiet(format!("{what:<width$}")), self.quiet(more)),
+                }
+            }
+            let (on, all) = (rows.iter().filter(|row| row.tick == Tick::On).count(), rows.iter().filter(|row| can(row)).count());
+            let below = rows.len().saturating_sub(top + height);
+            let hidden = if below > 0 { format!(", {below} more below") } else { String::new() };
+            println!("\n    {on} of {all} ticked{hidden}");
+            let _ = io::stdout().flush();
+            let step = |from: usize, is_down: bool| {
+                let count = rows.len();
+                let next = |n: usize| if is_down { (n + 1) % count } else { (n + count - 1) % count };
+                std::iter::successors(Some(next(from)), |&n| Some(next(n))).take(count).find(|&n| can(&rows[n])).unwrap_or(from)
+            };
+            match key(&mut keys) {
+                Key::Up => at = step(at, false),
+                Key::Down => at = step(at, true),
+                Key::Space => turn(rows, at, &twins),
+                Key::All => {
+                    let to = if on == all { Tick::Off } else { Tick::On };
+                    for number in (0..rows.len()).filter(|&number| can(&rows[number])).collect::<Vec<_>>() {
+                        // Of two with one name, the first one stays.
+                        if rows[number].tick != to && (to == Tick::Off || twins(number).iter().all(|&twin| rows[twin].tick != Tick::On)) {
+                            rows[number].tick = to;
+                        }
+                    }
+                }
+                Key::Enter => {
+                    self.forget(rows.len().min(height) + 2);
+                    return true;
+                }
+                Key::End => return false,
+                Key::Number(_) | Key::Other => {}
+            }
+            self.forget(rows.len().min(height) + 2);
+        }
+    }
+
+    /// The same for a terminal that can only write lines.
+    fn numbers(&self, rows: &mut [Row], twins: impl Fn(usize) -> Vec<usize>) {
+        loop {
+            for (number, row) in rows.iter().enumerate() {
+                match row.tick {
+                    Tick::Title => println!("    {}  {}", row.what, row.more),
+                    Tick::Never => println!("     -       {}   {}", row.what, row.more),
+                    _ => println!("    [{}] {:>3}  {}   {}", if row.tick == Tick::On { "x" } else { " " }, number + 1, row.what, row.more),
+                }
+            }
+            print!("  {} Write a number to change its tick, or press Enter to go on: ", self.signs.here);
+            let _ = io::stdout().flush();
+            let said = self.line();
+            if said.trim().is_empty() {
+                return;
+            }
+            for number in said.split([' ', ',']).filter_map(|word| word.parse::<usize>().ok()) {
+                if number > 0 && rows.get(number - 1).is_some_and(|row| matches!(row.tick, Tick::On | Tick::Off)) {
+                    turn(rows, number - 1, &twins);
+                }
+            }
         }
     }
 
@@ -307,13 +471,74 @@ impl Screen {
     }
 
     fn columns(&self) -> usize {
+        self.size().0
+    }
+
+    fn height(&self) -> usize {
+        self.size().1
+    }
+
+    /// How many signs fit into a line, and how many lines there are.
+    pub fn size(&self) -> (usize, usize) {
         // SAFETY: the call only writes what belongs to us, and nothing if it does not work.
         let size = unsafe {
             let mut size: libc::winsize = mem::zeroed();
             libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &raw mut size);
             size
         };
-        if size.ws_col == 0 { 80 } else { size.ws_col.into() }
+        let or = |number: u16, usual| if number == 0 { usual } else { number.into() };
+        (or(size.ws_col, 80), or(size.ws_row, 24))
+    }
+
+    /// Whether a picture can change in place, and somebody can end it.
+    pub fn can_watch(&self) -> bool {
+        self.is_able && self.is_there()
+    }
+
+    /// Shows a picture that changes, each in place of the one before, until `q` or Ctrl+C. Then the terminal shows again what it had.
+    /// The picture gets to know whether it is time for new numbers, and how many signs and lines it may have.
+    pub fn watch<E>(&self, every: Duration, mut picture: impl FnMut(bool, (usize, usize)) -> Result<Vec<String>, E>) -> Result<(), E> {
+        let Some(mut keys) = self.keys.as_ref() else { return Ok(()) };
+        let _raw = Raw::new(keys);
+        let _whole = Whole::new();
+        let (mut next, mut shown) = (Instant::now(), (0, 0));
+        loop {
+            let (size, is_due) = (self.size(), Instant::now() >= next);
+            if is_due {
+                next = Instant::now() + every;
+            }
+            if is_due || size != shown {
+                // The last sign of a line stays free: some terminals would begin a new line there.
+                let lines = picture(is_due, (size.0.saturating_sub(1), size.1))?;
+                let lines: Vec<_> = lines.into_iter().take(size.1).map(|line| line + "\x1b[K").collect();
+                put(&format!("\x1b[?2026h\x1b[H{}\x1b[J\x1b[?2026l", lines.join("\r\n")));
+                shown = size;
+            }
+            let mut poll = libc::pollfd { fd: keys.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let time = next.saturating_duration_since(Instant::now()).min(TURN).as_millis() as i32;
+            // SAFETY: it is one descriptor, which is open, and belongs to us.
+            if unsafe { libc::poll(&raw mut poll, 1, time) } > 0 {
+                let mut bytes = [0; 32];
+                let length = keys.read(&mut bytes).unwrap_or(0);
+                // An arrow or another key with a name begins with this sign.
+                if length == 0 || bytes[0] != 0x1b && bytes[..length].iter().any(|byte| matches!(byte, 3 | 4 | b'q')) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+fn turn(rows: &mut [Row], at: usize, twins: &impl Fn(usize) -> Vec<usize>) {
+    if rows[at].tick == Tick::On {
+        rows[at].tick = Tick::Off;
+        return;
+    }
+    rows[at].tick = Tick::On;
+    for twin in twins(at) {
+        if rows[twin].tick == Tick::On {
+            rows[twin].tick = Tick::Off;
+        }
     }
 }
 
@@ -330,6 +555,8 @@ fn key(keys: &mut &File) -> Key {
         Some(b'k') => Key::Up,
         Some(b'j' | b'\t') => Key::Down,
         Some(b'\r' | b'\n') => Key::Enter,
+        Some(b' ' | b'x') => Key::Space,
+        Some(b'a' | b'A') => Key::All,
         Some(digit @ b'1'..=b'9') => Key::Number(usize::from(digit - b'0')),
         // Ctrl+C and Ctrl+D
         Some(3 | 4 | b'q') | None => Key::End,

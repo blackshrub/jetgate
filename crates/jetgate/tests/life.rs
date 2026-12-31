@@ -263,6 +263,19 @@ fn what_the_server_knows_outlives_a_change() {
 }
 
 #[test]
+fn every_format_goes_on_in_the_new_log() {
+    let server = Server::answering("log access.log \"A {path}\"\nlog access.log \"B {path}\"\nrespond 200 ok", None);
+    let path = server.folder.join("access.log");
+    let before = server.folder.join("old.log");
+    fs::rename(&path, &before).unwrap();
+    assert_eq!(server.say("reopen"), (true, "1 log was opened again.\n".to_owned()));
+    assert_eq!(server.get("/new").0, 200);
+    assert!(server.say("reopen").0);
+    has(&fs::read_to_string(path).unwrap(), &["A /new", "B /new"]);
+    assert!(fs::read(before).unwrap().is_empty());
+}
+
+#[test]
 fn logs_go_on_in_a_new_file() {
     let application = Application::start();
     let server = Server::with(&site("one", &application), &[]);
@@ -352,6 +365,31 @@ fn a_log_goes_on_with_a_new_line_when_there_is_room_again() {
     let said = server.log.lock().unwrap().clone();
     let message = "access.log cannot be written, so its lines are lost: File too large (os error 27)\n";
     assert!(said.matches(message).count() == 2 && said.matches("access.log").count() == 4, "{said}");
+}
+
+#[test]
+fn quitting_finishes_requests_already_read_together() {
+    let application = Application::start();
+    for has_ring in [true, false] {
+        let mut server = Server::begin(&site("second", &application), &[], has_ring);
+        let (mut stream, mut answers) = visit(&server);
+        let first = format!("/held/pipeline-{has_ring}");
+        stream.write_all(format!("{}{}", request(&first, ""), request("/", "")).as_bytes()).unwrap();
+        application.wait_for(&first);
+        server.signal(libc::SIGQUIT);
+        let start = Instant::now();
+        while !is_closed(server.address) {
+            assert!(start.elapsed() < PATIENCE);
+        }
+        application.let_go(&first);
+        let (head, body) = next_head(&mut answers);
+        assert_eq!(body, b"held");
+        assert!(!head.contains("connection: close"), "{head}");
+        let (head, body) = next_head(&mut answers);
+        assert_eq!(body, b"second");
+        assert!(head.contains("connection: close"), "{head}");
+        assert_eq!(server.ended().0, Some(0));
+    }
 }
 
 #[test]
@@ -711,6 +749,11 @@ fn many_servers_can_follow_each_other() {
         if before != server.first() {
             wait_until("the one between them has ended", || threads(before).is_none());
         }
+        // It gets the store of the refusals once the one before it has let go.
+        wait_until("the store of the refusals", || {
+            let mut open = fs::read_dir(format!("/proc/{}/fd", server.number)).unwrap().flatten();
+            open.any(|fd| fs::read_link(fd.path()).is_ok_and(|path| path.to_string_lossy().contains("/state/events/")))
+        });
         // What is under way may need one more for a moment, but nothing piles up from server to server.
         let most = *most.get_or_insert_with(|| files(server.number));
         wait_until("as few open files as in the first of them", || files(server.number) <= most);
@@ -926,7 +969,12 @@ fn it_keeps_only_the_rights_that_it_needs() {
         assert!(!is_new || server.restart().0);
         let (mut workers, mut others) = (0, 0);
         for task in fs::read_dir(format!("/proc/{}/task", server.number)).unwrap() {
-            let status = fs::read_to_string(task.unwrap().path().join("status")).unwrap();
+            let task = task.unwrap().path();
+            let Ok(status) = fs::read_to_string(task.join("status")) else {
+                // A helper may have ended since its name was read.
+                assert!(!task.exists(), "{}", task.display());
+                continue;
+            };
             let value = |name: &str| status.lines().find_map(|line| line.strip_prefix(name)).unwrap().trim().to_owned();
             assert_eq!(value("NoNewPrivs:"), "1");
             // CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, FOWNER, SETGID, SETUID, NET_BIND_SERVICE and IPC_LOCK.

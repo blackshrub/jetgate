@@ -61,12 +61,15 @@ fn target(lines: &[Line], name: &str, path: &str) -> Option<String> {
                     }
                 }
                 "rewriterule" => {
-                    let is_redirect = flags.iter().all(|flag| match flag.split_once('=') {
-                        Some(("r" | "redirect", code)) => paths::number(code).is_some_and(|code| code.starts_with('3')),
-                        Some(_) => false,
-                        None => is_in(" r redirect l last end ne noescape nc nocase qsa qsappend ", flag) || flag.is_empty(),
-                    });
-                    let to = filled(&line.words.get(1)?.text, path, &line.words.get(2)?.text).filter(|_| is_redirect)?;
+                    let mut permanent = false;
+                    for flag in &flags {
+                        match flag.split_once('=') {
+                            Some(("r" | "redirect", code)) if paths::number(code) == Some("301") => permanent = true,
+                            None if is_in(" l last end ne noescape nc nocase qsa qsappend ", flag) || flag.is_empty() => {}
+                            _ => return None,
+                        }
+                    }
+                    let to = filled(&line.words.get(1)?.text, path, &line.words.get(2)?.text).filter(|_| permanent)?;
                     return Some(to.replace("%{SERVER_NAME}", name).replace("%{HTTP_HOST}", name).replace("%{REQUEST_URI}", path));
                 }
                 _ => {}
@@ -78,6 +81,9 @@ fn target(lines: &[Line], name: &str, path: &str) -> Option<String> {
     }
     let first = lines.iter().find(|line| line.name().starts_with("redirect"))?;
     let redirect = paths::redirect(first)?;
+    if redirect.code != "301" {
+        return None;
+    }
     let to = &redirect.to?.text;
     match &*redirect.from.text {
         from if redirect.is_pattern => filled(from, path, to),

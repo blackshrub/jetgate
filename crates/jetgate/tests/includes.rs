@@ -204,6 +204,49 @@ fn a_mistake_costs_one_part_and_the_log_says_why() {
 }
 
 #[test]
+fn a_captured_file_shares_variables_and_keeps_nested_parts_in_order() {
+    let origin = application();
+    let files = [
+        (
+            "www/index.html",
+            concat!(
+                r#"<!--#set var="title" value="Shop" -->before<!--#include virtual="/menu.html" set="menu" -->"#,
+                r#"after(<!--#echo var="menu" -->)<!--#echo var="from_menu" default="missing" -->"#,
+            ),
+        ),
+        (
+            "www/menu.html",
+            concat!(
+                r#"<!--#echo var="title" default="none" --><!--#include virtual="/app/one" -->!"#,
+                r#"<!--#set var="from_menu" value="done" -->"#,
+            ),
+        ),
+    ];
+    let server = site(&origin, "includes on", &files);
+    assert_eq!(page(&server, "/", ""), "beforeafter(Shop[/app/one]!)done");
+    assert_eq!(origin.count("/app/one"), 1);
+}
+
+#[test]
+fn a_fallback_uses_the_rendered_length_of_the_file() {
+    let origin = application();
+    let files = [
+        (
+            "www/index.html",
+            concat!(
+                r#"<!--#block name="empty" -->empty<!--#endblock -->"#,
+                r#"a<!--#include virtual="/cart.html" stub="empty" -->b"#,
+                r#"<!--#include virtual="/full.html" stub="empty" -->c"#,
+            ),
+        ),
+        ("www/cart.html", r#"<!--#if expr="$arg_lang = de" -->Cart<!--#endif --><!--#include virtual="/app/empty" -->"#),
+        ("www/full.html", r#"<!--#include virtual="/app/cart" -->"#),
+    ];
+    let server = site(&origin, "includes on", &files);
+    assert_eq!(page(&server, "/", ""), "aemptyb[/app/cart]c");
+}
+
+#[test]
 fn answers_of_applications_can_have_includes() {
     let origin = application();
     let server = site(

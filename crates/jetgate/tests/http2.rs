@@ -656,11 +656,16 @@ fn a_connection_outlives_a_change_and_ends_with_its_answers() {
         server.address = said.lines().find_map(|line| line.strip_prefix("listening on ")).unwrap().parse().unwrap();
         let (mut client, mut idle) = (Client::new(&server), Client::new(&server));
         let (held, first) = (client.get(&format!("/held/end-{has_ring}")), idle.get("/"));
+        let other = client.get(&format!("/held/also-{has_ring}"));
         assert_eq!(idle.answer(first).body, b"four");
         application.wait_for(&format!("GET /held/end-{has_ring} "));
+        application.wait_for(&format!("GET /held/also-{has_ring} "));
         server.signal(libc::SIGQUIT);
         while idle.read() {}
         assert_eq!(idle.left, Some(0));
+        application.let_go(&format!("/held/also-{has_ring}"));
+        assert_eq!(client.answer(other).body, b"held");
+        assert!(!client.answers[&held].is_over);
         application.let_go(&format!("/held/end-{has_ring}"));
         assert_eq!(client.answer(held).body, b"held");
         while client.read() {}

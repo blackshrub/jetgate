@@ -27,6 +27,7 @@ www.example.com {
 Both names are public, so both sites use HTTPS. jetgate obtains and renews the certificates itself ([Zero-Touch
 Certificates](certificates.md)) and sends requests over HTTP to HTTPS. `jetgate explain https://example.com/cart/1` shows the site and the
 block that answer an address, and the rules of the [Always-On Firewall](firewall.md) that apply to it.
+With `--from`, `--method` or `--header` it tries [the request of one visitor](help.md#try-it-as-this-visitor) before a change goes live.
 
 ## Files and folders
 
@@ -62,6 +63,8 @@ name is written with its folder: `./access`.
 
 Indentation and empty rows have no meaning. A block for a path needs no braces if it contains a single line, such as `/images/* expires 30d`
 in the example above.
+
+[Syntax highlighting](../editors/README.md) is available for Visual Studio Code, Vim, Neovim and other editors.
 
 ## Sites and their names
 
@@ -224,7 +227,7 @@ value is empty. It is `no` before that. For example, after `set {name} ""`, a pl
 
 | Place | Lines |
 | --- | --- |
-| Only outside of sites | `include`, `group`, `map`, `log-format`, `cache-store`, `countries`, `dns`, `workers`, `user`, `cluster`, `messages`, `pid-file`, `temporary-files`, `finish-within` |
+| Only outside of sites | `include`, `group`, `map`, `log-format`, `cache-store`, `countries`, `docker`, `dns`, `workers`, `user`, `cluster`, `messages`, `pid-file`, `temporary-files`, `finish-within` |
 | Only in a site | `listen`, `certificate`, `tls`, `tls-ciphers`, `http3`, `client-certificates`, `idle` for `tcp://` and `tls://`, and `answers` for `udp://` |
 | In a site or in a block | `files`, `file`, `app`, `php`, `fastcgi`, `uwsgi`, `scgi`, `memcached`, `redirect`, `respond`, `metrics`, `purge`, `set`, `rewrite`, `if`, `else`, `break` |
 | Everywhere | All others, for example `header`, `compress` and `log`. Outside of sites they apply to all sites |

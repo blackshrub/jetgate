@@ -22,11 +22,16 @@ use crate::{
     socket::{self, Either, Patience, Socket, first_of, pump_both},
     spool::{Share, Weight},
     streams, tags,
+    why::{self, Finding, Why},
 };
 use cache::{Fill, Stale, Stored};
 use compress::{Codings, Packing, Then};
-use config::model::{App, Config, Dialect, Fits, Hosts, IN_MEMORY, NewPath, Settings, Site, Target, To};
-use firewall::engine::{self, Inspection, Purpose, Verdict};
+use config::model::{App, Config, Dialect, Fits, Hosts, IN_MEMORY, Limit, NewPath, Settings, Site, Target, To};
+use firewall::{
+    engine::{self, Inspection, Purpose, Verdict},
+    program::{Program, Rule},
+    template::Piece,
+};
 use messages::Frames;
 use std::{
     borrow::Cow,
@@ -162,8 +167,7 @@ impl Drop for Place<'_> {
 /// A request that counts for a limit only if it ends with one of these numbers.
 struct Attempt<'s> {
     counter: &'s Counter,
-    statuses: &'s [(u16, u16)],
-    most: u32,
+    limit: &'s Limit,
     key: u64,
     came: u64,
     /// It is more than a question, like a form with a password. It holds a place until its end is known, and counts if nobody waits for
@@ -333,9 +337,32 @@ fn challenge(setup: &Setup, visitor: &Visitor, r: &http::Request) -> Option<Vec<
 }
 
 /// Refuses somebody who is over a limit. Nothing has been tried then, so it counts nowhere.
-fn turn_away<'s>(attempts: &mut Vec<Attempt>, settings: &Settings) -> Next<'s> {
-    attempts.drain(..).for_each(|mut attempt| attempt.is_bad = false);
-    Next::Refuse(settings.limit_status)
+fn turn_away<'s>(plan: &mut Plan<'s>, limit: &Limit) -> Next<'s> {
+    plan.attempts.drain(..).for_each(|mut attempt| attempt.is_bad = false);
+    let counter = &plan.known.setup.config().counters[limit.counter];
+    let burst = limit.burst;
+    let what = match counter.rate {
+        0 => format!("more than {burst} connections at the same time"),
+        _ if limit.statuses.is_empty() => format!("more requests than the rate and a burst of {burst} allow"),
+        _ => format!("more than {burst} attempts that ended badly"),
+    };
+    // One without a name is called after its line, which is there already.
+    let name = if counter.name.starts_with("line ") { String::new() } else { format!(" in \"{}\"", counter.name) };
+    why::because(&mut plan.known, why::Kind::Limit, Some(limit.at.0), format!("There were {what}{name}."));
+    Next::Refuse(plan.settings().limit_status)
+}
+
+/// Refuses a body that is larger than the configuration allows. Its length is not known if it comes in chunks.
+fn too_large<'s>(plan: &mut Plan<'s>, length: Option<u64>) -> Next<'s> {
+    let settings = plan.settings();
+    let detail = match length {
+        Some(length) => format!("The body has {length} bytes, and {} are allowed.", settings.upload),
+        None => format!("The body has more than the {} bytes that are allowed.", settings.upload),
+    };
+    if settings.upload > 0 {
+        why::because(&mut plan.known, why::Kind::Upload, settings.lines.upload, detail);
+    }
+    Next::Refuse(413)
 }
 
 /// Waits while others hold all places of a limit that counts only bad ends, until it is known how those have ended.
@@ -345,21 +372,21 @@ async fn queue(gone: impl Future<Output = ()>, plan: &mut Plan<'_>) -> io::Resul
         let (mut left, mut pause) = (settings.times.answer, Duration::from_millis(5));
         for attempt in attempts.iter_mut().filter(|attempt| attempt.is_deed && !attempt.has_place) {
             loop {
-                match attempt.counter.attempt(attempt.key, attempt.most, true, here().now()) {
+                match attempt.counter.attempt(attempt.key, attempt.limit.burst, true, here().now()) {
                     limits::Verdict::Pass => break,
                     limits::Verdict::Wait(_) if !left.is_zero() => sleep(pause).await,
-                    _ => return false,
+                    _ => return Err(attempt.limit),
                 }
                 (left, pause) = (left.saturating_sub(pause), (pause * 2).min(Duration::from_millis(200)));
             }
             attempt.has_place = true;
         }
-        true
+        Ok(())
     };
     let end = first_of(pin!(wait), pin!(gone)).await;
     match end {
-        Either::First(true) => {}
-        Either::First(false) => plan.next = turn_away(&mut plan.attempts, settings),
+        Either::First(Ok(())) => {}
+        Either::First(Err(limit)) => plan.next = turn_away(plan, limit),
         Either::Second(()) => return Err(ErrorKind::ConnectionAborted.into()),
     }
     Ok(())
@@ -388,8 +415,11 @@ fn hold_back<'s>(plan: &mut Plan<'s>, r: &http::Request, limits: Limits) -> Opti
         // No application sees it, and the rules forbid its method.
         return None;
     }
-    if matches!(r.body, Body::Length(length) if settings.upload > 0 && length > settings.upload) {
-        return Some(Next::Refuse(413));
+    if let Body::Length(length) = r.body
+        && settings.upload > 0
+        && length > settings.upload
+    {
+        return Some(too_large(plan, Some(length)));
     }
     limit(plan, r, limits).or_else(|| inspect_head(plan, r))
 }
@@ -417,7 +447,7 @@ fn limit<'s>(plan: &mut Plan<'s>, r: &http::Request, limits: Limits) -> Option<N
         if counter.counts_connections() {
             match counter.enter(&key, limit.burst) {
                 Some(place) => plan.places.push(Place(counter, place)),
-                None => return Some(turn_away(&mut plan.attempts, settings)),
+                None => return Some(turn_away(plan, limit)),
             }
             continue;
         }
@@ -426,16 +456,15 @@ fn limit<'s>(plan: &mut Plan<'s>, r: &http::Request, limits: Limits) -> Option<N
             let has_place = match counter.attempt(key, limit.burst, is_deed, came) {
                 limits::Verdict::Pass => is_deed,
                 limits::Verdict::Wait(_) => false,
-                limits::Verdict::Refuse => return Some(turn_away(&mut plan.attempts, settings)),
+                limits::Verdict::Refuse => return Some(turn_away(plan, limit)),
             };
-            let (statuses, most) = (&*limit.statuses, limit.burst);
-            plan.attempts.push(Attempt { counter, statuses, most, key, came, is_deed, has_place, is_bad: is_deed });
+            plan.attempts.push(Attempt { counter, limit, key, came, is_deed, has_place, is_bad: is_deed });
             continue;
         }
         match counter.request(&key, limit.burst, limit.waiting, here().now()) {
             limits::Verdict::Pass => {}
             limits::Verdict::Wait(time) => plan.wait = plan.wait.max(time),
-            limits::Verdict::Refuse => return Some(turn_away(&mut plan.attempts, settings)),
+            limits::Verdict::Refuse => return Some(turn_away(plan, limit)),
         }
     }
     None
@@ -580,13 +609,50 @@ impl<'s> Plan<'s> {
 
     fn follow(&mut self, verdict: &Verdict) -> Option<Next<'s>> {
         self.is_judged = *verdict != Verdict::Pass;
+        if self.is_judged {
+            let why = self.inspection.as_ref().map(|(number, t)| found(&self.known.setup.firewall(*number).0.program, t));
+            if let Some(mut why) = why {
+                why.line = self.settings().lines.rules.and_then(|at| self.known.setup.live.quotes.of(at));
+                why::refused(&mut self.known, why);
+            }
+        }
         match verdict {
             Verdict::Pass => None,
             Verdict::Deny(status) => Some(Next::Refuse(*status)),
-            Verdict::Redirect(status, to) => Some(Next::Move(*status, to.to_vec())),
+            Verdict::Redirect(status, to) => {
+                // They see no page of this server, so there is no place for the number.
+                why::note(&mut self.known, *status);
+                Some(Next::Move(*status, to.to_vec()))
+            }
             Verdict::Drop => Some(Next::Drop),
         }
     }
+}
+
+/// Why the firewall refuses a request: its rules that found something, and in which part of the request.
+fn found(program: &Program, t: &Inspection) -> Why {
+    let message = |rule: &Rule| {
+        let pieces = rule.message.0.iter().map(|piece| match piece {
+            Piece::Text(text) => String::from_utf8_lossy(text),
+            // It may stand for something that the visitor has sent.
+            _ => "...".into(),
+        });
+        pieces.collect::<String>()
+    };
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let one = |e: &engine::Event| {
+        let rule = &program.rules[e.rule];
+        Finding { rule: rule.id, message: message(rule), parts: t.fields(e).map(text).collect(), piece: text(t.piece(e)) }
+    };
+    let rules: Vec<_> = t.events().iter().map(one).collect();
+    let detail = match t.refused() {
+        Some(reason) => format!("The firewall says: {reason}."),
+        None if rules.is_empty() => "The rule that has refused it writes nothing into the log.".to_owned(),
+        None => String::new(),
+    };
+    let mut why = Why::new(why::Kind::Firewall, detail);
+    why.rules = rules;
+    why
 }
 
 /// Writes into the log what the firewall has found. Whoever bans clients by these lines has to know which of them stand for something that
@@ -854,6 +920,39 @@ fn choose<'s>(plan: &mut Plan<'s>, r: &http::Request) -> Next<'s> {
     if plan.inspection.is_some() || plan.known.is_purge() { next } else { inspect_head(plan, r).unwrap_or(next) }
 }
 
+/// What a request would come to that is only tried. Nothing is answered, and nobody else is asked.
+pub fn tried<'s>(setup: &'s Rc<Setup>, visitor: &'s Visitor, r: &http::Request) -> Reused<Plan<'s>> {
+    let mut plan = prepare(setup, visitor, r);
+    if let Next::Check(login) = plan.next {
+        login::check_here(&mut plan.known, login);
+        plan.next = after_login(&mut plan);
+    }
+    plan
+}
+
+impl<'s> Plan<'s> {
+    pub fn outcome(&self) -> (&Known<'s>, &Next<'s>) {
+        (&self.known, &self.next)
+    }
+
+    /// Why it is refused.
+    pub fn reason(&mut self) -> Option<Box<why::Why>> {
+        self.known.why.take()
+    }
+
+    pub fn may_be_stored(&self) -> bool {
+        cached::store_for(self).is_some()
+    }
+
+    /// The limits that have counted a request that is only tried, or will do so if it ends badly. Nobody else is in their counters.
+    pub fn counted_by(&self) -> impl Iterator<Item = &'s Limit> {
+        self.settings().limits.iter().filter(|limit| {
+            let is_waiting = self.attempts.iter().any(|attempt| std::ptr::eq(attempt.limit, *limit));
+            is_waiting || self.known.setup.live.counters[limit.counter].has_counted()
+        })
+    }
+}
+
 /// Answers a request. After an error the connection, or what belongs to this request in it, has to end.
 pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Reused<Plan<'s>>) -> io::Result<()> {
     let mut result = Ok(());
@@ -882,7 +981,7 @@ pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Re
         let is_known = result.is_ok() || client.sent().0 > 0;
         let status = plan.known.status;
         for attempt in plan.attempts.iter_mut().filter(|_| is_known) {
-            attempt.is_bad = attempt.statuses.iter().any(|&(first, last)| (first..=last).contains(&status));
+            attempt.is_bad = attempt.limit.statuses.iter().any(|&(first, last)| (first..=last).contains(&status));
         }
         plan.attempts.clear();
     }
@@ -961,7 +1060,11 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
                 (plan.known.gets, plan.known.reply.status) = (true, 0);
                 route::inside(&mut plan.known, &to)
             }
-            Next::Say(status, kind, text) => return say(client, &mut plan.known, status, None, (kind, text)).await,
+            Next::Say(status, kind, text) => {
+                // A refusal with words of the site.
+                why::note(&mut plan.known, status);
+                return say(client, &mut plan.known, status, None, (kind, text)).await;
+            }
             Next::Move(status, mut to) => {
                 keep_in_line(&mut to, 0);
                 return say(client, &mut plan.known, status, Some(&to), ("", Vec::new())).await;
@@ -970,7 +1073,14 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
             Next::Purge(what) => purge::once_noted(&plan.known, purge::take_out(&plan.known, what)).await,
             Next::List(path, place) => match list::of(&plan.known, path, place).await {
                 Ok(made) => return send_list(client, &mut plan.known, made).await,
-                Err(status) => Next::Refuse(status),
+                Err(status) => {
+                    if status == 403 {
+                        let detail =
+                            "The user of jetgate may not read this folder, or a symbolic link leads there that \"links\" does not allow.";
+                        why::because(&mut plan.known, why::Kind::File, None, detail);
+                    }
+                    Next::Refuse(status)
+                }
             },
             Next::Drive(drive, method) => match Reused::beside(|| drive::answer(client, plan, drive, method)).await? {
                 Some(next) => next,
@@ -991,13 +1101,18 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
                 Some(next) => next,
                 None => return Ok(()),
             },
-            Next::Refuse(status) => match route::page(&mut plan.known, status) {
-                Some(Next::Forward(_)) if plan.is_spent && !plan.known.gets => return refuse(client, plan).await,
-                Some(next) => next,
-                // The page for an error has failed too, or there is none.
-                None => return refuse(client, plan).await,
-            },
+            Next::Refuse(status) => {
+                // A page of the site shows no number, but the people who run it can still look for the reason.
+                why::note(&mut plan.known, status);
+                match route::page(&mut plan.known, status) {
+                    Some(Next::Forward(_)) if plan.is_spent && !plan.known.gets => return refuse(client, plan).await,
+                    Some(next) => next,
+                    // The page for an error has failed too, or there is none.
+                    None => return refuse(client, plan).await,
+                }
+            }
             Next::Drop => {
+                why::note(&mut plan.known, 444);
                 plan.known.status = 444;
                 return Err(ErrorKind::ConnectionAborted.into());
             }
@@ -1012,7 +1127,7 @@ async fn refuse(client: &mut Client<'_>, plan: &mut Plan<'_>) -> io::Result<()> 
     if status < 400 || known.is_beside {
         return say(client, known, status, None, ("", Vec::new())).await;
     }
-    let (kind, text) = errors::text(known, status);
+    let (kind, text) = errors::text(known, status, known.why.as_ref().and_then(|why| why.number));
     // Only the page for people has a language. A cache between here and the visitor has to know that.
     let vary: &[u8] = if kind.starts_with("text/html") { b"vary: accept, accept-language\r\n" } else { b"vary: accept\r\n" };
     known.extra.extend_from_slice(vary);
@@ -1028,7 +1143,9 @@ async fn refuse(client: &mut Client<'_>, plan: &mut Plan<'_>) -> io::Result<()> 
 async fn say(client: &mut Client<'_>, known: &mut Known<'_>, status: u16, to: Option<&[u8]>, text: (&str, Vec<u8>)) -> io::Result<()> {
     let (kind, mut text) = text;
     let settings = &known.area.settings;
-    if !settings.replace.is_empty()
+    if matches!(status, 204 | 205 | 304) {
+        text.clear();
+    } else if !settings.replace.is_empty()
         && let Some(mut changes) = Changes::in_type(known, route::kind_or(settings, known.path(), kind).as_bytes(), true)
     {
         text = changes.apply(Text::from(text).into(), true).to_vec();
@@ -1206,6 +1323,11 @@ fn conclude(setup: &Setup, number: usize, t: &mut Inspection, known: &Known, is_
     if let Some(reason) = t.refused() {
         say_found(known, is_judged, format!(" {reason}{note}").as_bytes());
     }
+    if !is_judged && note.is_empty() && t.would_refuse(&firewall.program) {
+        let mut why = found(&firewall.program, t);
+        why.line = known.area.settings.lines.rules.and_then(|at| setup.live.quotes.of(at));
+        why::watched(known, why);
+    }
     match (is_judged, has_found) {
         (true, _) => numbers::Verdict::Refused,
         (false, true) => numbers::Verdict::Noticed,
@@ -1262,7 +1384,7 @@ async fn inspect_body(client: &mut Client<'_>, plan: &mut Plan<'_>) -> io::Resul
             whole.extend_from_slice(&part);
             plan.known.body = whole.len() as u64;
             if settings.upload > 0 && plan.known.body > settings.upload {
-                plan.next = Next::Refuse(413);
+                plan.next = too_large(plan, None);
                 return Ok(());
             }
             // Small ones always have a place, so nobody can take it away from them.
@@ -1443,7 +1565,7 @@ enum Read<'s> {
 
 /// In a call of its own, because the list of the lines of a head is large, and nobody needs it while the answer goes on.
 #[inline(never)]
-fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: bool) -> Read<'s> {
+fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], retry_since: Option<u64>) -> Read<'s> {
     let mut fields = http::Fields::new();
     let r = match http::response(bytes, plan.known.is_head() && !plan.asks_page, &mut fields) {
         Head::Ok(r) => r,
@@ -1464,7 +1586,11 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: 
     let (setup, settings) = (plan.known.setup, plan.settings());
     plan.known.reply.status = r.status;
     let is_whole = r.reusable && r.body == Body::Length((bytes.len() - r.head_len) as u64);
-    if has_others && settings.retry.statuses.contains(&r.status) {
+    // Waiting for the head may have taken the rest of the retry window. Keep the original response then.
+    if let Some(started) = retry_since
+        && settings.retry.statuses.contains(&r.status)
+        && in_time(started, settings.retry.time)
+    {
         return Read::Elsewhere(r.status, is_whole);
     }
     let (used, body, reusable) = (r.head_len, r.body, r.reusable);
@@ -1680,6 +1806,11 @@ impl Shape {
         if status == 304
             && let Some(Cow::Owned(etag)) = r.header(b"etag").filter(|_| !ready.dropped.has(b"etag")).map(|etag| tags::held(known, etag))
         {
+            // The visitor has a compressed copy. The application only knows the length of its original.
+            without(&mut head, b"content-length");
+            if forms.is_none() {
+                tell_forms(ready, is_good(shown), false, r, &mut head);
+            }
             without(&mut head, b"etag");
             write_field(b"etag", &etag, &mut head);
         }
@@ -1872,6 +2003,24 @@ fn group_for(known: &Known, app: &App, upgrades: bool) -> Option<(Rc<Group>, Con
     Some((group, Contact { secured, ..contact }))
 }
 
+fn in_time(started: u64, within: Duration) -> bool {
+    within.is_zero() || here().now() - started < within.as_millis() as u64
+}
+
+/// The last answer counts for the health of the application even when it cannot be retried.
+fn note_answer(known: &Known) {
+    let (Some(member), status @ 1..) = (&known.reply.member, known.reply.status) else { return };
+    if known.area.settings.retry.statuses.contains(&status) {
+        let fault = Fault::answered(status, false);
+        if fault.is_failure() {
+            fault.log(known);
+            member.has_failed(|| format!("it answered with {status}"));
+            return;
+        }
+    }
+    member.health.has_answered();
+}
+
 /// Has a request answered by an application. Returns what is to be done instead if that does not work.
 async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App) -> io::Result<Option<Next<'s>>> {
     if app.is_grpc() {
@@ -1887,7 +2036,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
     // Others get what goes into the store.
     client.hold(settings.app_finishes || plan.fill.is_some());
     let is_memcached = app.fcgi().is_some_and(|fcgi| fcgi.dialect == Dialect::Memcached);
-    if is_memcached && !plan.known.is_safe() {
+    if is_memcached && !matches!(plan.known.method(), b"GET" | b"HEAD") {
         return Ok(Some(Next::Refuse(405)));
     }
     if !plan.known.gets && !plan.is_spent {
@@ -1898,8 +2047,14 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
         if length.map_or(most > 0, |length| length <= most && length > plan.has_come()) {
             let hold = Hold { most, memory: IN_MEMORY, otherwise: if has_to_end { MOST_HELD } else { 0 }, packed: None };
             match Reused::beside(|| hold_body(client, plan, hold)).await? {
-                Ok(false) if has_to_end => return Ok(Some(Next::Refuse(413))),
+                Ok(false) if has_to_end => {
+                    let detail =
+                        format!("The application has to know the length, and no more than {MOST_HELD} bytes are held to count them.");
+                    why::because(&mut plan.known, why::Kind::Upload, None, detail);
+                    return Ok(Some(Next::Refuse(413)));
+                }
                 Ok(_) => {}
+                Err(413) => return Ok(Some(too_large(plan, None))),
                 Err(status) => return Ok(Some(Next::Refuse(status))),
             }
         }
@@ -1973,7 +2128,8 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                 link.start_to_send(request, false);
                 let has_others = is_repeatable && tries + 1 < most && group.has_more(&tried, number);
                 let wait = app.fcgi().filter(|fcgi| fcgi.keeps && is_fresh && !is_memcached).map(|_| member.wait());
-                let asked = match busy.unless_over(pin!(ask(client, plan, app, &link, whole, has_others))).await {
+                let retry_since = has_others.then_some(started);
+                let asked = match busy.unless_over(pin!(ask(client, plan, app, &link, whole, retry_since))).await {
                     Err(_) if busy.is_over() => {
                         // Nothing of the request may still be on its way when somebody else gets it.
                         net::shut(link.as_raw_fd(), true);
@@ -1985,7 +2141,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                 plan.known.reply.count(plan.known.is_copy);
                 match asked {
                     Asked::Answer(answer, part) => {
-                        member.health.has_answered();
+                        note_answer(&plan.known);
                         plan.known.reply.head = here().now() - started;
                         if let Some(is_all) = answer.offer.filter(|_| !contact.is_translated) {
                             bound::reserve(client, &plan.known, &link);
@@ -2013,6 +2169,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                         continue;
                     }
                     Asked::Stop(next, is_whole) => {
+                        note_answer(&plan.known);
                         let is_free = is_whole && plan.is_sent && !link.is_sending();
                         give_back(member, link, is_free, None);
                         return Ok(Some(next));
@@ -2050,8 +2207,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
             504 => retry.on_timeout,
             _ => retry.on_failure || retry.statuses.contains(&status),
         };
-        let has_time = retry.time.is_zero() || here().now() - started < retry.time.as_millis() as u64;
-        if !is_wanted || !has_time || tries >= most || has_left && !is_repeatable {
+        if !is_wanted || !in_time(started, retry.time) || tries >= most || has_left && !is_repeatable {
             return Ok(Some(plan.failed(app, status)));
         }
         tried.insert(number);
@@ -2114,7 +2270,7 @@ async fn ask<'s>(
     app: &'s App,
     link: &Socket,
     whole: bool,
-    has_others: bool,
+    retry_since: Option<u64>,
 ) -> io::Result<Asked<'s>> {
     let time = plan.settings().times.answer;
     let came = if whole {
@@ -2126,12 +2282,13 @@ async fn ask<'s>(
             Some(_) => Framing::Plain,
             None => Framing::of(plan.body),
         };
-        Reused::beside(|| send_body(client, plan, link, framing)).await?
+        Reused::beside(|| send_body(client, plan, link, framing, app.fcgi().is_none())).await?
     };
     let mut part = match came {
         Ok(part) if part.is_empty() => return Ok(Asked::Nothing(Fault::closed())),
         Ok(part) => part,
-        Err(Fault { status: status @ (400 | 408 | 413), .. }) => return Ok(Asked::Stop(Next::Refuse(status), false)),
+        Err(Fault { status: 413, .. }) => return Ok(Asked::Stop(too_large(plan, None), false)),
+        Err(Fault { status: status @ (400 | 408), .. }) => return Ok(Asked::Stop(Next::Refuse(status), false)),
         Err(fault) => return Ok(Asked::Nothing(fault)),
     };
     let mut records = app.fcgi().map(|fcgi| Box::new(Records::new(plan, fcgi)));
@@ -2163,7 +2320,7 @@ async fn ask<'s>(
             }
         }
         let is_missing = records.as_ref().is_some_and(|records| records.is_missing());
-        match read_answer(plan, app, &part, has_others) {
+        match read_answer(plan, app, &part, retry_since) {
             // Without a page, the visitor gets the one of this server, or what the line "errors" names.
             Read::Answer(_) if is_missing => {
                 return Ok(Asked::Stop(Next::Refuse(404), records.is_some_and(|records| records.is_free())));
@@ -2192,6 +2349,9 @@ async fn ask<'s>(
             Read::Partial => {}
         }
         link.confirm();
+        // A reply can start while the upload is still using its own timeout.
+        // From here on we are waiting for the application to send more of the head.
+        here().limit(time);
         match from_app(client, link).await? {
             Ok(more) if more.is_empty() => return Ok(Asked::Nothing(Fault::closed())),
             Ok(more) if part.is_empty() => part = more,

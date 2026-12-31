@@ -114,13 +114,21 @@ fn a_proof_that_is_handed_on_reaches_the_other_program() {
     let [chain, key] = ["chain.pem", "key.pem"].map(|name| folder.join(name).display().to_string());
     let mut make = Command::new("openssl");
     make.args("req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 -subj /CN=example.com".split(' '));
-    said(make.args(["-addext", "subjectAltName=DNS:example.com,DNS:www.example.com", "-keyout", &key, "-out", &chain]));
+    said(make.args([
+        "-addext",
+        "subjectAltName=DNS:example.com,DNS:www.example.com,DNS:temp.example.com",
+        "-keyout",
+        &key,
+        "-out",
+        &chain,
+    ]));
     let config = format!(
         "worker_processes 2;\nevents {{}} http {{
             server {{ listen {HOME}:8888; {other} }}
             server {{ listen 80 default_server; server_name example.com; {} }}
+            server {{ listen 80; server_name temp.example.com; return 302 https://$host$request_uri; }}
             server {{
-                listen 443 ssl; server_name example.com www.example.com; ssl_certificate {chain}; ssl_certificate_key {key};
+                listen 443 ssl; server_name example.com www.example.com temp.example.com; ssl_certificate {chain}; ssl_certificate_key {key};
                 location / {{ return 200 home; }}
             }}
         }}\n",
@@ -136,9 +144,12 @@ fn a_proof_that_is_handed_on_reaches_the_other_program() {
         let all = [format!("http://{name}{proof}"), format!("-o /dev/null http://{name}/a?b"), format!("-k https://{name}/")];
         all.map(|more| ask(name, &more)).concat()
     });
-    let Some(all) = alone(&folder, &commands.concat()) else { return eprintln!("skipped: no network of its own is allowed here") };
+    let temporary = ask("temp.example.com", "-o /dev/null http://temp.example.com/a?b=1");
+    let Some(all) = alone(&folder, &(commands.concat() + &temporary)) else {
+        return eprintln!("skipped: no network of its own is allowed here");
+    };
     let wanted = names.map(|name| format!("proof {proof} 200 \n 301 https://{name}/a?b\nhome 200 \n"));
-    assert_eq!(all, wanted.concat(), "{}", fs::read_to_string(folder.join("log")).unwrap());
+    assert_eq!(all, wanted.concat() + " 302 https://temp.example.com/a?b=1\n", "{}", fs::read_to_string(folder.join("log")).unwrap());
     fs::remove_dir_all(folder).unwrap();
 }
 

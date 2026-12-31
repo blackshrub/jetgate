@@ -1,6 +1,7 @@
 //! Reads whatever configuration somebody has, and tells them how it is.
 use crate::{
-    apache, caddy, haproxy, load,
+    allowed::{self, Allowed},
+    apache, caddy, containers, haproxy, load,
     model::{Answer, App, Area, Config, Dialect, Messages, Site, Speaks, Step, To},
     nginx, secret,
     tree::{self, At, Fix, Line, Problem, Sources},
@@ -49,6 +50,47 @@ pub struct Checked {
     pub is_in_front: bool,
     /// Where they have nginx write its messages from the background.
     pub messages: Option<PathBuf>,
+    /// What was read before the sites of containers came along. Only with the line `docker`.
+    pub own: Option<Own>,
+}
+
+/// The files of a configuration as they were read, to put them together again with other containers. Whoever edits a file at that moment
+/// does not see half of it come into use.
+#[derive(Clone)]
+pub struct Own {
+    sources: Sources,
+    lines: Vec<Line>,
+    allowed: Vec<Allowed>,
+}
+
+impl Own {
+    pub(crate) fn new(sources: Sources, lines: Vec<Line>, allowed: Vec<Allowed>) -> Self {
+        Self { sources, lines, allowed }
+    }
+
+    /// The configuration with the sites of these containers, in our own words.
+    pub fn load(&self, containers: &str) -> Checked {
+        let mut sources = self.sources.clone();
+        let (number, mut sites, mut notes) = containers::sites(&mut sources, &self.lines, containers);
+        let mut new = loop {
+            let mut new = Checked::nothing();
+            (new.sources, new.lines) = (sources.clone(), self.lines.iter().chain(&sites).cloned().collect());
+            new.load();
+            if new.problems.is_empty() || sites.is_empty() {
+                break new;
+            }
+            notes.extend(containers::leave_out(&mut sites, &new.problems));
+        };
+        new.notes.extend(notes);
+        if let Some(config) = &mut new.config {
+            allowed::give(config, self.allowed.clone());
+            if let Some(docker) = &mut config.docker {
+                (docker.sites, docker.file) = (containers.to_owned(), number);
+            }
+        }
+        new.own = Some(self.clone());
+        new
+    }
 }
 
 /// Where lines come from that stand on the command line.
@@ -58,7 +100,7 @@ const GIVEN: &str = "-g";
 const SHOWN: usize = 12;
 
 /// The file that a folder begins with.
-fn first_file(path: &Path) -> PathBuf {
+pub(crate) fn first_file(path: &Path) -> PathBuf {
     let names = ["jetgate.conf", "nginx.conf", "angie.conf"];
     names
         .iter()
@@ -105,7 +147,7 @@ fn files_of(folder: &Path) -> Vec<PathBuf> {
 
 /// Reads a configuration in our own words that lies in no file.
 pub fn check_text(name: &str, text: String, given: &str) -> Checked {
-    let mut new = Checked::new();
+    let mut new = Checked::nothing();
     let number = new.sources.add(Path::new(name), text);
     match tree::parse(&new.sources, number) {
         Ok(lines) => new.lines = lines,
@@ -123,7 +165,12 @@ pub fn check(path: &Path) -> Checked {
 
 /// The same, with lines that count before the first one of the file. They are in its language, beside one of Apache or HAProxy in ours.
 pub fn check_with(path: &Path, given: &str) -> Checked {
-    let mut new = Checked::new();
+    check_without(path, given, &[])
+}
+
+/// The same, without the sites of nginx that begin in these places.
+pub(crate) fn check_without(path: &Path, given: &str, without: &[At]) -> Checked {
+    let mut new = Checked::nothing();
     let start = if path.is_dir() { first_file(path) } else { path.to_path_buf() };
     let files = if start.is_dir() { files_of(&start) } else { vec![start.clone()] };
     if files.is_empty() {
@@ -149,7 +196,8 @@ pub fn check_with(path: &Path, given: &str) -> Checked {
             Kind::Haproxy => haproxy::read(&mut new.sources, &files[0]).map(|lines| haproxy::translate(&lines)),
             Kind::Caddy => caddy::read(&mut new.sources, &start),
             Kind::Apache => apache::read(&mut new.sources, &start).map(|lines| apache::translate(&new.sources, &lines)),
-            _ => nginx::read(&mut new.sources, &start).map(|lines| {
+            _ => nginx::read(&mut new.sources, &start).map(|mut lines| {
+                nginx::leave_out(&mut lines, without);
                 (new.is_in_front, new.messages) = (nginx::stays_in_front(&lines), nginx::messages_to(&lines));
                 nginx::translate(&lines)
             }),
@@ -175,8 +223,25 @@ pub fn check_with(path: &Path, given: &str) -> Checked {
             }
         }
     }
-    new.begin_with(given, if path.is_dir() { path } else { path.parent().unwrap_or(Path::new(".")) });
+    let folder = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new(".")) };
+    new.begin_with(given, folder);
+    let allowed = allowed::read(&mut new.sources, folder);
+    if new.kind == Kind::Own
+        && new.problems.is_empty()
+        && new.lines.iter().any(|line| line.name() == containers::WORD)
+        && let Ok(allowed) = &allowed
+    {
+        return Own::new(new.sources, new.lines, allowed.clone()).load(&containers::kept());
+    }
     new.load();
+    match (allowed, &mut new.config) {
+        (Ok(allowed), Some(config)) => allowed::give(config, allowed),
+        (Ok(_), None) => {}
+        (Err(problems), config) => {
+            *config = None;
+            new.problems.extend(problems);
+        }
+    }
     new
 }
 
@@ -226,7 +291,8 @@ pub fn quoted(text: &str) -> String {
 }
 
 impl Checked {
-    fn new() -> Self {
+    /// What is known before anything was read.
+    pub fn nothing() -> Self {
         Self {
             sources: Sources::default(),
             kind: Kind::Own,
@@ -236,6 +302,7 @@ impl Checked {
             config: None,
             is_in_front: false,
             messages: None,
+            own: None,
         }
     }
 
@@ -265,15 +332,62 @@ impl Checked {
         }
     }
 
-    /// The files that were read, each once, with what is in them.
+    /// The files that were read, each once, with what is in them. That of the containers is made by the server, and nobody edits it.
     pub fn files(&self) -> Vec<(&Path, &str)> {
         let mut all: Vec<(&Path, &str)> = Vec::new();
         for (number, path) in self.sources.paths().enumerate() {
-            if path != Path::new(GIVEN) && all.iter().all(|(known, _)| *known != path) {
+            if path != Path::new(GIVEN) && !containers::is_ours(path) && all.iter().all(|(known, _)| *known != path) {
                 all.push((path, self.sources.text(number as u32)));
             }
         }
         all
+    }
+
+    /// Where a rule stands, and what it says there: 120 signs at most, and nothing of a block that it opens or of its neighbours in one.
+    pub fn quote(&self, at: At) -> (String, String) {
+        let line = self.sources.text(at.file).lines().nth((at.line as usize).wrapping_sub(1)).unwrap_or("");
+        (self.sources.place(at), self.setting(line, at.column))
+    }
+
+    /// What many rules say, in the order of their places. A list of a hundred thousand addresses takes one walk through its file.
+    pub fn quotes(&self, all: &[At]) -> Vec<String> {
+        let mut out = Vec::with_capacity(all.len());
+        for of_file in all.chunk_by(|one, next| one.file == next.file) {
+            let (mut lines, mut line, mut number) = (self.sources.text(of_file[0].file).lines(), "", 0);
+            for at in of_file {
+                while number < at.line {
+                    (line, number) = (lines.next().unwrap_or(""), number + 1);
+                }
+                out.push(self.setting(line, at.column));
+            }
+        }
+        out
+    }
+
+    fn setting(&self, line: &str, column: u32) -> String {
+        // Values are written {like this}, and those of nginx ${like_this}. HAProxy and Apache have no blocks on a line.
+        let opens = |&(start, _): &(usize, &str)| match self.kind {
+            Kind::Own | Kind::Caddy => line[start + 1..].chars().next().is_none_or(char::is_whitespace),
+            Kind::Nginx => !line[..start].ends_with('$'),
+            Kind::Apache | Kind::Haproxy => false,
+        };
+        // A block on one line may hold other settings as well, such as a header with a password.
+        let has_blocks = !matches!(self.kind, Kind::Apache | Kind::Haproxy);
+        let start = Some(column as usize).filter(|&start| has_blocks && line.is_char_boundary(start)).unwrap_or(0);
+        let is_inside = line.match_indices('{').take_while(|&(brace, _)| brace < start).any(|brace| opens(&brace));
+        let ends = |&(at, sign): &(usize, &str)| match sign {
+            "{" => opens(&(at, sign)),
+            ";" => is_inside,
+            _ => is_inside && line[..at].ends_with([' ', '\t', ';']),
+        };
+        let end = line.match_indices(['{', ';', '}']).find(|sign| sign.0 >= start && ends(sign)).map_or(line.len(), |(end, _)| end);
+        let text: String = line[start..end].trim().chars().take(120).map(|sign| if sign.is_control() { ' ' } else { sign }).collect();
+        text.trim_end().to_owned()
+    }
+
+    /// The files with keys, passwords and other secrets that the configuration names, as they are named there.
+    pub fn secrets(&self) -> &[PathBuf] {
+        self.config.as_ref().map_or(&[], |config| &config.secrets)
     }
 
     fn load(&mut self) {
@@ -365,13 +479,17 @@ impl Checked {
         let _ = writeln!(out, "Change the lines above, then look again with: jetgate check {}", path.display());
     }
 
+    /// Every site with the line that it begins with: its names, its ports, and what answers there.
+    pub(crate) fn rows(&self) -> Vec<(At, [String; 3])> {
+        let Some(config) = &self.config else { return Vec::new() };
+        let sites = config.sites.iter().enumerate().map(|(number, site)| (site.at, row(config, number, site)));
+        sites.chain(config.streams.iter().enumerate().map(|(number, stream)| (stream.at, stream_row(config, number, stream)))).collect()
+    }
+
     fn sites(&self, path: &Path, shown: usize, out: &mut String) {
-        let Some(config) = &self.config else { return };
+        let rows: Vec<_> = self.rows().into_iter().map(|(_, row)| row).collect();
         let files = self.files().len();
-        let all = config.sites.len() + config.streams.len();
-        let _ = writeln!(out, "{} is valid: {} in {}.\n", path.display(), count(all, "site"), count(files, "file"));
-        let mut rows: Vec<[String; 3]> = config.sites.iter().enumerate().map(|(number, site)| row(config, number, site)).collect();
-        rows.extend(config.streams.iter().enumerate().map(|(number, stream)| stream_row(config, number, stream)));
+        let _ = writeln!(out, "{} is valid: {} in {}.\n", path.display(), count(rows.len(), "site"), count(files, "file"));
         let widths = [0, 1].map(|column| rows.iter().take(shown).map(|row| row[column].chars().count()).max().unwrap_or(0));
         for [names, ports, answer] in rows.iter().take(shown) {
             let _ = writeln!(out, "  {names:0$}  {ports:1$}  {answer}", widths[0], widths[1]);
@@ -494,7 +612,7 @@ fn goes_on(config: &Config, stream: &crate::model::Stream) -> String {
     if stream.tls.is_some() { format!("opens TLS and goes on to {app}") } else { format!("goes on to {app} as it came") }
 }
 
-fn target(config: &Config, to: &To) -> String {
+pub fn target(config: &Config, to: &To) -> String {
     match to {
         To::Group(number) => config.groups.get(*number).map_or(String::new(), |group| group.name.clone()),
         To::Text(text) => text.to_string(),
@@ -593,6 +711,7 @@ pub fn explain(checked: &Checked, url: &str) -> Result<String, String> {
         Some(set) => {
             let mut text: Vec<String> = set.built_in.then(|| "built in".to_owned()).into_iter().collect();
             text.extend(set.files.iter().map(|file| file.display().to_string()));
+            text.extend(set.profiles.iter().map(|profile| format!("with the profile {}", profile.name)));
             if settings.watch {
                 text.push("only written to the log".to_owned());
             }

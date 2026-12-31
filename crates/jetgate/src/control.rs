@@ -80,6 +80,25 @@ impl Control {
 }
 
 impl Call {
+    /// The user who asks. Behind `sudo` it is the one who has logged in.
+    pub fn who(&self) -> String {
+        let mut peer = libc::ucred { pid: 0, uid: u32::MAX, gid: u32::MAX };
+        let mut size = size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: the system writes at most `size` bytes into `peer`, which has room for them. Both live until it returns.
+        unsafe {
+            let (peer, socket) = ((&raw mut peer).cast(), std::os::fd::AsRawFd::as_raw_fd(&self.stream));
+            libc::getsockopt(socket, libc::SOL_SOCKET, libc::SO_PEERCRED, peer, &mut size)
+        };
+        let login = fs::read_to_string(format!("/proc/{}/loginuid", peer.pid)).ok().and_then(|text| text.trim().parse().ok());
+        let user = login.filter(|&user| user != u32::MAX).unwrap_or(peer.uid);
+        let users = fs::read_to_string("/etc/passwd").unwrap_or_default();
+        let name = users.lines().find_map(|line| {
+            let mut parts = line.split(':');
+            parts.next().filter(|_| parts.nth(1).and_then(|number| number.parse().ok()) == Some(user))
+        });
+        name.map_or_else(|| format!("user {user}"), str::to_owned)
+    }
+
     /// Says how it went. Whoever has asked may have left.
     pub fn answer(mut self, result: &Result<String, String>) {
         let (word, Ok(text) | Err(text)) = (if result.is_ok() { "yes" } else { "no" }, result);

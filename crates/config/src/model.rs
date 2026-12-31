@@ -1,5 +1,6 @@
 //! What a configuration means. The server follows this and nothing else, whatever language it was written in.
 use crate::{
+    allowed::Allowed,
     pattern::Pattern,
     quick::Quick,
     tree::At,
@@ -19,6 +20,8 @@ pub struct Config {
     pub workers: Option<usize>,
     /// The words that name a file from the folder of the configuration.
     pub relative: Vec<(At, String)>,
+    /// The files with keys, passwords and other secrets, as the configuration names them.
+    pub secrets: Vec<PathBuf>,
     /// The claims that a text of this configuration names as `{login.NAME}`. A session has to keep them.
     pub login_claims: Vec<String>,
     /// Who the server becomes once it has opened its ports.
@@ -59,8 +62,35 @@ pub struct Config {
     pub issuers: Vec<Issuer>,
     pub dns: Vec<IpAddr>,
     pub cluster: Option<Cluster>,
+    /// Containers may ask for sites with their labels.
+    pub docker: Option<Docker>,
     /// How many blocks there are.
     pub areas: usize,
+}
+
+/// Whom to ask which containers run.
+#[derive(Debug, Clone, Default)]
+pub struct Docker {
+    pub place: DockerPlace,
+    /// Nobody has named the place, so it is no mistake if nothing is there.
+    pub is_usual: bool,
+    /// The sites of the containers in our own words, as they came into this configuration.
+    pub sites: String,
+    /// The number of the file that this text counts as.
+    pub file: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DockerPlace {
+    Socket(PathBuf),
+    /// A name or an address with its port, where something stands in front of the socket and passes on only what may be asked.
+    Tcp(String),
+}
+
+impl Default for DockerPlace {
+    fn default() -> Self {
+        Self::Socket(crate::containers::USUAL.into())
+    }
 }
 
 /// Several servers that share their limits and purges. Each of them has the same lines.
@@ -324,6 +354,10 @@ pub enum Certificate {
         files: Vec<Pair>,
     },
     Files(Vec<Pair>),
+    /// Made by this machine itself, because these names are only known here or in its network. Addresses have no brackets.
+    Local {
+        names: Vec<String>,
+    },
 }
 
 /// The files of a certificate.
@@ -350,6 +384,25 @@ pub struct Issuer {
     pub email: Option<String>,
     /// A key that binds the account to one that exists already.
     pub account: Option<(String, String)>,
+    /// Who changes the DNS of the domains, so that names are proven there.
+    pub dns: Option<Dns>,
+    /// Where `dns` stands.
+    pub at: At,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dns {
+    /// A program.
+    Run(PathBuf),
+    /// A company that hosts the DNS, with the file that holds a token.
+    Token(DnsHost, PathBuf),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsHost {
+    Cloudflare,
+    Hetzner,
+    DigitalOcean,
 }
 
 /// A part of a site: the site itself, or a block for some paths.
@@ -551,6 +604,7 @@ pub struct Respond {
     pub status: u16,
     /// Where a redirect leads, or what the answer says.
     pub text: Option<Text>,
+    pub at: Written,
 }
 
 /// Several addresses that do the same work.
@@ -980,12 +1034,16 @@ pub struct Settings {
     pub limits: Vec<Limit>,
     pub limit_status: u16,
     pub rules: Option<usize>,
+    /// Where those of the above are written that do not say it themselves.
+    pub lines: Lines,
     /// The rules only write into the log, and let everybody pass.
     pub watch: bool,
     /// Which file gets a record about each request that the rules find something in.
     pub rule_log: Option<usize>,
     /// Whether the rules read the answers as well. Nothing: as their files say.
     pub rule_responses: Option<bool>,
+    /// The applications for which they make exceptions.
+    pub profiles: Vec<Profile>,
     /// Whether they read what visitors send over WebSocket.
     pub rule_messages: Messages,
     /// Who is believed about the address of a visitor when a header says it, and that header.
@@ -1188,7 +1246,38 @@ pub enum Expires {
 }
 
 /// Who may come in and who may not, in this order. No addresses: everybody.
-pub type Access = Vec<(bool, Option<Net>)>;
+pub type Access = Vec<(bool, Option<Net>, Written)>;
+
+/// Where a rule is written. Two rules are the same wherever they stand.
+#[derive(Debug, Clone, Copy, Default, Eq)]
+pub struct Written(pub At);
+
+impl PartialEq for Written {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// The lines of the rules that can keep a visitor out. Each one counts only as long as its rule holds.
+/// `access`, `limits`, `token` and `sign_in` know theirs themselves.
+#[derive(Debug, Clone, Copy, Default, Eq)]
+pub struct Lines {
+    pub login: Option<At>,
+    pub ask: Option<At>,
+    pub signed: Option<At>,
+    pub internal: Option<At>,
+    /// Nothing: nobody has chosen a size.
+    pub upload: Option<At>,
+    /// Nothing: nobody has asked for the rules.
+    pub rules: Option<At>,
+}
+
+impl PartialEq for Lines {
+    /// Blocks are the same wherever their lines stand.
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
 
 /// Rules that a request has to pass.
 #[derive(Debug, Clone, Eq)]
@@ -1196,6 +1285,9 @@ pub struct RuleSet {
     /// Those that the server brings with it.
     pub built_in: bool,
     pub files: Vec<PathBuf>,
+    /// What they let through although they find something in it.
+    pub allowed: Vec<Allowed>,
+    pub profiles: Vec<Profile>,
     /// Whether they read the answers as well. Nothing: as the files say.
     pub responses: Option<bool>,
     /// They write records about what they find.
@@ -1208,7 +1300,21 @@ impl PartialEq for RuleSet {
     /// They are the same wherever they are written.
     fn eq(&self, other: &Self) -> bool {
         let same = |set: &Self| (set.built_in, set.responses, set.is_logged);
-        same(self) == same(other) && self.files == other.files
+        same(self) == same(other) && self.files == other.files && self.allowed == other.allowed && self.profiles == other.profiles
+    }
+}
+
+/// The exceptions for an application, by a name that `firewall::profiles` knows.
+#[derive(Debug, Clone, Copy, Eq)]
+pub struct Profile {
+    pub name: &'static str,
+    pub at: At,
+}
+
+impl PartialEq for Profile {
+    /// They are the same wherever they are written.
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
     }
 }
 
@@ -1383,6 +1489,7 @@ pub struct Limit {
     pub waiting: u32,
     /// Only requests that end with one of these numbers count, from one to another. Empty: all of them.
     pub statuses: Vec<(u16, u16)>,
+    pub at: Written,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1585,6 +1692,7 @@ impl Default for Settings {
             hold_answers: None,
             any: false,
             other_methods: None,
+            lines: Lines::default(),
             internal: false,
             upload: 100 << 20,
             is_upload_chosen: false,
@@ -1594,6 +1702,7 @@ impl Default for Settings {
             watch: false,
             rule_log: None,
             rule_responses: None,
+            profiles: Vec::new(),
             rule_messages: Messages::Unread,
             trust: Vec::new(),
             trust_header: None,

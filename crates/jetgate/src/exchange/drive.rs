@@ -12,6 +12,7 @@ use crate::{
     part::Text,
     route::Next,
     spool::{LOOK, Spool},
+    why,
 };
 use config::model::{Answer, Drive};
 use dav::{Depth, Method};
@@ -48,9 +49,23 @@ fn methods(drive: Option<&Drive>) -> String {
 
 /// Does what a program wants. Returns what is to be done instead if that does not work.
 pub async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, drive: &'s Drive, method: Method) -> io::Result<Option<Next<'s>>> {
+    let is_upload = method == Method::Put;
     let said = match serve(client, plan, drive, method).await? {
         Ok(said) => said,
         Err(No(status, line)) => {
+            if matches!(status, 403 | 413) {
+                let (kind, lines) = (if is_upload { why::Kind::Upload } else { why::Kind::File }, plan.known.area.settings.lines);
+                let (at, detail) = match &line {
+                    Some(line) => (None, line.clone()),
+                    None if status == 403 => (None, "The drive does not open what lies there, or what would be replaced.".to_owned()),
+                    None if is_upload => {
+                        let most = plan.known.area.settings.upload;
+                        (lines.upload, format!("The file is larger than the {most} bytes that \"upload\" allows here."))
+                    }
+                    None => (None, format!("The program describes what it wants in more than {LONGEST_WISH} bytes.")),
+                };
+                why::because(&mut plan.known, kind, at, detail);
+            }
             if let Some(line) = line {
                 fault::say(line, &plan.known);
             }
@@ -144,7 +159,7 @@ fn work(known: &Known, drive: &Drive, method: Method) -> Done<Work> {
     let wishes = Wishes {
         matches: list(b"if-match"),
         others: list(b"if-none-match"),
-        since: first(b"if-unmodified-since").and_then(clock::read_date),
+        since: known.single_header(b"if-unmodified-since").and_then(clock::read_date),
     };
     Ok(Work {
         reach: Reach::of(known).ok_or(500)?,

@@ -1,9 +1,12 @@
 //! Several servers behind one application: `<Proxy balancer://shop>` becomes a group.
 use super::{
     Host, Line, Sites, Word, all,
-    proxy::{Target, is_wide},
+    proxy::{Target, is_wide, time},
 };
-use crate::nginx::{make, word};
+use crate::{
+    nginx::{make, word},
+    pattern::Pattern,
+};
 
 /// A balancer, and what the lines that lead to it have to know.
 pub(super) struct Group<'a> {
@@ -66,6 +69,34 @@ fn seconds(line: &Line) -> Option<u32> {
     let parts = line.words.iter().flat_map(|word| word.text.split(';')).filter_map(|part| part.split_once('='));
     let mut ages = parts.filter(|(key, _)| key.trim().eq_ignore_ascii_case("max-age"));
     ages.next().and_then(|(_, age)| age.trim().parse().ok()).filter(|&age| age > 0)
+}
+
+/// The numbers of answers that an expression about `%{REQUEST_STATUS}` accepts, such as `200-299`.
+fn statuses(text: &str) -> Option<Vec<String>> {
+    let text = text.trim().strip_prefix('{')?.strip_suffix('}')?.trim().strip_prefix("%{REQUEST_STATUS}")?.trim();
+    let (sign, value) = text.split_once(' ')?;
+    let value = value.trim();
+    let is_good: Box<dyn Fn(u16) -> bool> = match sign {
+        "=~" | "!~" => {
+            let pattern = value.strip_prefix('/')?.strip_suffix('/')?;
+            let pattern = Pattern::new(pattern, false).ok()?;
+            Box::new(move |status| pattern.is_match(status.to_string().as_bytes()) == (sign == "=~"))
+        }
+        "==" | "=" | "-eq" => {
+            let number: u16 = value.trim_matches(['"', '\'']).parse().ok()?;
+            Box::new(move |status| status == number)
+        }
+        _ => return None,
+    };
+    let mut ranges: Vec<(u16, u16)> = Vec::new();
+    for status in (100..=599).filter(|&status| is_good(status)) {
+        match ranges.last_mut() {
+            Some((_, last)) if *last + 1 == status => *last = status,
+            _ => ranges.push((status, status)),
+        }
+    }
+    let shown = |(first, last): (u16, u16)| if first == last { first.to_string() } else { format!("{first}-{last}") };
+    (!ranges.is_empty()).then(|| ranges.into_iter().map(shown).collect())
 }
 
 fn texts(lines: &[Line]) -> Vec<Vec<&str>> {
@@ -148,6 +179,7 @@ impl<'a> Sites<'a> {
         let mut group = Group { place, group: parts.name.clone(), name: parts.name, servers: Vec::new(), sticky: None, keys: Vec::new() };
         let mut block = Vec::new();
         let mut times = None;
+        let mut check: Option<Option<Line>> = None;
         for (line, words) in parts.servers {
             let Some(target) = self.target(line, words.first()) else { continue };
             let kind = |target: &Target| (target.is_tls, target.is_h2, target.program, target.start().to_owned());
@@ -165,8 +197,15 @@ impl<'a> Sites<'a> {
                 let text = format!("\"{}\" has other times than the first server of its balancer", self.shown(line));
                 self.once(line.at(), text, Some("Write the same timeout= and connectiontimeout= behind every BalancerMember"));
             }
+            let own = self.check(line, words, target.start(), place);
+            let says = |line: &Option<Line>| texts(line.as_slice()).concat().join(" ");
+            if says(check.get_or_insert_with(|| own.clone())) != says(&own) {
+                let text = format!("\"{}\" is checked in another way than the first server of its balancer", self.shown(line));
+                self.once(line.at(), text, Some("Write the same hcmethod=, hcuri= and hcinterval= behind every BalancerMember"));
+            }
             group.servers.push(target);
         }
+        block.extend(check.flatten());
         let (mut pick, mut sticky) = (None, None);
         for key in parts.settings {
             let (name, value) = key.text.split_once('=').unwrap_or((&key.text, ""));
@@ -284,8 +323,9 @@ impl<'a> Sites<'a> {
                         self.once(key.at, text, Some("Write seconds, such as retry=60"));
                     }
                 },
-                // It only names the server in the cookie.
+                // It only names the server in the cookie. `check` reads what begins with `hc`.
                 "route" => {}
+                name if name.starts_with("hc") => {}
                 name => {
                     if matches!(name, "timeout" | "connectiontimeout") {
                         times.push(key.text.to_ascii_lowercase());
@@ -307,6 +347,61 @@ impl<'a> Sites<'a> {
         block.push(Line { words: out, ..Line::default() });
         times.sort_unstable();
         times
+    }
+
+    /// What the server says about its health check, as a line of the group.
+    fn check(&mut self, line: &Line, words: &[Word], start: &str, place: &'a [Line]) -> Option<Line> {
+        let named = |name: &'static str, value: &str| {
+            let mut found = [place, self.main].into_iter().flat_map(|lines| all(lines, name));
+            found.find(|line| line.words.get(1).is_some_and(|word| word.text == value)).map(|line| &line.words[2..])
+        };
+        let split = |word: &Word| word.text.split_once('=').map(|(name, value)| (name.to_ascii_lowercase(), value.to_owned()));
+        let own = |name: &str| words.iter().rev().find_map(|word| Some((word, split(word).filter(|(one, _)| one == name)?.1)));
+        let template = own("hctemplate").and_then(|(_, name)| named("proxyhctemplate", &name)).unwrap_or_default();
+        let find = |name: &str| {
+            let above = || template.iter().rev().find_map(|word| Some((word, split(word).filter(|(one, _)| one == name)?.1)));
+            own(name).or_else(above)
+        };
+        let (about, method) = find("hcmethod")?;
+        let mut out = Vec::new();
+        match &*method.to_ascii_lowercase() {
+            "none" => return None,
+            "tcp" => {}
+            "get" | "get11" | "head" | "head11" | "options" | "options11" => {
+                let path = format!("{start}{}", find("hcuri").map(|(_, uri)| uri).unwrap_or_default());
+                out.push(if path.starts_with('/') { path } else { format!("/{path}") });
+            }
+            _ => {
+                let text = format!("jetgate does not know the health check \"{}\"", about.text);
+                self.once(about.at, text, Some("Write hcmethod=GET with an address such as hcuri=/health, or hcmethod=TCP"));
+                return None;
+            }
+        }
+        let is_asked = !out.is_empty();
+        let every = find("hcinterval").map_or(Some("30s".to_owned()), |(_, value)| time(&value));
+        let count = |name| find(name).map_or(Some(1), |(_, value)| value.parse::<u32>().ok().filter(|&number| number > 0));
+        let (Some(every), Some(fails), Some(passes)) = (every, count("hcfails"), count("hcpasses")) else {
+            let text = format!("\"{}\" has no right number for its health check", self.shown(line));
+            self.once(line.at(), text, Some("Such as: hcinterval=10 hcpasses=2 hcfails=3"));
+            return None;
+        };
+        out.extend(["every", &every, "fails", &fails.to_string(), "passes", &passes.to_string()].map(str::to_owned));
+        if let Some((about, name)) = find("hcexpr").filter(|_| is_asked) {
+            let about = about.clone();
+            let says = named("proxyhcexpr", &name).map(|words| words.iter().map(|word| &*word.text).collect::<Vec<_>>().join(" "));
+            match says.and_then(|says| statuses(&says)) {
+                Some(all) if all == ["200-399"] => {}
+                Some(all) => out.extend(["status".to_owned()].into_iter().chain(all)),
+                None => {
+                    let text = format!("a health check here goes by the status of the answer, and \"{}\" says something else", about.text);
+                    self.once(about.at, text, Some("Write it like: ProxyHCExpr ok {%{REQUEST_STATUS} =~ /^[23]/}"));
+                }
+            }
+        }
+        if is_asked && !method.to_ascii_lowercase().starts_with("get") {
+            self.once(about.at, format!("jetgate asks with GET, and not as \"{}\" says", about.text), None);
+        }
+        Some(make(line, "check", out.into_iter().map(|text| word(&line.words[0], text)).collect()))
     }
 
     /// The balancer that a site means. Its own one comes before one above the sites.

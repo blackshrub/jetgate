@@ -127,6 +127,13 @@ fn the_answer_has_the_form_that_the_visitor_wants() {
         (Binary, "application/grpc-web-text, application/grpc-web", Text),
         (Text, "application/grpc-web, application/grpc-web-text", Text),
         (Text, "application/grpc-web+proto", Binary),
+        (Binary, "application/grpc-web+proto, application/grpc-web-text+proto;q=0", Binary),
+        (Text, "application/grpc-web;q=0.8, application/grpc-web-text; Q=0.5", Binary),
+        (Binary, "application/grpc-web;q=0.8, application/grpc-web-text;q=0.81", Text),
+        (Binary, "application/grpc-web-text;q=0", Binary),
+        (Text, "application/grpc-web-text;q=0, */*", Binary),
+        (Binary, "application/grpc-web;q=0.1, application/*;q=0.001, */*", Binary),
+        (Binary, "application/grpc-web-text;charset=utf-8;q=1.000, application/grpc-web;q=0.999", Text),
     ] {
         assert_eq!(wanted(form, Some(accept.as_bytes())), expected, "{form:?} and {accept:?}");
         assert_eq!(wanted(form, None), form);

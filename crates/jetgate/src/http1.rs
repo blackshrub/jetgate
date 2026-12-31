@@ -178,7 +178,7 @@ impl Client {
                 (self.expects, self.http11, self.chunked) = (r.expects, r.version == b"HTTP/1.1", None);
                 let (plan, used) = (exchange::prepare(setup, visitor, &r), r.used);
                 self.times = Times::new(&plan.settings().times);
-                self.keep_alive = r.keep_alive && self.times.idle > 0 && !server::is_last(visitor);
+                self.keep_alive = r.keep_alive && self.times.idle > 0 && (server::is_leaving() || !server::is_over(visitor));
                 self.held.skip(used);
                 return Some(plan);
             }
@@ -424,12 +424,36 @@ impl Client {
         Duration::from_millis(self.times.send.into())
     }
 
+    /// During a graceful stop, finish requests already read without waiting for any more input.
+    #[inline(never)]
+    fn has_next(&self) -> bool {
+        let bytes = match &self.coming {
+            Coming::Left(left) if *left < self.held.len() as u64 => &self.held[*left as usize..],
+            Coming::Chunked(chunks) if chunks.is_done() => &self.held[..],
+            _ => return false,
+        };
+        let mut fields = http::Fields::new();
+        let Head::Ok(request) = http::request(bytes, &mut fields) else { return false };
+        if request.used > REQUEST_HEAD {
+            return false;
+        }
+        let body = &bytes[request.used..];
+        match request.body {
+            Body::Length(length) => length <= body.len() as u64,
+            Body::Chunked => {
+                let mut chunks = Chunks::default();
+                chunks.read(&mut body.to_vec()).is_some() && chunks.is_done()
+            }
+            Body::UntilClose => false,
+        }
+    }
+
     /// Writes what the client has to know about the connection, and the empty line.
     fn end_head(&mut self, head: &mut Text) {
         // What nobody wanted of the request's body is read afterwards if it is short, and ends the connection if it is not.
         let is_short = !self.expects && matches!(self.coming, Coming::Left(left) if left <= DRAINED);
         self.lingers |= !self.coming.is_over() && !is_short;
-        self.keep_alive &= !self.lingers && !server::is_leaving();
+        self.keep_alive = self.keep_alive && !self.lingers && (!server::is_leaving() || self.has_next());
         if !self.keep_alive {
             head.extend_from_slice(b"connection: close\r\n");
         } else if !self.http11 {

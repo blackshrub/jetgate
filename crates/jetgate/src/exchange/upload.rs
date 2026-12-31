@@ -1,7 +1,7 @@
 //! Takes in the body of a request, and brings it to an application.
-use super::{Client, Plan, fault, fault::Fault, fault_of_client, first_words, script};
+use super::{ANSWER_HEAD, Client, Plan, fault, fault::Fault, fault_of_client, first_words, hints, script};
 use crate::{
-    http::Body,
+    http::{self, Body, Head},
     part::{Part, Pieces, Text},
     runtime::here,
     socket::{Either, Socket, first_of},
@@ -12,6 +12,7 @@ use std::{
     io::{self, ErrorKind, Write},
     mem,
     pin::pin,
+    time::Duration,
 };
 
 /// Without a file, a body is held up to this size if somebody needs it as a whole.
@@ -239,7 +240,57 @@ enum Held {
     Refused,
 }
 
-async fn send_held(plan: &mut Plan<'_>, link: &Socket, framing: Framing) -> io::Result<Held> {
+/// A 1xx response can arrive between any two parts of the upload, even in pieces itself.
+struct Early {
+    http: bool,
+    part: Part,
+}
+
+impl Early {
+    /// Return a final answer to the regular reader. Keep sending the body after an interim one.
+    fn read(&mut self, client: &Client<'_>, plan: &Plan<'_>, link: &Socket, answer: io::Result<Part>) -> Option<io::Result<Part>> {
+        let more = match answer {
+            Ok(more) if self.http && !more.is_empty() => more,
+            other => return Some(other),
+        };
+        let result = self.received(more, |head| hints::hand_on(client, &plan.known, head));
+        if result.is_none() {
+            link.confirm();
+        }
+        result.map(Ok)
+    }
+
+    #[inline(never)]
+    fn received(&mut self, more: Part, mut interim: impl FnMut(&[u8])) -> Option<Part> {
+        if self.part.is_empty() {
+            self.part = more;
+        } else {
+            self.part.append(&more);
+        }
+        while !self.part.is_empty() {
+            let mut fields = http::Fields::new();
+            match http::response(&self.part, false, &mut fields) {
+                Head::Ok(r) if r.status < 200 && r.status != 101 => {
+                    interim(&self.part[..r.head_len]);
+                    self.part.skip(r.head_len);
+                }
+                Head::Partial if self.part.len() < ANSWER_HEAD && self.part.get(9).is_none_or(|&digit| digit == b'1') => break,
+                _ => return Some(mem::replace(&mut self.part, Part::EMPTY)),
+            }
+        }
+        None
+    }
+
+    async fn finish(self, client: &mut Client<'_>, link: &Socket, time: Duration) -> io::Result<Result<Part, Fault>> {
+        if self.part.is_empty() {
+            return first_words(client, link, time).await;
+        }
+        here().limit(time);
+        Ok(Ok(self.part))
+    }
+}
+
+async fn send_held(client: &Client<'_>, plan: &mut Plan<'_>, link: &Socket, framing: Framing, early: &mut Early) -> io::Result<Held> {
     let time = plan.settings().times.app_send;
     let mut kept = Kept::of(plan);
     let mut part = kept.next().await?;
@@ -252,6 +303,7 @@ async fn send_held(plan: &mut Plan<'_>, link: &Socket, framing: Framing) -> io::
         part = kept.next().await?;
         if !part.is_empty()
             && let Either::First(answer) = first_of(pin!(link.receive()), pin!(ready(()))).await
+            && let Some(answer) = early.read(client, plan, link, answer)
         {
             return Ok(Held::Answered(answer));
         }
@@ -260,24 +312,38 @@ async fn send_held(plan: &mut Plan<'_>, link: &Socket, framing: Framing) -> io::
 }
 
 /// Passes on a body while it comes in. Returns the start of the answer, which may come before the body has ended, or what has gone wrong.
-pub async fn send_body(client: &mut Client<'_>, plan: &mut Plan<'_>, link: &Socket, framing: Framing) -> io::Result<Result<Part, Fault>> {
+pub async fn send_body(
+    client: &mut Client<'_>,
+    plan: &mut Plan<'_>,
+    link: &Socket,
+    framing: Framing,
+    http: bool,
+) -> io::Result<Result<Part, Fault>> {
     let settings = plan.settings();
     let times = &settings.times;
     plan.is_spent = true;
-    match send_held(plan, link, framing).await? {
+    let mut early = Early { http, part: Part::EMPTY };
+    match send_held(client, plan, link, framing, &mut early).await? {
         Held::Sent => {}
         Held::Answered(answer) => return Ok(answer.map_err(|e| Fault::silent(&e, times.answer))),
-        Held::Refused => return first_words(client, link, times.answer).await,
+        Held::Refused => return early.finish(client, link, times.answer).await,
     }
     loop {
         here().limit(times.body);
         let from = here().now();
-        let part = match first_of(pin!(link.receive()), pin!(client.body())).await {
-            // Nobody waits for the application as long as the body is not here.
-            Either::First(Err(e)) if e.kind() == ErrorKind::TimedOut => return Ok(Err(Fault::of_client(408))),
-            Either::First(answer) => return Ok(answer.map_err(|e| Fault::silent(&e, times.answer))),
-            Either::Second(Ok(part)) => part,
-            Either::Second(Err(e)) => return Ok(Err(Fault::of_client(fault_of_client(e)?))),
+        // An interim answer does not start another period of waiting for the client.
+        let part = loop {
+            let came = first_of(pin!(link.receive()), pin!(client.body())).await;
+            match came {
+                Either::First(Err(e)) if e.kind() == ErrorKind::TimedOut => return Ok(Err(Fault::of_client(408))),
+                Either::First(answer) => {
+                    if let Some(answer) = early.read(client, plan, link, answer) {
+                        return Ok(answer.map_err(|e| Fault::silent(&e, times.answer)));
+                    }
+                }
+                Either::Second(Ok(part)) => break part,
+                Either::Second(Err(e)) => return Ok(Err(Fault::of_client(fault_of_client(e)?))),
+            }
         };
         // A site that holds nothing may have a body that is never meant to end.
         if settings.hold_requests != Some(0) && plan.crawl.note(from, part.len(), times.body).is_err() {
@@ -296,7 +362,28 @@ pub async fn send_body(client: &mut Client<'_>, plan: &mut Plan<'_>, link: &Sock
         let has_left = is_over && part.is_empty() || link.send(part, false).await.is_ok();
         plan.is_sent = has_left && is_over;
         if !has_left || is_over {
-            return first_words(client, link, times.answer).await;
+            return early.finish(client, link, times.answer).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_interim_head_can_end_in_the_part_that_begins_the_final_answer() {
+        const HINTS: &[u8] = b"HTTP/1.1 103 Early Hints\r\nLink: </one.css>\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n";
+        const FINAL: &[u8] = b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok";
+        for split in 0..=HINTS.len() {
+            let mut early = Early { http: true, part: Part::EMPTY };
+            let mut seen = Vec::new();
+            let mut note = |head: &[u8]| seen.extend_from_slice(head);
+            assert!(early.received(Part::fixed(&HINTS[..split]), &mut note).is_none());
+            let rest = Text::from([&HINTS[split..], FINAL].concat());
+            let final_answer = early.received(rest.into(), note).unwrap();
+            assert_eq!(seen, HINTS);
+            assert_eq!(&*final_answer, FINAL);
         }
     }
 }

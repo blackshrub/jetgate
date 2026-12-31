@@ -62,32 +62,121 @@ The message names the application, the reason and a request that failed:
 
 ## A visitor is refused
 
-A refusal by the firewall is one line in the journal, with the number of the rule in `id`, and what it found in `data`:
+The page of a refused visitor shows a reference number. `jetgate why` names what refused the request, the line of the configuration, and
+what to write if that was a mistake:
+
+```text
+$ jetgate why "1212"
+Refusal 1 212, 2026-12-29 06:58:58 UTC
+
+Visitor      203.0.113.7
+Request      GET http://example.org/admin/reports
+Answer       403
+Request ID   4a1ce512d5bee60a10588161bc2e7406
+Refused by   /etc/jetgate/jetgate.conf:8
+             deny all
+Reason       This address may not come in here.
+
+If that was a mistake, write this in a line of its own above that line, within the same braces:
+             allow 203.0.113.7
+```
+
+- `jetgate why` without a number lists the last 20 refusals, the newest first. A site with an error page of its own shows no number, but its
+  refusals are in this list.
+- Refusals are stored in files that each cover up to one day. A file expires 30 days after its last refusal. The oldest files go sooner
+  if the total reaches 64 MB. Expired files are removed on startup, on writes and hourly while idle.
+  A refusal contains the address of the visitor and the page without the query. A refusal by
+  the firewall also contains up to 100 characters of what a rule has found, without passwords, tokens and cookies.
+- `--json` returns the same facts for scripts.
+
+If the event counter is damaged, jetgate uses the remaining logs to resume numbering. If all logs have expired, jetgate continues
+serving requests without issuing reference numbers. The warning names the folder. Restore its last valid `numbers` file and run
+`jetgate restart`. Deleting the file can cause an old reference number to be issued again.
+
+A refusal by the firewall is also one line in the journal, with the number of the rule in `id`, and what it found in `data`:
 
 ```text
 firewall: client 203.0.113.9 refused at shop.example.com GET /search: ... [id "942100"] [msg "SQL Injection Attack Detected via libinjection"] [data "Matched Data: s&1c found within ARGS:id: 1' OR 1=1--"] ...
 ```
 
-If the request was legitimate, exclude the one field from the one rule, and leave everything else in force. Write this into a file such as
-`/etc/jetgate/own.conf`:
+### The firewall was wrong
 
-```modsecurity
-SecRuleUpdateTargetById 942100 "!ARGS:id"
+A comment about databases can look like an attack on one. `jetgate allow` with the reference number lets that request through:
+
+```text
+$ sudo jetgate allow 4 821 093
+
+   jetgate allow   Refusal 4 821 093, 2026-12-30 14:02:11 UTC
+
+  Visitor   203.0.113.9
+  Request   POST https://shop.example.com/comment/17
+
+  Refused   This looks like a command for a database.
+    in      the field "text"
+    found   1' or '1'='1 is what the book explains
+    rule    942100 SQL Injection Attack Detected via libinjection
+
+  ? Where should this be let through from now on?
+  › At /comment/*, where * is any number or name   the field "text"
+    Only at /comment/17                            the field "text"
+    On all pages of shop.example.com               the field "text"
+    Nowhere                                        nothing changes
 ```
 
-The site then names the file:
+The choice holds at once, for this rule and this field only. The same field stays protected against every other kind of attack, and the
+last line names the command that takes the exception back.
 
-```jetgate
-shop.example.com {
-  app 127.0.0.1:3000
-  rules on own.conf
-}
+- When the request looks like a real attack, for example a path to the passwords of the server, the page says so and suggests `Nowhere`.
+- `--try` only shows the lines. `--yes` takes the first suggestion without a question, and `--json` is for scripts.
+- `jetgate allow` without a number lists all exceptions.
+
+The exceptions stand in `allowed.rules` beside the configuration, also beside one of nginx, Apache, HAProxy or Caddy. You can write them by
+hand. Each line has the site and the address, the number of the rule, and the part of the request. `*` stands for any text, and a line
+without a part switches the rule off for that address:
+
+```text
+shop.example.com/comment/*  942100  ARGS:text
+shop.example.com/api/*      920420
+*/search                    942100  ARGS:q
 ```
+
+- `ARGS:NAME` is a field of a form, of the address or of JSON, `REQUEST_COOKIES:NAME` a cookie, and `REQUEST_HEADERS:NAME` a header.
+- A line with a mistake changes nothing: `jetgate check` names it, and a running server goes on as before.
+- For conditions of any kind, [write a rule file](firewall.md#custom-rules-and-exceptions).
 
 - `rules log /var/log/jetgate/firewall.log` records [the complete request](firewall.md#audit-log), if the line in the journal is not enough.
 - `rules watch` permits everything and only logs. It is meant for the first days of a site whose forms contain program code, and not as a
-  permanent solution.
-- If no such line exists, `allow`, `deny`, `login` or a condition refused the request. `jetgate explain` names the block that answers.
+  permanent solution. `jetgate why` lists what would have been refused as `watched`, so the exceptions can be there before the firewall
+  refuses anything.
+- If no such line exists, `allow`, `deny`, `login`, a limit or a condition refused the request. `jetgate why` names it, and
+  `jetgate explain` shows the block that answers.
+
+## Try it as this visitor
+
+`jetgate explain` tries the request of one visitor with the configuration as it stands in the files, also before `jetgate reload`. It
+says whether the visitor gets in, and which line decides:
+
+```sh
+jetgate explain example.org/admin --from 203.0.113.7
+```
+
+```text
+example.org/admin on port 443
+
+  site      example.org  (/etc/jetgate/jetgate.conf:1)
+  block     /admin*  (/etc/jetgate/jetgate.conf:7)
+  result    403, refused
+  because   /etc/jetgate/jetgate.conf:9   deny all
+            This address may not come in here.
+```
+
+- `--from` names the address of the visitor, `--method` a method other than GET, and `--header "NAME: VALUE"` a header of the request.
+  `--header` may stand several times. A path at the end tries another configuration, for example `new/jetgate.conf`.
+- No server has to run, no application is asked, and nothing is counted or logged.
+- What only the running server knows stays open: how much of a limit is used, what the application answers, and what a server behind `ask`
+  or the provider of a sign-in decides.
+- The request is tried without a body and without a certificate of the visitor. Rules for these two do not decide here.
+- The command ends with 0 if it has an answer, also if that is a refusal, and with 1 if the configuration or the request has a mistake.
 
 ## An upload is refused
 

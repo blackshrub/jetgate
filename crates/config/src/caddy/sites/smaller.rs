@@ -27,17 +27,30 @@ pub(super) fn listens(bound: &[Word], port: u16, tls: bool) -> impl Iterator<Ite
     })
 }
 
-/// How many bytes Caddy means. MB are 1,000,000 of them, and MiB 1,048,576.
-fn bytes(text: &str) -> Option<u64> {
+/// Keep the original unit only when it means the same number of bytes. Caddy counts 1,000,000 per MB and 1,048,576 per MiB.
+pub(super) fn byte_limit(text: &str, zero: &str) -> Option<String> {
     let end = text.find(|c: char| !matches!(c, '0'..='9' | '.' | ',')).unwrap_or(text.len());
     let unit = text[end..].trim().to_lowercase();
     let (step, letter) = match unit.strip_suffix("ib").or_else(|| unit.strip_suffix('i')) {
-        Some(letter) => (1024.0_f64, letter),
-        None => (1000.0, unit.strip_suffix('b').unwrap_or(&unit)),
+        Some(letter) => (1024_u64, letter),
+        None => (1000, unit.strip_suffix('b').unwrap_or(&unit)),
     };
     let steps = ["", "k", "m", "g", "t"].iter().position(|own| *own == letter)?;
-    let number: f64 = text[..end].replace(',', "").parse().ok()?;
-    Some((number * step.powi(steps as i32)) as u64)
+    let scale = step.pow(steps as u32);
+    let number = text[..end].replace(',', "");
+    let (whole, fraction) = number.split_once('.').unwrap_or((&number, ""));
+    if whole.is_empty() && fraction.is_empty() || !fraction.bytes().all(|digit| digit.is_ascii_digit()) {
+        return None;
+    }
+    let whole = if whole.is_empty() { 0 } else { whole.parse::<u64>().ok()? };
+    // Count the fractional bytes from right to left so that 1.001 kB stays exactly 1001 bytes.
+    let extra = fraction.bytes().rev().fold(0, |rest, digit| (u64::from(digit - b'0') * scale + rest) / 10);
+    let bytes = whole.checked_mul(scale)?.checked_add(extra)?;
+    Some(match bytes {
+        0 => zero.to_owned(),
+        _ if load::size(text) == Some(bytes) => text.to_owned(),
+        _ => bytes.to_string(),
+    })
 }
 
 impl Sites<'_> {
@@ -222,19 +235,11 @@ impl Sites<'_> {
     }
 
     fn size(&mut self, size: &Word) -> Option<Word> {
-        let Some(bytes) = bytes(&size.text) else {
+        let Some(limit) = byte_limit(&size.text, "unlimited") else {
             self.wrong(size.at, format!("\"{}\" is not a size", size.text), "Write a number and a unit, such as 10MB");
             return None;
         };
-        let own = load::size(&size.text);
-        if own.is_some_and(|own| own != bytes) {
-            self.note(size.at, "units such as MB count 1024 here and 1000 in Caddy, so this limit is a little higher");
-        }
-        Some(match own {
-            _ if bytes == 0 => word(size, "unlimited"),
-            Some(_) => size.clone(),
-            None => word(size, bytes.to_string()),
-        })
+        Some(word(size, limit))
     }
 
     /// What stands behind "compress" for all lines "encode" of a site.

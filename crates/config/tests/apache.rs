@@ -392,6 +392,20 @@ fn visitors_need_a_certificate_if_the_whole_site_says_so() {
 }
 
 #[test]
+fn temporary_redirects_survive_a_matching_https_site() {
+    let one = "ServerName example.com";
+    for (name, rule) in [
+        ("temporary", "Redirect temp / https://example.com/"),
+        ("implicit", "Redirect / https://example.com/"),
+        ("match", "RedirectMatch ^/(.*)$ https://example.com/$1"),
+        ("rewritten", "RewriteEngine On\nRewriteRule ^/?(.*)$ https://%{HTTP_HOST}/$1 [R=302,L]"),
+    ] {
+        let (lines, notes) = said(name, &with_https(one, rule));
+        assert!(lines.contains("http://example.com") && lines.contains("302"), "{name}: {lines} {notes:?}");
+    }
+}
+
+#[test]
 fn a_site_that_only_sends_people_to_https_stays_out() {
     let certbot = "RewriteEngine on\nRewriteCond %{SERVER_NAME} =www.example.com [OR]\nRewriteCond %{SERVER_NAME} =example.com\n\
          RewriteRule ^ https://%{SERVER_NAME}%{REQUEST_URI} [END,NE,R=permanent]";
@@ -400,7 +414,7 @@ fn a_site_that_only_sends_people_to_https_stays_out() {
     let two = "ServerName example.com\nServerAlias www.example.com";
     for (name, names, lines) in [
         ("way-plain", one, "Redirect permanent / https://example.com/"),
-        ("way-match", one, "RedirectMatch ^/(.*)$ https://example.com/$1"),
+        ("way-match", one, "RedirectMatch permanent ^/(.*)$ https://example.com/$1"),
         ("way-certbot", two, certbot),
         ("way-by-hand", two, by_hand),
     ] {
@@ -613,7 +627,7 @@ fn a_folder_beside_an_answer_is_never_sent() {
 
 /// The rules for visitors that hold for an address, as the server reads them.
 fn rules(text: &str, path: &str) -> String {
-    at(text, path, |settings| format!("{:?}", settings.access))
+    at(text, path, |settings| format!("{:?}", settings.access.iter().map(|(allow, net, _)| (allow, net)).collect::<Vec<_>>()))
 }
 
 /// What the server gets for an address.
@@ -2517,7 +2531,6 @@ fn a_balancer_that_a_group_cannot_replace_is_refused() {
         ("balancer-key", shop("ping=5", ""), "nothing like \"ping=5\""),
         ("balancer-method", shop("", "ProxySet lbmethod=heartbeat\n"), "lbmethod=bybusyness"),
         ("balancer-cookie", shop("", "ProxySet stickysession=JSESSIONID|jsessionid\n"), "pick by {cookie.JSESSIONID}"),
-        ("balancer-door", shop("", "Require ip 10.0.0.0/8\n"), "<Location> that leads to the balancer"),
         ("balancer-host", shop("", "").replace("ProxyPreserveHost On\n", ""), "Write ProxyPreserveHost On"),
         (
             "balancer-manager",
@@ -2662,4 +2675,219 @@ fn a_word_that_is_new_behind_a_line_is_said() {
         assert_eq!(problems(line).iter().map(|text| text.to_ascii_lowercase()).collect::<Vec<_>>(), [text.to_ascii_lowercase()]);
     }
     assert_eq!(problems("Options -Indexes +FollowSymLinks\nProxyPreserveHost On\nProxyTimeout 60"), Vec::<String>::new());
+}
+
+/// The lines of the site, without the site itself, and what was said about them.
+fn inside_one(name: &str, lines: &str) -> (String, Vec<String>) {
+    let (text, notes) = said(name, &one_site(lines));
+    let start = text.find("{\n").map_or(text.len(), |start| start + 2);
+    (text[start..].trim_end_matches("}\n").replace("    ", ""), notes)
+}
+
+#[test]
+fn servers_in_front_say_who_the_visitor_is() {
+    let own =
+        "RemoteIPHeader CF-Connecting-IP\nRemoteIPTrustedProxy 173.245.48.0/20 10.1 2400:cb00::/32\nRemoteIPInternalProxy localhost\n";
+    let (lines, notes) = inside_one("fronts", own);
+    assert_eq!(lines, "trust 173.245.48.0/20 10.1.0.0/16 2400:cb00::/32 127.0.0.1 ::1 from CF-Connecting-IP\n");
+    assert_eq!(notes, [""; 0]);
+
+    // A site takes from above what it does not say itself.
+    let above = format!("RemoteIPInternalProxy 10.0.0.5\nRemoteIPHeader X-Real-IP\n{}", one_site("RemoteIPHeader X-Forwarded-For\n"));
+    let (lines, _) = said("fronts-above", &above);
+    assert!(lines.contains("trust 10.0.0.5 from X-Real-IP\n"), "{lines}");
+    assert!(lines.contains("    trust 10.0.0.5 from X-Forwarded-For\n"), "{lines}");
+
+    // Apache believes everybody then. We believe nobody, and say so.
+    let (lines, notes) = inside_one("fronts-all", "RemoteIPHeader X-Forwarded-For\n");
+    assert_eq!(lines, "");
+    assert!(notes[0].contains("believes none of them"), "{notes:?}");
+    let (lines, notes) = inside_one("fronts-none", "RemoteIPTrustedProxy 10.0.0.5\n");
+    assert_eq!(lines, "");
+    assert!(notes[0].contains("does nothing, because no line RemoteIPHeader"), "{notes:?}");
+
+    let site = one_site("RemoteIPHeader X-Forwarded-For\nRemoteIPTrustedProxyList conf/proxies.txt\n");
+    let text = format!("ServerRoot /etc/apache2\n{site}");
+    let (folder, checked) =
+        folder("fronts-list", &[("httpd.conf", &text), ("conf/proxies.txt", "10.0.0.5 # one\n# none\n10.0.0.6 10.0.0.7\n")]);
+    // The folder of the test is not /etc/apache2, so the file is not there.
+    assert!(checked.report(&folder, true).contains("/etc/apache2/conf/proxies.txt cannot be read"), "{}", checked.report(&folder, true));
+}
+
+#[test]
+fn a_port_with_the_proxy_protocol_has_it_for_all_its_sites() {
+    let sites = "Listen 8080\nListen 80\n<VirtualHost *:8080>\nServerName a.example.com\nRemoteIPProxyProtocol On\n</VirtualHost>\n\
+        <VirtualHost *:8080>\nServerName b.example.com\n</VirtualHost>\n<VirtualHost *:80>\nServerName c.example.com\n</VirtualHost>\n";
+    let (lines, _) = said("fronts-protocol", sites);
+    let expected = "a.example.com {\n    listen 8080 proxy default\n}\n\nb.example.com {\n    listen 8080 proxy\n}\n\n\
+        http://c.example.com, http://* {}\n";
+    assert_eq!(lines, expected);
+    let (lines, _) = said("fronts-protocol-usual", &one_site("RemoteIPProxyProtocol On\n"));
+    assert_eq!(lines, "example.com {\n    listen 80 proxy default\n}\n");
+}
+
+#[test]
+fn lines_about_the_server_itself() {
+    let text = format!(
+        "GracefulShutdownTimeout 90\nH2Push on\nH2ModernTLSOnly off\nThreadStackSize 1\n{}",
+        one_site("H2EarlyHints off\nServerPath /a\nStrictHostCheck ON\n")
+    );
+    let (lines, notes) = said("server-itself", &text);
+    assert_eq!(lines, "finish-within 90s\n\nhttp://example.com {\n    early-hints off\n}\n");
+    let done = "jetgate does this by itself or has no use for it: H2EarlyHints, H2ModernTLSOnly, H2Push, ThreadStackSize";
+    assert_eq!(notes, [done, "only browsers from before 2010 need this: ServerPath"]);
+    for (name, line, expected) in [
+        ("error", "Error \"Copy the example first\"\n", "the file says itself that something is not right: Copy the example first"),
+        ("windows", "ISAPIFakeAsync on\n", "Apache does not know \"ISAPIFakeAsync on\" on Linux either"),
+        ("name-in-front", "RemoteIPHeader A\nRemoteIPTrustedProxy proxy.internal\n", "\"proxy.internal\" is not an address"),
+        ("told", "RemoteIPHeader A\nRemoteIPTrustedProxy 10.0.0.1\nRemoteIPProxiesHeader B\n", "which servers the request came through"),
+        ("exceptions", "RemoteIPProxyProtocol On\nRemoteIPProxyProtocolExceptions 10.0.0.1\n", "a port of their own"),
+    ] {
+        let (folder, checked) = folder(&format!("server-{name}"), &[("httpd.conf", &one_site(line))]);
+        let report = checked.report(&folder, true);
+        assert!(!checked.is_fine() && report.contains(expected), "{name}: {report}");
+    }
+}
+
+#[test]
+fn who_answers_can_be_said_in_the_rarer_ways() {
+    let keeps = "ProxyPreserveHost On\n";
+    let mut wrong = String::new();
+    for (name, lines, expected, note) in [
+        (
+            "way-pattern",
+            "ProxyPassMatch ^/(app|api)/(.*)$ http://10.0.0.5:8080/$1/$2 timeout=20\n",
+            "/app/* {\napp http://10.0.0.5:8080\ntimeout answer 20s\n}\n/api/* {\napp http://10.0.0.5:8080\ntimeout answer 20s\n}\n",
+            "",
+        ),
+        (
+            "way-section",
+            "<LocationMatch \"^/api/(.*)$\">\nProxyPassMatch http://10.0.0.5:8080/v2/$1\n</LocationMatch>\n",
+            "/api/* {\napp http://10.0.0.5:8080/v2/\n}\n",
+            "",
+        ),
+        (
+            "way-set",
+            "ProxyPass / http://10.0.0.5:8080/ timeout=9\nProxySet http://10.0.0.5:8080 timeout=300\n\
+             <Proxy http://10.0.0.5:8080>\nProxySet connectiontimeout=3\nRequire ip 10.0.0.0/8\n</Proxy>\n",
+            "app http://10.0.0.5:8080\ntimeout connect 3s\ntimeout answer 300s\nallow 10.0.0.0/8\n",
+            "",
+        ),
+        (
+            "way-above",
+            "<Proxy http://10.0.0.5:8080>\nProxySet timeout=7\n</Proxy>\nProxyPass / http://10.0.0.5:8080/a/ timeout=9\n",
+            "app http://10.0.0.5:8080/a/\ntimeout answer 7s\n",
+            "Apache leaves \"timeout=9\" out here, because line 5 says before",
+        ),
+        ("way-nobody", "ProxySet http://10.0.0.9 timeout=7\nProxyPass / http://10.0.0.5/\n", "app http://10.0.0.5\n", "does nothing"),
+        (
+            "way-part",
+            "<Proxy \"http://10.0.0.5/admin/*\">\nRequire ip 10.0.0.0/8\n</Proxy>\nProxyPass / http://10.0.0.5/\n",
+            "app http://10.0.0.5\n/admin/* {\nallow 10.0.0.0/8\n}\n",
+            "",
+        ),
+        (
+            "way-balancer",
+            "<Proxy balancer://shop>\nBalancerMember http://10.0.0.5:8080\nRequire ip 10.0.0.0/8\n</Proxy>\nProxyPass / balancer://shop/\n",
+            "10.0.0.5:8080 pause 60s\n}\nhttp://example.com, http://* {\napp http://shop\nallow 10.0.0.0/8\n",
+            "",
+        ),
+        // What `<Location>` says comes later and counts.
+        (
+            "way-later",
+            "<Location />\nRequire ip 192.168.0.0/16\n</Location>\nProxyPass / http://10.0.0.5/\n\
+             <ProxyMatch \"^http://10\\.0\\.0\\.5/.*\">\nRequire ip 10.0.0.0/8\n</ProxyMatch>\n",
+            "app http://10.0.0.5\nallow 192.168.0.0/16\n",
+            "",
+        ),
+        (
+            "way-status",
+            "DocumentRoot /var/www\nRemoveHandler .cgi\n<Location /server-status>\nSetHandler server-status\nRequire ip 10.0.0.0/8\n</Location>\n",
+            "files /var/www\n/server-status {\nallow 10.0.0.0/8\nmetrics\n}\n/server-status/* {\nallow 10.0.0.0/8\nmetrics\n}\n",
+            "the numbers of jetgate",
+        ),
+        // The application answers for this address too.
+        (
+            "way-no-status",
+            "ProxyPass / http://10.0.0.5/\n<Location /server-status>\nSetHandler server-status\n</Location>\n",
+            "app http://10.0.0.5\n",
+            "the numbers of jetgate",
+        ),
+        (
+            "way-kept-status",
+            "ProxyPass /server-status !\nProxyPass / http://10.0.0.5/\n<Location /server-status>\nSetHandler server-status\n</Location>\n",
+            "app http://10.0.0.5\n/server-status {\nmetrics\n}\n/server-status/* {\nmetrics\n}\n",
+            "the numbers of jetgate",
+        ),
+    ] {
+        let (text, notes) = inside_one(name, &format!("{keeps}{lines}"));
+        let is_said = if note.is_empty() { notes.is_empty() } else { notes.iter().any(|one| one.contains(note)) };
+        if text.replace("\n\n", "\n") != expected.trim_end_matches("}\n") || !is_said {
+            wrong += &format!("{name}:\n{text}{notes:?}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+#[test]
+fn servers_of_a_balancer_are_asked_how_they_are() {
+    let server =
+        |keys: &str| format!("BalancerMember http://10.0.0.5:8080 retry=10 {keys}\nBalancerMember http://10.0.0.6:8080 retry=10 {keys}\n");
+    let site = |above: &str, members: &str| {
+        format!("ProxyPreserveHost On\n{above}<Proxy balancer://shop>\n{members}</Proxy>\nProxyPass / balancer://shop/\n")
+    };
+    let mut wrong = String::new();
+    for (name, above, keys, expected) in [
+        ("health", "", "hcmethod=GET hcuri=/health", "check /health every 30s fails 1 passes 1\n"),
+        ("health-tcp", "", "hcmethod=TCP hcinterval=5 hcpasses=2 hcfails=3", "check every 5s fails 3 passes 2\n"),
+        (
+            "health-template",
+            "ProxyHCExpr ok {%{REQUEST_STATUS} =~ /^[24]/}\nProxyHCTemplate usual hcmethod=GET hcuri=/up hcexpr=ok hcinterval=10\n",
+            "hctemplate=usual hcinterval=2",
+            "check /up every 2s fails 1 passes 1 status 200-299 400-499\n",
+        ),
+        ("health-none", "", "hcmethod=None", ""),
+    ] {
+        let (text, notes) = said(name, &one_site(&site(above, &server(keys))));
+        if !text.contains(expected) || !notes.is_empty() || expected.is_empty() && text.contains("check") {
+            wrong += &format!("{name}:\n{text}{notes:?}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+#[test]
+fn what_a_proxy_section_cannot_say_here_is_a_mistake() {
+    let mut wrong = String::new();
+    for (name, lines, part) in [
+        (
+            "way-below",
+            "DocumentRoot /srv\n<Proxy *>\nRequire ip 10.0.0.0/8\n</Proxy>\nProxyPass /a !\nProxyPass / http://10.0.0.5/\n",
+            "but not for all",
+        ),
+        (
+            "way-letters",
+            "<Proxy http://10.0.0.5/ad>\nRequire ip 10.0.0.0/8\n</Proxy>\nProxyPass / http://10.0.0.5/\n",
+            "a part of the addresses",
+        ),
+        ("way-names", "ProxyPassMatch ^/(.*\\.gif)$ http://10.0.0.5/$1\n", "cannot translate"),
+        ("way-unnamed", "ProxyPass / http://10.0.0.5/\nProxySet timeout=5\n", "does not name the application"),
+        (
+            "way-checks",
+            "<Proxy balancer://a>\nBalancerMember http://10.0.0.5 hcmethod=TCP\nBalancerMember http://10.0.0.6\n</Proxy>\nProxyPass / balancer://a/\n",
+            "checked in another way",
+        ),
+        (
+            "way-body",
+            "ProxyHCExpr up {hc('body') =~ /up/}\n<Proxy balancer://a>\nBalancerMember http://10.0.0.5 hcmethod=GET hcexpr=up\n</Proxy>\nProxyPass / balancer://a/\n",
+            "goes by the status",
+        ),
+    ] {
+        let (folder, checked) = folder(name, &[("httpd.conf", &one_site(&format!("ProxyPreserveHost On\n{lines}")))]);
+        let said = checked.report(&folder, true);
+        if checked.is_fine() || !said.contains(part) {
+            wrong += &format!("{name}:\n{said}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
 }

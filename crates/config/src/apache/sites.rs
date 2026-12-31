@@ -9,6 +9,7 @@ use crate::{
 use std::collections::HashSet;
 
 mod folders;
+mod fronts;
 mod groups;
 mod headers;
 mod https;
@@ -19,6 +20,7 @@ mod marks;
 mod parts;
 mod paths;
 mod php;
+mod plain;
 mod proxy;
 mod rewrite;
 mod sections;
@@ -26,6 +28,7 @@ mod smaller;
 mod usual;
 
 use marks::Asker;
+pub use plain::Plain;
 
 /// What this version cannot translate yet, and what each group decides.
 /// Whoever translates one of these names takes it out of here.
@@ -33,20 +36,7 @@ const LATER: &[(&str, &[&str])] = &[
     ("It can decide who may see what, so nothing goes on without it", &["If", "ElseIf", "Else", "SSLRequire", "SSLOptions"]),
     (
         "It decides who answers, so nothing goes on without it",
-        &[
-            "Proxy",
-            "ProxyMatch",
-            "ProxyPassMatch",
-            "ProxySet",
-            "BalancerMember",
-            "SetHandler",
-            "AddHandler",
-            "RemoveHandler",
-            "Action",
-            "ScriptAlias",
-            "ScriptAliasMatch",
-            "RewriteMap",
-        ],
+        &["ProxyPassMatch", "BalancerMember", "SetHandler", "AddHandler", "Action", "ScriptAlias", "ScriptAliasMatch", "RewriteMap"],
     ),
 ];
 
@@ -62,7 +52,22 @@ const BY_ITSELF: &str = " secdatadir sectmpdir secauditengine secauditlog secaud
     deflatecompressionlevel deflatebuffersize deflatememlevel deflatewindowsize deflatefilternote \
     deflatealteretag deflateinflatelimitrequestbody deflateinflateratiolimit deflateinflateratioburst brotlicompressionquality \
     brotlicompressionwindow brotlicompressionmaxinputblock brotlialteretag brotlifilternote ssietag ssilastmodified ssiaccessenable \
-    davlockdb davgenericlockdb davmintimeout davdepthinfinity davlockdiscovery davbasepath cgipassauth proxyfcgibackendtype ";
+    davlockdb davgenericlockdb davlockdbtype davmintimeout davdepthinfinity davlockdiscovery davbasepath cgipassauth proxyfcgibackendtype \
+    h2copyfiles h2direct h2earlyhint h2earlyhints h2maxdataframelen h2maxheaderblocklen h2maxsessionstreams h2maxstreamerrors h2maxworkeridleseconds \
+    h2maxworkers h2minworkers h2moderntlsonly h2outputbuffering h2padding h2proxyrequests h2push h2pushdiarysize h2pushpriority \
+    h2pushresource h2serializeheaders h2streammaxmemsize h2streamtimeout h2tlscooldownsecs h2tlswarmupsize h2upgrade h2websockets \
+    h2windowsize enableexceptionhook listencoresbucketsratio listentcpdeferaccept receivebuffersize sendbuffersize startthreads \
+    threadstacksize flushmaxpipelined flushmaxthreshold httpprotocoloptions limitrequestline limitxmlrequestbody maxrangeoverlaps \
+    maxrangereversals maxranges mergetrailers protocol registerhttpmethod seerequesttail allowencodedslashes addmoduleinfo bufferedlogs \
+    logiotrackttfb cachefile mmapfile memcacheconnttl redisconnpoolttl redistimeout dumpioinput dumpiooutput identitychecktimeout \
+    buffersize directorycheckhandler authncachecontext authncacheenable authncacheprovidefor authncachesocache authncachetimeout \
+    balancerpersist balancerinherit balancergrowth proxyiobuffersize proxyreceivebuffersize proxy100continue proxybadheader \
+    proxymaxforwards proxystatus proxyhctpsize proxywebsocketfallbacktoproxyhttp ";
+
+/// What Apache itself only knows on Windows, NetWare or Solaris, or when it is built to look into the server.
+const NOT_ON_LINUX: &str = " isapiappendlogtoerrors isapiappendlogtoquery isapicachefile isapifakeasync isapilognotsupported \
+    isapireadaheadbuffer nwssltrustedcerts nwsslupgradeable securelisten maxthreads dtraceprivileges privilegesmode vhostcgiprivs \
+    vhostgroup vhostprivs vhostsecure vhostuser gprofdir example scriptinterpretersource ";
 
 /// What `translate` looks at in its own places.
 pub(super) const DONE: &str = " rewriteengine rewritebase rewritecond rewriterule rewriteoptions secruleengine accessfilename customlog transferlog logformat directoryindex redirect redirectmatch redirectpermanent redirecttemp alias aliasmatch errordocument \
@@ -77,7 +82,9 @@ pub(super) const DONE: &str = " rewriteengine rewritebase rewritecond rewriterul
     proxypass proxypassreverse proxypassreversecookiedomain proxypassreversecookiepath proxypreservehost \
     proxyrequests proxysourceaddress proxytimeout proxyerroroverride proxyvia proxyaddheaders sslproxyengine sslproxyverify \
     sslproxycacertificatefile sslproxycacertificatepath sslproxymachinecertificatefile sslproxycheckpeername \
-    sslproxycheckpeercn sslproxycheckpeerexpire sslproxycarevocationcheck sslproxycarevocationfile sslproxycarevocationpath ";
+    sslproxycheckpeercn sslproxycheckpeerexpire sslproxycarevocationcheck sslproxycarevocationfile sslproxycarevocationpath \
+    remoteipheader remoteipinternalproxy remoteipinternalproxylist remoteiptrustedproxy remoteiptrustedproxylist remoteipproxyprotocol \
+    stricthostcheck gracefulshutdowntimeout proxyhcexpr proxyhctemplate ";
 
 /// What is about the messages of the server itself.
 const MESSAGES: &str = " errorlog errorlogformat loglevel ";
@@ -91,12 +98,14 @@ struct Host<'a> {
     tls: bool,
     /// It takes what nobody else wants, because it comes first on its port.
     first: bool,
+    /// The server in front says who comes, with the PROXY protocol.
+    told: bool,
 }
 
 impl Host<'_> {
     /// It answers at the usual port of all addresses, and nowhere else.
     fn is_usual(&self) -> bool {
-        self.ports.iter().all(|port| *port == (None, if self.tls { 443 } else { 80 }))
+        !self.told && self.ports.iter().all(|port| *port == (None, if self.tls { 443 } else { 80 }))
     }
 
     fn has(&self, name: &Word) -> bool {
@@ -127,6 +136,8 @@ pub struct Sites<'a> {
     /// Whether one of them goes by the address that was asked for.
     asks: bool,
     groups: Vec<groups::Group<'a>>,
+    /// The addresses that `ProxyPass` keeps from applications.
+    kept: Vec<String>,
 }
 
 /// The lines with this name.
@@ -180,6 +191,7 @@ impl<'a> Sites<'a> {
             maps: Vec::new(),
             asks: false,
             groups: Vec::new(),
+            kept: Vec::new(),
         }
     }
 
@@ -237,7 +249,7 @@ impl<'a> Sites<'a> {
         let engine = last(lines, "sslengine").or_else(|| last(self.main, "sslengine")).map(|word| word.text.to_ascii_lowercase());
         let has_certificate = last(lines, "sslcertificatefile").is_some();
         let tls = engine.map_or(has_certificate && ports.iter().any(|(_, port)| *port == 443), |engine| engine == "on");
-        Host { line, lines, ports, names, tls, first: false }
+        Host { line, lines, ports, names, tls, first: false, told: false }
     }
 
     /// All sites, and the main server for the ports where no other one answers.
@@ -250,7 +262,8 @@ impl<'a> Sites<'a> {
         }
         let mut seen = HashSet::new();
         for host in &mut hosts {
-            host.first = host.ports.iter().filter(|port| seen.insert((*port).clone())).count() > 0;
+            let comes_first = host.ports.iter().filter(|port| seen.insert((*port).clone())).count() > 0;
+            host.first = comes_first && (host.names.is_empty() || !self.is_strict(host.lines));
         }
         let files = all(main, htaccess::MAIN).next().and_then(|line| line.block.as_deref()).unwrap_or_default();
         for line in all(main, "listen") {
@@ -267,6 +280,8 @@ impl<'a> Sites<'a> {
                 _ => self.note(line.at(), format!("no site answers on port {port}, so jetgate leaves it closed")),
             }
         }
+        let told: Vec<_> = hosts.iter().map(|host| fronts::is_told(host, &hosts, main)).collect();
+        hosts.iter_mut().zip(told).for_each(|(host, told)| host.told = told);
         hosts
     }
 
@@ -291,7 +306,7 @@ impl<'a> Sites<'a> {
         } else {
             for (address, port) in &host.ports {
                 let address = address.as_ref().map_or_else(|| port.to_string(), |address| format!("{address}:{port}"));
-                let flags = [(host.tls, "tls"), (host.first, "default")];
+                let flags = [(host.tls, "tls"), (host.told, "proxy"), (host.first, "default")];
                 let flags = flags.into_iter().filter(|(is_on, _)| *is_on).map(|(_, flag)| word(here, flag));
                 out.push(make(host.line, "listen", std::iter::once(word(here, address)).chain(flags).collect()));
             }
@@ -409,6 +424,14 @@ impl<'a> Sites<'a> {
         if php::is_worker(line) {
             return self.worker(line);
         }
+        // Rules of `<Proxy>`, which `sections` reads.
+        if name == "proxy" && line.words.get(1).is_some_and(|about| about.text.starts_with('/')) {
+            return;
+        }
+        // jetgate runs no program because of the ending of a name.
+        if name == "removehandler" {
+            return self.by_itself.push(line.at());
+        }
         if self.usual(line) {
             return;
         }
@@ -427,6 +450,21 @@ impl<'a> Sites<'a> {
             let fix = "Take the section out. \"jetgate pause\" takes a server out for a while, and in our own language the line \"metrics\" \
                 shows how all servers are";
             return self.once(line.at(), text, Some(fix));
+        }
+        if name.starts_with("remoteip") {
+            return self.fronts_left(line);
+        }
+        if name == "serverpath" {
+            // A site found by the start of the path, for browsers that do not send its name.
+            return self.for_old.push(line.at());
+        }
+        if name == "error" {
+            let text = format!("the file says itself that something is not right: {}", values(line));
+            return self.wrong(line.at(), text, "Apache does not start either while this line counts. Do what it says, or take it out");
+        }
+        if is_in(NOT_ON_LINUX, name) {
+            let text = format!("Apache does not know \"{}\" on Linux either", self.shown(line));
+            return self.once(line.at(), text, Some("Take the line out"));
         }
         if is_in(BY_ITSELF, name) {
             self.by_itself.push(line.at());
@@ -523,6 +561,7 @@ impl<'a> Sites<'a> {
         self.balancers(&hosts);
         let mut top = Vec::new();
         self.settings(self.main, &mut top);
+        self.ending(&mut top);
         self.firewall(self.main, &mut top);
         let mut shared = Vec::new();
         self.sections(self.main, (self.main, &[]), None, &mut shared);
@@ -545,6 +584,7 @@ impl<'a> Sites<'a> {
                 self.firewall(host.lines, &mut lines);
             }
             let apps = self.apps(host.lines);
+            self.kept.clear();
             let site = last(host.lines, "documentroot").or_else(|| last(self.main, "documentroot"));
             let site = site.map(|root| self.path(root).text.trim_end_matches('/').to_owned()).unwrap_or_default();
             // The lines of the main server stand outside of all blocks.
@@ -609,6 +649,11 @@ impl<'a> Sites<'a> {
 
     /// The lines that mean the same above the sites and in one of them.
     fn settings(&mut self, lines: &'a [Line], out: &mut Vec<Line>) {
+        self.fronts(lines, out);
+        // Without a line jetgate sends them, and Apache does not.
+        if let Some(line) = all(lines, "h2earlyhints").next_back().filter(|line| values(line).eq_ignore_ascii_case("off")) {
+            out.push(make(line, "early-hints", vec![word(&line.words[1], "off")]));
+        }
         self.logs(lines, out);
         self.answers(lines, Asker { what: "about a header", site: lines, around: &[], is_early: false }, out);
         self.pages(lines, out);

@@ -4,6 +4,8 @@ use config::model::{Carrier, Token, TokenKeys};
 use std::{borrow::Cow, slice};
 use tokens::{Claims, Wrong, json::Value};
 
+const TOO_LITTLE: &str = "The token does not say what is needed here";
+
 /// What the check has found.
 pub struct Checked<'s> {
     pub rule: &'s Token,
@@ -45,18 +47,19 @@ impl<'s> Checked<'s> {
     }
 
     /// The status for a visitor who does not come in, and the header that goes with it: how they come in, or when to try again.
-    pub fn refusal(&self, known: &Known) -> Option<(u16, &'static [u8], String)> {
+    /// The last part says what is wrong with the token, if one was sent.
+    pub fn refusal(&self, known: &Known) -> Option<(u16, &'static [u8], String, &'static str)> {
         let no = match self.no {
             Some(no) => no,
             // These may be made of its claims, so they are only read now.
             None => No::Short(self.rule.must.iter().find(|(text, _)| !known.holds(text))?.1),
         };
         let (status, error, why) = match &no {
-            No::Keys(seconds) => return Some((503, b"retry-after", (*seconds).to_owned())),
+            No::Keys(seconds) => return Some((503, b"retry-after", (*seconds).to_owned(), "")),
             No::Missing => (401, "", ""),
             No::Several => (400, "invalid_request", "There is more than one token in the request"),
             No::Bad(wrong) => (401, "invalid_token", wrong.text()),
-            No::Short(401) => (401, "invalid_token", "The token does not say what is needed here"),
+            No::Short(401) => (401, "invalid_token", TOO_LITTLE),
             No::Short(status) => (*status, "insufficient_scope", ""),
         };
         let mut realm = Vec::new();
@@ -67,7 +70,8 @@ impl<'s> Checked<'s> {
         let parts = [("realm", &*realm), ("error", error), ("error_description", why)];
         let parts = parts.iter().filter(|(_, text)| !text.is_empty()).map(|(name, text)| format!("{name}=\"{text}\""));
         let how = format!("Bearer {}", parts.collect::<Vec<_>>().join(", "));
-        Some((status, b"www-authenticate", how.trim_end().to_owned()))
+        let wrong = if matches!(no, No::Short(_)) { TOO_LITTLE } else { why };
+        Some((status, b"www-authenticate", how.trim_end().to_owned(), wrong))
     }
 
     /// Writes a claim as a text, and the parts of a list with commas.

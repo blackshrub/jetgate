@@ -18,13 +18,14 @@ use crate::{
     login::{self, Books},
     mates::{self, Mates},
     memory,
-    numbers::{OfSite, OfStream},
+    numbers::{self, OfSite, OfStream},
     records::{self, Target},
     runtime::{here, sleep},
     say,
     secure::Ports,
     signin::{self, SignIns},
     smaller::{Encoders, Improver, Smaller},
+    why::Quotes,
 };
 use cache::{Near, Store};
 use config::{
@@ -70,6 +71,8 @@ pub struct Live {
     pub books: Books,
     /// The files that say where an address is.
     pub atlas: Atlas,
+    /// What the lines say that can refuse somebody.
+    pub quotes: Arc<Quotes>,
     firewalls: Vec<Arc<Judge>>,
     trial: Option<Trial>,
     /// The OWASP rules in use, if a site has them.
@@ -102,13 +105,17 @@ pub struct Live {
     learner: Arc<Learner>,
     /// The name of this machine.
     pub machine: String,
-    /// What the sites are called in the numbers of the server. Nothing if nobody wants to know those.
+    /// What the sites are called in the numbers of the server.
     pub names: Vec<String>,
+    /// Whether the configuration has a line "metrics". Without one, only `jetgate top` has the requests counted.
+    is_counted: bool,
     /// The folder for what does not fit into memory.
     pub temporary: Arc<Path>,
 }
 
 /// What rules know about visitors from their requests before. It stays when the configuration changes.
+/// The numbers of the rules that stand for exceptions begin here. Nobody else has numbers like these.
+const FIRST_EXCEPTION: u32 = 4_000_000_000;
 static REMEMBERED: OnceLock<Arc<Memory>> = OnceLock::new();
 
 /// None if no rule has asked for it so far.
@@ -413,7 +420,7 @@ fn of_logins<'c>(site: &'c Site, config: &Config) -> Vec<&'c str> {
 }
 
 /// What a block answers, and what it does if a file is not there.
-fn answers(area: &Area) -> impl Iterator<Item = &Answer> {
+pub fn answers(area: &Area) -> impl Iterator<Item = &Answer> {
     let otherwise = area.settings.tries.as_ref().map(|(_, otherwise)| otherwise);
     let other = otherwise.and_then(|otherwise| if let Otherwise::Answer(answer) = otherwise { Some(&**answer) } else { None });
     [Some(&area.answer), other].into_iter().flatten()
@@ -435,7 +442,7 @@ pub fn open_numbers(config: &Config) -> Vec<At> {
             || settings.sign_in.is_some()
             || settings.ask.is_some()
             || settings.signed.is_some();
-        let for_all = settings.access.iter().find(|(_, net)| net.is_none()).map(|&(allow, _)| allow);
+        let for_all = settings.access.iter().find(|(_, net, _)| net.is_none()).map(|&(allow, ..)| allow);
         !asks && !matches!(site.tls.clients, Some((_, true))) && for_all.unwrap_or(settings.like_nginx)
     };
     let mut all = Vec::new();
@@ -470,6 +477,9 @@ impl Judge {
             // A long page leaves after its start is judged. Otherwise nobody would get it.
             text += "SecResponseBodyLimitAction ProcessPartial\n";
         }
+        // An exception only counts for rules behind it.
+        text += &config::allowed::rules(&set.allowed, FIRST_EXCEPTION);
+        text.extend(set.profiles.iter().map(|profile| firewall::profiles::rules(profile.name)));
         if let Some(owasp) = &owasp {
             let _ = writeln!(text, "Include {}", owasp.display());
         }
@@ -594,7 +604,14 @@ fn same_counter(config: &Config, number: usize, before: &Config) -> Option<usize
 
 impl Live {
     /// Makes a configuration ready. `before` is the one that holds until now, and stays as it is. A check creates no files.
-    pub fn new(config: Config, base: &Path, place: &dyn Fn(At) -> String, before: Option<&Self>, is_check: bool) -> Result<Self, String> {
+    pub fn new(
+        config: Config,
+        base: &Path,
+        place: &dyn Fn(At) -> String,
+        quotes: &dyn Fn(&Config) -> Arc<Quotes>,
+        before: Option<&Self>,
+        is_check: bool,
+    ) -> Result<Self, String> {
         let Judges { all: firewalls, trial, owasp } =
             judges(&config.rules, base, place, before.map_or(&[][..], |before| &before.firewalls))?;
         let learner = before.map(|before| before.learner.clone()).unwrap_or_default();
@@ -628,11 +645,9 @@ impl Live {
                 area.title.contains("/.") || area.title.contains("/\\.") || area.settings.drive.is_some() && area.settings.is_asked();
             ready[area.number] = Ready { lines, trust, shows_hidden, smaller, counted: None };
         }
-        let mut names = Vec::new();
-        if blocks(&config).iter().flat_map(|(_, area)| answers(area)).any(|answer| matches!(answer, Answer::Metrics { .. })) {
-            names = config.sites.iter().map(|site| name_of(site).to_owned()).collect::<BTreeSet<_>>().into_iter().collect();
-            config.sites.iter().for_each(|site| ready[site.area.number].counted = names.iter().position(|name| name == name_of(site)));
-        }
+        let is_counted = blocks(&config).iter().flat_map(|(_, area)| answers(area)).any(|answer| matches!(answer, Answer::Metrics { .. }));
+        let names: Vec<_> = config.sites.iter().map(|site| name_of(site).to_owned()).collect::<BTreeSet<_>>().into_iter().collect();
+        config.sites.iter().for_each(|site| ready[site.area.number].counted = names.iter().position(|name| name == name_of(site)));
         let mates = config.cluster.as_ref().map(|line| Mates::new(line, base, place, before.and_then(|before| before.mates.as_ref())));
         let mates = mates.transpose()?;
         // With another key every visitor has another number, and what was counted under the old one says nothing.
@@ -714,6 +729,7 @@ impl Live {
         let logins = blocks(&config).into_iter().filter_map(|(_, area)| area.settings.login.as_ref());
         let books = login::books(logins, base, before.map(|before| &before.books));
         Ok(Self {
+            quotes: quotes(&config),
             config,
             temporary,
             doors: Vec::new(),
@@ -744,6 +760,7 @@ impl Live {
             learner,
             machine,
             names,
+            is_counted,
         })
     }
 
@@ -858,8 +875,7 @@ impl Setup {
             let same = before.and_then(|before| Some(&before.counted[before.live.names.iter().position(|old| old == name)?]));
             same.cloned().unwrap_or_default()
         });
-        // There are names if somebody wants to know the numbers.
-        let streams = live.config.streams.iter().filter(|_| !live.names.is_empty()).map(|stream| {
+        let streams = live.config.streams.iter().filter(|_| live.is_counted).map(|stream| {
             let same = before.and_then(|before| before.counted_streams.get(stream_name(stream)));
             (stream_name(stream).to_owned(), same.cloned().unwrap_or_default())
         });
@@ -947,7 +963,7 @@ impl Setup {
 
     /// Where the requests of a site are counted. Nothing if nobody wants to know.
     pub fn numbers(&self, site: &Site) -> Option<&RefCell<OfSite>> {
-        self.ready(&site.area).counted.map(|number| &*self.counted[number])
+        self.ready(&site.area).counted.filter(|_| self.counts()).map(|number| &*self.counted[number])
     }
 
     /// The same for the connections of a site that are sent on.
@@ -957,7 +973,7 @@ impl Setup {
 
     /// Whether anything is counted.
     pub fn counts(&self) -> bool {
-        !self.counted.is_empty()
+        self.live.is_counted || numbers::is_watched()
     }
 
     /// All applications, with the name of the group of each, and whether the configuration has it.

@@ -11,6 +11,7 @@ mod careless;
 mod certificates;
 mod clock;
 mod commands;
+mod containers;
 mod control;
 #[cfg(any(test, target_env = "musl"))]
 mod copies;
@@ -72,7 +73,9 @@ mod tags;
 mod tcp;
 mod token;
 mod told;
+mod trial;
 mod udp;
+mod why;
 
 use commands::Start;
 use handover::Task;

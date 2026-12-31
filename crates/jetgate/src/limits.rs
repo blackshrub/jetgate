@@ -81,6 +81,11 @@ impl Counter {
         self.rate == 0
     }
 
+    /// Whether anybody is in it.
+    pub fn has_counted(&self) -> bool {
+        self.shards.iter().any(|shard| !shard.lock().unwrap_or_else(PoisonError::into_inner).seen.is_empty())
+    }
+
     fn shard(&self, key: u64) -> MutexGuard<'_, Shard> {
         self.shards[key as usize % SHARDS].lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -236,24 +241,35 @@ impl Counter {
         self.raise(shard.seen.entry(key).or_insert(Seen::new(now)), count, now);
     }
 
-    /// How much is not forgiven yet of the keys that did the most, about so many of them, for a server that has missed it. What `drain`
-    /// has still to tell is no part of it, or that server would count it twice.
-    pub fn left(&self, most: usize, now: u64) -> Vec<(u64, u32)> {
-        let (most, mut all) = (most.div_ceil(SHARDS), Vec::new());
-        for shard in &self.shards {
-            let left = |(key, seen): (&u64, &Seen)| {
-                let untold = self.forgiven(seen, now) + u64::from(seen.fresh & !LISTED) * 1000;
-                let left = u32::try_from(seen.count.saturating_sub(untold)).unwrap_or(u32::MAX);
-                (left > 0).then_some((*key, left))
-            };
-            let mut keys: Vec<_> = shard.lock().unwrap_or_else(PoisonError::into_inner).seen.iter().filter_map(left).collect();
+    /// The highest remaining counts across all counters for a server that has missed them.
+    /// Leave out what the next drain will send, so the other server does not count it twice.
+    pub fn highest<'a>(counters: impl IntoIterator<Item = (u64, &'a Self)>, most: usize, now: u64) -> HashMap<u64, Vec<(u64, u32)>> {
+        let mut all = Vec::new();
+        let trim = |keys: &mut Vec<(u64, u64, u32)>| {
             if keys.len() > most {
-                keys.select_nth_unstable_by_key(most, |(_, left)| Reverse(*left));
+                keys.select_nth_unstable_by_key(most, |&(number, key, left)| (Reverse(left), number, key));
                 keys.truncate(most);
             }
-            all.append(&mut keys);
+        };
+        for (number, counter) in counters {
+            let left = |(key, seen): (&u64, &Seen)| {
+                let untold = counter.forgiven(seen, now) + u64::from(seen.fresh & !LISTED) * 1000;
+                let left = u32::try_from(seen.count.saturating_sub(untold)).unwrap_or(u32::MAX);
+                (left > 0).then_some((number, *key, left))
+            };
+            for shard in &counter.shards {
+                all.extend(shard.lock().unwrap_or_else(PoisonError::into_inner).seen.iter().filter_map(left));
+                if all.len() > most * 2 {
+                    trim(&mut all);
+                }
+            }
         }
-        all
+        trim(&mut all);
+        let mut grouped = HashMap::<_, Vec<_>>::new();
+        for (number, key, left) in all {
+            grouped.entry(number).or_default().push((key, left));
+        }
+        grouped
     }
 
     /// Another server knows that so much is left of this key. Where less is known here, something was missed.
@@ -270,6 +286,12 @@ impl Counter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Counter {
+        fn left(&self, most: usize, now: u64) -> Vec<(u64, u32)> {
+            Self::highest([(0, self)], most, now).remove(&0).unwrap_or_default()
+        }
+    }
 
     #[test]
     fn keeps_a_rate() {
@@ -415,6 +437,24 @@ mod tests {
         }
         assert_eq!([&first, &second].map(|counter| counter.attempt(key, 5, true, 0)), [Verdict::Refuse, Verdict::Refuse]);
         assert!(tell(&second, &first, 0).is_empty(), "nobody hears what is known already");
+    }
+
+    #[test]
+    fn a_busy_shard_can_use_the_space_of_an_idle_one_on_reconnection() {
+        let [counter, other] = both(1000);
+        for (key, count) in [(0, 8), (64, 7), (128, 6), (192, 5), (1, 1)] {
+            counter.add(key, count, 1000);
+        }
+        let mut told = counter.left(3, 1000);
+        told.sort_unstable();
+        assert_eq!(told, [(0, 8000), (64, 7000), (128, 6000)]);
+        let together = || Counter::highest([(1, &counter), (2, &other)], 3, 1000);
+        assert_eq!(together()[&1].len(), 3);
+        other.add(2, 9, 1000);
+        let mut chosen = together();
+        chosen.get_mut(&1).unwrap().sort_unstable();
+        assert_eq!(chosen[&1], [(0, 8000), (64, 7000)]);
+        assert_eq!(chosen[&2], [(2, 9000)]);
     }
 
     #[test]

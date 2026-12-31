@@ -65,7 +65,7 @@ pub struct Client {
 type Connection = BufReader<StreamOwned<ClientConnection, Timed>>;
 
 /// A socket that gives up at a set time, however slowly the other side sends.
-struct Timed {
+pub struct Timed {
     socket: TcpStream,
     until: Instant,
 }
@@ -149,7 +149,7 @@ impl Client {
     /// is not asked. Only this machine itself is asked without TLS. Returns the status, for how many seconds the answer is good if it
     /// says so, and the body.
     pub fn fetch(&self, url: &str, most: usize) -> Result<(u16, Option<u64>, Vec<u8>), String> {
-        let answer = self.once(("GET", url), OWN, "", most, (WHOLE, Instant::now() + WHOLE))?;
+        let answer = self.once(("GET", url), OWN, "", most, (WHOLE, Instant::now() + WHOLE))??;
         Ok((answer.status, answer.max_age, answer.body))
     }
 
@@ -158,8 +158,48 @@ impl Client {
     pub fn post(&self, url: &str, authorization: Option<&str>, form: &str, most: usize) -> Result<(u16, Vec<u8>), String> {
         let who = authorization.map(|value| format!("\r\nAuthorization: {value}")).unwrap_or_default();
         let headers = format!("{OWN}{who}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}", form.len());
-        let answer = self.once(("POST", url), &headers, form, most, (WHOLE, Instant::now() + WHOLE))?;
+        let answer = self.once(("POST", url), &headers, form, most, (WHOLE, Instant::now() + WHOLE))??;
         Ok((answer.status, answer.body))
+    }
+
+    /// Sends JSON to an address once, with more headers if there are any. The address may hold a secret, so no mistake names more of it
+    /// than the host. Returns the status, the seconds to wait if the answer names them, and the body. With the outer mistake nothing has
+    /// left this machine, with the inner one the other side may have read it.
+    #[allow(clippy::type_complexity)]
+    pub fn deliver(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        json: &str,
+        limit: Duration,
+    ) -> Result<Result<(u16, Option<u64>, Vec<u8>), String>, String> {
+        let more: String = headers.iter().map(|(name, value)| format!("\r\n{name}: {value}")).collect();
+        let headers = format!("{OWN}{more}\r\nContent-Type: application/json\r\nContent-Length: {}", json.len());
+        let answer = self.once(("POST", url), &headers, json, MOST, (limit, Instant::now() + limit));
+        let answer = answer.map_err(|error| error.replace(&format!("{url:?}"), "The address"))?;
+        Ok(answer.map(|answer| (answer.status, answer.wait, answer.body)))
+    }
+
+    /// Sends a request with JSON, or with nothing, to an address once. Returns the status and the body.
+    pub(crate) fn call(&self, method: &str, url: &str, authorization: &str, json: &str) -> Result<(u16, Vec<u8>), String> {
+        let length = json.len();
+        let headers = format!("{OWN}\r\nAuthorization: {authorization}\r\nContent-Type: application/json\r\nContent-Length: {length}");
+        let answer = self.once((method, url), &headers, json, MOST, (WHOLE, Instant::now() + WHOLE))??;
+        Ok((answer.status, answer.body))
+    }
+
+    /// Connects for another protocol than HTTP. Whatever is read or written ends after `limit`, however slowly the other side sends.
+    pub fn talk<T>(&self, host: &str, port: u16, limit: Duration, talk: impl FnOnce(Timed) -> T) -> Result<T, String> {
+        let until = Instant::now() + limit;
+        let result = talk(Timed { socket: self.reach(host, port, until, false)?, until });
+        self.control.release();
+        Ok(result)
+    }
+
+    /// Goes on with TLS, and only if the certificate is good for this host.
+    pub fn encrypt(&self, host: &str, plain: Timed) -> Result<impl Read + Write + use<>, String> {
+        let name = ServerName::try_from(host.to_string()).map_err(|_| format!("{host:?} is no name of a server."))?;
+        Ok(StreamOwned::new(self.secure(host, name)?, plain))
     }
 
     /// The address that this one leads to. That one is not asked.
@@ -188,10 +228,11 @@ impl Client {
         if !url.starts_with("https://") {
             return Err(format!("{url:?} is not asked. The address has to begin with https://."));
         }
-        self.once(("GET", url), "User-Agent: https-client\r\nAccept: */*", "", most, (FILE, until))
+        self.once(("GET", url), "User-Agent: https-client\r\nAccept: */*", "", most, (FILE, until))?
     }
 
-    /// `limit` is how long it may take in all, for the message, and `until` when that is over.
+    /// `limit` is how long it may take in all, for the message, and `until` when that is over. The outer mistake is one before the
+    /// request has left, the inner one a mistake after that: the other side may have read it.
     fn once(
         &self,
         (method, url): (&str, &str),
@@ -199,7 +240,7 @@ impl Client {
         body: &str,
         most: usize,
         (limit, until): (Duration, Instant),
-    ) -> Result<Answer, String> {
+    ) -> Result<Result<Answer, String>, String> {
         let wrong = || format!("{url:?} cannot be asked. The address has to begin with https://.");
         let (scheme, rest) = url.split_once("://").filter(|_| is_safe(url)).ok_or_else(wrong)?;
         let is_plain = scheme == "http";
@@ -220,7 +261,7 @@ impl Client {
             None => ask(stream, &request, most),
         };
         self.control.release();
-        answer.map_err(|error| self.explain(place, &error, limit))
+        Ok(answer.map_err(|error| self.explain(place, &error, limit)))
     }
 
     /// `None` if this is no name or address that one can connect to.
@@ -279,7 +320,8 @@ impl Client {
         }
     }
 
-    fn explain(&self, place: &str, error: &Error, limit: Duration) -> String {
+    /// What a broken connection means, for a person.
+    pub fn explain(&self, place: &str, error: &Error, limit: Duration) -> String {
         if self.control.stopped() {
             return "The server is stopping.".to_string();
         }

@@ -206,7 +206,8 @@ impl Ports {
                 reader.notes.push(format!("{}: {why} {then}", place(tls.at)));
             }
         }
-        let is_waiting = |tls: &model::Tls| matches!(tls.certificate, model::Certificate::Automatic { .. });
+        let is_waiting =
+            |tls: &model::Tls| matches!(tls.certificate, model::Certificate::Automatic { .. } | model::Certificate::Local { .. });
         let all = (0..config.sites.len() + config.streams.len()).map(|number| config.tls(number));
         let lacks = all.map(|tls| RwLock::new((!tls.is_some_and(is_waiting)).then(Vec::new))).collect();
         if !reader.problems.is_empty() {
@@ -249,6 +250,13 @@ impl Ports {
     pub fn covers(&self, site: usize, name: &[u8]) -> bool {
         let lacks = self.lacks[site].read().unwrap_or_else(PoisonError::into_inner);
         lacks.as_ref().is_some_and(|lacks| !lacks.iter().any(|lack| lack.as_bytes().eq_ignore_ascii_case(name)))
+    }
+
+    /// What would be known about a visitor who has come over TLS to this site, for a request that is only tried.
+    pub fn tried(&self, site: usize) -> Option<Secure> {
+        let rules = self.rules.get(&site)?.clone();
+        let (version, cipher) = ("TLSv1.3", "TLS_AES_128_GCM_SHA256");
+        Some(Secure { rules, name: None, version, cipher, group: None, is_resumed: false, identity: None })
     }
 
     /// Whether somebody who was let in may also ask for this site. Its rules could be stricter, or could have become so.

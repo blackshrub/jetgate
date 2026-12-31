@@ -2,7 +2,7 @@
 
 use crate::header::decoded;
 use crate::xml::{begin, escape, put};
-use crate::{Asked, Held, Name, Properties};
+use crate::{Asked, Held, Locks, Name, Properties};
 use std::{collections::BTreeSet, io::Write};
 
 const HEAD: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n";
@@ -33,8 +33,8 @@ pub struct Entry<'a> {
     pub etag: &'a [u8],
     /// The type of the content. Empty: it is not known.
     pub kind: &'a [u8],
-    /// The lock on it, and for how many seconds it still lasts.
-    pub lock: Option<(&'a Held, u32)>,
+    /// The locks to consult, the path on disk and the current time in seconds.
+    pub locks: Option<(&'a Locks, &'a [u8], u64)>,
     /// What programs have given to it.
     pub own: &'a Properties,
 }
@@ -197,8 +197,10 @@ fn property(name: &str, entry: &Entry, out: &mut Vec<u8>) {
             }
         }
         "lockdiscovery" => {
-            if let Some((held, seconds)) = entry.lock {
-                active(held, seconds, out);
+            if let Some((locks, path, now)) = entry.locks {
+                for held in locks.over(path, now) {
+                    active(held, held.left(now), out);
+                }
             }
         }
         _ => {}

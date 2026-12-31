@@ -12,32 +12,42 @@ pub struct Life {
     pub strict: bool,
 }
 
-/// How long the answer lives. None: it must not be kept.
-pub fn life(status: u16, request: &[u8], answer: &[u8], settings: &Settings, now: u64) -> Option<Life> {
+/// Initial age in seconds and the time left from receipt. Date and Age count the same time, so take the greater.
+pub fn timing(status: u16, request: &[u8], answer: &[u8], settings: &Settings, sent: u64, now: u64) -> (u64, Option<Life>) {
     let value = |name| if settings.heeds(name) { heads::value(answer, name) } else { None };
+    let received = now / 1000;
+    let date = value("date").and_then(|text| dates::parse(text, received)).unwrap_or(received);
+    let delay = now.saturating_sub(sent) / 1000;
+    let age = (heads::value(answer, "age").map_or(0, seconds) + delay).max(received.saturating_sub(date));
     let control = if settings.heeds("cache-control") { Control::read(answer) } else { Control::default() };
     // What stands for a page in parts lives like the page.
     let (partial, status) = (status < 200 || status == 304, if status == IN_PARTS { 200 } else { status });
     let personal = value("set-cookie").is_some() || (heads::value(request, "authorization").is_some() && !control.for_all);
     let unwanted = settings.obey_visitor && Control::read(request).no_store;
     if partial || personal || unwanted || !heads::sound(answer) {
-        return None;
+        return (age, None);
     }
     let own = value("x-accel-expires").and_then(|value| accel_time(value, now));
     if own == Some(0) || (own.is_none() && control.not_kept) {
-        return None;
+        return (age, None);
     }
-    let expires = || value("expires").map(|end| time_until(end, value("date"), now));
-    let said = || control.shared.or(control.most).or_else(expires);
-    let fresh = own.or_else(|| said().map(|time| time.saturating_sub(age(answer)) * 1000)).or_else(|| settings.time_for(status))?;
-    let life =
-        Life { fresh, while_renewing: control.while_renewing * 1000, after_trouble: control.after_trouble * 1000, strict: control.strict };
-    (fresh > 0 || life.while_renewing > 0).then_some(life)
-}
-
-/// Seconds the answer spent in other caches.
-pub fn age(answer: &[u8]) -> u64 {
-    heads::value(answer, "age").map_or(0, seconds)
+    let expires = || value("expires").map(|end| dates::parse(end, received).map_or(0, |end| end.saturating_sub(date)).min(1 << 31));
+    let (fresh, stale) = if let Some(time) = own {
+        (time, 0)
+    } else if let Some(time) = control.shared.or(control.most).or_else(expires) {
+        (time.saturating_sub(age) * 1000, age.saturating_sub(time))
+    } else if let Some(time) = settings.time_for(status) {
+        (time, 0)
+    } else {
+        return (age, None);
+    };
+    let life = Life {
+        fresh,
+        while_renewing: control.while_renewing.saturating_sub(stale) * 1000,
+        after_trouble: control.after_trouble.saturating_sub(stale) * 1000,
+        strict: control.strict || control.shared.is_some(),
+    };
+    (age, (fresh > 0 || life.while_renewing > 0 || life.after_trouble > 0).then_some(life))
 }
 
 /// The visitor wants a page that was fetched for this request.
@@ -120,10 +130,4 @@ fn accel_time(value: &[u8], now: u64) -> Option<u64> {
         Some(moment) => Some(number(moment)?.saturating_mul(1000).saturating_sub(now)),
         None => Some(number(value)?.min(1 << 31) * 1000),
     }
-}
-
-/// Seconds. The clock of the application counts if it says its time. A damaged `Expires` is in the past.
-fn time_until(end: &[u8], date: Option<&[u8]>, now: u64) -> u64 {
-    let start = date.and_then(dates::parse).unwrap_or(now / 1000);
-    dates::parse(end).map_or(0, |end| end.saturating_sub(start)).min(1 << 31)
 }

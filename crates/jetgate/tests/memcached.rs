@@ -189,6 +189,20 @@ fn the_next_one_of_a_group_is_asked_for_a_page_that_is_missing() {
 }
 
 #[test]
+fn only_get_and_head_fetch_values() {
+    let memcached = Memcached::start([page("/plain/a.txt", 0, "plain")].into(), WHOLE);
+    let (_server, mut client) = site(&memcached);
+    for method in ["OPTIONS", "POST"] {
+        let (head, _) = client.ask(method, "/plain/a.txt");
+        assert!(head.starts_with("http/1.1 405 "), "{method}: {head}");
+        assert!(memcached.asked().is_empty());
+    }
+    let (head, body) = client.ask("HEAD", "/plain/a.txt");
+    assert!(head.starts_with("http/1.1 200 ") && head.contains("\r\ncontent-length: 5\r\n") && body.is_empty(), "{head}");
+    assert_eq!(client.ask("GET", "/plain/a.txt").1, b"plain");
+}
+
+#[test]
 fn a_key_cannot_carry_a_second_command() {
     let memcached = Memcached::start([page("/path/a%20b", 0, "with a space"), page("/plain/a.txt", 0, "plain")].into(), WHOLE);
     let (_server, mut client) = site(&memcached);

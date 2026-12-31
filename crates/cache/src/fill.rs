@@ -162,7 +162,7 @@ impl Fill {
         let job = self.job.as_ref()?;
         let (old, errand) = (job.old.clone()?, &job.errand);
         let lines = old.front.renewed(lines);
-        let (mut front, keep) = Front::read(old.status(), &lines, &errand.head, &errand.settings, now);
+        let (mut front, keep) = Front::read(old.status(), &lines, &errand.head, &errand.settings, job.fetching.since, now);
         front.finish(old.length());
         let form = errand.store.numbered(front.form(&errand.head));
         let bytes = PAGE + front.bytes() + (errand.key.len() + form.text.len()) as u64;
@@ -203,7 +203,7 @@ impl Fill {
     pub fn leave_to_next(mut self, lines: &[u8], now: u64) {
         let Some(job) = &self.job else { return };
         let (errand, number) = (&job.errand, job.place.0);
-        let may_stay = rules::life(200, &errand.head, lines, &errand.settings, now).is_some();
+        let may_stay = rules::timing(200, &errand.head, lines, &errand.settings, job.fetching.since, now).1.is_some();
         if may_stay {
             errand.store.part(number).write().note(number, now, errand.store.idle()).alone = false;
         }
@@ -228,13 +228,13 @@ impl Drop for Fill {
 impl Job {
     /// Whether only the request stands against keeping this answer, such as a password that came with it.
     fn is_only_for_them(&self, status: u16, lines: &[u8], now: u64) -> bool {
-        let life = |request| rules::life(status, request, lines, &self.errand.settings, now);
+        let life = |request| rules::timing(status, request, lines, &self.errand.settings, self.fetching.since, now).1;
         life(&self.errand.head).is_none() && life(b"").is_some()
     }
 
     fn draft(&self, status: u16, lines: &[u8], now: u64) -> Option<Draft> {
         let (errand, store) = (&self.errand, &self.errand.store);
-        let (front, keep) = Front::read(status, lines, &errand.head, &errand.settings, now);
+        let (front, keep) = Front::read(status, lines, &errand.head, &errand.settings, self.fetching.since, now);
         let expected = heads::value(lines, "content-length").and_then(|value| std::str::from_utf8(value).ok()?.parse().ok());
         if !keep || expected.is_some_and(|length: u64| length > store.page_limit()) {
             return None;

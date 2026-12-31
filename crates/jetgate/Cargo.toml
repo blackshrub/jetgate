@@ -12,9 +12,11 @@ certificates = { path = "../certificates" }
 cluster = { path = "../cluster" }
 compress = { path = "../compress" }
 config = { path = "../config" }
+history = { path = "../history" }
 countries = { path = "../countries" }
 dav = { path = "../dav" }
 disk = { path = "../disk" }
+events = { path = "../events" }
 encoding_rs = { version = "0.8.44", default-features = false, features = ["alloc"] }
 fastcgi = { path = "../fastcgi" }
 firewall = { path = "../firewall" }

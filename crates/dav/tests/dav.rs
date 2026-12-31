@@ -70,7 +70,7 @@ fn answer(write: impl Fn(&mut Vec<u8>)) -> Vec<String> {
 
 fn file(href: &[u8]) -> Entry<'_> {
     static NONE: Properties = Properties::new();
-    Entry { href, is_folder: false, size: 5, changed: 1_000_000_000, etag: b"\"5-abc\"", kind: b"text/plain", lock: None, own: &NONE }
+    Entry { href, is_folder: false, size: 5, changed: 1_000_000_000, etag: b"\"5-abc\"", kind: b"text/plain", locks: None, own: &NONE }
 }
 
 #[test]
@@ -553,7 +553,7 @@ fn answers_about_changes_and_locks() {
     ]
     .map(|line| format!("prop/lockdiscovery/activelock/{line}"));
     assert_eq!(read(&out), wanted);
-    let about = Entry { lock: Some((held, held.left(150))), ..file(b"/100%25%20a&b/c") };
+    let about = Entry { locks: Some((&locks, b"/100% a&b/c", 150)), ..file(b"/100%25%20a&b/c") };
     let lines = answer(|out| entry(&these(&["lockdiscovery"]), &about, out));
     assert_eq!((lines.len(), lines[5].as_str()), (9, "propstat/prop/lockdiscovery/activelock/timeout=Second-500"));
 }

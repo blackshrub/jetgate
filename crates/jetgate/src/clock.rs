@@ -66,25 +66,9 @@ pub fn iso(time: u64) -> String {
     format!("{year}-{:02}-{date:02}T{:02}:{:02}:{:02}.{rest:03}Z", month + 1, second / 3600, second / 60 % 60, second % 60)
 }
 
-/// Reads a date in the form that `date` writes.
+/// Read the same HTTP dates for file requests as for cache lifetimes.
 pub fn read_date(text: &[u8]) -> Option<u64> {
-    let text = std::str::from_utf8(text).ok()?;
-    let mut words = text.split_once(", ")?.1.split(' ');
-    let day: i64 = words.next()?.parse().ok()?;
-    let month = words.next()?;
-    let month = MONTHS.iter().position(|name| *name == month)? as i64;
-    let year: i64 = words.next()?.parse().ok()?;
-    let mut time = words.next()?.split(':').map(|part| part.parse::<i64>().ok());
-    let (hour, minute, second) = (time.next()??, time.next()??, time.next()??);
-    let is_real = (1970..=9999).contains(&year) && (1..=31).contains(&day) && hour < 24 && minute < 60 && second < 61;
-    if !is_real || words.next() != Some("GMT") {
-        return None;
-    }
-    let (year, month) = if month < 2 { (year - 1, month + 10) } else { (year, month - 2) };
-    let era = year.div_euclid(400);
-    let of_era = year.rem_euclid(400);
-    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + (153 * month + 2) / 5 + day - 1 - 719_468;
-    u64::try_from(days * 86_400 + hour * 3600 + minute * 60 + second).ok()
+    cache::read_date(text, since_1970() / 1000)
 }
 
 fn local_time(second: u64) -> libc::tm {

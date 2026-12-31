@@ -60,7 +60,7 @@ impl Line {
 }
 
 /// The files that were read, to show where a problem lies.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Sources(Vec<(PathBuf, String)>);
 
 /// Something that is wrong, or only worth knowing.

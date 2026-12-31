@@ -113,13 +113,13 @@ impl Stored {
 
 impl Front {
     /// Reads the head of an answer. The second part says whether it may be kept.
-    pub fn read(status: u16, lines: &[u8], request: &[u8], settings: &Settings, now: u64) -> (Self, bool) {
-        let life = rules::life(status, request, lines, settings, now);
+    pub fn read(status: u16, lines: &[u8], request: &[u8], settings: &Settings, sent: u64, now: u64) -> (Self, bool) {
+        let (older, life) = rules::timing(status, request, lines, settings, sent, now);
         let names = vary::names(lines, settings);
         let keep = life.is_some() && names.is_ok();
         let accel = heads::value(lines, "x-accel-expires").map(Into::into);
         let (head, life, names) = (heads::lasting(lines), life.unwrap_or_default(), names.unwrap_or_default());
-        (Self { status, head, names, came: now, older: rules::age(lines), life, accel }, keep)
+        (Self { status, head, names, came: now, older, life, accel }, keep)
     }
 
     pub fn status(&self) -> u16 {
@@ -135,7 +135,7 @@ impl Front {
     }
 
     pub fn age(&self, now: u64) -> u64 {
-        self.older + self.since(now) / 1000
+        self.older.saturating_add(self.since(now) / 1000)
     }
 
     fn since(&self, now: u64) -> u64 {

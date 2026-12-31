@@ -133,15 +133,19 @@ fn a_message_reaches_the_application_only_after_the_rules() {
 #[test]
 fn messages_come_in_any_pieces() {
     let (_origin, notes, server) = start("rules own.conf\nrules websocket on", true);
-    // Three frames make one message, and a question stands between them.
+    // Ping and Pong can travel between fragments, even while the message itself waits.
     let mut visitor = Visitor::new(&server, "/pieces");
     visitor.say(0x01, "one ");
     visitor.say(0x89, "still there");
     visitor.say(0x00, "two ");
-    thread::sleep(Duration::from_millis(200));
-    assert!(!notes.has("/pieces 1 one ") && !notes.has("/pieces 89 still there"), "nothing goes on before the end is there");
+    for byte in frame(0x8a, b"yes") {
+        visitor.send(&[byte]);
+    }
+    notes.wait("/pieces 8a yes");
+    assert!(notes.has("/pieces 89 still there"));
+    assert!(!notes.has("/pieces 1 one ") && !notes.has("/pieces 0 two "));
     visitor.say(0x80, "three");
-    ["/pieces 1 one ", "/pieces 89 still there", "/pieces 0 two ", "/pieces 80 three"].iter().for_each(|line| notes.wait(line));
+    ["/pieces 1 one ", "/pieces 0 two ", "/pieces 80 three"].iter().for_each(|line| notes.wait(line));
     for text in ["1 one ", "0 two ", "80 three"] {
         assert_eq!(visitor.next(), text);
     }

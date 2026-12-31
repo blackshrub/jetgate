@@ -1,5 +1,6 @@
 //! Looks after the server while the workers serve: it hears signals and commands, takes over what has changed, and ends everything.
 mod apps;
+pub mod changes;
 mod heir;
 mod pages;
 
@@ -7,7 +8,8 @@ use crate::{
     CONNECTIONS,
     application::health,
     certificates, clock,
-    commands::{Place, Start},
+    commands::{Found, Place, Start},
+    containers,
     control::{self, Call, Control},
     depot,
     doors::{Door, Doors},
@@ -15,20 +17,23 @@ use crate::{
     exchange::purge,
     fail, faults,
     handover::{self, Gift, Line, Older, Program},
-    issuers, links,
-    log::{self, Log},
-    mates, memory, net, numbers, records,
+    issuers, links, log, mates, memory, net, numbers, records,
     rights::Rights,
     rules::{self, Wish},
     say,
     server::{self, MOST_WORKERS, Shared},
     setup::Live,
-    spool, systemd, udp,
+    spool, systemd, udp, why,
 };
-use config::{model::Address, report::count};
+use changes::Files;
+use config::{
+    model::Address,
+    report::{Own, count},
+};
 use heir::{Heir, PASSED_ON, Stage, TRIAL};
 use pages::{Coming, Kept, Moving};
 use std::{
+    collections::HashSet,
     fmt::Write as _,
     fs::{self, File},
     io::{self, Read, Write as _},
@@ -133,6 +138,8 @@ struct Trial {
 
 struct Keeper {
     place: Place,
+    /// Writes down the configuration that went live last.
+    keeping: Option<thread::JoinHandle<()>>,
     program: Program,
     /// Where relative paths start.
     base: PathBuf,
@@ -145,6 +152,9 @@ struct Keeper {
     certificates: Option<certificates::Running>,
     issuers: Option<certificates::Running>,
     rules: Option<certificates::Running>,
+    containers: Option<containers::Running>,
+    /// The configuration without the sites of containers, as it was read.
+    own: Option<Own>,
     mates: Option<mates::Running>,
     files: certificates::Files,
     signals: Signals,
@@ -185,7 +195,7 @@ struct Keeper {
 pub fn run(start: Start, line: Option<Line>) -> ! {
     crate::rights::give_up_the_rest();
     faults::serve();
-    let Start { place, base, mut live, shown, program, messages, caller, .. } = start;
+    let Start { place, files: read, own, base, mut live, shown, program, messages, caller, .. } = start;
     say::as_json(live.config.messages_json);
     let signals = Signals::catch().unwrap_or_else(|e| fail(format_args!("the system does not hand over signals: {e}")));
     let cores = net::cores();
@@ -227,6 +237,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     let certificates = certificates::start(live.clone(), &base, None);
     let issuers = issuers::start(&live, None);
     let rules = rules::start(&live, None);
+    let containers = containers::start(&live, None);
     let mates = mates::start(&live, None);
     let files = certificates::Files::new(&live, &base);
     let (is_ready, all_ready) = mpsc::channel::<()>();
@@ -292,6 +303,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     }
     let mut keeper = Keeper {
         place,
+        keeping: None,
         program,
         base,
         live,
@@ -302,6 +314,8 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         certificates,
         issuers,
         rules,
+        containers,
+        own,
         mates,
         files,
         signals,
@@ -345,6 +359,10 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         say::info!("listening on udp://{address}");
     }
     keeper.notify(&format!("READY=1\nSTATUS={}", keeper.about()));
+    keeper.remember(read, "start".to_owned());
+    if shown.is_none() {
+        why::open(apps::file(why::STORE, &keeper.place.path));
+    }
     if let Some(caller) = caller {
         // A script that reads what the call writes would wait for the end of a server that keeps this place.
         if let Err(why) = keeper.write_messages() {
@@ -500,10 +518,19 @@ impl Keeper {
         }
         match signal {
             _ if is_heard => {}
-            libc::SIGHUP => _ = self.reload(),
+            libc::SIGHUP => _ = self.reload("signal"),
             libc::SIGUSR1 => _ = self.reopen(),
             libc::SIGUSR2 => self.restart(None),
-            rules::NEWS => rules::apply(|| self.change_rules()),
+            rules::NEWS => match containers::news() {
+                Some(sites) => {
+                    self.change_containers(&sites);
+                    // Both may come with the same signal.
+                    if rules::has_news() {
+                        rules::apply(|| self.change_rules());
+                    }
+                }
+                None => rules::apply(|| self.change_rules()),
+            },
             // Whoever got it before this one has got it only once.
             _ if heard.is_passed_on && self.ending.as_ref().is_some_and(|ending| !ending.is_leaving) => {}
             libc::SIGQUIT => self.end(self.live.config.finish, false, &because),
@@ -526,18 +553,28 @@ impl Keeper {
     fn obey(&mut self, call: Call) {
         let word = call.word.clone();
         let mut call = Some(call);
+        let who = || call.as_ref().map(Call::who).unwrap_or_default();
         let result = match &*word {
             control::WHO => Ok(self.place.path.display().to_string()),
-            "reload" => self.reload(),
+            "reload" => self.reload(&who()),
+            "changes" => self.changes(),
             "reopen" => self.reopen(),
             "status" => Ok(self.status()),
             "certificates" => {
                 self.look_at_files();
                 certificates::list(&self.live, clock::since_1970() / 1000)
             }
-            "apps" => self.apps(),
-            "apps json" => Ok(self.apps_json()),
+            "apps" => self.apps(false),
+            "apps json" => self.apps(true),
+            "top" => {
+                let applications = self.apps_lines();
+                if let Some(call) = call {
+                    numbers::answer(call, self.shared, applications);
+                }
+                return;
+            }
             word @ ("rules" | "rules json") => rules::list(&self.live, word == "rules json"),
+            "why" => return call.into_iter().for_each(|call| why::answer(call, None)),
             "rules now" => return self.wish(Wish::Now, call),
             "rules back" => return self.wish(Wish::Back, call),
             "rules off" => return self.wish(Wish::Off, call),
@@ -557,6 +594,13 @@ impl Keeper {
                     }
                     Ok(said)
                 }
+                Some(("changes", number)) => self.change_of(number),
+                Some(("why", number)) if let Ok(number) = number.parse() => {
+                    return call.into_iter().for_each(|call| why::answer(call, Some(number)));
+                }
+                Some(("allow", number)) => self.allow(number, &who()),
+                Some(("back", number)) => self.back(number, &who()),
+                Some(("back-try", number)) => self.back_try(number),
                 Some(("pause", address)) => self.pause(address, false),
                 Some(("pause-anyway", address)) => self.pause(address, true),
                 Some(("resume", address)) => self.resume(address),
@@ -585,16 +629,12 @@ impl Keeper {
     }
 
     /// Takes over the configuration as it is now. If something is wrong with it, everything stays as it was.
-    fn reload(&mut self) -> Result<String, String> {
-        if self.ending.is_some() {
-            return Err("The server ends right now, so nothing new is taken over.\n".to_owned());
-        }
-        if self.heir.is_some() {
-            return Err("Another server starts right now, and takes over with the configuration as it is.\n".to_owned());
-        }
+    /// `who` stands in the list of the changes.
+    fn reload(&mut self, who: &str) -> Result<String, String> {
+        self.is_open_to_change()?;
         self.settle();
         systemd::say_reloading();
-        let result = self.change();
+        let result = self.change(who);
         self.is_refused = result.is_err();
         numbers::note_configuration(!self.is_refused);
         match &result {
@@ -608,11 +648,24 @@ impl Keeper {
         result
     }
 
-    fn change(&mut self) -> Result<String, String> {
+    /// Whether another configuration can be taken over now, or why not.
+    fn is_open_to_change(&self) -> Result<(), String> {
+        if self.ending.is_some() {
+            return Err("The server ends right now, so nothing new is taken over.\n".to_owned());
+        }
+        if self.heir.is_some() {
+            return Err("Another server starts right now, and takes over with the configuration as it is.\n".to_owned());
+        }
+        Ok(())
+    }
+
+    fn change(&mut self, who: &str) -> Result<String, String> {
+        changes::finish(&self.place.path);
         let mut found = self.place.read();
         let Some(live) = found.prepare(false, Some(&self.live)) else {
             return Err(found.checked.report(&found.path, false));
         };
+        let files = Files::of(&found, &live.config.secrets);
         let mut said = String::new();
         let (old, is_heard) = self.take_over(live, found.base, &mut said)?;
         if let (Some(_), Some(path)) = (&self.messages, found.checked.messages.take()) {
@@ -622,6 +675,7 @@ impl Keeper {
             }
         }
         self.read = Instant::now();
+        self.own = found.checked.own.take();
         if let Err(why) = self.write_number() {
             let _ = writeln!(said, "{why}");
         }
@@ -634,6 +688,7 @@ impl Keeper {
         if !is_heard {
             let _ = writeln!(said, "Some of the workers have not answered for a while. If that stays so, start the server again.");
         }
+        self.remember(files, who.to_owned());
         Ok(said)
     }
 
@@ -650,6 +705,45 @@ impl Keeper {
         };
         text.lines().filter(|line| !line.is_empty()).for_each(|line| say::warning!("{line}"));
         Err(text)
+    }
+
+    /// Containers have come or gone. The files count as they were when somebody last had them taken over: they may be half written now.
+    fn change_containers(&mut self, sites: &str) {
+        // The next server asks for the containers itself.
+        if self.is_open_to_change().is_err() {
+            return;
+        }
+        let Some(own) = &self.own else { return };
+        let mut found = Found { path: self.place.path.clone(), base: self.base.clone(), checked: own.load(sites), shown: None };
+        self.settle();
+        let known: Vec<String> = self.live.notes().flat_map(|note| note.lines()).map(str::to_owned).collect();
+        let (mut said, base) = (String::new(), found.base.clone());
+        let result = match found.prepare(false, Some(&self.live)) {
+            Some(live) => self.take_over(live, base, &mut said),
+            None => Err(found.checked.report(&found.path, false)),
+        };
+        for note in found.checked.notes.iter().filter(|_| result.is_ok()) {
+            _ = writeln!(said, "{}: {}", found.checked.sources.place(note.at), note.text);
+        }
+        let new = said.lines().filter(|line| !line.is_empty() && !known.iter().any(|known| known == line));
+        new.for_each(|line| say::warning!("{line}"));
+        match result {
+            Ok((old, is_heard)) => {
+                let mut said = String::new();
+                self.compare(&old, &mut said);
+                self.forget_paused(&mut said);
+                said.lines().filter(|line| !line.is_empty()).for_each(|line| say::info!("{line}"));
+                say::info!("{}", containers::difference(&old.config, &self.live.config));
+                if !is_heard {
+                    say::warning!("Some workers have not confirmed the sites of the containers. Check the server with: jetgate status");
+                }
+            }
+            Err(why) => {
+                say::error!("The sites of the containers stay as they were, because the new ones cannot be used: {}", why.trim_end());
+            }
+        }
+        memory::trim();
+        net::forget_code();
     }
 
     /// Has visitors and applications get what is new in the files with certificates.
@@ -672,7 +766,9 @@ impl Keeper {
         self.settle();
         let (path, base) = (self.place.path.display().to_string(), self.base.clone());
         let known: Vec<String> = self.live.notes().flat_map(|note| note.lines()).map(str::to_owned).collect();
-        let live = Live::new(self.live.config.clone(), &base, &|_| path.clone(), Some(&self.live), false);
+        // The files may say something else by now, so the lines stay as they were read.
+        let quotes = |_: &_| self.live.quotes.clone();
+        let live = Live::new(self.live.config.clone(), &base, &|_| path.clone(), &quotes, Some(&self.live), false);
         let mut said = String::new();
         let result = live.and_then(|live| self.take_over(live, base, &mut said)).map(|(_, heard)| {
             self.forget_paused(&mut said);
@@ -706,6 +802,7 @@ impl Keeper {
         self.certificates = certificates::start(live.clone(), &base, self.certificates.take());
         self.issuers = issuers::start(&live, self.issuers.take());
         self.rules = rules::start(&live, self.rules.take());
+        self.containers = containers::start(&live, self.containers.take());
         self.mates = mates::start(&live, self.mates.take());
         self.files = certificates::Files::new(&live, &base);
         let is_heard = self.shared.change(&live, ears);
@@ -755,13 +852,16 @@ impl Keeper {
         self.tell_older("reopen");
         // What has happened until now belongs into the old ones.
         self.shared.write_logs();
-        let mut logs: Vec<&Log> = Vec::new();
-        for log in self.old.iter().chain([&self.live]).flat_map(|live| &live.logs) {
-            if logs.iter().all(|known| known.path() != log.path()) {
-                logs.push(log);
+        // Two formats or configurations can have distinct handles for one path. Reopen each handle and count the path once.
+        let (mut paths, mut handles) = (HashSet::new(), HashSet::new());
+        let logs = self.old.iter().chain([&self.live]).flat_map(|live| &live.logs);
+        let wrong = logs.filter_map(|log| {
+            paths.insert(log.path());
+            if !handles.insert(log.file().as_raw_fd()) {
+                return None;
             }
-        }
-        let wrong = logs.iter().filter_map(|log| log.reopen().err().map(|e| log::trouble(log.path(), &e)));
+            log.reopen().err().map(|e| log::trouble(log.path(), &e))
+        });
         let wrong = wrong
             .chain(self.write_messages().err())
             .fold(String::new(), |all, one| format!("{all}{one}. Until then, it goes on in the old file.\n"));
@@ -769,7 +869,8 @@ impl Keeper {
             say::error!("{wrong}");
             return Err(wrong);
         }
-        let many = logs.len() + usize::from(self.messages.is_some());
+        paths.extend(self.messages.as_deref());
+        let many = paths.len();
         Ok(format!("{} opened again.\n", if many == 1 { "1 log was".to_owned() } else { format!("{many} logs were") }))
     }
 
@@ -922,6 +1023,7 @@ impl Keeper {
         self.mates.take().into_iter().for_each(mates::Running::part);
         self.moving.take().into_iter().for_each(Moving::part);
         self.shared.write_logs();
+        why::close();
         self.remove_number();
         let is_closed = depot::close(&self.live);
         if self.heir.is_none() && self.is_main {

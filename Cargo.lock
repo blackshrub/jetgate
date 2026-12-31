@@ -18,6 +18,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "alerts"
+version = "1.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "certificates",
+ "rcgen",
+ "rustls",
+ "tokens",
+]
+
+[[package]]
 name = "alloc-no-stdlib"
 version = "2.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -352,6 +363,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "events"
+version = "1.0.0"
+dependencies = [
+ "rustix",
+ "zlib-rs",
+]
+
+[[package]]
 name = "fastcgi"
 version = "1.0.0"
 
@@ -466,6 +485,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "history"
+version = "1.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "rustix",
+ "tempfile",
+]
+
+[[package]]
 name = "http"
 version = "1.0.0"
 dependencies = [
@@ -512,9 +540,11 @@ dependencies = [
  "dav",
  "disk",
  "encoding_rs",
+ "events",
  "fastcgi",
  "firewall",
  "grpcweb",
+ "history",
  "http",
  "includes",
  "io-uring",

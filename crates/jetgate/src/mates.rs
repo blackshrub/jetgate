@@ -146,6 +146,11 @@ impl Mates {
         }))
     }
 
+    /// A peer may have purged a page while this process was stopped.
+    pub fn can_restore(&self, saved: u64) -> bool {
+        lock(&self.heard).can_restore(saved, clock::since_1970())
+    }
+
     fn tell(&self, store: u64, key: &[u8], is_beginning: bool) {
         // A longer key does not fit into a datagram. The others then take out all that begin like it.
         let beginning = &key[..key.len().min(LONGEST_KEY)];
@@ -265,6 +270,7 @@ impl Shared {
 /// When the others were heard, all in thousandths of a second since 1970.
 struct Heard {
     start: u64,
+    pages_since: u64,
     last: HashMap<u32, u64>,
     /// The log has named them, and they are still silent.
     gone: HashSet<u32>,
@@ -274,7 +280,15 @@ struct Heard {
 
 impl Heard {
     fn since(start: u64) -> Self {
-        Self { start, last: HashMap::new(), gone: HashSet::new(), left: HashSet::new() }
+        Self { start, pages_since: start, last: HashMap::new(), gone: HashSet::new(), left: HashSet::new() }
+    }
+
+    fn can_restore(&mut self, saved: u64, now_ms: u64) -> bool {
+        if now_ms.abs_diff(saved) > LONGEST_SILENCE {
+            return false;
+        }
+        self.pages_since = self.start.min(saved);
+        true
     }
 
     fn silence(&self, number: u32, now_ms: u64) -> u64 {
@@ -289,8 +303,8 @@ impl Heard {
 
     /// Notes that this one is heard now. If it was silent for too long, or the log has said so, this is how long it was.
     fn note(&mut self, number: u32, now_ms: u64) -> Option<u64> {
-        let silence = self.silence(number, now_ms);
-        self.last.insert(number, now_ms);
+        let before = self.last.insert(number, now_ms).unwrap_or(self.pages_since);
+        let silence = now_ms.abs_diff(before);
         let (was_gone, had_left) = (self.gone.remove(&number), self.left.remove(&number));
         (!had_left && (was_gone || silence > LONGEST_SILENCE)).then_some(silence)
     }
@@ -418,9 +432,9 @@ fn run(mates: &Mates, own: usize, shared: &Mutex<Shared>, is_over: &AtomicBool) 
                     Message::Bye => _ = lock(&mates.heard).left.insert(from.0),
                     Message::Ask => {
                         let counters: Vec<_> = lock(shared).counters.iter().map(|(number, counter)| (*number, counter.clone())).collect();
-                        for (number, counter) in &counters {
-                            let keys = counter.left(MOST_LEFT / counters.len(), clock::now());
-                            send(socket, &mut cluster, &Message::Left { counter: *number, keys }, slice::from_ref(from));
+                        let all = counters.iter().map(|(number, counter)| (*number, counter.as_ref()));
+                        for (counter, keys) in Counter::highest(all, MOST_LEFT, clock::now()) {
+                            send(socket, &mut cluster, &Message::Left { counter, keys }, slice::from_ref(from));
                         }
                     }
                     Message::Left { counter, keys } => {
@@ -623,6 +637,19 @@ mod tests {
         let mates = mates(&["127.0.0.1", "192.0.2.1"], KEY, 0o600).ok().unwrap();
         let _before = UdpSocket::bind(mates.members[0].1).unwrap();
         assert_eq!(mates.find(&[]), Ok(()), "the process before still has the port");
+    }
+
+    #[test]
+    fn the_first_contact_counts_the_time_a_saved_page_waited_for_a_restart() {
+        let start = 1_000_000;
+        let mut heard = Heard::since(start);
+        assert!(!heard.can_restore(start - 61_000, start));
+        assert!(heard.can_restore(start - 55_000, start));
+        assert_eq!(heard.silence(1, start + 15_000), 15_000);
+        assert_eq!(heard.note(1, start + 5_000), None);
+        assert_eq!(heard.note(2, start + 15_000), Some(70_000));
+        assert_eq!(heard.note(1, start + 16_000), None);
+        assert_eq!(heard.note(2, start + 16_000), None);
     }
 
     #[test]

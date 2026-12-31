@@ -20,6 +20,9 @@ example.com {
 `allow` admits the listed addresses and refuses all others. `deny` refuses the listed addresses and admits all others, for example
 `deny 203.0.113.7`. The word `private` stands for private networks. Refused clients receive status 403.
 
+`jetgate why` with the [reference number](help.md#a-visitor-is-refused) on their page names the line that refused them. An exception is an
+`allow` line above it, within the same braces. A single line such as `/admin/* deny all` is given braces first.
+
 If another server stands in front of jetgate, [name it with `trust`](behind.md). Otherwise all clients appear with the address of that
 server.
 
@@ -579,9 +582,11 @@ An `if` accepts the same lines as a block for a path. It cannot contain such a b
 - One block can have up to 256 combinations of conditions, which is enough for eight independent ones. The parts of an `else if` chain
   exclude each other and need fewer.
 
-`jetgate explain https://shop.example.com/` names every condition that can change the response to an address. Configuration files of nginx
-keep the rules of nginx. Only the last matching condition in a `location` applies. In `match like nginx` mode, a `return` or redirect
-in the rewrite phase takes effect before the access checks.
+`jetgate explain https://shop.example.com/` names every condition that can change the response to an address. With `--from 203.0.113.7` it
+says whether this visitor gets in, and which line decides ([Try it as this visitor](help.md#try-it-as-this-visitor)).
+
+Configuration files of nginx keep the rules of nginx. Only the last matching condition in a `location` applies. In `match like nginx` mode,
+a `return` or redirect in the rewrite phase takes effect before the access checks.
 
 ## Signed links
 

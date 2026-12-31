@@ -22,6 +22,11 @@ COPY <<END /etc/jetgate/sites/log.conf
 # docker logs shows the requests. In a container, "docker exec NAME jetgate reload" applies a change of this folder.
 log /dev/stdout
 END
+COPY <<END /etc/jetgate/sites/docker.conf
+# Containers with the label jetgate.site get their site by themselves. This needs the socket of Docker in this container:
+#   --volume /var/run/docker.sock:/var/run/docker.sock
+docker
+END
 COPY packaging/welcome/index.html /usr/share/jetgate/welcome/
 COPY LICENSE licenses/GPL-3.0.txt /usr/share/doc/jetgate/
 COPY crates/firewall/src/injection/LICENSE /usr/share/doc/jetgate/LICENSE.libinjection

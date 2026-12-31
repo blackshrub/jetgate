@@ -64,8 +64,7 @@ async fn look_after(setup: Weak<Setup>, group: Rc<Group>, member: Rc<Member>, na
                 Ok(()) if was_out && passed + 1 < check.passes => passed += 1,
                 Ok(()) => {
                     (passed, failed) = (0, 0);
-                    if was_out {
-                        let time = health.take_back();
+                    if was_out && let Some(time) = health.take_back() {
                         say(&member, Level::Info, || format!("{} in the group {name} is back after {time}s", member.name));
                     }
                 }

@@ -86,9 +86,48 @@ A `location` for `/.well-known/acme-challenge/` is kept if it leads to another p
 comes from a folder that jetgate does not recognize. The other program then obtains the certificate and receives the requests of the
 certificate authority. jetgate answers only for certificates that it has ordered itself.
 
+## Certificates through DNS
+
+A certificate can also be proven with a TXT record. This covers wildcard names, and servers that cannot be reached on ports 80 and 443.
+jetgate sets the record at Cloudflare, Hetzner or DigitalOcean itself, or calls a program that changes the DNS of your domain:
+
+| Your DNS | Line |
+| --- | --- |
+| Cloudflare | `certificates letsencrypt me@example.com dns cloudflare /etc/jetgate/cloudflare.token` |
+| Hetzner | `certificates letsencrypt me@example.com dns hetzner /etc/jetgate/hetzner.token` |
+| DigitalOcean | `certificates letsencrypt me@example.com dns digitalocean /etc/jetgate/digitalocean.token` |
+| Any other | `certificates letsencrypt me@example.com dns run /usr/local/bin/my-dns` |
+
+```jetgate
+certificates letsencrypt me@example.com dns cloudflare /etc/jetgate/cloudflare.token
+
+example.com, *.example.com {
+  files /var/www/example
+}
+```
+
+In all cases jetgate waits up to two minutes until the name servers of the domain show the record, and removes it when the check is over.
+Other records under the same name stay as they are. If a record cannot be removed, the log names it.
+
+**Cloudflare.** Create an API token with the permissions Zone:Read and DNS:Edit, limited to this one zone.
+
+**Hetzner.** Create an API token with the permission Read & Write in the Hetzner Console, in the project that contains the zone. The token is
+valid for the whole project, so keep the zone in a project without servers. A token of the former DNS Console (dns.hetzner.com) does not work.
+
+**DigitalOcean.** Create a personal access token with the custom scopes `domain:read`, `domain:create` and `domain:delete`.
+
+**The token file.** Write the token into a file and close the file with `chmod 600`. jetgate reads it before each use, so a new token needs
+no reload.
+
+**A program.** jetgate calls it with `add NAME VALUE` and later with `remove NAME VALUE`. `NAME` is complete, such as
+`_acme-challenge.example.com`. Two records may have the same name at the same time. The program reports success with exit status 0, and
+its error output appears in the log of jetgate.
+
+`jetgate check` reports a program that cannot be run, and a token file that is missing or that every user of the machine can read.
+
 ## Existing certificates
 
-Wildcard names and internal certificate authorities require a certificate that you provide:
+A certificate from another source, such as an internal certificate authority, is named in the site:
 
 ```jetgate
 example.com, *.example.com {

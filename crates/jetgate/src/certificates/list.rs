@@ -57,7 +57,8 @@ fn rows(live: &Live, now: u64) -> BTreeSet<Row> {
                     names.extend(shown.iter().flatten().flat_map(|one| one.names.clone()));
                 }
             }
-            // For other names, such as one in the house, nobody gives a certificate.
+            model::Certificate::Local { names: own } => names = own.iter().cloned().collect(),
+            // Names in the house that stand beside public ones get no certificate.
             model::Certificate::Automatic { names: wanted, .. } => names = wanted.iter().cloned().collect(),
         }
         for name in names {
@@ -66,7 +67,11 @@ fn rows(live: &Live, now: u64) -> BTreeSet<Row> {
             let path = paths.get(found.map_or(0, |(at, _)| at));
             let troubles = &live.ports.troubles;
             let known = if path.is_some() { troubles.of_site(site) } else { troubles.of_name(&name) };
-            rows.insert(row(name, found.map(|(_, one)| one), path, known, now));
+            let mut row = row(name, found.map(|(_, one)| one), path, known, now);
+            if matches!(tls.certificate, model::Certificate::Local { .. }) {
+                row.by = row.by.replace("by jetgate", "by this machine");
+            }
+            rows.insert(row);
         }
     }
     rows

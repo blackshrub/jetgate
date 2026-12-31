@@ -18,6 +18,13 @@ pub fn base64url(bytes: &[u8]) -> String {
     encode(bytes).replace('+', "-").replace('/', "_")
 }
 
+/// The base64 of mails and passwords, filled up with `=`.
+pub fn base64(bytes: &[u8]) -> String {
+    let mut out = encode(bytes);
+    out.extend(std::iter::repeat_n('=', (4 - out.len() % 4) % 4));
+    out
+}
+
 /// Reads both kinds of base64. White space and `=` do not count.
 pub fn from_base64(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() / 4 * 3);
@@ -53,7 +60,14 @@ pub fn from_pem(label: &str, text: &str) -> Option<Vec<Vec<u8>>> {
 
 /// Seconds since 1970 of a date and a time of day.
 fn seconds([year, month, day, hour, minute, second]: [i64; 6]) -> Option<u64> {
-    if year > 9999 || !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+    let last = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return None,
+    };
+    if year > 9999 || !(1..=last).contains(&day) || hour > 23 || minute > 59 || second > 60 {
         return None;
     }
     // Years that begin in March have the leap day at their end.
@@ -94,16 +108,30 @@ pub fn day(at: u64) -> String {
 
 /// Reads `2026-12-26T14:30:00Z`, also with a fraction of a second or another time zone.
 pub fn from_date(text: &str) -> Option<u64> {
-    let (time, zone) = (text.get(..19)?, text.get(19..)?);
-    let digits: String = time.split(['-', 'T', ':']).collect();
-    let at = from_digits(&format!("{digits}Z"))?;
-    let zone = zone.trim_start_matches(|letter: char| letter == '.' || letter.is_ascii_digit());
-    if zone == "Z" {
+    let (time, mut zone) = text.split_at_checked(19)?;
+    let bytes = time.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' || !matches!(bytes[10], b'T' | b't') || bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    let part = |from: usize, to: usize| number(time.get(from..to)?);
+    let at = seconds([part(0, 4)?, part(5, 7)?, part(8, 10)?, part(11, 13)?, part(14, 16)?, part(17, 19)?])?;
+    if let Some(fraction) = zone.strip_prefix('.') {
+        zone = fraction.trim_start_matches(|letter: char| letter.is_ascii_digit());
+        if zone.len() == fraction.len() {
+            return None;
+        }
+    }
+    if zone.eq_ignore_ascii_case("Z") {
         return Some(at);
     }
-    let (hours, minutes) = zone.get(1..)?.split_once(':')?;
-    let away = u64::try_from(number(hours)? * 3600 + number(minutes)? * 60).ok().filter(|away| *away < 86400)?;
-    if zone.starts_with('-') { at.checked_add(away) } else { at.checked_sub(away) }
+    let [sign @ (b'+' | b'-'), _, _, b':', _, _] = zone.as_bytes() else { return None };
+    let hours = number(zone.get(1..3)?)?;
+    let minutes = number(zone.get(4..)?)?;
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    let away = u64::try_from(hours * 3600 + minutes * 60).ok()?;
+    if *sign == b'-' { at.checked_add(away) } else { at.checked_sub(away) }
 }
 
 /// Reads `Sun, 06 Nov 1994 08:49:37 GMT`, the date of an HTTP header. Its two old forms are not read.
@@ -155,6 +183,7 @@ mod tests {
         for day in 0..60_000 {
             assert_eq!(from_digits(&to_digits(day * 86400 + 5)), Some(day * 86400 + 5));
         }
+        assert_eq!(from_date("2000-02-29t00:00:00z"), Some(951_782_400));
         for date in ["2026-12-26T14:30:00Z", "2026-12-26T14:30:00.123456789Z", "2026-12-26T16:30:00+02:00", "2026-12-26T09:00:00-05:30"] {
             assert_eq!(from_date(date), Some(1_798_295_400), "{date}");
         }
@@ -162,6 +191,13 @@ mod tests {
             "",
             "2026-12-26",
             "2026-13-26T14:30:00Z",
+            "2100-02-29T00:00:00Z",
+            "2026-12-26T14:30:00+01:60",
+            "2026-12-26T14:30:00-24:00",
+            "2026-12-26T14:30:00?01:00",
+            "2026-12-26T14:30:00.Z",
+            "2026-12-26T14:30:00.1.2Z",
+            "2026-12-26-14:30:00Z",
             "2026-12-26T14:30:00",
             "2026-12-26T14:30:00+",
             "2026-12-26T14:30:00é",
@@ -189,6 +225,7 @@ mod tests {
             "Sun, 06 Nov 1994 08:49:37 WIB",
             "Sun, 06 nov 1994 08:49:37 GMT",
             "Sun, 06 Nov 1994 24:49:37 GMT",
+            "Thu, 31 Nov 1994 08:49:37 GMT",
             "Sun, 06 Nov -994 08:49:37 GMT",
             "Sun, 06 Nov 1994 08::37 GMT",
             "Sun, 06 Nov 9223372036854775807 08:49:37 GMT",

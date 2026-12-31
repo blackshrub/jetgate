@@ -132,9 +132,14 @@ impl Hints {
         // Before the page is there: whoever has to forget it from now on waits for the lock.
         self.seen.add(path);
         let host = hosts.entry(host).or_default();
-        if is_open && host.last != page {
+        if is_open {
             let of_all: Vec<_> = named.iter().filter(|name| is_for_all(name, path)).cloned().collect();
-            host.common = host.named.iter().filter(|name| of_all.contains(name)).cloned().collect();
+            if host.last == page {
+                // A new version can retire a file immediately. A new file still needs a second page.
+                host.common.retain(|name| of_all.contains(name));
+            } else {
+                host.common = host.named.iter().filter(|name| of_all.contains(name)).cloned().collect();
+            }
             (host.last, host.named) = (page, of_all);
         } else if !named.is_empty() && !named.iter().any(|name| host.common.contains(name)) {
             // The site looks different by now.
@@ -201,7 +206,7 @@ fn is_zipped(coding: Option<&[u8]>) -> Option<bool> {
 /// Whether everybody would get the same answer, as far as the request and the configuration tell.
 fn is_open(known: &Known) -> bool {
     let settings = &known.area.settings;
-    let for_all = settings.access.iter().find(|(_, net)| net.is_none()).is_none_or(|&(lets_in, _)| lets_in);
+    let for_all = settings.access.iter().find(|(_, net, _)| net.is_none()).is_none_or(|&(lets_in, ..)| lets_in);
     let has = |name| known.header(name).next().is_some();
     let is_known = known.visitor.secure.as_ref().is_some_and(|secure| secure.identity.is_some());
     let asks = settings.login.is_some()
@@ -654,6 +659,27 @@ mod tests {
         hints.forget(b"a", b"/");
         hints.forget(b"a", b"/other");
         assert_eq!((&*line("a", "/"), &*line("a", "/other")), ("", "link: </n>"));
+    }
+
+    #[test]
+    fn a_new_stylesheet_replaces_the_old_one_on_the_next_distinct_page() {
+        let hints = Hints::default();
+        let learn =
+            |path: &str, names: &[&str]| hints.learn(b"shop", path.as_bytes(), names.iter().map(|&name| name.into()).collect(), true);
+        let another = || hints.line(b"shop", b"/unseen").unwrap_or_default();
+        let old = ["</base.css>", "</old.css>"];
+        let new = ["</base.css>", "</new.css>"];
+        learn("/one", &old);
+        learn("/two", &old);
+        assert_eq!(another(), "link: </base.css>, </old.css>\r\n");
+        learn("/two", &new);
+        assert_eq!(another(), "link: </base.css>\r\n");
+        learn("/two", &new);
+        assert_eq!(another(), "link: </base.css>\r\n");
+        learn("/three", &new);
+        assert_eq!(another(), "link: </base.css>, </new.css>\r\n");
+        learn("/three", &[]);
+        assert_eq!(another(), "");
     }
 
     #[test]

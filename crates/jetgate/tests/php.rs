@@ -202,6 +202,17 @@ fn a_script_learns_the_protocol_from_a_trusted_server_in_front() {
 }
 
 #[test]
+fn a_script_can_live_at_the_root_of_the_application() {
+    let scripts = Scripts::start(|_| page("hello"));
+    let server = site(&scripts, " {\nroot /\n}", "");
+    for (path, script) in [("/app.php/more", "/app.php"), ("/blog/", "/blog/index.php")] {
+        assert_eq!(server.get(path).0, 200);
+        let told = scripts.last();
+        assert_eq!((told.get("DOCUMENT_ROOT"), told.get("SCRIPT_FILENAME")), ("/", script));
+    }
+}
+
+#[test]
 fn a_script_is_told_what_it_needs() {
     let scripts = Scripts::start(|_| page("hello"));
     let server = site(&scripts, "", "");

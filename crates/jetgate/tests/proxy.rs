@@ -211,7 +211,8 @@ fn crowd(server: &Server) {
                     } else if !server.guarded || n % 3 > 0 {
                         assert!(server.get(&format!("/bytes/{size}?n={n}")) == (200, body(size)), "{size} bytes");
                     } else {
-                        assert_eq!(server.get(&format!("/bytes/{size}?n=attack")), (403, b"403 Forbidden\n".to_vec()));
+                        let (status, text) = server.get(&format!("/bytes/{size}?n=attack"));
+                        assert!(status == 403 && text.starts_with(b"403 Forbidden\n"), "{status} {}", String::from_utf8_lossy(&text));
                     }
                 }
             });
@@ -230,13 +231,16 @@ fn the_firewall_stops_attacks_and_says_why() {
     let application = Application::start();
     let server = Server::start(&application, Some(RULES));
     assert!(server.get("/bytes/1000?q=hello") == (200, body(1000)));
-    assert_eq!(server.get("/bytes/1000?q=an%20attack"), (403, b"403 Forbidden\n".to_vec()));
+    // The number of the refusal may follow.
+    let (status, text) = server.get("/bytes/1000?q=an%20attack");
+    assert!(status == 403 && text.starts_with(b"403 Forbidden\n"), "{status} {}", String::from_utf8_lossy(&text));
     assert!(server.logged("client 127.0.0.1") && server.logged("An attack"), "{}", server.log.lock().unwrap());
     let redirect = String::from_utf8(server.send(&request("/old", "Connection: close\r\n"))).unwrap();
     assert!(redirect.starts_with("HTTP/1.1 302") && redirect.contains("\r\nlocation: https://example.org/new\r\n"), "{redirect}");
     assert_eq!(server.send(&request("/drop", "")), b"");
     assert!(!application.saw("attack") && !application.saw("/old") && !application.saw("/drop"));
-    assert_eq!(server.get("/status/500"), (503, b"503 Service Unavailable\n".to_vec()));
+    let (status, text) = server.get("/status/500");
+    assert!(status == 503 && text.starts_with(b"503 Service Unavailable\n"), "{status} {}", String::from_utf8_lossy(&text));
     assert!(server.logged("A broken application"));
     crowd(&server);
 }
@@ -389,11 +393,17 @@ fn the_firewall_reads_bodies() {
         let plain = post("/echo", &format!("{form}Content-Length: {}\r\n", body.len()), body);
         let in_chunks = post("/echo", &format!("{form}Transfer-Encoding: chunked\r\n"), &chunked(body, 3));
         let answers = [send_in_halves(&server, &plain, 160), send_in_halves(&server, &in_chunks, 160)];
-        assert!(answers[0] == answers[1]);
-        answers.into_iter().next().unwrap()
+        // Each refusal has a number of its own, below the line that says what it is.
+        let [one, other] = answers.map(|(status, body)| match status {
+            403 => (status, body.split_inclusive(|&c| c == b'\n').next().unwrap().to_vec()),
+            _ => (status, body),
+        });
+        assert!(one == other);
+        one
     };
     assert_eq!(send(b"q=hello"), (200, b"q=hello".to_vec()));
-    assert_eq!(send(b"q=an+attack"), (403, b"403 Forbidden\n".to_vec()));
+    let (status, text) = send(b"q=an+attack");
+    assert!(status == 403 && text.starts_with(b"403 Forbidden\n"), "{status} {}", String::from_utf8_lossy(&text));
     assert!(!application.saw("attack"));
 }
 

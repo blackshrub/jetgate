@@ -318,8 +318,14 @@ impl Reader<'_> {
 
 /// Says in our language what these lines of Apache say.
 pub fn translate(sources: &Sources, lines: &[Line]) -> Translated {
-    let mut sites = sites::Sites::new(sources, lines);
+    let plain = sites::Plain::read(lines);
+    let mut sites = sites::Sites::new(sources, plain.as_ref().map_or(lines, |plain| &plain.lines));
     sites.translate();
     behind::check(behind::APACHE, lines, &mut sites.said.problems);
-    sites.said
+    let mut said = sites.said;
+    if let Some(plain) = plain {
+        said.problems.extend(plain.problems);
+        said.notes.extend(plain.notes);
+    }
+    said
 }

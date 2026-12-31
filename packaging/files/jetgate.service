@@ -19,6 +19,8 @@ LogsDirectory=jetgate
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SETGID CAP_SETUID CAP_NET_BIND_SERVICE CAP_IPC_LOCK
 NoNewPrivileges=yes
 ProtectSystem=full
+# "jetgate back" writes the files of an earlier change.
+ReadWritePaths=-/etc/jetgate
 PrivateDevices=yes
 ProtectClock=yes
 ProtectControlGroups=yes

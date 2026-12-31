@@ -1,0 +1,235 @@
+//! The authority of this machine. It gives certificates for names that nobody else can vouch for, such as `shop.localhost` or `nas.lan`.
+use crate::{
+    der::{
+        ADDRESS, AUTHORITY_KEY, BITS, BYTES, Certificate, DNS, IDENTIFIER, INTEGER, Key, LIST, alternative_names, element, extension,
+        named, subject,
+    },
+    store::write,
+    text::{from_pem, to_pem},
+};
+use aws_lc_rs::digest::{SHA256, digest};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use std::{fs, io::ErrorKind, path::Path};
+
+const ROOT: &str = "root.pem";
+const ROOT_KEY: &str = "root.key";
+
+const OWN_KEY: &[u8] = &[0x55, 0x1d, 0x0e];
+const KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
+const BASIC: &[u8] = &[0x55, 0x1d, 0x13];
+const CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x1e];
+const PURPOSE: &[u8] = &[0x55, 0x1d, 0x25];
+const SERVER: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+
+/// Everything the authority can vouch for: these names, and all below them.
+const NAMES: [&str; 8] = ["localhost", "local", "internal", "test", "lan", "home", "corp", "home.arpa"];
+/// The addresses of the machine itself and of private networks, each with its mask.
+const NETS: [[[u8; 4]; 2]; 4] = [
+    [[127, 0, 0, 0], [255, 0, 0, 0]],
+    [[10, 0, 0, 0], [255, 0, 0, 0]],
+    [[172, 16, 0, 0], [255, 240, 0, 0]],
+    [[192, 168, 0, 0], [255, 255, 0, 0]],
+];
+
+const DAY: u64 = 86_400;
+const TEN_YEARS: u64 = 3652 * DAY;
+/// How long a certificate of a site is good. It is renewed after two thirds of that.
+const LIFETIME: u64 = 90 * DAY;
+
+/// The key that signs, and the certificate that devices have to trust once.
+pub struct Authority {
+    key: Key,
+    root: Vec<u8>,
+    /// It was made just now, so no device can trust it yet.
+    pub is_new: bool,
+}
+
+/// The certificate of a site.
+pub struct Leaf {
+    pub chain: Vec<CertificateDer<'static>>,
+    pub key: PrivateKeyDer<'static>,
+    pub from: u64,
+    pub until: u64,
+    /// When the next one is due.
+    pub renewal: u64,
+}
+
+/// A certificate with this is good for servers, and for nothing else.
+fn for_servers() -> Vec<u8> {
+    element(LIST, &[&element(IDENTIFIER, &[SERVER])])
+}
+
+/// Both `10.0.0.0/8` and the like, and the two of IPv6: `::1` and `fc00::/7`.
+fn constraints() -> Vec<u8> {
+    let names = NAMES.iter().map(|name| element(DNS, &[name.as_bytes()]));
+    let nets = NETS.iter().map(|net| element(ADDRESS, &[&net.concat()]));
+    let (mut own, mut private) = ([0; 32], [0; 32]);
+    own[15] = 1;
+    own[16..].fill(0xff);
+    (private[0], private[16]) = (0xfc, 0xfe);
+    let nets = nets.chain([own, private].map(|net| element(ADDRESS, &[&net])));
+    let all: Vec<_> = names.chain(nets).map(|one| element(LIST, &[&one])).collect();
+    extension(CONSTRAINTS, true, &element(LIST, &[&element(0xa0, &[&all.concat()])]))
+}
+
+/// What a certificate calls the key of its authority.
+fn key_name(key: &Key) -> Vec<u8> {
+    digest(&SHA256, &key.public()).as_ref()[..20].to_vec()
+}
+
+impl Authority {
+    /// The one in this folder. The first time it is made there, and also once it has ended.
+    pub fn open(folder: &Path, machine: &str, now: u64) -> Result<Self, String> {
+        let read = |name| match fs::read_to_string(folder.join(name)) {
+            Ok(text) => Ok(Some(text)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("{} cannot be read: {error}.", folder.join(name).display())),
+        };
+        let (Some(root), Some(key)) = (read(ROOT)?, read(ROOT_KEY)?) else { return Self::new(folder, machine, now) };
+        let open = || {
+            let root = from_pem("CERTIFICATE", &root)?.pop()?;
+            let key = Key::open(from_pem("PRIVATE KEY", &key)?.pop()?)?;
+            let (about, public) = (Certificate::read(&root)?, key.public());
+            let is_pair = subject(&root).is_some() && root.windows(public.len()).any(|part| part == public);
+            is_pair.then_some((about, Self { key, root, is_new: false }))
+        };
+        match open() {
+            // A machine without a battery for its clock may have made it in 1970.
+            Some((about, _)) if !(about.from..about.until).contains(&now) => Self::new(folder, machine, now),
+            Some((_, authority)) => Ok(authority),
+            None => Err(format!(
+                "The two files in {} do not belong together, or one is broken. Delete this folder, and jetgate makes a new authority. Every device has to trust that one again.",
+                folder.display()
+            )),
+        }
+    }
+
+    fn new(folder: &Path, machine: &str, now: u64) -> Result<Self, String> {
+        let key = Key::new()?;
+        // A common name has 64 signs at most.
+        let machine: String = machine.chars().filter(|sign| !sign.is_control()).take(53).collect();
+        let name = named(format!("jetgate on {machine}").trim_end());
+        let own = element(BYTES, &[&key_name(&key)]);
+        let extensions = [
+            extension(BASIC, true, &element(LIST, &[&[0x01, 1, 0xff], &[INTEGER, 1, 0]])),
+            extension(KEY_USAGE, true, &[BITS, 2, 2, 0x04]),
+            // Devices trust it for years. A stolen key could sign nothing for mail, for programs or for people.
+            extension(PURPOSE, false, &for_servers()),
+            extension(OWN_KEY, false, &own),
+            constraints(),
+        ];
+        let from = now.saturating_sub(DAY);
+        let root = key.vouch([&name, &name], &key.public(), [from, from + TEN_YEARS], &extensions.each_ref().map(|one| &**one))?;
+        write(folder, &[(ROOT_KEY, to_pem("PRIVATE KEY", &key.pkcs8)), (ROOT, to_pem("CERTIFICATE", &root))])?;
+        Ok(Self { key, root, is_new: true })
+    }
+
+    /// A certificate with a key of its own for these names and addresses.
+    pub fn give(&self, names: &[String], now: u64) -> Result<Leaf, String> {
+        let key = Key::new()?;
+        let authority = element(LIST, &[&element(0x80, &[&key_name(&self.key)])]);
+        let extensions = [
+            extension(KEY_USAGE, true, &[BITS, 2, 7, 0x80]),
+            extension(PURPOSE, false, &for_servers()),
+            extension(AUTHORITY_KEY, false, &authority),
+            alternative_names(names),
+        ];
+        let issuer = subject(&self.root).ok_or("The authority of this machine is broken.")?;
+        let from = now.saturating_sub(DAY);
+        let extensions = extensions.each_ref().map(|one| &**one);
+        let leaf = self.key.vouch([&issuer, &named("jetgate")], &key.public(), [from, from + LIFETIME], &extensions)?;
+        let renewal = Certificate::read(&leaf).ok_or("The new certificate is broken.")?.renewal();
+        let key = PrivatePkcs8KeyDer::from(key.pkcs8).into();
+        Ok(Leaf { chain: vec![leaf.into()], key, from, until: from + LIFETIME, renewal })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{env, os::unix::fs::PermissionsExt, path::PathBuf, process, process::Command};
+
+    const NOW: u64 = 1_798_295_400;
+
+    fn folder(name: &str) -> PathBuf {
+        let folder = env::temp_dir().join(format!("jetgate-authority-{name}-{}", process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        folder
+    }
+
+    fn names(text: &str) -> Vec<String> {
+        text.split(' ').map(str::to_owned).collect()
+    }
+
+    /// Whether it succeeded and what it said, or nothing on a machine without `openssl`.
+    fn openssl(arguments: &str, folder: &Path) -> Option<(bool, String)> {
+        let output = Command::new("openssl").args(arguments.split(' ')).current_dir(folder).output().ok()?;
+        Some((output.status.success(), String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned()))
+    }
+
+    #[test]
+    fn openssl_accepts_near_names_and_no_public_one() {
+        let folder = folder("openssl");
+        let authority = Authority::open(&folder, "atlas", NOW).unwrap();
+        let verify = |given: &str| {
+            let leaf = authority.give(&names(given), NOW).unwrap();
+            fs::write(folder.join("leaf.pem"), to_pem("CERTIFICATE", &leaf.chain[0])).unwrap();
+            openssl(&format!("verify -x509_strict -purpose sslserver -attime {NOW} -CAfile root.pem leaf.pem"), &folder)
+        };
+        let near = "localhost shop.localhost *.shop.localhost nas.local a.internal a.test nas.lan nas.home a.corp nas.home.arpa \
+                    127.0.0.1 10.1.2.3 172.31.0.1 192.168.1.5 ::1 fd00::1";
+        for near in near.split(' ').chain([near]) {
+            let Some((is_good, said)) = verify(near) else { return };
+            assert!(is_good, "{near}: {said}");
+        }
+        for far in "example.com lan.example.com notlocal arpa 8.8.8.8 172.32.0.1 192.169.0.1 2001:db8::1 ::2".split(' ') {
+            for given in [far.to_owned(), format!("nas.lan {far}")] {
+                let (is_good, said) = verify(&given).unwrap();
+                assert!(!is_good && said.contains("permitted subtree violation"), "{given}: {said}");
+            }
+        }
+        let (_, root) = openssl("x509 -in root.pem -noout -text", &folder).unwrap();
+        for part in [
+            "CN = jetgate on atlas",
+            "CA:TRUE, pathlen:0",
+            "Certificate Sign\n",
+            "TLS Web Server Authentication",
+            "Name Constraints: critical",
+            "DNS:home.arpa",
+            "IP:172.16.0.0/255.240.0.0",
+        ] {
+            assert!(root.contains(part), "{part} is missing in {root}");
+        }
+        verify("nas.lan 192.168.1.5");
+        let (_, leaf) = openssl("x509 -in leaf.pem -noout -text", &folder).unwrap();
+        for part in
+            ["Issuer: CN = jetgate on atlas", "DNS:nas.lan, IP Address:192.168.1.5", "TLS Web Server Authentication", "Digital Signature"]
+        {
+            assert!(leaf.contains(part), "{part} is missing in {leaf}");
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn the_authority_stays_until_it_ends() {
+        let folder = folder("stays");
+        let first = Authority::open(&folder, &"m".repeat(64), NOW).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&folder), mode(&folder.join(ROOT_KEY))), (0o700, 0o600));
+        // Another name of the machine changes nothing.
+        let again = Authority::open(&folder, "other", NOW + 9 * 365 * DAY).unwrap();
+        assert!(first.is_new && !again.is_new && first.root == again.root);
+        let leaf = again.give(&names("nas.lan"), NOW).unwrap();
+        assert_eq!((leaf.until - leaf.from, leaf.renewal - leaf.from), (90 * DAY, 60 * DAY));
+        // It has ended, or was made while the clock was wrong.
+        for now in [NOW + TEN_YEARS, NOW] {
+            assert!(Authority::open(&folder, "", now).unwrap().is_new);
+        }
+        // The key of another one is not used, and nothing is overwritten.
+        fs::write(folder.join(ROOT_KEY), to_pem("PRIVATE KEY", &Key::new().unwrap().pkcs8)).unwrap();
+        let kept = fs::read(folder.join(ROOT)).unwrap();
+        let problem = Authority::open(&folder, "", NOW).err().unwrap();
+        assert!(problem.contains("do not belong together") && fs::read(folder.join(ROOT)).unwrap() == kept, "{problem}");
+        fs::remove_dir_all(folder).unwrap();
+    }
+}

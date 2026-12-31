@@ -40,16 +40,47 @@ pub fn answer_type(form: Form, of_application: &[u8]) -> Option<Vec<u8>> {
     Some([name, format.to_ascii_lowercase().as_slice()].concat())
 }
 
-/// Which form the visitor wants for the answer. If `Accept` names a type of gRPC-Web, that decides,
-/// and text goes before binary. Otherwise the answer has the form of the request.
-pub fn wanted(form: Form, accept: Option<&[u8]>) -> Form {
-    accept
-        .into_iter()
-        .flat_map(|accept| accept.split(|&byte| byte == b','))
-        .filter_map(parts)
-        .map(|(named, _)| named)
-        .reduce(|one, other| if one == Form::Text { one } else { other })
-        .unwrap_or(form)
+/// Prefer the highest weight over all Accept fields, then an explicit choice, then text.
+/// Without a preference the answer has the form of the request.
+pub fn wanted<'a>(form: Form, accept: impl IntoIterator<Item = &'a [u8]>) -> Form {
+    let (mut binary, mut text, mut application, mut any) = (None, None, None, None);
+    for item in accept.into_iter().flat_map(|list| list.split(|&c| c == b',')) {
+        let mut fields = item.split(|&c| c == b';');
+        let name = fields.next().unwrap_or_default().trim_ascii();
+        let slot = match name {
+            b"*/*" => &mut any,
+            name if name.eq_ignore_ascii_case(b"application/*") => &mut application,
+            _ => match parts(name) {
+                Some((Form::Binary, _)) => &mut binary,
+                Some((Form::Text, _)) => &mut text,
+                None => continue,
+            },
+        };
+        let weight = fields.find_map(|part| quality(part.trim_ascii())).unwrap_or(1000);
+        *slot = (*slot).max(Some(weight));
+    }
+    if binary.is_none() && text.is_none() {
+        return form;
+    }
+    let other = application.or(any).unwrap_or(0);
+    let weight = |choice: Option<u16>| (choice.unwrap_or(other), choice.is_some());
+    match (weight(binary), weight(text)) {
+        ((0, _), (0, _)) => form,
+        (b, t) if b > t => Form::Binary,
+        _ => Form::Text,
+    }
+}
+
+/// A quality value in thousandths, as in RFC 9110 section 12.4.2.
+fn quality(part: &[u8]) -> Option<u16> {
+    let rest = behind(part, b"q")?.trim_ascii_start().strip_prefix(b"=")?.trim_ascii_start();
+    Some(match rest {
+        b"1" | b"1." | b"1.0" | b"1.00" | b"1.000" => 1000,
+        [b'0', b'.', digits @ ..] if digits.len() <= 3 && digits.iter().all(u8::is_ascii_digit) => {
+            digits.iter().zip([100, 10, 1]).map(|(c, place)| u16::from(c - b'0') * place).sum()
+        }
+        _ => 0,
+    })
 }
 
 /// The form and the format of a type of gRPC-Web.

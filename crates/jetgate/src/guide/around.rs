@@ -71,6 +71,7 @@ const SERVERS: &[(&str, &str, &[&str])] = &[
 ];
 
 /// Who has a port of the web.
+#[derive(Clone)]
 pub struct Holder {
     pub name: String,
     pub process: u32,
@@ -161,12 +162,35 @@ pub fn place(one: &Listener) -> String {
     }
 }
 
+/// Every web server that runs here, and whoever else has a port of the web. One with the ports of the web comes first.
+pub fn servers(all: &[Listener]) -> Vec<Holder> {
+    let mut found: Vec<Holder> = Vec::new();
+    for one in all.iter().filter(|one| one.program != "jetgate") {
+        let is_server = matches!(one.port, 80 | 443) || SERVERS.iter().any(|(program, ..)| *program == one.program);
+        if is_server && found.iter().all(|known| known.process != one.process) {
+            let mut ports: Vec<u16> = all.iter().filter(|other| other.process == one.process).map(|other| other.port).collect();
+            ports.dedup();
+            found.push(holder_of(one, ports));
+        }
+    }
+    found.sort_by_key(|one| !one.is_on_web());
+    found
+}
+
 /// Who else has a port of the web.
 pub fn holder(all: &[Listener]) -> Option<Holder> {
-    let on_web: Vec<&Listener> = all.iter().filter(|one| matches!(one.port, 80 | 443) && one.program != "jetgate").collect();
-    let first = on_web.first()?;
-    let mut ports: Vec<u16> = on_web.iter().filter(|one| one.program == first.program).map(|one| one.port).collect();
-    ports.dedup();
+    let mut first = servers(all).into_iter().find(Holder::is_on_web)?;
+    first.ports.retain(|port| matches!(port, 80 | 443));
+    Some(first)
+}
+
+impl Holder {
+    pub fn is_on_web(&self) -> bool {
+        self.ports.iter().any(|port| matches!(port, 80 | 443))
+    }
+}
+
+fn holder_of(first: &Listener, ports: Vec<u16>) -> Holder {
     let link = |what: &str| fs::read_link(format!("/proc/{}/{what}", first.process)).ok();
     // One in a container has files that are not here.
     let is_here = link("ns/mnt") == fs::read_link("/proc/self/ns/mnt").ok() || link("root").is_some_and(|root| root == Path::new("/"));
@@ -177,13 +201,54 @@ pub fn holder(all: &[Listener]) -> Option<Holder> {
     let program = if is_open_resty { "openresty" } else { &first.program };
     let known = SERVERS.iter().find(|(known, ..)| *known == program).filter(|_| is_here);
     let service = group.lines().find_map(|line| line.rsplit('/').find_map(|part| part.strip_suffix(".service")).map(str::to_owned));
-    Some(Holder {
+    let usual = |(.., paths): &(&str, &str, &[&str])| paths.iter().map(PathBuf::from).find(|path| path.is_file());
+    Holder {
         name: known.map_or_else(|| first.program.clone(), |(_, name, _)| (*name).to_owned()),
         process: first.process,
         ports,
-        path: known.and_then(|(.., paths)| paths.iter().map(PathBuf::from).find(|path| path.is_file())),
+        path: known.and_then(|known| told(first.process, known.0).or_else(|| usual(known))),
         service: service.or_else(|| known.map(|(program, ..)| (*program).to_owned())).filter(|_| is_here),
+    }
+}
+
+/// The file that a running server was told to read, if somebody has said that.
+fn told(process: u32, program: &str) -> Option<PathBuf> {
+    let text = fs::read(format!("/proc/{process}/cmdline")).ok()?;
+    let folder = fs::read_link(format!("/proc/{process}/cwd")).unwrap_or_default();
+    told_in(&String::from_utf8_lossy(&text), program).map(|path| folder.join(path)).filter(|path| path.is_file())
+}
+
+fn told_in(line: &str, program: &str) -> Option<PathBuf> {
+    // nginx writes a title over it, in which spaces stand between the words.
+    let words: Vec<&str> = line.split(['\0', ' ']).filter(|word| !word.is_empty()).collect();
+    let option = match program {
+        "caddy" => "--config",
+        "haproxy" | "apache2" | "httpd" | "httpd-prefork" => "-f",
+        _ => "-c",
+    };
+    let long = format!("{option}=");
+    words.iter().enumerate().find_map(|(at, word)| match word.strip_prefix(&*long) {
+        Some(path) => Some(path.into()),
+        None if *word == option => words.get(at + 1).map(PathBuf::from),
+        None => None,
     })
+}
+
+/// How people write the name of a server.
+pub fn proper(name: &str) -> &str {
+    SERVERS.iter().map(|(_, proper, _)| *proper).find(|proper| proper.eq_ignore_ascii_case(name)).unwrap_or(name)
+}
+
+/// Servers that are installed here and do not run, with their files.
+pub fn asleep(running: &[Holder]) -> Vec<(&'static str, PathBuf)> {
+    let mut found: Vec<(&str, PathBuf)> = Vec::new();
+    for (program, name, paths) in SERVERS {
+        let runs = running.iter().any(|one| one.name == *name) || found.iter().any(|(known, _)| known == name);
+        if let Some(path) = paths.iter().map(PathBuf::from).find(|path| path.is_file()).filter(|_| !runs && is_there(program)) {
+            found.push((name, path));
+        }
+    }
+    found
 }
 
 fn own_group() -> String {
@@ -284,14 +349,6 @@ impl Care {
         }
     }
 
-    /// How somebody changes from one service to another by hand.
-    pub fn change(self, from: &str, to: &str) -> String {
-        match self {
-            Self::Systemd => format!("systemctl disable --now {from} && systemctl enable --now {to}"),
-            _ => format!("rc-service {from} stop && rc-service {to} start"),
-        }
-    }
-
     /// What a service has said last.
     pub fn said(self, service: &str) -> String {
         if self != Self::Systemd {
@@ -364,6 +421,22 @@ mod tests {
         assert_eq!(waiting(line), Some((7, "::1".parse().unwrap(), 8080)));
         assert_eq!(waiting(&line.replace(" 0A ", " 01 ")), None);
         assert_eq!(waiting("  sl  local_address rem_address   st"), None);
+    }
+
+    #[test]
+    fn a_server_says_which_file_it_reads() {
+        let told = |line: &str, program: &str| told_in(line, program).map(|path| path.display().to_string());
+        assert_eq!(
+            told("nginx: master process /usr/sbin/nginx -c /opt/nginx.conf -g daemon on;", "nginx").as_deref(),
+            Some("/opt/nginx.conf")
+        );
+        assert_eq!(told("nginx: master process /usr/sbin/nginx -g daemon on; master_process on;\0", "nginx"), None);
+        assert_eq!(
+            told("/usr/bin/caddy\0run\0--environ\0--config\0/etc/caddy/Caddyfile\0", "caddy").as_deref(),
+            Some("/etc/caddy/Caddyfile")
+        );
+        assert_eq!(told("caddy\0run\0--config=site/Caddyfile\0", "caddy").as_deref(), Some("site/Caddyfile"));
+        assert_eq!(told("/usr/sbin/haproxy\0-Ws\0-f\0/etc/haproxy/haproxy.cfg\0", "haproxy").as_deref(), Some("/etc/haproxy/haproxy.cfg"));
     }
 
     #[test]

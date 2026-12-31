@@ -21,10 +21,14 @@ fn the_answer_says_how_long() {
         ("Cache-Control: max-age=60\r\nExpires: 0", Some(60)),
         ("Cache-Control: max-age=60\r\nAge: 20", Some(40)),
         ("Cache-Control: max-age=60\r\nAge: 60", None),
+        ("Cache-Control: max-age=60, stale-while-revalidate=10\r\nAge: 70", None),
+        ("Expires: Fri, 15 Jan 2027 07:59:45 GMT\r\nDate: Fri, 15 Jan 2027 07:59:30 GMT", None),
         ("Cache-Control: max-age=99999999999999999999999999", Some(1 << 31)),
         ("Cache-Control: max-age=0", None),
         ("Cache-Control: max-age=soon", None),
         ("Cache-Control: max-age=0, stale-while-revalidate=9", Some(0)),
+        ("Cache-Control: max-age=0, stale-if-error=9", Some(0)),
+        ("Cache-Control: max-age=0, stale-if-error=9\r\nAge: 9", None),
         ("Cache-Control: private, max-age=60", None),
         ("Cache-Control: max-age=60\r\nCache-Control: No-Store", None),
         ("Cache-Control: no-cache=\"a, b\", max-age=60", None),
@@ -51,6 +55,25 @@ fn the_answer_says_how_long() {
     ] {
         assert_eq!(kept("", 200, &format!("{answer}\r\n"), |_| ()), expected, "{answer}");
     }
+}
+
+#[test]
+fn age_counts_once_and_a_validation_starts_a_new_clock() {
+    let site = Site::new(1 << 20, |settings| settings.stale.clear());
+    let lines = "Date: Fri, 15 Jan 2027 07:59:30 GMT\r\nCache-Control: max-age=60\r\nAge: 20\r\n";
+    let page = site.put("/", "", lines, b"body", NOW).unwrap();
+    assert_eq!(page.fresh_for(), 30_000);
+    assert_eq!(page.age(NOW + 1000), 31);
+    let now = NOW + 30_000;
+    let page = site.fetch("/", "", now).refresh(b"", now).unwrap();
+    assert_eq!(page.fresh_for(), 60_000);
+    assert_eq!(page.age(now), 0);
+
+    let fill = site.fetch("/slow", "", NOW);
+    let lines = "Cache-Control: max-age=60\r\nAge: 20\r\n";
+    let page = complete(fill, 200, lines, b"body", NOW + 2000).unwrap();
+    assert_eq!(page.fresh_for(), 38_000);
+    assert_eq!(page.age(NOW + 3000), 23);
 }
 
 #[test]
@@ -154,6 +177,10 @@ fn old_pages_while_a_new_one_is_fetched() {
     assert_eq!(look("max-age=60, stale-while-revalidate=10", nothing, 69_999), ("renew, usable", "stale"));
     assert_eq!(look("max-age=60, stale-while-revalidate=10", nothing, 70_000), ("renew", "wait"));
     assert_eq!(look("max-age=60, must-revalidate, stale-while-revalidate=10", anything, 60_000), ("renew", "wait"));
+    assert_eq!(look("s-maxage=60", anything, 60_000), ("renew", "wait"));
+    let aged = "max-age=60, stale-while-revalidate=10\r\nAge: 65";
+    assert_eq!(look(aged, nothing, 4_999), ("renew, usable", "stale"));
+    assert_eq!(look(aged, nothing, 5_000), ("renew", "wait"));
     assert_eq!(look("max-age=60, proxy-revalidate", anything, 60_000), ("renew", "wait"));
 }
 
@@ -173,6 +200,10 @@ fn old_pages_when_the_application_fails() {
     assert!(!helps("max-age=60", &[Stale::Failure], Stale::Timeout, 60_000));
     assert!(helps("max-age=60", &[Stale::Status(404)], Stale::Status(404), 60_000));
     assert!(helps(window, &[], Stale::Status(503), 69_999) && helps(window, &[], Stale::Timeout, 69_999));
+    let aged = "max-age=60, stale-if-error=10\r\nAge: 65";
+    assert!(helps(aged, &[], Stale::Status(503), 4_999));
+    assert!(!helps(aged, &[], Stale::Status(503), 5_000));
+    assert!(!helps(aged, &[], Stale::Updating, 0));
     assert!(!helps(window, &[], Stale::Status(503), 70_000) && !helps(window, &[], Stale::Status(404), 60_000));
     assert!(!helps("max-age=60, must-revalidate", &[Stale::Failure], Stale::Failure, 60_000));
 }

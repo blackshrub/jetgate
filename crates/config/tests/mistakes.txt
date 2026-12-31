@@ -272,15 +272,41 @@ jetgate.conf:3:16: there is no block @app in this site
 Change the lines above, then look again with: jetgate check jetgate.conf
 
 === a name without a certificate
-https://intern {
+https://shop.example {
     files /var/www
 }
 ---
 jetgate.conf:1:1: this site needs a certificate of its own. Nobody gives one for names that are not public
-  1 | https://intern {
-    | ^^^^^^^^^^^^^^
-  Add this to the site, or write http://intern to do without:
-    |     certificate /etc/ssl/intern.pem /etc/ssl/intern.key
+  1 | https://shop.example {
+    | ^^^^^^^^^^^^^^^^^^^^
+  Add this to the site, or write http://shop.example to do without:
+    |     certificate /etc/ssl/shop.example.pem /etc/ssl/shop.example.key
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== https for a name of one word
+https://nas {
+    files /var/www
+}
+---
+jetgate.conf:1:1: jetgate makes certificates for names like nas.lan, and not for a name of one word
+  1 | https://nas {
+    | ^^^^^^^^^^^
+  Write https://nas.lan or https://nas.local, or http://nas to do without. For nas alone you need a "certificate" of your own.
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a name in the house at the port of https
+nas.lan:443 {
+    files /var/www
+}
+---
+jetgate.conf:1:1: this site needs a certificate. For nas.lan jetgate makes one if the name begins with https://
+  1 | nas.lan:443 {
+    | ^^^^^^^^^^^
+  Write https:// in front of nas.lan, or give the site a "certificate" of your own.
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
@@ -1685,8 +1711,8 @@ example.com, *.example.com {
 jetgate.conf:1:1: jetgate cannot get a certificate for *.example.com by itself. A name with a star takes a change in the DNS
   1 | example.com, *.example.com {
     | ^^^^^^^^^^^
-  Add this to the site, or write each name in place of the star, such as www.example.com:
-    |     certificate /etc/ssl/example.com.pem /etc/ssl/example.com.key
+  Add this above the sites. The words hetzner and digitalocean work the same way. For any other DNS write "dns run" and a program that makes this change. Or give the site a "certificate" of its own:
+    |     certificates letsencrypt dns cloudflare /etc/jetgate/cloudflare.token
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
@@ -1723,6 +1749,48 @@ jetgate.conf:2:47: jetgate cannot get the next certificate for *.example.com by 
   2 |     certificate /etc/ssl/a.pem /etc/ssl/a.key renew
     |                                               ^^^^^
   Leave out "renew", and let the program that made this certificate go on renewing it.
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a token where its file belongs
+certificates letsencrypt dns cloudflare v1x0-Qm7RtZk29sLwPq83HdYbNc64JfGaXeTuVo5
+*.example.com {
+    files /var/www
+}
+---
+jetgate.conf:1:30: "cloudflare" needs the path of a file with the token
+  1 | certificates letsencrypt dns cloudflare ****
+    |                              ^^^^^^^^^^
+  Write the token into a file that only root may read, and the path of this file here, for example: /etc/jetgate/cloudflare.token
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a token of DigitalOcean where its file belongs
+certificates letsencrypt dns digitalocean dop_v1_4f0c2b9e7d1a6853c0f4e2b7a9d81635
+*.example.com {
+    files /var/www
+}
+---
+jetgate.conf:1:30: "digitalocean" needs the path of a file with the token
+  1 | certificates letsencrypt dns digitalocean ****
+    |                              ^^^^^^^^^^^^
+  Write the token into a file that only root may read, and the path of this file here, for example: /etc/jetgate/digitalocean.token
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a way to change the DNS that is not known
+certificates letsencrypt dns route53 /etc/jetgate/route53.token
+example.com {
+    files /var/www
+}
+---
+jetgate.conf:1:30: "route53" is no way to change the DNS
+  1 | certificates letsencrypt dns route53 /etc/jetgate/route53.token
+    |                              ^^^^^^^
+  Write "dns cloudflare", "dns hetzner" or "dns digitalocean" and the file of a token, or "dns run" and a program. The program is called with: add NAME VALUE, and later with: remove NAME VALUE.
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
@@ -2302,8 +2370,8 @@ jetgate.conf:1:1: this site needs a certificate of its own. Nobody gives one for
 jetgate.conf:2:1: jetgate cannot get a certificate for *.example.com by itself. A name with a star takes a change in the DNS
   2 | tls://*.example.com { app 10.0.0.5:1935 }
     | ^^^^^^^^^^^^^^^^^^^
-  Add this to the site, or write each name in place of the star, such as www.example.com:
-    |     certificate /etc/ssl/example.com.pem /etc/ssl/example.com.key
+  Add this above the sites. The words hetzner and digitalocean work the same way. For any other DNS write "dns run" and a program that makes this change. Or give the site a "certificate" of its own:
+    |     certificates letsencrypt dns cloudflare /etc/jetgate/cloudflare.token
 
 jetgate.conf:3:45: with tls://, jetgate opens TLS, and it cannot do that without a certificate
   3 | tls://live.example.com { app 10.0.0.5:1935; certificate off }
@@ -3858,6 +3926,65 @@ jetgate.conf:1:38: all addresses of a list are asked in the same way, and the fi
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== an application whose exceptions are not known
+blog.test {
+    profile wordpres
+    app :3000
+}
+shop.test {
+    profile joomla
+    app :3001
+}
+intra.test {
+    profile
+    app :3002
+}
+---
+jetgate.conf:2:13: there is no profile "wordpres"
+  2 |     profile wordpres
+    |             ^^^^^^^^
+  Write this instead:
+    |     profile wordpress
+
+jetgate.conf:6:13: there is no profile "joomla"
+  6 |     profile joomla
+    |             ^^^^^^
+  Take this line out, or write one of these names: n8n, grafana, gitea, forgejo, vaultwarden, immich, jellyfin, home-assistant, ghost, wordpress, nextcloud, drupal, phpmyadmin, phpbb, dokuwiki
+
+jetgate.conf:10:5: "profile" needs the name of an application, like wordpress, or off
+  10 |     profile
+     |     ^^^^^^^
+  Write this instead:
+     |     profile wordpress
+
+3 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== exceptions for an application where the rules are off
+blog.test {
+    rules off
+    profile wordpress
+    app :3000
+}
+news.test {
+    profile wordpress
+    app :3001
+    /static/* {
+        rules off
+        files /var/www
+    }
+}
+---
+jetgate.conf is valid: 2 sites in 1 file.
+
+  blog.test  http  app :3000
+  news.test  http  app :3001
+
+Notes:
+  jetgate.conf:3: this line does nothing, because the rules of the firewall are off here. Write "rules on", or take it out
+
+Start it with: jetgate jetgate.conf
 
 === two services are asked in one block
 example.com {

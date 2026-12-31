@@ -73,7 +73,7 @@ fn quality(part: &[u8]) -> Option<u16> {
     let digit = |at: usize| value.get(at).map_or(Some(0), |c| c.is_ascii_digit().then(|| u16::from(c - b'0')));
     let is_split = value.get(1).is_none_or(|&c| c == b'.');
     let read = || Some(digit(0)? * 1000 + digit(2)? * 100 + digit(3)? * 10 + digit(4)?);
-    Some(read().filter(|&quality| is_split && !value.is_empty() && quality <= 1000).unwrap_or(0))
+    Some(read().filter(|&quality| is_split && (1..=5).contains(&value.len()) && quality <= 1000).unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -109,6 +109,8 @@ mod tests {
             ("gzip;q=0.000", ""),
             ("gzip;q=0.001", "gzip"),
             ("gzip;q=2, br;q=0.1", "br"),
+            ("gzip;q=1.0001, br;q=0.1", "br"),
+            ("gzip;q=0.999x, br;q=0.1", "br"),
             ("gzip;q=, br;q=x", ""),
             ("gzipp, brr", ""),
             ("deflate, gzip;level=1;q=0.3", "gzip"),

@@ -32,6 +32,10 @@ impl Behind for Place {
     fn went(&self, key: &[u8], is_beginning: bool) -> usize {
         self.index.write().unwrap().remove(key, is_beginning)
     }
+
+    fn went_counted(&self, key: &[u8], is_beginning: bool, memory: &cache::Removed) -> usize {
+        self.index.write().unwrap().remove_counted(key, is_beginning, memory).1
+    }
 }
 
 impl Place {
@@ -187,6 +191,25 @@ fn with_body(settings: impl FnOnce(&mut cache::Settings), answer: &str, body: &[
 
 const LONG: &str = "Cache-Control: max-age=90000\r\n";
 const LATER: u64 = NOW + 3_700_000;
+
+#[test]
+fn a_purge_counts_each_form_once_across_both_places() {
+    let (site, place) = with_one_page(|_| {}, LONG);
+    // /a only on disk, /b in both places, /c only in memory.
+    site.put("/b", "", LONG, b"both", LATER).unwrap();
+    place.write(&site.store);
+    site.put("/c", "", LONG, b"memory", LATER).unwrap();
+    assert_eq!(site.store.purge_beginning(b"/"), 3);
+    assert_eq!(site.store.purge_all(), 0);
+
+    let varies = format!("{LONG}Vary: Accept-Language\r\n");
+    site.put("/d", "Accept-Language: nl\r\n", &varies, b"een", LATER).unwrap();
+    place.write(&site.store);
+    site.store.sweep(LATER + 3_700_000);
+    site.put("/d", "Accept-Language: it\r\n", &varies, b"uno", LATER + 3_700_000).unwrap();
+    assert_eq!(site.store.purge(b"/d"), 2);
+    assert_eq!(place.index.read().unwrap().pages(), 0);
+}
 
 #[test]
 fn one_looks_behind_and_the_others_wait() {

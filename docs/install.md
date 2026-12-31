@@ -64,7 +64,7 @@ never overwritten.
 The setup takes over the sites of the previous server from its configuration file:
 
 ```sh
-sudo jetgate setup /etc/nginx/nginx.conf
+sudo jetgate switch
 ```
 
 jetgate checks the file first and writes the sites as one file in its own language. With your consent, it then stops the previous server and

@@ -1,8 +1,9 @@
 //! A larger and slower place for pages behind a store, such as a disk, and the list of what lies there.
 use crate::carry::{Fields, Leaving, PageId, push, push_text};
 use crate::vary::{self, Form};
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::Arc;
 
@@ -16,6 +17,24 @@ pub trait Behind: Send + Sync {
     fn outdated(&self, key: &[u8], head: &[u8], until: u64);
     /// The page with this key has just gone out of the store for good, or all whose keys begin like it. How many of them were here?
     fn went(&self, key: &[u8], is_beginning: bool) -> usize;
+    /// The same purge, counting copies in memory and here only once. A place without an index can only give a lower bound.
+    fn went_counted(&self, key: &[u8], is_beginning: bool, memory: &Removed) -> usize {
+        self.went(key, is_beginning).max(memory.pages.len())
+    }
+}
+
+/// The key and form numbers of pages already counted in memory during this purge.
+#[derive(Default)]
+pub struct Removed {
+    pub(crate) mixer: RandomState,
+    pub(crate) pages: HashSet<crate::shard::Id>,
+}
+
+impl Removed {
+    fn contains(&self, key: &[u8], text: Option<&[u8]>) -> bool {
+        let form = text.map_or(0, |text| self.mixer.hash_one(text));
+        self.pages.contains(&(self.mixer.hash_one(key), form))
+    }
 }
 
 /// What stands beside a page, so that it is found again.
@@ -223,15 +242,29 @@ impl<P: Copy> Index<P> {
 
     /// Forgets the page with this key, or all whose keys begin like it. Gives the number of forms.
     pub fn remove(&mut self, key: &[u8], is_beginning: bool) -> usize {
-        self.remove_if(key, is_beginning, |_| true)
+        self.remove_if(key, is_beginning, |_, _, _| true)
+    }
+
+    /// How many forms went from this index, and from both places together.
+    pub fn remove_counted(&mut self, key: &[u8], is_beginning: bool, memory: &Removed) -> (usize, usize) {
+        if memory.pages.is_empty() {
+            let here = self.remove(key, is_beginning);
+            return (here, here);
+        }
+        let mut total = memory.pages.len();
+        let here = self.remove_if(key, is_beginning, |key, text, _| {
+            total += usize::from(!memory.contains(key, text));
+            true
+        });
+        (here, total)
     }
 
     /// The same for those that came until `time`.
     pub fn remove_until(&mut self, key: &[u8], is_beginning: bool, time: u64) -> usize {
-        self.remove_if(key, is_beginning, |spot| spot.came <= time)
+        self.remove_if(key, is_beginning, |_, _, spot| spot.came <= time)
     }
 
-    fn remove_if(&mut self, key: &[u8], is_beginning: bool, fits: impl Fn(&Spot<P>) -> bool) -> usize {
+    fn remove_if(&mut self, key: &[u8], is_beginning: bool, mut fits: impl FnMut(&[u8], Option<&[u8]>, &Spot<P>) -> bool) -> usize {
         let mut all: Vec<Box<[u8]>> = Vec::new();
         if is_beginning {
             let alike = self.pages.range::<[u8], _>((Included(key), Unbounded)).take_while(|(own, _)| own.starts_with(key));
@@ -239,11 +272,11 @@ impl<P: Copy> Index<P> {
         } else {
             all.push(key.into());
         }
-        all.iter().map(|key| self.keep(key, |_, spot| !fits(spot))).sum()
+        all.iter().map(|key| self.keep(key, |text, spot| !fits(key, text, spot))).sum()
     }
 
     /// Keeps only the forms that fit. Gives the number of the others.
-    fn keep(&mut self, key: &[u8], fits: impl Fn(Option<&[u8]>, &Spot<P>) -> bool) -> usize {
+    fn keep(&mut self, key: &[u8], mut fits: impl FnMut(Option<&[u8]>, &Spot<P>) -> bool) -> usize {
         let Some(forms) = self.pages.get_mut(key) else { return 0 };
         let before = (forms.count(), forms.bytes(key));
         let stays = match forms {

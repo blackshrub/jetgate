@@ -205,13 +205,14 @@ fn without_a_queue_nobody_waits_and_a_backup_helps_out() {
 #[test]
 fn a_higher_limit_helps_although_somebody_waits_with_the_old_one() {
     let (slow, address) = Slow::start("shop");
-    let server = Server::with(&site(&format!("{address} limit 1\nqueue 9 1m")), &[]);
+    let server = Server::with(&site(&format!("{address} limit 1\nqueue 1 1m")), &[]);
     let mut held = send(&server, "/hold");
     slow.has_seen(1);
     let mut waiting = send(&server, "/old");
     in_progress(&server, 2);
-    let (is_fine, said) = server.change(&site(&format!("{address} limit 2\nqueue 9 1m")));
+    let (is_fine, said) = server.change(&site(&format!("{address} limit 2\nqueue 1 1m")));
     assert!(is_fine, "{said}");
+    // The whole waiting line belongs to the old request. The new place needs no wait.
     let start = Instant::now();
     assert_eq!(server.get("/new").0, 200);
     assert!(start.elapsed() < Duration::from_secs(30), "it has waited for {:?}", start.elapsed());

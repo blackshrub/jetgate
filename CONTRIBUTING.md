@@ -73,6 +73,8 @@ target/quick/jetgate example.conf
 | `crates/fastcgi` | FastCGI, SCGI and uwsgi |
 | `crates/tokens`, `crates/passwords`, `crates/signin` | JSON Web Tokens, password files and OpenID Connect |
 | `crates/rules` | Updates of the OWASP Core Rule Set |
+| `crates/history` | The configurations that were in use, for `jetgate changes` and `jetgate back` |
+| `crates/events` | The store for refused requests, errors and changes, where a number leads back to each |
 | `docs` | The documentation, which [jetgate.io](https://jetgate.io/docs/) shows as well |
 | `packaging` | Packages for the Linux distributions |
 | `bench` | The benchmarks |

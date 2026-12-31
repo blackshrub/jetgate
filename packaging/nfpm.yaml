@@ -46,6 +46,36 @@ contents:
     dst: /usr/share/doc/jetgate/LICENSE.dependencies
   - src: CHANGELOG.md
     dst: /usr/share/doc/jetgate/CHANGELOG.md
+  - src: packaging/files/jetgate.8
+    dst: /usr/share/man/man8/jetgate.8
+  - src: ${COMPLETION}/bash
+    dst: /usr/share/bash-completion/completions/jetgate
+    expand: true
+    file_info: { mode: 0644 }
+  - src: ${COMPLETION}/fish
+    dst: /usr/share/fish/vendor_completions.d/jetgate.fish
+    expand: true
+    file_info: { mode: 0644 }
+  - src: ${COMPLETION}/zsh
+    dst: /usr/share/zsh/vendor-completions/_jetgate
+    expand: true
+    packager: deb
+    file_info: { mode: 0644 }
+  - src: ${COMPLETION}/zsh
+    dst: /usr/share/zsh/site-functions/_jetgate
+    expand: true
+    packager: rpm
+    file_info: { mode: 0644 }
+  - src: ${COMPLETION}/zsh
+    dst: /usr/share/zsh/site-functions/_jetgate
+    expand: true
+    packager: archlinux
+    file_info: { mode: 0644 }
+  - src: ${COMPLETION}/zsh
+    dst: /usr/share/zsh/site-functions/_jetgate
+    expand: true
+    packager: apk
+    file_info: { mode: 0644 }
   - src: packaging/files/jetgate.service
     dst: /usr/lib/systemd/system/jetgate.service
     packager: deb
@@ -87,6 +117,7 @@ overrides:
     scripts:
       preinstall: packaging/scripts/user.sh
       postinstall: packaging/scripts/first-steps.sh
+      preremove: packaging/scripts/apk-before-removal.sh
 archlinux:
   packager: jetgate
   scripts:

@@ -125,6 +125,8 @@ pub struct Group {
     turn: Cell<u64>,
     /// While all are at their limit, so many requests wait, for so long.
     queue: Option<(Arc<Queue>, usize, Duration)>,
+    /// Shared by this worker's waiting requests, even across a change of configuration.
+    queue_members: OnceCell<Arc<queue::Members>>,
     /// How a visitor stays with one of them.
     sticky: Option<Sticky>,
 }
@@ -728,7 +730,7 @@ impl Drop for Busy {
         member.busy.store(member.busy.load(Relaxed).saturating_sub(1), Relaxed);
         if member.limit > 0 {
             member.health.give_place_back();
-            member.queue.iter().for_each(|queue| queue.call(member.id()));
+            member.queue.iter().for_each(|queue| queue.call(member));
         }
     }
 }
@@ -751,7 +753,15 @@ impl Group {
         let members: Vec<_> = members.collect();
         let queue = group.queue.map(|(most, time)| (Queue::of(&group.name), most, time));
         let sticky = group.sticky.as_ref().map(|(name, time)| Sticky::new(name, *time, &members, key));
-        Self { members, pick: group.pick.clone(), available: RefCell::default(), turn: Cell::new(0), queue, sticky }
+        Self {
+            members,
+            pick: group.pick.clone(),
+            available: RefCell::default(),
+            turn: Cell::new(0),
+            queue,
+            queue_members: OnceCell::new(),
+            sticky,
+        }
     }
 
     /// Workers take turns independently. Start them at different points in the same sequence so a short burst does not all go to
@@ -805,7 +815,7 @@ impl Group {
         if line.is_none() && own.is_none() {
             return self.look(key, tried);
         }
-        let front = line.map_or_else(Front::default, |(queue, ..)| queue.front());
+        let front = line.map_or_else(Front::default, |(queue, ..)| queue.front(self));
         if let Some(own) = own.filter(|&own| self.answers_its_own(own, tried)) {
             if front.leaves(Some(self.members[own].id()))
                 && let Some(chosen) = self.take(own)
@@ -1106,9 +1116,10 @@ mod tests {
         let group = group("slow", Pick::Turns, &[(1, 60_000), (1, 60_000), (2, 0)]);
         assert_eq!(shares(&group, 400), [100, 100, 200], "nobody was away");
         let first = &group.members[0];
+        first.health.expect_checks(true);
         first.health.leave_out("it is ill");
         assert_eq!(shares(&group, 300), [0, 100, 200]);
-        first.health.take_back();
+        assert!(first.health.take_back().is_some());
         let back = clock::now();
         assert_eq!(
             [0, 30_000, 60_000].map(|later| first.share(back + later + 5)),
@@ -1159,7 +1170,7 @@ mod tests {
         assert!(group.has_more(&tried, 128));
         assert_eq!(group.choose(b"page", &tried, Some(129)).unwrap().0, 64);
         let mut front = Front::default();
-        front.add(Some(group.members[64].id()));
+        front.add(group.members[64].id());
         assert!(matches!(group.look_behind(&front, b"page", &tried), Err(Refused::Full)));
         tried.insert(64);
         assert!(matches!(group.choose(b"page", &tried, Some(64)), Err(Refused::Nobody)));
@@ -1184,6 +1195,7 @@ mod tests {
     fn a_probe_after_failures_goes_to_a_member_with_room() {
         let mut group = group("probing", Pick::Turns, &[(1, 0), (1, 0)]);
         for member in &mut group.members {
+            member.health.expect_checks(true);
             Rc::get_mut(member).unwrap().limit = 1;
         }
         let _first = Busy::new(&group.members[0]).unwrap();

@@ -462,6 +462,9 @@ mod tests {
         near.set_nonblocking(true).unwrap();
         assert_eq!(near.read(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         drop(message);
+        // Another test may be starting a program just now, which has a copy of every socket until it runs.
+        near.set_nonblocking(false).unwrap();
+        near.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         assert_eq!(near.read(&mut [0]).unwrap(), 0);
     }
 

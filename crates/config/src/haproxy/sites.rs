@@ -367,7 +367,17 @@ impl<'a> Sites<'a> {
         let (kind, name) = if has_kind { (first, second) } else { ("", first) };
         let is_it = |of: &str, names: &str| of == kind && is_in(names, name);
         // What is switched off is off here as well.
-        if is_no || lists::DONE.iter().any(|(of, names)| is_it(of, names)) || first == "retries" && second == "0" {
+        if is_no || first == "retries" && second == "0" {
+            return;
+        }
+        if lists::DONE.iter().any(|(of, names)| is_it(of, names)) {
+            if kind == "timeout" && line.words.get(2).and_then(time).is_none() {
+                self.wrong(
+                    line.at(),
+                    format!("\"timeout {name}\" needs a positive time. HAProxy's 0 means no limit, which jetgate cannot set here"),
+                    format!("Choose a time long enough for this application, for example \"timeout {name} 10m\"."),
+                );
+            }
             return;
         }
         let whole = if has_kind { format!("{kind} {name}") } else { name.to_owned() };

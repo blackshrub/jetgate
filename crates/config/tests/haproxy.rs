@@ -134,6 +134,21 @@ fn defaults_with_a_name_count_where_they_are_named() {
 }
 
 #[test]
+fn a_timeout_without_a_limit_cannot_silently_become_a_finite_one() {
+    for zero in ["0", "0ms", "0s"] {
+        let text = format!(
+            "defaults\nmode http\ntimeout server 1m\nlisten export\nbind :8081\ntimeout server {zero}\nserver a 127.0.0.1:3000\n\
+             listen shop\nbind :8082\nserver b 127.0.0.1:3001\n"
+        );
+        let said = file("unlimited", &text);
+        assert!(said.problems.iter().any(|line| line.starts_with("6: ") && line.contains("timeout server")), "{:?}", said.problems);
+        let fixed = file("finite", &text.replace(&format!("timeout server {zero}"), "timeout server 10m"));
+        assert!(fixed.problems.is_empty(), "{:?}", fixed.problems);
+        assert!(fixed.lines.contains("timeout answer 10m") && fixed.lines.contains("timeout answer 1m"), "{}", fixed.lines);
+    }
+}
+
+#[test]
 fn from_can_be_a_name_and_unnamed_defaults_have_no_alias() {
     let base = "defaults web\nmode http\ntimeout server 13s\ndefaults slow\nmode http\ntimeout server 25s\n";
     for (i, head) in

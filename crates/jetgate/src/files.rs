@@ -175,13 +175,9 @@ impl Shelf {
     }
 }
 
-/// The name of the content of a file that many people change: they may do it twice within a second.
+/// Two versions of a file may have the same size and have been written in the same second.
 pub fn etag(about: &Metadata) -> String {
-    tag([about.mtime() as u64, about.mtime_nsec() as u64, about.size()])
-}
-
-/// These numbers as the name of a content.
-fn tag<const N: usize>(numbers: [u64; N]) -> String {
+    let numbers = [about.mtime() as u64, about.mtime_nsec() as u64, about.size()];
     let mut tag = Vec::with_capacity(32);
     for (n, number) in numbers.into_iter().enumerate() {
         tag.push(if n == 0 { b'"' } else { b'-' });
@@ -196,7 +192,7 @@ impl File {
         fs::File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path)
     }
 
-    fn new(file: fs::File, shelf: &Shelf, is_drive: bool) -> io::Result<Self> {
+    fn new(file: fs::File, shelf: &Shelf) -> io::Result<Self> {
         let about = file.metadata()?;
         if !about.is_file() {
             return Err(ErrorKind::Unsupported.into());
@@ -211,7 +207,7 @@ impl File {
             length: id.size,
             modified,
             date: clock::date(modified),
-            etag: if is_drive { etag(&about) } else { tag([modified, id.size]) },
+            etag: etag(&about),
             content: if is_held { Content::Held(Rc::new(Held(shared.clone(), Own::default()))) } else { Content::Open(Arc::new(file)) },
             shared,
             forms: Default::default(),
@@ -297,19 +293,11 @@ impl Files {
         match old {
             // Whoever has just written a file to a drive wants to read it.
             Some(entry) if now < entry.looked.get() + FRESH && !is_drive => entry,
-            old => self.look_again((key, path), rule, old, now, is_drive, shelf),
+            old => self.look_again((key, path), rule, old, now, shelf),
         }
     }
 
-    fn look_again(
-        &self,
-        (key, path): (&[u8], &[u8]),
-        rule: Option<Rule>,
-        old: Option<Rc<Entry>>,
-        now: u64,
-        is_drive: bool,
-        shelf: &Shelf,
-    ) -> Rc<Entry> {
+    fn look_again(&self, (key, path): (&[u8], &[u8]), rule: Option<Rule>, old: Option<Rc<Entry>>, now: u64, shelf: &Shelf) -> Rc<Entry> {
         let find = |path: &[u8]| match rule {
             None => fs::metadata(OsStr::from_bytes(path)).map(|about| (about, None)),
             Some(rule) => links::open(path, rule),
@@ -320,7 +308,7 @@ impl Files {
                 return Ok(same.clone());
             }
             let file = opened.map_or_else(|| File::open(Path::new(OsStr::from_bytes(path))), Ok)?;
-            File::new(file, shelf, is_drive).map(Rc::new)
+            File::new(file, shelf).map(Rc::new)
         };
         let old = old.as_deref();
         let what = match find(path) {
@@ -416,25 +404,30 @@ pub fn wanted(known: &mut Known, offer: &Offer) -> Result<(u16, Range<u64>), u16
     }
     let changed = offer.changed.map(|(_, when)| when);
     let date = |text: &[u8]| if offer.changed.is_some_and(|(own, _)| own == text) { changed } else { clock::read_date(text) };
-    let first = |name: &'static [u8]| known.header(name).next();
-    let is_another = first(b"if-match").is_some() && !known.header(b"if-match").any(|list| names(&unmarked(list), offer.etag, false));
-    let is_newer = first(b"if-unmodified-since").and_then(date).is_some_and(|since| changed.is_some_and(|changed| since < changed));
-    if is_another || is_newer {
+    let matches = |name: &'static [u8], weak| {
+        let mut lists = known.header(name).peekable();
+        lists.peek()?;
+        Some(lists.any(|list| names(&unmarked(list), offer.etag, weak)))
+    };
+    // An entity tag takes precedence over the corresponding date (RFC 9110, section 13.2.2).
+    let modified_since = |name: &'static [u8]| Some(changed? > date(known.single_header(name)?)?);
+    if !matches(b"if-match", false).unwrap_or_else(|| modified_since(b"if-unmodified-since") != Some(true)) {
         return Err(412);
     }
-    let is_known = if first(b"if-none-match").is_some() {
-        known.header(b"if-none-match").any(|list| names(&unmarked(list), offer.etag, true))
-    } else {
-        changed.is_some() && first(b"if-modified-since").and_then(date) == changed
-    };
-    if is_known {
-        return Ok((304, 0..0));
+    let reads = matches!(known.method(), b"GET" | b"HEAD");
+    if matches(b"if-none-match", true).unwrap_or_else(|| reads && modified_since(b"if-modified-since") == Some(false)) {
+        return if reads { Ok((304, 0..0)) } else { Err(412) };
     }
-    let asked = first(b"range").filter(|_| known.method() == b"GET");
-    // Whoever has a part of another content gets the whole.
-    let fits = first(b"if-range").is_none_or(|which| names(which, offer.etag, false) || changed.is_some() && date(which) == changed);
     let Some(length) = offer.length else { return Ok((200, all)) };
-    match asked.and_then(|asked| range(asked, length)).filter(|_| fits) {
+    let asked = known.single_header(b"range").filter(|_| known.method() == b"GET");
+    // If-Range takes one strong entity tag or an exact date, never a list or a wildcard.
+    let fits = || {
+        let mut fields = known.header(b"if-range");
+        let Some(which) = fields.next() else { return true };
+        fields.next().is_none()
+            && if which.starts_with(b"\"") { offer.etag == Some(which) } else { changed.is_some() && date(which) == changed }
+    };
+    match asked.and_then(|asked| range(asked, length)).filter(|_| fits()) {
         Some(Ok(part)) => Ok((206, part)),
         Some(Err(())) => {
             write_field(b"content-range", format!("bytes */{length}").as_bytes(), &mut known.extra);

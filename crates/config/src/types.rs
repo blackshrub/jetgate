@@ -1,5 +1,5 @@
 //! The types of files by their endings.
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt};
 
 macro_rules! types {
     ($($kind:literal $($end:literal)+,)*) => {
@@ -46,7 +46,7 @@ types! {
     "application/x-redhat-package-manager" b"rpm",
     "application/vnd.android.package-archive" b"apk",
     "application/x-apple-diskimage" b"dmg",
-    "application/octet-stream" b"bin" b"exe" b"dll" b"iso" b"img" b"msi",
+    "application/octet-stream" b"bin" b"exe" b"dll" b"iso" b"img" b"msi" b"msp" b"msm",
     "application/postscript" b"ps" b"eps" b"ai",
     "application/epub+zip" b"epub",
     "application/msword" b"doc",
@@ -76,7 +76,7 @@ types! {
     "application/vnd.ms-fontobject" b"eot",
     "audio/aac" b"aac",
     "audio/flac" b"flac",
-    "audio/midi" b"mid" b"midi",
+    "audio/midi" b"mid" b"midi" b"kar",
     "audio/mpeg" b"mp3",
     "audio/mp4" b"m4a",
     "audio/ogg" b"ogg" b"oga",
@@ -91,14 +91,55 @@ types! {
     "video/webm" b"webm",
     "video/x-matroska" b"mkv",
     "video/x-msvideo" b"avi",
-    "video/3gpp" b"3gp",
+    "video/3gpp" b"3gpp" b"3gp",
+    // The others that nginx brings in its mime.types, so that sites which come from there need no lines for them.
+    "text/mathml" b"mml",
+    "text/vnd.sun.j2me.app-descriptor" b"jad",
+    "text/vnd.wap.wml" b"wml",
+    "text/x-component" b"htc",
+    "image/vnd.wap.wbmp" b"wbmp",
+    "image/x-jng" b"jng",
+    "application/mac-binhex40" b"hqx",
+    "application/vnd.google-earth.kml+xml" b"kml",
+    "application/vnd.google-earth.kmz" b"kmz",
+    "application/vnd.oasis.opendocument.graphics" b"odg",
+    "application/vnd.oasis.opendocument.presentation" b"odp",
+    "application/vnd.oasis.opendocument.spreadsheet" b"ods",
+    "application/vnd.oasis.opendocument.text" b"odt",
+    "application/vnd.wap.wmlc" b"wmlc",
+    "application/x-cocoa" b"cco",
+    "application/x-java-archive-diff" b"jardiff",
+    "application/x-java-jnlp-file" b"jnlp",
+    "application/x-makeself" b"run",
+    "application/x-perl" b"pl" b"pm",
+    "application/x-pilot" b"prc" b"pdb",
+    "application/x-sea" b"sea",
+    "application/x-shockwave-flash" b"swf",
+    "application/x-stuffit" b"sit",
+    "application/x-tcl" b"tcl" b"tk",
+    "application/x-xpinstall" b"xpi",
+    "application/xslt+xml" b"xsl" b"xslt",
+    "application/xspf+xml" b"xspf",
+    "audio/x-realaudio" b"ra",
+    "video/x-flv" b"flv",
+    "video/x-mng" b"mng",
+    "video/x-ms-asf" b"asx" b"asf",
+    "video/x-ms-wmv" b"wmv",
 }
 
 /// The types of a block: ours, if they count there, and those that the configuration adds.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Types {
     has_usual: bool,
     own: HashMap<String, String>,
+}
+
+impl fmt::Debug for Types {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // In an order that two of them have in common.
+        let own: std::collections::BTreeMap<_, _> = self.own.iter().collect();
+        f.debug_struct("Types").field("has_usual", &self.has_usual).field("own", &own).finish()
+    }
 }
 
 impl Types {

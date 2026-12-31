@@ -1,7 +1,9 @@
-//! The numbers of the server, as Prometheus reads them. Each worker counts for itself, and only if a line "metrics" stands somewhere, so
-//! that it costs a request next to nothing. They are added up when somebody asks, in a thread that no visitor waits for.
+//! The numbers of the server, as Prometheus reads them. Each worker counts for itself, and only if a line "metrics" stands somewhere or
+//! `jetgate top` looks, so that it costs a request next to nothing. They are added up when somebody asks, in a thread that no visitor waits for.
 use crate::{
-    certificates, clock, depot, faults,
+    certificates, clock,
+    control::Call,
+    depot, faults,
     known::Known,
     later::Later,
     log,
@@ -24,11 +26,12 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         mpsc,
     },
+    thread,
     time::{Duration, Instant},
 };
 
 /// Something counts for the first of these times that it was not slower than. In billionths of a second.
-const STEPS: [u64; 18] = [
+pub const STEPS: [u64; 18] = [
     100_000,
     250_000,
     500_000,
@@ -59,15 +62,16 @@ const OTHERS: usize = 100;
 pub struct Times {
     /// How many belong to each step, and how many took longer than the last one.
     steps: [u64; STEPS.len() + 1],
-    /// All of them together, in billionths of a second.
-    sum: u64,
+    /// Total nanoseconds. With 10,000 requests in flight, 64 bits last only three weeks.
+    sum: u128,
 }
 
 impl Times {
     fn add(&mut self, time: Duration) {
-        let time = time.as_nanos() as u64;
-        self.steps[STEPS.partition_point(|&step| step < time)] += 1;
-        self.sum += time;
+        let nanos = time.as_nanos();
+        let elapsed = u64::try_from(nanos).unwrap_or(u64::MAX);
+        self.steps[STEPS.partition_point(|&step| step < elapsed)] += 1;
+        self.sum += nanos;
     }
 
     fn join(&mut self, other: &Self) {
@@ -393,6 +397,35 @@ pub async fn page(is_short: bool) -> Option<Snapshot> {
     lock(&text).take()
 }
 
+/// Whether `jetgate top` looks at the numbers, so that they are counted also if the configuration does not ask for them.
+static IS_WATCHED: AtomicBool = AtomicBool::new(false);
+/// When it has looked last.
+static LOOKED: Mutex<Option<Instant>> = Mutex::new(None);
+/// Nobody looks any more after this time.
+const LOOKS: Duration = Duration::from_secs(5);
+
+pub fn is_watched() -> bool {
+    IS_WATCHED.load(Relaxed)
+}
+
+/// Says what `jetgate top` shows: one thing in a line, and last in it what may have blanks. The applications are such lines already.
+pub fn answer(call: Call, shared: &'static Shared, applications: String) {
+    let work = move || {
+        *lock(&LOOKED) = Some(Instant::now());
+        let is_first = !IS_WATCHED.swap(true, Relaxed);
+        let sum = Sum::of(shared).map(|sum| sum.top() + &applications);
+        call.answer(&sum.ok_or_else(|| "A worker of the server does not answer. Its messages may say why.\n".to_owned()));
+        while is_first && is_watched() {
+            thread::sleep(LOOKS);
+            if lock(&LOOKED).is_none_or(|last| last.elapsed() >= LOOKS) {
+                IS_WATCHED.store(false, Relaxed);
+            }
+        }
+    };
+    // Without a thread the call ends here, and the command says that nothing has answered.
+    let _ = thread::Builder::new().name("top".to_owned()).spawn(work);
+}
+
 /// Answers everybody who has asked until now.
 fn tell(shared: &'static Shared) {
     let askers = mem::take(&mut *lock(&ASKERS));
@@ -510,6 +543,26 @@ impl Sum {
         page.out
     }
 
+    fn top(&self) -> String {
+        let is_accepted = u8::from(!IS_REFUSED.load(Relaxed));
+        let mut said = format!("connections {}\naccepted {is_accepted}\n", self.shared.clients());
+        let now = clock::since_1970() / 1000;
+        for (name, (end, is_in_trouble)) in &self.certificates {
+            let is_expired = end.is_some_and(|end| end <= now);
+            if is_expired || *is_in_trouble {
+                let _ = writeln!(said, "certificate {} {name}", if is_expired { "expired" } else { "trouble" });
+            }
+        }
+        for (name, site) in &self.sites {
+            let failed: u64 = site.answers.iter().filter(|((_, status), _)| *status >= 500).map(|(_, number)| number).sum();
+            let steps: Vec<_> = site.times.steps.iter().map(u64::to_string).collect();
+            let (busy, answered, refused) = (site.busy, site.answered(), site.verdicts[Verdict::Refused as usize]);
+            let (sent, time, steps) = (site.sent, site.times.sum, steps.join(","));
+            let _ = writeln!(said, "site {busy} {answered} {failed} {refused} {sent} {time} {steps} {name}");
+        }
+        said
+    }
+
     /// The text of nginx, blanks at the ends of its lines included, for programs that know that one.
     fn short(&self) -> String {
         let (active, came) = (self.shared.clients() as u64, self.connections);
@@ -565,7 +618,7 @@ impl Page {
         let mut until_here = 0;
         for (place, number) in times.steps.iter().enumerate() {
             until_here += number;
-            let step = STEPS.get(place).map_or_else(|| "+Inf".to_owned(), |&step| seconds(step).to_string());
+            let step = STEPS.get(place).map_or_else(|| "+Inf".to_owned(), |&step| seconds(step.into()).to_string());
             self.line_of("_bucket", &[labels, &[("le", &step)]].concat(), until_here);
         }
         self.line_of("_sum", labels, seconds(times.sum));
@@ -604,7 +657,7 @@ impl Page {
     }
 }
 
-fn seconds(billionths: u64) -> f64 {
+fn seconds(billionths: u128) -> f64 {
     billionths as f64 / 1e9
 }
 
@@ -912,4 +965,23 @@ fn threads() -> Option<u64> {
     let text = fs::read_to_string("/proc/self/stat").ok()?;
     // The name of the program can have anything in it, but nothing after it has a bracket.
     text.rsplit(')').next()?.split_ascii_whitespace().nth(17)?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_times_keep_adding_up_across_workers() {
+        let mut times = Times::default();
+        times.add(Duration::from_secs(1));
+        // Double the number of one-second requests until their total exceeds u64 nanoseconds.
+        for _ in 0..35 {
+            times.join(&times.clone());
+        }
+        let mut page = Page { name: "duration", ..Page::default() };
+        page.times(&[], &times);
+        let count = 1_u64 << 35;
+        assert!(page.out.ends_with(&format!("duration_sum {count}\nduration_count {count}\n")));
+    }
 }

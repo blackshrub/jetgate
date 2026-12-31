@@ -906,7 +906,7 @@ impl Work {
         }
         beside.make_folder(self.drive.mode)?;
         let paths = [&self.here, there].map(|place| place.member(b"", false));
-        let filled = if self.depth == Depth::Zero { Ok(()) } else { self.fill(&source, &beside, [&paths[0], &paths[1]], 0, left) };
+        let filled = self.fill(&source, &beside, [&paths[0], &paths[1]], 0, left);
         let result = filled.and_then(|()| self.put(&beside, goal, target, true));
         if result.is_err() {
             self.remove(&beside, true, None, 0, &mut Left::default());
@@ -934,6 +934,9 @@ impl Work {
         let said = said_about(source, None);
         if !said.is_empty() {
             let _ = say_about(&folder, &said);
+        }
+        if self.depth == Depth::Zero {
+            return Ok(());
         }
         for member in members(source)? {
             let (name, entry) = member?;
@@ -1011,7 +1014,7 @@ impl Work {
                 changed: u64::try_from(about.mtime()).unwrap_or_default(),
                 etag: etag.as_bytes(),
                 kind: if about.is_file() { route::kind_of(&self.settings, place).as_bytes() } else { b"" },
-                lock: locks.at(place, now).map(|held| (held, held.left(now))),
+                locks: Some((&locks, place, now)),
                 own: &own,
             };
             dav::entry(asked, &entry, text);

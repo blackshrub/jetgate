@@ -23,6 +23,8 @@ A file that is used alone, as in the third line, begins with `SecRuleEngine On`.
 The address, the header fields and the body of every request. In a body, the rules look into the values of a form, the fields of an upload,
 and the values of a JSON or XML document.
 
+- **Methods:** `GET`, `HEAD`, `POST`, `OPTIONS`, `PUT`, `PATCH` and `DELETE` are allowed. A rule file can leave less for a site that only shows
+  pages: `SecRule REQUEST_METHOD "!@within GET HEAD POST" "id:1,phase:1,deny,status:403"`.
 - **Unreadable bodies:** a body that is not what its `Content-Type` says, such as a broken JSON document, receives status 400.
 - **Ambiguous forms:** applications read some forms with uploads in different ways, for example one with two names for the same field. Such a
   form receives status 400. Browsers and common libraries do not send any.
@@ -155,6 +157,64 @@ SecRuleRemoveById 920350
 ```
 
 An error in a rule file prevents the start of the server, and the message names the line.
+
+After a refusal by mistake, [`jetgate allow`](help.md#the-firewall-was-wrong) with the reference number of the visitor writes the exception
+for you, and no rule file is necessary.
+
+### Application profiles
+
+People who work with an application send what looks like an attack: a workflow with JavaScript, a dashboard with SQL, an issue with a line of
+shell. A profile tells the firewall where the users of an application do that. Write the line into the site, or into the block of a path:
+
+```jetgate
+profile immich
+```
+
+The firewall still checks everything else on this site, and other sites keep all their rules. Your own rules and the exceptions of
+`jetgate allow` apply in addition. Several applications need one line each. The lines of a path replace those of its site, and
+`profile off` removes them there.
+
+| Line | Application | What the rules refuse without it |
+| --- | --- | --- |
+| `profile forgejo` | Forgejo | The same as for Gitea |
+| `profile ghost` | Ghost | Posts with HTML or code, code for the head of the site |
+| `profile gitea` | Gitea | `git clone` and `git push`, files and issues with code, packages |
+| `profile grafana` | Grafana | Dashboards and queries in SQL, PromQL and LogQL |
+| `profile home-assistant` | Home Assistant | Automations with templates and commands |
+| `profile immich` | Immich | Descriptions with code, the text and the style of the login page |
+| `profile jellyfin` | Jellyfin | Pictures of films and users, the text and the style of the login page |
+| `profile n8n` | n8n | Workflows with code, commands, SQL, HTML or expressions |
+| `profile vaultwarden` | Vaultwarden | Now and then an encrypted entry that looks like a command by chance |
+
+Each of these was tried with the application itself, with every rule of the firewall active. A place that strangers can reach has no
+exception: the login, the webhooks of n8n and Home Assistant, the registration.
+
+For six more applications, the profile contains the exceptions that the OWASP project publishes:
+
+| Line | Application | Version of the exceptions |
+| --- | --- | --- |
+| `profile dokuwiki` | DokuWiki | [1.0.0](https://github.com/coreruleset/dokuwiki-rule-exclusions-plugin/releases/tag/v1.0.0) |
+| `profile drupal` | Drupal | [1.0.0](https://github.com/coreruleset/drupal-rule-exclusions-plugin/releases/tag/v1.0.0) |
+| `profile nextcloud` | Nextcloud | [1.8.1](https://github.com/coreruleset/nextcloud-rule-exclusions-plugin/releases/tag/v1.8.1) |
+| `profile phpbb` | phpBB | [1.0.0](https://github.com/coreruleset/phpbb-rule-exclusions-plugin/releases/tag/v1.0.0) |
+| `profile phpmyadmin` | phpMyAdmin | [1.1.0](https://github.com/coreruleset/phpmyadmin-rule-exclusions-plugin/releases/tag/v1.1.0) |
+| `profile wordpress` | WordPress | [1.2.0](https://github.com/coreruleset/wordpress-rule-exclusions-plugin/releases/tag/v1.2.0) |
+
+jetgate differs from these files in one point. It also checks the texts that strangers can send: public comments in WordPress, chat messages
+and texts behind a public link in Nextcloud, the contact form of a user in Drupal, posts in phpBB and pages in DokuWiki. If the rules
+refuse such a text of your users, allow this one case with `jetgate allow`.
+
+The profile for phpMyAdmin allows SQL. If other pages run on the same site, write its line into the block of the path:
+
+```jetgate
+example.com {
+    app 127.0.0.1:8000
+    /phpmyadmin/* {
+        profile phpmyadmin
+        app 127.0.0.1:8080
+    }
+}
+```
 
 ### Counting across requests
 

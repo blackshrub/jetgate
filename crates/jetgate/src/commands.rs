@@ -1,17 +1,26 @@
 //! What the command line asks for.
+mod allow;
+mod completion;
+mod explain;
+mod top;
+mod why;
+
 use crate::{
     USUAL, careless,
     control::{self, Server},
     epoll, fail, guide,
     handover::{Line, Program},
-    keeper, knock, log, login, mates, net,
+    keeper,
+    keeper::changes::{self, Files},
+    knock, log, login, mates, net,
     rights::Rights,
     setup::{self, Live},
     systemd,
+    why::Quotes,
 };
 use config::{
     model::Address,
-    report::{self, Checked},
+    report::{self, Checked, Own},
     tree::{At, Fix, Problem, nearest},
 };
 use std::{
@@ -22,7 +31,9 @@ use std::{
     net::ToSocketAddrs,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    process, thread,
+    process,
+    sync::Arc,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -30,7 +41,7 @@ use std::{
 type Run = fn(&mut Asked) -> bool;
 
 /// The words behind `jetgate`: what may follow, what `help` says, and what happens.
-/// The first line is for the list of all commands.
+/// The first line is for the list of all commands. The Tab key offers the options, the words in small letters and files for a PATH.
 const COMMANDS: &[(&str, &str, &str, Run)] = &[
     (
         "setup",
@@ -56,9 +67,13 @@ PATH is a file or a folder, in the language of jetgate, nginx, Angie, OpenResty,
     ),
     (
         "explain",
-        "URL [PATH]",
+        "URL [PATH] [--from ADDRESS] [--method METHOD] [--header \"NAME: VALUE\"]",
         "Says which site answers an address, and with what.
-For example: jetgate explain https://example.org/shop/",
+For example: jetgate explain https://example.org/shop/
+With one of the three options it says what happens to this one visitor, and which line of the configuration decides.
+For example: jetgate explain https://example.org/admin --from 203.0.113.7
+It tries the request with the configuration as it stands in the files, also before a reload. No server has to run, no application is
+asked, and nothing is counted or logged. --from alone means GET, and --header may stand several times.",
         explain,
     ),
     (
@@ -84,6 +99,39 @@ With a name, only those that have to do with it: jetgate values client",
 If something is wrong with it, this says what, and the server goes on as before.
 PATH is only needed if several servers run: it is the configuration of the one that is meant.",
         |asked| order(asked, "reload"),
+    ),
+    (
+        "changes",
+        "[NUMBER] [PATH]",
+        "Lists the configurations that were in use, the newest first: when, by whom, and which files were different.
+With a number it shows what that change was: jetgate changes 12",
+        changes,
+    ),
+    (
+        "back",
+        "NUMBER [PATH] [--try]",
+        "Puts the files of an earlier configuration back and takes it over, while visitors stay connected.
+For example: jetgate back 12. The numbers are in \"jetgate changes\".
+If that configuration does not work any more, this says why, the files are as before, and the server goes on as before.
+--try only shows what would change. Keys and password files are never copied, and stay as they are.",
+        back,
+    ),
+    (
+        "why",
+        "[NUMBER] [PATH] [--json]",
+        "Names what has refused a visitor: the line of the configuration, the reason, and what to write if that was a mistake.
+The number stands on the page that the visitor sees, as \"Reference number\". For example: jetgate why 4 821 093
+Without a number it lists the last 20 refusals. Each one is kept for 30 days. --json is for scripts.",
+        why::why,
+    ),
+    (
+        "allow",
+        "[NUMBER] [PATH] [--try] [--yes] [--json]",
+        "Lets a request through that the firewall has refused by mistake. For example: jetgate allow 4 821 093
+It shows what the rule has found, asks where this should be let through, and holds at once. Everything else is refused as before.
+Without a number it lists all exceptions. They stand in \"allowed.rules\" beside the configuration, and \"jetgate back\" undoes them.
+--try only shows the lines, --yes writes the first suggestion without a question, and --json is for scripts.",
+        allow::allow,
     ),
     (
         "restart",
@@ -149,6 +197,15 @@ ends soon, for whoever watches over the server.",
         |asked| show(asked, "certificates", "certificates"),
     ),
     (
+        "top",
+        "[PATH] [--once] [--json]",
+        "Shows whether all is well, and what each site does at this moment: requests, errors, and how long answers take.
+What is wrong stands first: applications that are down, sites with errors, certificates. Below are the busiest sites and the last
+refusals, each with its number for \"jetgate why\". It changes every second, and q ends it.
+--once shows it once, and --json is for scripts. Both take a second, and their answer is 0 if all is well, and 1 if not.",
+        top::top,
+    ),
+    (
         "apps",
         "[PATH] [--json]",
         "Shows the applications behind the server: which of them are well, and what they work on.
@@ -189,6 +246,27 @@ now asks for newer ones at once. back uses the version before again, and the pre
 off ends the daily asking, and on begins it again. --json is for scripts.",
         rules,
     ),
+    (
+        "switch",
+        "[FILE | SITE...] [--all] [--yes] [--json], switch back",
+        "Moves sites from nginx, Apache, Caddy and other web servers of this machine to jetgate.
+It finds these servers by itself and lists their sites. You tick those that should move, see what will happen, and agree to it.
+Afterwards it compares the answers, and takes all of it back if a site answers worse than before. The files of the other servers stay
+as they are, and \"jetgate switch back\" returns to them at any time.
+Without questions: jetgate switch --all --yes, or with the names of sites: jetgate switch shop.example.com --yes",
+        |asked| {
+            let words: Vec<_> = asked.free.iter().map(|word| word.to_string_lossy().into_owned()).collect();
+            guide::switch::run(&guide::switch::Wish { words: &words, all: asked.all, is_agreed: asked.yes, json: asked.json })
+        },
+    ),
+    (
+        "completion",
+        "bash | zsh | fish",
+        "Prints the script with which the Tab key of a shell completes commands, options and file names.
+For example: jetgate completion bash > /etc/bash_completion.d/jetgate
+The packages contain it for all three shells, so this is for a program that was built from source.",
+        completion::completion,
+    ),
 ];
 
 /// What nginx has behind `-s`.
@@ -215,15 +293,24 @@ struct Asked {
     is_quiet: bool,
     all: bool,
     json: bool,
+    /// One picture instead of one that changes.
+    once: bool,
     force: bool,
     end: bool,
+    /// Only shows what would happen.
+    is_try: bool,
+    /// The visitor and the request that `explain` tries.
+    from: Option<String>,
+    method: Option<String>,
+    headers: Vec<String>,
     yes: bool,
     /// Whether to wait until something is over, and for how long at most.
     wait: Option<Option<Duration>>,
 }
 
 /// The options with a name. The command that takes one says so.
-const NAMED: [&str; 8] = ["--all", "--json", "--wait", "--force", "--end", "--yes", "--help", "--version"];
+const NAMED: [&str; 13] =
+    ["--all", "--json", "--once", "--wait", "--force", "--end", "--yes", "--try", "--from", "--method", "--header", "--help", "--version"];
 
 /// Where a configuration is, and what the command line says about it.
 pub struct Place {
@@ -241,12 +328,16 @@ pub struct Found {
     pub base: PathBuf,
     pub checked: Checked,
     /// A folder without a configuration, which is shown as it is.
-    shown: Option<String>,
+    pub shown: Option<String>,
 }
 
 /// All that a server needs to start.
 pub struct Start {
     pub place: Place,
+    /// What the configuration was read from.
+    pub files: Option<Files>,
+    /// The same without the sites of containers, if these may bring any.
+    pub own: Option<Own>,
     pub base: PathBuf,
     pub live: Live,
     /// The folder that is shown because it has no configuration.
@@ -266,9 +357,14 @@ pub fn run() -> Start {
     let given = [
         (asked.all, "--all"),
         (asked.json, "--json"),
+        (asked.once, "--once"),
         (asked.wait.is_some(), "--wait"),
         (asked.force, "--force"),
         (asked.end, "--end"),
+        (asked.is_try, "--try"),
+        (asked.from.is_some(), "--from"),
+        (asked.method.is_some(), "--method"),
+        (!asked.headers.is_empty(), "--header"),
         (asked.yes, "--yes"),
     ];
     let mut given = given.iter().filter(|(is_there, _)| *is_there).map(|(_, option)| *option);
@@ -291,8 +387,10 @@ pub fn run() -> Start {
     }
     let program = Program::of_this();
     let place = asked.place();
+    changes::finish(&place.path);
     let mut found = place.read();
     if let Some(live) = found.prepare(false, None) {
+        let files = Files::of(&found, &live.config.secrets);
         // systemd wants to hear from the process that it has started, and a container ends with its first one.
         let is_watched = systemd::is_there() || process::id() == 1;
         let is_daemon = ["nginx", "angie", "openresty"].contains(&&*asked.name) && !found.checked.is_in_front && !is_watched;
@@ -300,7 +398,18 @@ pub fn run() -> Start {
         let stays = found.checked.notes.iter().find(|note| note.text == config::nginx::STAYS && !is_daemon && !is_watched);
         stays.into_iter().for_each(|note| eprintln!("{}: {}", found.checked.sources.place(note.at), note.text));
         let messages = found.checked.messages.filter(|_| is_daemon).map(|path| found.base.join(path));
-        return Start { place, base: found.base, live, shown: found.shown, program, is_daemon, messages, caller: None };
+        return Start {
+            place,
+            files,
+            own: found.checked.own,
+            base: found.base,
+            live,
+            shown: found.shown,
+            program,
+            is_daemon,
+            messages,
+            caller: None,
+        };
     }
     fail(found.checked.report(&found.path, false).trim_end())
 }
@@ -327,8 +436,10 @@ impl Asked {
             match &*text {
                 "--all" => asked.all = true,
                 "--json" => asked.json = true,
+                "--once" => asked.once = true,
                 "--force" => asked.force = true,
                 "--end" => asked.end = true,
+                "--try" => asked.is_try = true,
                 "--yes" => asked.yes = true,
                 "--wait" => {
                     let next = args.peek().and_then(|next| next.to_str()).unwrap_or_default();
@@ -336,6 +447,17 @@ impl Asked {
                         refuse(format_args!("A time needs its unit: --wait {next}s. The process of a server stands before --wait"));
                     }
                     asked.wait = Some(config::load::time(next).inspect(|_| _ = args.next()));
+                }
+                "--from" | "--method" | "--header" => {
+                    let next = args.next().map(|next| next.to_string_lossy().into_owned());
+                    match (&*text, next) {
+                        ("--from", Some(address)) => asked.from = Some(address),
+                        ("--method", Some(method)) => asked.method = Some(method),
+                        (_, Some(header)) => asked.headers.push(header),
+                        ("--from", None) => refuse("--from needs the address of a visitor: --from 203.0.113.7"),
+                        ("--method", None) => refuse("--method needs a method: --method POST"),
+                        _ => refuse("--header needs a name and a value: --header \"User-Agent: curl/8.0\""),
+                    }
                 }
                 "--help" => asked.is_help = true,
                 "--version" => process::exit(i32::from(!tell(&format!("{VERSION}\n")))),
@@ -561,6 +683,34 @@ fn order(asked: &mut Asked, word: &str) -> bool {
     give(&server, word)
 }
 
+/// The number of a change, if it comes first.
+fn number(asked: &mut Asked) -> Option<String> {
+    let number = asked.free.first()?.to_str().filter(|word| word.bytes().all(|c| c.is_ascii_digit()))?.to_owned();
+    asked.free.remove(0);
+    Some(number)
+}
+
+/// With several servers, a number alone may also be the process of the one that is meant.
+fn names_process(words: &[OsString]) -> bool {
+    matches!(words, [word] if word.to_str().and_then(Server::of).is_some() && Server::all().len() > 1)
+}
+
+fn changes(asked: &mut Asked) -> bool {
+    if names_process(&asked.free) {
+        return show(asked, "changes", "changes");
+    }
+    let word = number(asked).map_or_else(|| "changes".to_owned(), |number| format!("changes {number}"));
+    show(asked, &word, &word)
+}
+
+fn back(asked: &mut Asked) -> bool {
+    let Some(number) = number(asked) else {
+        refuse("Which change? See all of them with \"jetgate changes\". For example: jetgate back 12");
+    };
+    let server = asked.server(&format!("back {number}"));
+    give(&server, &format!("{} {number}", if asked.is_try { "back-try" } else { "back" }))
+}
+
 fn purge(asked: &mut Asked) -> bool {
     if asked.free.is_empty() {
         refuse("Which page? For example: jetgate purge https://example.org/news/today");
@@ -714,11 +864,12 @@ impl Found {
             sources.place(at)
         };
         let open = if is_check { setup::open_numbers(&config) } else { Vec::new() };
-        let live = Live::new(config, &self.base, &place, before, is_check);
+        let live = Live::new(config, &self.base, &place, &|config| Arc::new(Quotes::new(config, &self.checked)), before, is_check);
         self.checked.notes.extend(open.into_iter().map(|at| Problem::note(at, OPEN_NUMBERS)));
         match &live {
             Ok(live) if is_check => {
                 addresses(live, &self.base, &mut wrong);
+                crate::certificates::complain(&live.config, &self.base, &place).iter().for_each(|why| wrong += &format!("{why}\n"));
                 if let Err(why) = mates::find(live) {
                     wrong += &(why + "\n");
                 }
@@ -850,7 +1001,11 @@ fn explain(asked: &mut Asked) -> bool {
     if found.checked.config.is_none() {
         fail(found.checked.report(&found.path, false).trim_end());
     }
-    match report::explain(&found.checked, &url.to_string_lossy()) {
+    let url = url.to_string_lossy();
+    if asked.is_trial() {
+        return explain::visitor(asked, &url, found);
+    }
+    match report::explain(&found.checked, &url) {
         Ok(text) => tell(&text),
         Err(text) => fail(text),
     }

@@ -38,7 +38,7 @@ fn a_locked_key_has_a_file_with_its_password() {
         |chain: &str, key: &str, password: Option<&str>| Pair { chain: chain.into(), key: key.into(), password: password.map(Into::into) };
     let files = |line: &str| match &read(line).sites[0].tls.certificate {
         Certificate::Files(files) | Certificate::Automatic { files, .. } => files.clone(),
-        Certificate::None => Vec::new(),
+        Certificate::None | Certificate::Local { .. } => Vec::new(),
     };
     let locked = pair("/a.pem", "/a.key", Some("/a.txt"));
     assert_eq!(files("certificate /a.pem /a.key password /a.txt"), std::slice::from_ref(&locked));

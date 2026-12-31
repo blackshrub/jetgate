@@ -1,0 +1,15 @@
+[package]
+name = "events"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Locks and flags of files without unsafe code. The program has it already.
+rustix = { version = "1", features = ["fs"] }
+# Only its checksum, which the compression already brings into the program.
+zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+rustix = { version = "1", features = ["process"] }

@@ -97,16 +97,16 @@ fn file(known: &Known, fcgi: &Fcgi, script: &[u8], out: &mut Vec<u8>) {
     }
     let skip = known.area.settings.root.as_ref().filter(|_| !fcgi.is_whole).map_or(0, |folder| folder.skip);
     let Some(rest) = behind(script, skip) else { return out.clear() };
-    if rest.first() != Some(&b'/') {
+    if out.last() != Some(&b'/') {
         out.push(b'/');
     }
-    out.extend_from_slice(rest);
+    out.extend_from_slice(rest.strip_prefix(b"/").unwrap_or(rest));
 }
 
-/// Writes a folder without a slash at its end, or nothing if a value in it leads out of it.
+/// Keeps the final slash only for the root itself. Writes nothing if a value leads out of the folder.
 fn folder(known: &Known, root: &Text, out: &mut Vec<u8>) {
     known.fill(root, out);
-    if out.last() == Some(&b'/') {
+    while out.len() > 1 && out.last() == Some(&b'/') {
         out.pop();
     }
     if root.as_fixed().is_none() && out.split(|&c| c == b'/').any(|name| name == b"..") {

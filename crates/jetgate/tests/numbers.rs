@@ -523,7 +523,8 @@ fn numbers_outlive_a_change_but_not_the_server() {
 fn cores(process: u32) -> BTreeMap<String, BTreeSet<String>> {
     let mut all: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for entry in fs::read_dir(format!("/proc/{process}/task")).unwrap().flatten() {
-        let status = fs::read_to_string(entry.path().join("status")).unwrap_or_default();
+        // One that has ended since its name was read has no cores any more.
+        let Ok(status) = fs::read_to_string(entry.path().join("status")) else { continue };
         let line = |name: &str| status.lines().find_map(|line| line.strip_prefix(name)).unwrap_or_default().trim().to_owned();
         all.entry(line("Name:")).or_default().insert(line("Cpus_allowed_list:"));
     }

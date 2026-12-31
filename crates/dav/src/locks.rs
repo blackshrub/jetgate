@@ -108,7 +108,7 @@ impl Locks {
 
     /// Lets a lock on the path, whose token came along, last for `seconds` from now. `None`: there is none (412).
     pub fn renew(&mut self, path: &[u8], caller: Caller, seconds: u32, now: u64) -> Option<&Held> {
-        let (path, token) = self.over(trimmed(path), now).find(|held| caller.holds(held)).map(|held| (held.path.clone(), held.token))?;
+        let (path, token) = self.over(path, now).find(|held| caller.holds(held)).map(|held| (held.path.clone(), held.token))?;
         let held = self.held.get_mut(&path)?.iter_mut().find(|held| held.token == token)?;
         held.until = now.saturating_add(u64::from(seconds));
         Some(held)
@@ -117,7 +117,7 @@ impl Locks {
     /// Ends the lock on the path with this token, as it stands in the header `Lock-Token`. `false`: there is none (409).
     pub fn leave(&mut self, path: &[u8], user: &[u8], token: &[u8]) -> bool {
         let token = bare(token);
-        let own = self.over(trimmed(path), 0).find(|held| held.token == *token && held.user == user);
+        let own = self.over(path, 0).find(|held| held.token == *token && held.user == user);
         let Some(path) = own.map(|held| held.path.clone()) else { return false };
         if let Some(list) = self.held.get_mut(&path) {
             list.retain(|held| held.token != *token);
@@ -142,7 +142,7 @@ impl Locks {
 
     /// A lock that covers the path: its own, or a deep one above it.
     pub fn at(&self, path: &[u8], now: u64) -> Option<&Held> {
-        self.over(trimmed(path), now).next()
+        self.over(path, now).next()
     }
 
     /// All that count now.
@@ -153,7 +153,7 @@ impl Locks {
     /// Whether a lock with this token covers the path.
     pub fn knows(&self, path: &[u8], token: &[u8], now: u64) -> bool {
         let token = bare(token);
-        self.over(trimmed(path), now).any(|held| held.token == *token)
+        self.over(path, now).any(|held| held.token == *token)
     }
 
     /// Ends the locks on a path and below it, after it was moved or deleted: locks do not go with a file.
@@ -167,7 +167,8 @@ impl Locks {
     }
 
     /// All locks that cover a path.
-    fn over<'a>(&'a self, path: &[u8], now: u64) -> impl Iterator<Item = &'a Held> {
+    pub(crate) fn over<'a>(&'a self, path: &[u8], now: u64) -> impl Iterator<Item = &'a Held> {
+        let path = trimmed(path);
         let folders = (0..path.len()).rev().filter(|at| path[*at] == b'/').map(|at| &path[..at]);
         let above = folders.filter_map(|folder| self.held.get(folder)).flatten().filter(|held| held.is_deep);
         self.held.get(path).into_iter().flatten().chain(above).filter(move |held| held.until > now)

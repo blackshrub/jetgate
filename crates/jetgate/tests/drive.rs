@@ -256,6 +256,9 @@ fn a_file_takes_its_properties_along() {
     assert_eq!(author("a.txt", "0"), "Maria");
     assert_eq!(status(&server, "MOVE /files/a.txt", "Destination: /files/moved.txt\r\n", ""), 201);
     assert_eq!(status(&server, "COPY /files/folder/", "Destination: /files/copy/\r\n", ""), 201);
+    assert_eq!(status(&server, "COPY /files/folder/", "Destination: /files/shallow/\r\nDepth: 0\r\n", ""), 201);
+    assert_eq!(author("shallow/", "1"), "Bob");
+    assert!(!server.folder.join("www/shallow/b.txt").exists());
     assert_eq!(status(&server, "COPY /files/moved.txt", "Destination: /files/copy/b.txt\r\n", ""), 204);
     assert_eq!((author("moved.txt", "0"), author("copy/", "1")), ("Maria".into(), "Bob,Maria".into()));
     // All or nothing, and what is taken away is gone. A new file at an old place knows nothing.
@@ -397,6 +400,26 @@ fn links_do_not_lead_out_of_a_drive() {
     symlink(server.folder.join("outside"), server.folder.join("www/way-out")).unwrap();
     assert_eq!(status(&server, "PUT /files/way-out/new.txt", "", "new"), 201);
     assert_eq!(fs::read_to_string(server.folder.join("outside/new.txt")).unwrap(), "new");
+}
+
+#[test]
+fn each_shared_lock_is_listed_until_released() {
+    let server = drive("", &[("www/a.txt", "a")]);
+    let shared = WISH.replace("exclusive", "shared");
+    let take = |name: &str| {
+        let reply = ask(&server, "LOCK /files/a.txt", "", &shared.replace("Bob", name));
+        assert_eq!(reply.status, 200);
+        reply.field("lock-token").unwrap().to_owned()
+    };
+    let (one, _two) = (take("Maria"), take("Dora"));
+    let list = || ask(&server, "PROPFIND /files/a.txt", "Depth: 0\r\n", "").text;
+    let before = list();
+    assert_eq!(before.matches("<D:activelock>").count(), 2);
+    assert!(before.contains("Maria") && before.contains("Dora"));
+    assert_eq!(status(&server, "UNLOCK /files/a.txt", &format!("Lock-Token: {one}\r\n"), ""), 204);
+    let after = list();
+    assert_eq!(after.matches("<D:activelock>").count(), 1);
+    assert!(!after.contains("Maria") && after.contains("Dora"));
 }
 
 /// A lock keeps all others away, also with the token, and also from the folder around it.
@@ -548,6 +571,8 @@ fn a_file_changes_only_if_it_is_still_the_same() {
     assert_eq!(status(&server, "PUT /files/b.txt", "If-Match: *\r\n", "new"), 412);
     assert_eq!(status(&server, "PUT /files/b.txt", "If-None-Match: *\r\n", "new"), 201);
     assert_eq!(status(&server, "DELETE /files/b.txt", "If-Match: \"other\"\r\n", ""), 412);
+    let repeated = "If-Unmodified-Since: Mon, 01 Jan 2001 00:00:00 GMT\r\n".repeat(2);
+    assert_eq!(status(&server, "PUT /files/b.txt", &repeated, "saved"), 204);
 }
 
 /// Whoever may change a folder does not get to a block below it that asks for something else.

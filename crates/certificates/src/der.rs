@@ -7,22 +7,22 @@ use aws_lc_rs::{
 };
 use std::net::IpAddr;
 
-const INTEGER: u8 = 0x02;
-const BITS: u8 = 0x03;
-const BYTES: u8 = 0x04;
-const IDENTIFIER: u8 = 0x06;
+pub const INTEGER: u8 = 0x02;
+pub const BITS: u8 = 0x03;
+pub const BYTES: u8 = 0x04;
+pub const IDENTIFIER: u8 = 0x06;
 const TEXT: u8 = 0x0c;
 const SHORT_TIME: u8 = 0x17;
 const TIME: u8 = 0x18;
-const LIST: u8 = 0x30;
+pub const LIST: u8 = 0x30;
 const SET: u8 = 0x31;
 /// Names and addresses in the list of alternative names.
-const DNS: u8 = 0x82;
-const ADDRESS: u8 = 0x87;
+pub const DNS: u8 = 0x82;
+pub const ADDRESS: u8 = 0x87;
 
 const COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
 const ALTERNATIVE_NAMES: &[u8] = &[0x55, 0x1d, 0x11];
-const AUTHORITY_KEY: &[u8] = &[0x55, 0x1d, 0x23];
+pub const AUTHORITY_KEY: &[u8] = &[0x55, 0x1d, 0x23];
 const ACME_IDENTIFIER: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x1f];
 const WANTED_EXTENSIONS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x0e];
 /// "ECDSA with SHA-256", as a whole element.
@@ -46,7 +46,13 @@ impl Key {
         Ok(Self { pair, pkcs8 })
     }
 
-    fn public(&self) -> Vec<u8> {
+    /// One that was made before.
+    pub fn open(pkcs8: Vec<u8>) -> Option<Self> {
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &pkcs8).ok()?;
+        Some(Self { pair, pkcs8 })
+    }
+
+    pub fn public(&self) -> Vec<u8> {
         element(LIST, &[P256, &element(BITS, &[&[0], self.pair.public_key().as_ref()])])
     }
 
@@ -65,23 +71,34 @@ impl Key {
 
     /// A certificate for one name that this key signs itself, valid for a week.
     pub fn sign_itself(&self, name: &str, extension: &[u8], now: u64) -> Result<Vec<u8>, String> {
+        let own = named("jetgate");
+        let extensions = [&alternative_names(&[name.to_string()]), extension];
+        self.vouch([&own, &own], &self.public(), [now.saturating_sub(86400), now + 6 * 86400], &extensions)
+    }
+
+    /// A certificate that this key signs, for whoever has the other one. The names are those of the authority and of the owner.
+    pub fn vouch(
+        &self,
+        [issuer, subject]: [&[u8]; 2],
+        public: &[u8],
+        [from, until]: [u64; 2],
+        extensions: &[&[u8]],
+    ) -> Result<Vec<u8>, String> {
         let mut serial = [0; 16];
         rand::fill(&mut serial).map_err(|_| "The system gave no random numbers for a certificate.")?;
         // Positive, and without a zero in front.
         serial[0] = serial[0] & 0x3f | 0x40;
-        let subject = element(LIST, &[&element(IDENTIFIER, &[COMMON_NAME]), &element(TEXT, &[b"jetgate"])]);
-        let subject = element(LIST, &[&element(SET, &[&subject])]);
         self.sign(&element(
             LIST,
             &[
                 &[0xa0, 3, INTEGER, 1, 2],
                 &element(INTEGER, &[&serial]),
                 ECDSA,
-                &subject,
-                &element(LIST, &[&time(now.saturating_sub(86400)), &time(now + 6 * 86400)]),
-                &subject,
-                &self.public(),
-                &element(0xa3, &[&element(LIST, &[&alternative_names(&[name.to_string()]), extension])]),
+                issuer,
+                &element(LIST, &[&time(from), &time(until)]),
+                subject,
+                public,
+                &element(0xa3, &[&element(LIST, extensions)]),
             ],
         ))
     }
@@ -89,13 +106,34 @@ impl Key {
     /// The certificate that proves to the issuer over TLS that this server is the one of the name (RFC 8737).
     pub fn challenge(&self, name: &str, authorization: &str, now: u64) -> Result<Vec<u8>, String> {
         let digest = element(BYTES, &[digest(&SHA256, authorization.as_bytes()).as_ref()]);
-        let extension = element(LIST, &[&element(IDENTIFIER, &[ACME_IDENTIFIER]), &[0x01, 1, 0xff], &element(BYTES, &[&digest])]);
-        self.sign_itself(name, &extension, now)
+        self.sign_itself(name, &extension(ACME_IDENTIFIER, true, &digest), now)
     }
 }
 
+/// The name of an authority or of the owner of a certificate, with nothing but the common name.
+pub fn named(name: &str) -> Vec<u8> {
+    let name = element(LIST, &[&element(IDENTIFIER, &[COMMON_NAME]), &element(TEXT, &[name.as_bytes()])]);
+    element(LIST, &[&element(SET, &[&name])])
+}
+
+/// Whoever does not know a critical one has to refuse the certificate.
+pub fn extension(identifier: &[u8], is_critical: bool, value: &[u8]) -> Vec<u8> {
+    let critical: &[u8] = if is_critical { &[0x01, 1, 0xff] } else { &[] };
+    element(LIST, &[&element(IDENTIFIER, &[identifier]), critical, &element(BYTES, &[value])])
+}
+
+/// The name of the owner, as a whole element, the way it has to stand in all that this certificate signs.
+pub fn subject(der: &[u8]) -> Option<Vec<u8>> {
+    let mut content = Reader(Reader(Reader(der).take(LIST)?).take(LIST)?);
+    content.take(0xa0);
+    content.take(INTEGER)?;
+    // The way of signing, the authority and the dates.
+    (0..3).try_for_each(|_| content.take(LIST).map(drop))?;
+    Some(element(LIST, &[content.take(LIST)?]))
+}
+
 /// A tag, the length and the content.
-fn element(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
+pub fn element(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
     let length: usize = parts.iter().map(|part| part.len()).sum();
     let mut out = vec![tag];
     if length < 0x80 {
@@ -110,14 +148,14 @@ fn element(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-fn alternative_names(names: &[String]) -> Vec<u8> {
+pub fn alternative_names(names: &[String]) -> Vec<u8> {
     let names = names.iter().map(|name| match name.parse() {
         Ok(IpAddr::V4(address)) => element(ADDRESS, &[&address.octets()]),
         Ok(IpAddr::V6(address)) => element(ADDRESS, &[&address.octets()]),
         Err(_) => element(DNS, &[name.as_bytes()]),
     });
     let names = element(LIST, &[&names.collect::<Vec<_>>().concat()]);
-    element(LIST, &[&element(IDENTIFIER, &[ALTERNATIVE_NAMES]), &element(BYTES, &[&names])])
+    extension(ALTERNATIVE_NAMES, false, &names)
 }
 
 /// Years from 2050 on have four digits, those before only two.

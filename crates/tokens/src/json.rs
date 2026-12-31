@@ -19,7 +19,12 @@ pub enum Value {
 impl Value {
     /// `None` if it is not JSON, if a name stands twice in an object, or if it is more than an issuer ever sends.
     pub fn read(bytes: &[u8]) -> Option<Self> {
-        let mut reader = Reader { text: std::str::from_utf8(bytes).ok()?, left: MOST };
+        Self::read_most(bytes, MOST)
+    }
+
+    /// The same for a text with at most so many values.
+    pub fn read_most(bytes: &[u8], most: usize) -> Option<Self> {
+        let mut reader = Reader { text: std::str::from_utf8(bytes).ok()?, left: most };
         let value = reader.value(DEEPEST)?;
         reader.skip();
         reader.text.is_empty().then_some(value)

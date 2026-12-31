@@ -12,7 +12,7 @@ pub(super) const SPECIAL: &str = r"\.+*?()|[]{}^$";
 
 /// A Redirect in any of its forms.
 pub(super) struct Redirect<'a> {
-    code: &'a str,
+    pub(super) code: &'a str,
     pub(super) from: &'a Word,
     pub(super) to: Option<&'a Word>,
     pub(super) is_pattern: bool,

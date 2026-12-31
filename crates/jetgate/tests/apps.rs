@@ -173,7 +173,7 @@ fn a_page_that_is_missing_is_no_failure() {
     let (connections, good) = (Arc::new(Mutex::new(HashSet::new())), Backend::new());
     let seen = connections.clone();
     let poor = Origin::new(move |head, _, stream| {
-        seen.lock().unwrap().insert(stream.peer_addr().unwrap());
+        seen.lock().unwrap().insert(thread::current().id());
         reply(stream, if target(head) == "/late" { 504 } else { 404 }, "", b"nothing here");
     });
     let lines = format!("{} failures 1 pause 60s\n{} backup", poor.address, good.address());
@@ -188,6 +188,27 @@ fn a_page_that_is_missing_is_no_failure() {
     // This one is a failure.
     ["/late", "/page"].into_iter().for_each(&mut ask);
     assert_eq!((poor.count("/late"), poor.count("/page")), (1, 10));
+}
+
+#[test]
+fn a_final_failure_reaches_the_visitor_and_counts_against_the_member() {
+    for limit in ["tries 1", "within 10ms"] {
+        let first = Origin::new(move |_, _, stream| {
+            if limit.starts_with("within") {
+                thread::sleep(Duration::from_millis(50));
+            }
+            reply(stream, 503, "Retry-After: 30\r\n", b"back soon");
+        });
+        let backup = Backend::new();
+        let lines = format!("{} failures 1 pause 60s\n{} backup", first.address, backup.address());
+        let config = site(&lines).replace("app shop", &format!("app shop\nretry 503 {limit}"));
+        let server = Server::with(&config, &[]);
+        let answer = common::ask(&server, "/shop", "");
+        has(&answer.to_ascii_lowercase(), &["http/1.1 503 ", "retry-after: 30\r\n", "\r\n\r\nback soon"]);
+        assert_eq!(backup.origin.count("/shop"), 0);
+        assert_eq!(server.get("/status"), (200, backup.port().into_bytes()), "{limit}");
+        assert_eq!(first.count("/status"), 0);
+    }
 }
 
 #[test]
@@ -472,7 +493,12 @@ fn the_last_one_is_not_paused_by_mistake() {
     assert_eq!(run(&server, &["resume", &second.address(), "--wait", "10s"]).0, 0);
     assert_eq!(run(&server, &["pause", &first.address(), "--wait"]).0, 0);
 
+    assert_eq!(run(&server, &["apps", "--json"]).0, 0);
     let (code, _) = run(&server, &["pause", &second.address(), "--force"]);
+    assert_eq!(run(&server, &["apps"]).0, 1);
+    let (exit, json) = run(&server, &["apps", "--json"]);
+    assert_eq!(exit, 1, "{json}");
+    assert!(json.starts_with("{\"applications\":[") && json.ends_with("]}\n"), "{json}");
     let (status, page) = server.get("/");
     assert_eq!((code, status), (0, 503));
     assert!(!String::from_utf8_lossy(&page).contains("resume"), "visitors cannot do anything about it");
@@ -489,6 +515,32 @@ fn the_last_one_is_not_paused_by_mistake() {
     let run = Command::new(env!("CARGO_BIN_EXE_jetgate")).arg("pause").output().unwrap();
     assert_eq!(run.status.code(), Some(2));
     has(&String::from_utf8_lossy(&run.stderr), &["Which application?"]);
+}
+
+#[test]
+fn a_pause_or_resume_that_cannot_be_saved_can_be_repeated() {
+    let (first, second) = (Backend::new(), Backend::new());
+    let state = State::new();
+    let server = state.launch(&site(&format!("{}\n{}", first.address(), second.address())), true);
+    let folder = state.0.join("paused");
+    let aside = state.0.join("aside");
+    fs::create_dir_all(&state.0).unwrap();
+    for command in ["pause", "resume"] {
+        if command == "resume" {
+            fs::rename(&folder, &aside).unwrap();
+        }
+        fs::write(&folder, "").unwrap();
+        let change = || run(&server, &[command, &first.address()]);
+        let (code, said) = change();
+        assert_eq!(code, 1, "{said}");
+        has(&said, &["cannot be written", "again"]);
+        fs::remove_file(&folder).unwrap();
+        if command == "resume" {
+            fs::rename(&aside, &folder).unwrap();
+        }
+        assert_eq!(change().0, 0);
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), usize::from(command == "pause"));
+    }
 }
 
 #[test]
@@ -560,6 +612,9 @@ fn a_new_start_knows_who_was_paused() {
     until("it does not answer", || say(&["status"]).0 == 0);
     let (_, said) = say(&["apps"]);
     let log = fs::read_to_string(folder.0.join("log")).unwrap();
+    // The configuration next to this one might be called "a strange name.new".
+    let other = fs::read_dir(state.0.join("paused")).unwrap().next().unwrap().unwrap().path().with_extension("new");
+    fs::write(&other, "other configuration\n").unwrap();
     // This writes the list of the new server, with what it has read.
     assert_eq!(say(&["pause", &first.address()]).0, 0);
     let list =
@@ -567,7 +622,7 @@ fn a_new_start_knows_who_was_paused() {
     assert_eq!(say(&["stop"]).0, 0);
     server.wait().unwrap();
     has(&said, &["paused", "well"]);
-    has(&list, &[&format!("{} ended\n", first.address())]);
+    has(&list, &[&format!("{} ended\n", first.address()), "other configuration\n"]);
     has(&log, &[&format!("{} is still paused, for ", first.address()), &format!("jetgate resume {}", first.address())]);
 }
 
@@ -615,12 +670,13 @@ fn many_requests_at_a_time_do_not_need_new_connections_again_and_again() {
         let (all_are_here, used) = (Barrier::new(VISITORS), Arc::new(Mutex::new(HashSet::new())));
         let connections = used.clone();
         let origin = Origin::new(move |_, _, stream| {
-            connections.lock().unwrap().insert(stream.peer_addr().unwrap().port());
+            // Each connection has a thread. The port of a closed one may come again with a new one.
+            connections.lock().unwrap().insert(thread::current().id());
             // Nobody gets an answer before each of them has a connection.
             all_are_here.wait();
             reply(stream, 200, "", b"Yes");
         });
-        let server = Server::begin(&format!("workers 1\nrules off\n* {{\n app {}\n}}\n", origin.address), &[], has_ring);
+        let server = Server::begin(&format!("workers 1\nrules off\n* {{\n /numbers metrics\n app {}\n}}\n", origin.address), &[], has_ring);
         let mut visitors: Vec<_> = (0..VISITORS).map(|_| BufReader::new(server.connect())).collect();
         let mut ask = || {
             visitors.iter_mut().for_each(|visitor| visitor.get_mut().write_all(request("/", "").as_bytes()).unwrap());
@@ -629,7 +685,7 @@ fn many_requests_at_a_time_do_not_need_new_connections_again_and_again() {
         };
         assert_eq!([(); 5].map(|()| ask()), [VISITORS; 5]);
         // Then only as many stay as should be kept.
-        thread::sleep(Duration::from_millis(3500));
+        until("the worker still holds extra connections", || number(&server, "jetgate_application_idle_connections{") == 64.0);
         assert_eq!(ask(), VISITORS + VISITORS - 64);
     }
 }

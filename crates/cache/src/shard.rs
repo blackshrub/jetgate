@@ -182,12 +182,13 @@ impl Shard {
     }
 
     /// Takes out all forms of a page.
-    pub fn forget(&mut self, number: u64, gone: &mut Gone) {
+    pub fn forget(&mut self, number: u64, gone: &mut Gone) -> Vec<u64> {
         let entry = self.entries.get(&number);
         let forms: Vec<u64> = entry.map(|entry| entry.pages.iter().map(|page| page.form).collect()).unwrap_or_default();
-        for form in forms {
+        for &form in &forms {
             gone.extend(self.take((number, form)).map(|page| page.stored));
         }
+        forms
     }
 
     pub fn list(&self, out: &mut Vec<(u64, PageId)>) {

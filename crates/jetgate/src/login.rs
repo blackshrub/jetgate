@@ -30,6 +30,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+/// So many signs of a name that somebody has tried are kept.
+const LONGEST_NAME: usize = 100;
 /// For so many seconds a right password is not checked again.
 const REMEMBERED: u64 = 300;
 /// So long a visitor waits for the check at most.
@@ -157,12 +159,38 @@ pub fn known(known: &Known, login: &Login) -> Option<Outcome> {
     }
 }
 
+/// Why somebody does not come in, for the people who run the server. Nothing for those who have sent no password yet.
+pub fn wrong(known: &Known, login: &Login, status: u16) -> Option<String> {
+    let header = known.header(b"authorization").next()?;
+    match status {
+        403 => return Some("The file with the passwords could not be read.".to_owned()),
+        401 => {}
+        _ => return None,
+    }
+    let Some((name, _)) = credentials(header) else { return Some("No name and password were sent, but something else.".to_owned()) };
+    let is_listed = login.names.is_empty() || login.names.iter().any(|own| own.as_bytes() == name);
+    let passwords = known.setup.live.books.get(&login.users).and_then(|book| book.passwords());
+    let is_there = passwords.is_some_and(|passwords| passwords.line(&name).is_some());
+    let name: String = String::from_utf8_lossy(&name).chars().take(LONGEST_NAME).collect();
+    Some(match (is_listed, is_there) {
+        (false, _) => format!("The name \"{name}\" is not one of those that may come in here."),
+        (_, false) => format!("The name \"{name}\" is not in the file with the passwords."),
+        _ => format!("The password for the name \"{name}\" is wrong."),
+    })
+}
+
 /// Has the password checked. Nobody waits for that but this visitor.
 pub async fn check<'s>(known: &mut Known<'s>, login: &'s Login) {
     let outcome = match Question::of(known, login) {
         Ok(question) => question.ask(known.client.ip()).await,
         Err(status) => Err(status),
     };
+    known.login = Some((login, outcome));
+}
+
+/// The same for a request that is only tried, where nobody else waits.
+pub fn check_here<'s>(known: &mut Known<'s>, login: &'s Login) {
+    let outcome = Question::of(known, login).and_then(|question| if question.is_right() { Ok(question.name) } else { Err(401) });
     known.login = Some((login, outcome));
 }
 

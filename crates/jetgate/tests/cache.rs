@@ -52,6 +52,40 @@ fn wait_a_little() {
 const DATE: &str = "Sat, 26 Dec 2026 08:00:00 GMT";
 
 #[test]
+fn validators_take_precedence_over_dates_and_ranges() {
+    let origin = Origin::new(|_, _, stream| {
+        reply(stream, 200, &format!("{LONG}ETag: \"one\"\r\nLast-Modified: {DATE}\r\n"), b"abc");
+    });
+    let server = server(&origin, "", true);
+    let later = "Sat, 26 Dec 2026 08:00:01 GMT";
+    let earlier = "Sat, 26 Dec 2026 07:59:59 GMT";
+    for (headers, status) in [
+        (format!("If-Match: \"one\"\r\nIf-Unmodified-Since: {earlier}"), 200),
+        (format!("If-Modified-Since: {later}"), 304),
+        (format!("If-None-Match: \"two\"\r\nIf-Modified-Since: {later}"), 200),
+        (format!("If-Modified-Since: {DATE}\r\nIf-Modified-Since: {earlier}"), 200),
+        (format!("If-Unmodified-Since: {earlier}\r\nIf-Unmodified-Since: {later}"), 200),
+        (format!("Range: bytes=1-\r\nIf-Range: {DATE}"), 206),
+        (format!("Range: bytes=1-\r\nIf-Range: {later}"), 200),
+        ("Range: bytes=1-\r\nIf-Range: *".into(), 200),
+        ("Range: bytes=1-\r\nIf-Range: \"two\", \"one\"".into(), 200),
+        ("Range: bytes=1-\r\nRange: bytes=2-".into(), 200),
+    ] {
+        let response = ask(&server, "/page", &format!("{headers}\r\n"));
+        let body = match status {
+            304 => "",
+            206 => "bc",
+            _ => "abc",
+        };
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")) && response.ends_with(&format!("\r\n\r\n{body}")),
+            "{headers}\n{response}"
+        );
+    }
+    assert_eq!(origin.count("/page"), 1);
+}
+
+#[test]
 fn a_page_is_asked_for_once() {
     let origin = Origin::new(|_, _, stream| {
         reply(stream, 200, &format!("{LONG}Content-Type: text/plain\r\nETag: \"one\"\r\nLast-Modified: {DATE}\r\n"), b"0123456789");

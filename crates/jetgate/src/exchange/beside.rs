@@ -8,6 +8,7 @@ use crate::{
     route::{self, Next},
     runtime::here,
     setup::{OF_PROXIES, Setup},
+    why,
 };
 use config::{
     model::{Answer, App, Area, Ask, Beside, CopyTo, To},
@@ -158,6 +159,19 @@ pub async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, question: &'s
         return Ok(Some(route::answer(known)));
     }
     let is_no = matches!(status, 401 | 403);
+    // Whoever has sent nothing yet is not refused, only asked who they are.
+    if status == 403 || status == 401 && [&b"authorization"[..], b"cookie"].iter().any(|field| known.header(field).next().is_some()) {
+        let asked = name(known, &question.who);
+        // The query may hold secrets.
+        let detail =
+            format!("{} was asked whether the request may pass, and said no with {status}.", asked.split('?').next().unwrap_or_default());
+        let at = known.area.settings.lines.ask;
+        why::because(known, why::Kind::Ask, at, detail);
+        if is_said {
+            // The visitor reads the words of the one that was asked, so there is no place for the number.
+            why::note(known, status);
+        }
+    }
     // If nobody has answered, the log says why already.
     let is_answer = asked.reply.status != 0 || asked.reply.member.is_none();
     if !is_no && (question.is_short || status >= 400) && is_answer {

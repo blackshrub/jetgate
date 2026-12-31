@@ -41,7 +41,7 @@ pub fn time(text: &str) -> Option<Duration> {
         let letters = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
         let seconds = match &rest[..letters] {
             "ms" => {
-                sum += Duration::from_millis(number);
+                sum = sum.checked_add(Duration::from_millis(number))?;
                 rest = rest[letters..].trim_start();
                 continue;
             }
@@ -152,6 +152,24 @@ pub(crate) fn is_public(name: &str) -> bool {
     name.contains('.') && !name.contains(['*', '~', '_']) && !inside.contains(&last)
 }
 
+/// The ends of names that are only good on one machine or in one network. The authority of this machine vouches for no others, and
+/// has the same list.
+const NEAR: [&str; 8] = ["localhost", "local", "internal", "test", "lan", "home", "corp", "home.arpa"];
+
+/// Whether this machine may give the certificate for a name itself.
+fn is_near(name: &str) -> bool {
+    match name.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+        Ok(IpAddr::V4(address)) => address.is_loopback() || address.is_private(),
+        Ok(IpAddr::V6(address)) => address.is_loopback() || address.is_unique_local(),
+        Err(_) => {
+            let bare = name.strip_prefix("*.").unwrap_or(name);
+            let is_below = |end: &&str| bare.strip_suffix(*end).is_some_and(|start| start.len() > 1 && start.ends_with('.'));
+            let is_plain = bare.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte));
+            is_plain && (bare == "localhost" || NEAR.iter().any(is_below))
+        }
+    }
+}
+
 /// What a block has from the one around it.
 #[derive(Clone, Default)]
 struct Around {
@@ -234,6 +252,8 @@ struct Loader {
     questions: Vec<(usize, Line)>,
     /// Every set of rules that has been named. Those that no block uses are never loaded.
     sets: Vec<RuleSet>,
+    /// The lines `profile`, and whether a block with rules uses them.
+    profiles: Vec<(At, bool)>,
     /// A line is read once for each case of its block, and is the same sign-in in all of them.
     sign_ins: Vec<Arc<SignIn>>,
     /// Chosen like nginx does, in the site that is being read.
@@ -278,6 +298,12 @@ pub fn load(lines: &[Line], base: &Path) -> Result<(Config, Vec<Problem>), Vec<P
 /// The same for lines out of the file of another server, where a word alone may be a file.
 pub fn load_translated(lines: &[Line], base: &Path) -> Result<(Config, Vec<Problem>), Vec<Problem>> {
     Loader { base: base.to_owned(), is_translated: true, ..Loader::default() }.load(lines)
+}
+
+/// The names in the heads of all sites.
+pub(crate) fn names_of_sites(lines: &[Line]) -> Vec<Word> {
+    let loader = Loader::default();
+    lines.iter().map(whole).filter(|line| loader.is_site(line)).flat_map(|line| line.words).collect()
 }
 
 /// `example.com files /var/www` is a site too. Gives back the usual form.
@@ -363,7 +389,15 @@ impl Loader {
             "combined".to_owned(),
             loader.known_text("{client} - {user} [{time}] \"{request}\" {status} {sent.body} \"{header.referer}\" \"{header.user-agent}\""),
         )];
-        loader.sets.push(RuleSet { built_in: true, files: Vec::new(), responses: None, is_logged: false, at: At::default() });
+        loader.sets.push(RuleSet {
+            built_in: true,
+            files: Vec::new(),
+            allowed: Vec::new(),
+            profiles: Vec::new(),
+            responses: None,
+            is_logged: false,
+            at: At::default(),
+        });
         let mut base = Base::default();
         base.settings.types = Arc::new(crate::types::Types::usual());
         base.settings.index = vec![Text::fixed("index.html")];
@@ -376,7 +410,7 @@ impl Loader {
         let around = Around { cases: vec![base], steps: Vec::new(), keeps_parts: loader.parts > 0 };
         if loader.config.issuers.is_empty() {
             let url = "https://acme-v02.api.letsencrypt.org/directory".to_owned();
-            loader.config.issuers.push(Issuer { url, email: None, account: None });
+            loader.config.issuers.push(Issuer { url, email: None, account: None, dns: None, at: At::default() });
         }
         let (streams, sites): (Vec<&Line>, Vec<&Line>) =
             sites.into_iter().partition(|line| line.words.iter().any(|word| sends_on(&word.text).is_some()));
@@ -387,7 +421,8 @@ impl Loader {
         for line in &streams {
             loader.stream(line, &around.cases[0]);
         }
-        if sites.is_empty() && streams.is_empty() && loader.problems.is_empty() {
+        // The first container may start later than this server.
+        if sites.is_empty() && streams.is_empty() && loader.problems.is_empty() && loader.config.docker.is_none() {
             let at = lines.first().map(Line::at).unwrap_or_default();
             let fix = Fix::Add("below".to_owned(), "example.com {\n    files /var/www\n}".to_owned());
             loader.problems.push(Problem::new(at, "there is no site here, so nobody would get an answer", fix));
@@ -396,6 +431,10 @@ impl Loader {
         loader.stay_inside();
         loader.ask_nobody_in_vain();
         loader.know_places();
+        for &(at, _) in loader.profiles.iter().filter(|(_, is_used)| !is_used) {
+            let text = "this line does nothing, because the rules of the firewall are off here. Write \"rules on\", or take it out";
+            loader.notes.push(Problem::note(at, text));
+        }
         loader.config.listeners.sort_by_key(|listener| format!("{:?}", listener.address));
         if self.problems.is_empty() { Ok((self.config, self.notes)) } else { Err(self.problems) }
     }
@@ -711,6 +750,13 @@ impl Loader {
         PathBuf::from(&word.text)
     }
 
+    /// The path of a file with a key, passwords or another secret. Whoever keeps configurations must not copy it.
+    fn secret(&mut self, word: &Word) -> PathBuf {
+        let path = self.file(word);
+        self.config.secrets.push(path.clone());
+        path
+    }
+
     fn text(&mut self, word: &Word) -> Text {
         match Text::parse(&word.text, &|name| self.known.get(name).cloned()) {
             Ok(text) => {
@@ -846,6 +892,11 @@ impl Loader {
                 let files = words.iter().map(|word| self.file_no_word(line, word)).collect();
                 self.config.countries = files;
             }
+            ("docker", _) if self.config.docker.is_some() => {
+                let fix = Fix::Do("Keep one of the two lines. One jetgate asks one Docker.".to_owned());
+                self.wrong(line.at(), "there is a line \"docker\" already", fix);
+            }
+            ("docker", first) => self.config.docker = self.docker(line, first),
             ("finish-within", Some(word)) => match time(&word.text) {
                 Some(time) => self.config.finish = Some(time),
                 None => self.needs(line, Some(word), "a time").unwrap_or_default(),
@@ -914,7 +965,7 @@ impl Loader {
     }
 
     fn certificates(&mut self, line: &Line) {
-        let mut issuer = Issuer { url: String::new(), email: None, account: None };
+        let mut issuer = Issuer { url: String::new(), email: None, account: None, dns: None, at: line.at() };
         let mut words = line.words[1..].iter();
         while let Some(word) = words.next() {
             match &*word.text {
@@ -929,10 +980,44 @@ impl Loader {
                     };
                     issuer.account = Some((id.text.clone(), key.text.clone()));
                 }
+                "dns" => {
+                    let (Some(way), Some(file)) = (words.next(), words.next()) else {
+                        let what = "the word run and a program that changes the DNS, or the word cloudflare, hetzner or digitalocean and the file of a token";
+                        return self.needs(line, Some(word), what).unwrap_or_default();
+                    };
+                    issuer.at = file.at;
+                    issuer.dns = Some(match &*way.text {
+                        "run" => Dns::Run(self.file(file)),
+                        name @ ("cloudflare" | "hetzner" | "digitalocean") => {
+                            let host = match name {
+                                "cloudflare" => DnsHost::Cloudflare,
+                                "hetzner" => DnsHost::Hetzner,
+                                _ => DnsHost::DigitalOcean,
+                            };
+                            if file.text.contains(['/', '.', '{']) {
+                                Dns::Token(host, self.secret(file))
+                            } else {
+                                let text = format!("\"{name}\" needs the path of a file with the token");
+                                let fix = format!(
+                                    "Write the token into a file that only root may read, and the path of this file here, for example: \
+                                     /etc/jetgate/{name}.token"
+                                );
+                                self.wrong(way.at, text, Fix::Do(fix));
+                                Dns::Token(host, PathBuf::new())
+                            }
+                        }
+                        other => {
+                            let text = format!("\"{other}\" is no way to change the DNS");
+                            let fix = "Write \"dns cloudflare\", \"dns hetzner\" or \"dns digitalocean\" and the file of a token, or \"dns run\" and a program. The program is called \
+                                       with: add NAME VALUE, and later with: remove NAME VALUE.";
+                            return self.wrong(way.at, text, Fix::Do(fix.to_owned()));
+                        }
+                    });
+                }
                 url if url.starts_with("https://") || url.starts_with("http://") => issuer.url = url.to_owned(),
                 email if email.contains('@') => issuer.email = Some(email.to_owned()),
                 other => {
-                    let near = nearest(other, ["letsencrypt", "letsencrypt-staging", "zerossl", "google", "buypass", "account"]);
+                    let near = nearest(other, ["letsencrypt", "letsencrypt-staging", "zerossl", "google", "buypass", "account", "dns"]);
                     let all = "Write letsencrypt, zerossl, google or buypass, or the https:// address of somebody else.";
                     let text = format!("nobody called \"{other}\" is known who gives certificates");
                     return self.wrong(word.at, text, near_or(near, Fix::Do(all.to_owned())));
@@ -1038,7 +1123,7 @@ impl Loader {
         let (mut key, mut port) = (None, 7443);
         for line in line.block.iter().flatten() {
             match (line.name(), &line.words[1..]) {
-                ("key", [file]) => key = Some(self.file(file)),
+                ("key", [file]) => key = Some(self.secret(file)),
                 ("key", _) => {
                     let text = "\"key\" names the file with the key, which is the same on every server";
                     return self.wrong(line.at(), text, Fix::Line("key /etc/jetgate/cluster.key".to_owned()));
@@ -1074,6 +1159,22 @@ impl Loader {
             return self.wrong(line.at(), "there is a cluster already, and a server belongs to one only", fix);
         }
         self.config.cluster = Some(Cluster { at: line.at(), members, key, port });
+    }
+
+    /// Where the containers are asked for.
+    fn docker(&mut self, line: &Line, word: Option<&Word>) -> Option<Docker> {
+        let Some(word) = word else { return Some(Docker { is_usual: true, ..Docker::default() }) };
+        let place = match word.text.split_once("://") {
+            Some(("unix", path)) if path.starts_with('/') => DockerPlace::Socket(path.into()),
+            Some(("tcp" | "http", at))
+                if at.rsplit_once(':').is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok()) =>
+            {
+                DockerPlace::Tcp(at.to_owned())
+            }
+            None if word.text.starts_with('/') => DockerPlace::Socket(word.text.clone().into()),
+            _ => return self.needs(line, Some(word), "the path of a socket, or tcp:// with a name and a port"),
+        };
+        Some(Docker { place, ..Docker::default() })
     }
 
     fn group(&mut self, line: &Line, name: &Word) {
@@ -1555,11 +1656,14 @@ impl Loader {
         };
         let (chain, key) = match files {
             // Many tools write both into one file.
-            [both] => (self.file_no_word(line, both), PathBuf::from(&both.text)),
-            [chain, key] => (self.file(chain), self.file(key)),
+            [both] => {
+                self.no_word(line, both);
+                (self.secret(both), PathBuf::from(&both.text))
+            }
+            [chain, key] => (self.file(chain), self.secret(key)),
             _ => return self.needs(line, files.get(2), "the file of the certificate and that of its key"),
         };
-        Some(Pair { chain, key, password: password.map(|file| self.file(file)) })
+        Some(Pair { chain, key, password: password.map(|file| self.secret(file)) })
     }
 
     /// Finds out where a site listens, and tells each port about its names.
@@ -1567,8 +1671,13 @@ impl Loader {
         let everywhere = |port| [Address::Ip(IpAddr::from([0; 4]), port), Address::Ip(IpAddr::from([0u16; 8]), port)];
         // Address, TLS, PROXY protocol, only sends to HTTPS, takes what no site wants.
         let mut ports: Vec<(Address, bool, bool, bool, bool, &Host)> = Vec::new();
+        let mut secure = Vec::new();
+        let listens_with_tls = draft.listens.iter().any(|(_, tls, ..)| *tls);
         for host in hosts {
             if !draft.listens.is_empty() {
+                if listens_with_tls {
+                    secure.push(host);
+                }
                 self.chosen.extend(draft.listens.iter().map(|(address, ..)| address.clone()));
                 ports.extend(
                     draft.listens.iter().map(|(address, tls, proxy, default)| (address.clone(), *tls, *proxy, false, *default, host)),
@@ -1581,12 +1690,15 @@ impl Loader {
                 (None, None) => is_public(&host.name) || draft.has_certificate && draft.tls.certificate != Certificate::None,
             };
             let port = host.port.unwrap_or(if with_tls { 443 } else { 80 });
+            if with_tls {
+                secure.push(host);
+            }
             ports.extend(everywhere(port).map(|address| (address, with_tls, false, false, false, host)));
             if with_tls && port == 443 {
                 ports.extend(everywhere(80).map(|address| (address, false, false, true, false, host)));
             }
         }
-        let with_tls = ports.iter().any(|(_, tls, ..)| *tls);
+        let with_tls = !secure.is_empty();
         let is_inside = |address: &Address| match address {
             Address::Ip(ip, _) => ip.is_loopback(),
             Address::Name(..) => false,
@@ -1597,8 +1709,8 @@ impl Loader {
             self.open.push(site);
         }
         if with_tls && (!draft.has_certificate || draft.renews.is_some()) {
-            let star = ports.iter().find(|(_, tls, .., host)| *tls && host.name.starts_with("*.")).map(|(.., host)| *host);
-            self.automatic(line, &hosts.iter().collect::<Vec<_>>(), star, draft);
+            let star = secure.iter().copied().find(|host| host.name.starts_with("*."));
+            self.automatic(line, &secure, star, draft);
         }
         for (address, tls, proxy, to_https, default, host) in ports {
             let next = self.config.listeners.len();
@@ -1664,10 +1776,27 @@ impl Loader {
         }
     }
 
-    /// Lets jetgate get the certificate of a site by itself. `star` is a name that it can get none for: whoever wants one for a star has
-    /// to change the DNS of the domain, and jetgate cannot do that.
+    /// Lets jetgate get the certificate of a site by itself. `star` is a name that takes a change in the DNS of the domain. Without
+    /// a program for that, jetgate can get no certificate for it.
     fn automatic(&mut self, line: &Line, hosts: &[&Host], star: Option<&Host>, draft: &mut Draft) {
+        let star = star.filter(|_| self.config.issuers.last().is_none_or(|issuer| issuer.dns.is_none()));
         let names: Vec<String> = hosts.iter().filter(|host| is_public(&host.name)).map(|host| host.name.clone()).collect();
+        let is_asked = !self.passes_on && draft.renews.is_none() && names.is_empty();
+        // Only https:// asks this machine for a certificate of its own. Without it, names in the house go on with http://.
+        let mut asked = hosts.iter().copied().filter(|host| is_asked && host.tls == Some(true)).peekable();
+        let is_any = asked.peek().is_some();
+        let far = asked.find(|host| !is_near(&host.name));
+        if is_any && far.is_none() {
+            let mut names: Vec<String> = Vec::new();
+            for host in hosts.iter().filter(|host| host.tls != Some(false) && is_near(&host.name)) {
+                let name = host.name.trim_start_matches('[').trim_end_matches(']');
+                if !names.iter().any(|known| known == name) {
+                    names.push(name.to_owned());
+                }
+            }
+            draft.tls.certificate = Certificate::Local { names };
+            return;
+        }
         let files = match std::mem::take(&mut draft.tls.certificate) {
             Certificate::Files(files) => files,
             _ => Vec::new(),
@@ -1678,8 +1807,20 @@ impl Loader {
             let text = format!("jetgate cannot get the next certificate for {name} by itself");
             let fix = "Leave out \"renew\", and let the program that made this certificate go on renewing it.";
             self.wrong(at, text, Fix::Do(fix.to_owned()));
+        } else if let Some(host) = far.filter(|host| !host.name.is_empty() && !host.name.contains(['.', ':', '*', '~'])) {
+            let name = &host.name;
+            let text = format!("jetgate makes certificates for names like {name}.lan, and not for a name of one word");
+            let fix = format!(
+                "Write https://{name}.lan or https://{name}.local, or http://{name} to do without. For {name} alone you need a \"certificate\" of your own."
+            );
+            self.wrong(host.at, text, Fix::Do(fix));
+        } else if let Some(host) = hosts.first().filter(|host| is_asked && host.tls.is_none() && is_near(&host.name)) {
+            let name = &host.name;
+            let text = format!("this site needs a certificate. For {name} jetgate makes one if the name begins with https://");
+            let fix = format!("Write https:// in front of {name}, or give the site a \"certificate\" of your own.");
+            self.wrong(host.at, text, Fix::Do(fix));
         } else if names.is_empty() {
-            let name = hosts.first().map_or("example", |host| &*host.name).trim_start_matches("*.");
+            let name = far.or(hosts.first().copied()).map_or("example", |host| &*host.name).trim_start_matches("*.");
             let name = if name.is_empty() { "example.com" } else { name };
             let text = "this site needs a certificate of its own. Nobody gives one for names that are not public";
             let own = format!("certificate /etc/ssl/{name}.pem /etc/ssl/{name}.key");
@@ -1687,13 +1828,17 @@ impl Loader {
             let place = format!("to the site, or write {without}://{name} to do without");
             self.wrong(line.at(), text, Fix::Add(place, format!("    {own}")));
         } else if let Some(host) = star {
-            let (name, base) = (&host.name, host.name.trim_start_matches("*."));
+            let name = &host.name;
             let text = format!("jetgate cannot get a certificate for {name} by itself. A name with a star takes a change in the DNS");
-            let own = format!("certificate /etc/ssl/{base}.pem /etc/ssl/{base}.key");
-            let place = format!("to the site, or write each name in place of the star, such as www.{base}");
-            self.wrong(line.at(), text, Fix::Add(place, format!("    {own}")));
+            let place = "above the sites. The words hetzner and digitalocean work the same way. For any other DNS write \"dns run\" and a program that makes this change. Or give the site a \"certificate\" of its own";
+            let own = "    certificates letsencrypt dns cloudflare /etc/jetgate/cloudflare.token";
+            self.wrong(line.at(), text, Fix::Add(place.to_owned(), own.to_owned()));
         }
-        draft.tls.certificate = Certificate::Automatic { issuer: self.config.issuers.len() - 1, names, files };
+        // The same line may stand in several sites, and they all have one account then.
+        let what = |one: &Issuer| (one.url.clone(), one.email.clone(), one.account.clone(), one.dns.clone());
+        let last = self.config.issuers.last().map(what);
+        let issuer = self.config.issuers.iter().position(|one| Some(what(one)) == last).unwrap_or_default();
+        draft.tls.certificate = Certificate::Automatic { issuer, names, files };
     }
 
     /// A name in the head of a site with `tcp://` or `tls://`. It is compared with the one in the greeting of TLS.
@@ -2347,12 +2492,14 @@ impl Loader {
     /// Reads what holds in a block or in a condition, and who answers, for one case. PHP also gets a block for its scripts.
     fn settle(&mut self, lines: &[&Line], own: &mut Base, head: Option<&Head>, is_condition: bool) -> Option<(Head, Line, Vec<Line>)> {
         let (mut answer, mut php) = (None, None);
-        let (mut access, mut said_try, mut has_files, mut asked, mut said_cookie) = (None, false, false, None, false);
+        let (mut access, mut said_try, mut has_files, mut asked) = (None, false, false, None);
+        let (mut said_cookie, mut said_profile) = (false, false);
         for &line in lines {
             let problems = self.problems.len();
             match line.name() {
                 "allow" | "deny" if access.is_none() => access = Some(std::mem::take(&mut own.settings.access)),
                 "app-cookie" if !said_cookie => (said_cookie, own.settings.cookies) = (true, Cookies::default()),
+                "profile" if !said_profile => (said_profile, own.settings.profiles) = (true, Vec::new()),
                 "files" | "file" => has_files = true,
                 "try" => said_try = true,
                 _ => {}
@@ -2492,8 +2639,18 @@ impl Loader {
         let mut settings = own.settings.clone();
         settings.rules = settings.rules.map(|number| {
             let (responses, is_logged) = (settings.rule_responses, settings.rule_log.is_some());
-            number_of(&mut self.config.rules, RuleSet { responses, is_logged, ..self.sets[number].clone() })
+            number_of(
+                &mut self.config.rules,
+                RuleSet { responses, is_logged, profiles: settings.profiles.clone(), ..self.sets[number].clone() },
+            )
         });
+        for profile in &settings.profiles {
+            let is_used = settings.rules.is_some();
+            match self.profiles.iter_mut().find(|(at, _)| *at == profile.at) {
+                Some((_, before)) => *before |= is_used,
+                None => self.profiles.push((profile.at, is_used)),
+            }
+        }
         settings.like_nginx = self.alone;
         if self.is_translated {
             settings.guard = Guard::Scripts;
@@ -2670,9 +2827,9 @@ fn judged_path(area: &Area, steps: &[Step], start: &[u8]) -> Option<At> {
 
 /// Nobody else gets in where some are let in.
 fn close(rules: &mut Access) {
-    let is_closed = rules.last().is_some_and(|(_, net)| net.is_none());
-    if !is_closed && rules.iter().any(|(allow, _)| *allow) {
-        rules.push((false, None));
+    let Some(&(_, Some(_), at)) = rules.last() else { return };
+    if rules.iter().any(|(allow, ..)| *allow) {
+        rules.push((false, None, at));
     }
 }
 
@@ -2983,6 +3140,7 @@ impl Loader {
             "login" if has_users(line) => {
                 if let Some(login) = self.users(line) {
                     (settings.login, settings.sign_in) = (Some(login), None);
+                    settings.lines.login = Some(line.at());
                 }
             }
             "login" => match first {
@@ -2996,7 +3154,9 @@ impl Loader {
                     }
                     let title = words.get(1).filter(|_| at != Some(1));
                     let realm = title.map_or_else(|| Text::fixed("Login"), |word| self.text(word));
-                    settings.login = Some(Login { realm, users: Users::File(self.file_no_word(line, file)), names });
+                    self.no_word(line, file);
+                    settings.login = Some(Login { realm, users: Users::File(self.secret(file)), names });
+                    settings.lines.login = Some(line.at());
                     settings.sign_in = None;
                 }
                 None => self.needs(line, None, "a file with names and passwords").unwrap_or_default(),
@@ -3023,7 +3183,7 @@ impl Loader {
             }
             "signed" if is_off => settings.signed = None,
             "signed" => self.signed(line, settings),
-            "internal" => settings.internal = self.switch(line),
+            "internal" => (settings.internal, settings.lines.internal) = (self.switch(line), Some(line.at())),
             "limit" if is_none => settings.limits.clear(),
             "limit" => self.limit(line, settings),
             "limit-status" => match first.and_then(|word| status(&word.text)) {
@@ -3031,7 +3191,10 @@ impl Loader {
                 None => self.needs(line, first, "a number like 429").unwrap_or_default(),
             },
             "upload" => match first.and_then(|word| if word.text == "unlimited" { Some(0) } else { size(&word.text) }) {
-                Some(size) => (settings.upload, settings.is_upload_chosen) = (size, true),
+                Some(size) => {
+                    (settings.upload, settings.is_upload_chosen) = (size, true);
+                    settings.lines.upload = Some(line.at());
+                }
                 None => self.needs(line, first, "a size, or the word unlimited").unwrap_or_default(),
             },
             "rules" if first.is_some_and(|word| word.text == "update" && !word.quoted) => {
@@ -3048,8 +3211,39 @@ impl Loader {
                 let is_file = |word: &&Word| word.quoted || !matches!(&*word.text, "on" | "watch");
                 let files: Vec<_> = words.iter().filter(is_file).map(|word| self.file_no_word(line, word)).collect();
                 let built_in = files.is_empty() || words.iter().any(|word| word.text == "on");
-                let set = RuleSet { built_in, files, responses: None, is_logged: false, at: line.at() };
+                let set = RuleSet {
+                    built_in,
+                    files,
+                    allowed: Vec::new(),
+                    profiles: Vec::new(),
+                    responses: None,
+                    is_logged: false,
+                    at: line.at(),
+                };
                 settings.rules = Some(number_of(&mut self.sets, set));
+                settings.lines.rules = Some(line.at());
+            }
+            "profile" if is_off => settings.profiles.clear(),
+            "profile" => {
+                let known = firewall::profiles::names();
+                let Some(word) = first else {
+                    return self.needs(line, None, "the name of an application, like wordpress, or off").unwrap_or(true);
+                };
+                let Some(name) = known.clone().find(|name| *name == word.text) else {
+                    let all = known.clone().collect::<Vec<_>>().join(", ");
+                    let otherwise = Fix::Do(format!("Take this line out, or write one of these names: {all}"));
+                    self.wrong(word.at, format!("there is no profile \"{}\"", word.text), near_or(nearest(&word.text, known), otherwise));
+                    return true;
+                };
+                if let Some(more) = words.get(1) {
+                    let fix = Fix::Do("Write one line for each application.".to_owned());
+                    self.wrong(more.at, "\"profile\" takes one name", fix);
+                    return true;
+                }
+                let profile = Profile { name, at: line.at() };
+                if !settings.profiles.contains(&profile) {
+                    settings.profiles.push(profile);
+                }
             }
             "trust" => {
                 // One line for a header and one for the PROXY protocol hold beside each other: two servers may stand in front.
@@ -3455,6 +3649,7 @@ impl Loader {
             }
         }
         settings.signed = Some(signed);
+        settings.lines.signed = Some(line.at());
     }
 
     fn header(&mut self, line: &Line, settings: &mut Settings) {
@@ -3577,7 +3772,7 @@ impl Loader {
             return self.needs(line, None, "addresses like 10.0.0.0/8, or all, or private").unwrap_or_default();
         }
         for word in &line.words[1..] {
-            self.nets(line, word, &mut |net| rules.push((allow, net)));
+            self.nets(line, word, &mut |net| rules.push((allow, net, Written(line.at()))));
         }
     }
 
@@ -3591,7 +3786,7 @@ impl Loader {
             (None, Some(many), Some("connections" | "connection")) => (0, many, 2),
             _ => return self.needs(line, words.first(), "how often, like 20/s, or how many connections").unwrap_or_default(),
         };
-        let mut limit = Limit { counter: 0, burst, waiting: 0, statuses: Vec::new() };
+        let mut limit = Limit { counter: 0, burst, waiting: 0, statuses: Vec::new(), at: Written(line.at()) };
         // With IPv6 a visitor has a whole network of addresses, and could come from another one each time.
         let mut key = Text::from(Value::ClientNetwork);
         let (mut name, mut waits) = (None, None);
@@ -4112,7 +4307,8 @@ impl Loader {
         if self.trial {
             return None;
         }
-        let file = self.file(source);
+        // Keys of tokens may be shared secrets.
+        let file = self.secret(source);
         let path = self.base.join(file);
         let keys = match std::fs::read(&path) {
             Ok(text) => tokens::Keys::read(&text).map_err(|why| {
@@ -4195,8 +4391,8 @@ impl Loader {
         for own in line.block.iter().flatten() {
             match (own.name(), &own.words[1..]) {
                 ("client", [word]) if client.is_none() => client = Some(word.text.clone()),
-                ("secret", [kind, path]) if kind.text == "file" => secret = Some(self.file(path)),
-                ("key", [kind, path]) if kind.text == "file" => key = Some(self.file(path)),
+                ("secret", [kind, path]) if kind.text == "file" => secret = Some(self.secret(path)),
+                ("key", [kind, path]) if kind.text == "file" => key = Some(self.secret(path)),
                 // The message shows the line above: messages go to the journal, and the secret would go with them.
                 (name, [kind, ..]) if (name.contains("secret") || name == "key") && kind.text != "file" => {
                     let (what, right) =
@@ -4344,6 +4540,7 @@ impl Loader {
                     }
                 }
                 own.ask = who.map(|who| (who, sets)).or(own.ask.take());
+                own.settings.lines.ask = Some(line.at());
             }
             "copy" if is_off => own.copies.clear(),
             "copy" => {
@@ -4538,10 +4735,18 @@ impl Loader {
             if text.is_none() || number.is_some_and(|number| !matches!(number, 301 | 302 | 303 | 307 | 308)) {
                 return self.needs(line, words.first(), "an address");
             }
-            return Some(Respond { status: number.unwrap_or(301), text });
+            return Some(Respond { status: number.unwrap_or(301), text, at: Written(line.at()) });
         }
         match number {
-            Some(status) => Some(Respond { status, text }),
+            Some(code @ 100..=199) => {
+                self.wrong(
+                    words[0].at,
+                    format!("{code} is an interim response. Use a final status from 200 to 599"),
+                    Fix::Here("200".to_owned()),
+                );
+                None
+            }
+            Some(status) => Some(Respond { status, text, at: Written(line.at()) }),
             None => self.needs(line, words.first(), "a number like 404"),
         }
     }
@@ -5069,6 +5274,13 @@ mod tests {
     }
 
     #[test]
+    fn an_interim_response_cannot_end_a_request() {
+        let message = read("localhost { respond 103 }").err().unwrap();
+        assert!(message.contains("a final status") && message.contains("respond 200"), "{message}");
+        good("localhost { respond 200 }");
+    }
+
+    #[test]
     fn a_public_name_is_enough_for_https() {
         let config = good("example.com { files /var/www }");
         let (plain, tls) = (port(&config, 80), port(&config, 443));
@@ -5077,6 +5289,53 @@ mod tests {
         assert!(tls.hosts.find("example.com").is_some_and(|target| !target.to_https));
         assert!(matches!(&config.sites[0].tls.certificate, Certificate::Automatic { names, .. } if names == &["example.com"]));
         assert!(matches!(config.sites[0].area.answer, Answer::Files));
+    }
+
+    #[test]
+    fn https_in_the_house_has_a_certificate_of_this_machine() {
+        let near = "localhost shop.localhost *.shop.localhost nas.local a.b.internal a.test nas.lan nas.home a.corp nas.home.arpa \
+                    127.0.0.1 10.1.2.3 172.16.0.1 192.168.1.5 [::1] [fd00::1]";
+        for name in near.split_whitespace() {
+            let config = good(&format!("https://{name} {{ respond 200 ok }}"));
+            let own = name.trim_matches(['[', ']']);
+            let certificate = &config.sites[0].tls.certificate;
+            assert!(matches!(certificate, Certificate::Local { names } if names == &[own]), "{name}: {certificate:?}");
+            let is_tls = |port| config.listeners.iter().filter(|one| one.address.to_string().ends_with(port)).all(|one| one.tls);
+            assert!(config.listeners.len() == 4 && is_tls(":443") && !is_tls(":80"), "{name}");
+        }
+        let far = "nas local lan 100.64.0.1 192.0.2.1 169.254.1.1 [fe80::1] a.example a.invalid a.arpa a.onion";
+        for name in far.split_whitespace() {
+            assert!(read(&format!("https://{name} {{ respond 200 ok }}")).is_err(), "{name}");
+            assert!(read(&format!("https://{name}, https://nas.lan {{ respond 200 ok }}")).is_err(), "{name}");
+        }
+        assert!(read("tls://nas.lan { app :3000 }").is_err() && read("nas.lan:443 { respond 200 ok }").is_err());
+        let both = good("https://nas.lan, https://nas.lan:8443, https://192.168.1.5, http://nas.home { respond 200 ok }");
+        let certificate = &both.sites[0].tls.certificate;
+        assert!(matches!(certificate, Certificate::Local { names } if names == &["nas.lan", "192.168.1.5"]), "{certificate:?}");
+        // Only this machine itself can ask for these, also with TLS.
+        let config = good("https://localhost, https://a.localhost { respond 200 ok }");
+        let mut open: Vec<_> = config.listeners.iter().map(|one| (one.address.to_string(), one.tls)).collect();
+        open.sort();
+        assert_eq!(
+            open,
+            [("127.0.0.1:443", true), ("127.0.0.1:80", false), ("[::1]:443", true), ("[::1]:80", false)].map(|(a, b)| (a.to_owned(), b))
+        );
+    }
+
+    #[test]
+    fn only_names_that_listen_for_https_belong_on_the_certificate() {
+        for aliases in [
+            "https://shop.localhost, http://shop.example.com",
+            "http://shop.example.com, https://shop.localhost",
+            "https://shop.localhost, kiosk.lan",
+        ] {
+            let config = good(&format!("{aliases} {{ respond 200 ok }}"));
+            let certificate = &config.sites[0].tls.certificate;
+            assert!(matches!(certificate, Certificate::Local { names } if names == &["shop.localhost"]), "{aliases}: {certificate:?}");
+        }
+        let config = good("shop.example.com, http://legacy.example.com, docs.example.com:8080 { respond 200 ok }");
+        let certificate = &config.sites[0].tls.certificate;
+        assert!(matches!(certificate, Certificate::Automatic { names, .. } if names == &["shop.example.com"]), "{certificate:?}");
     }
 
     #[test]
@@ -5372,6 +5631,25 @@ mod tests {
     }
 
     #[test]
+    fn a_star_gets_a_certificate_with_a_program_for_the_dns() {
+        for text in [
+            "certificates letsencrypt dns run /bin/my-dns\nexample.com, *.example.com { files /var/www }",
+            "example.com, *.example.com { certificates letsencrypt dns run /bin/my-dns; files /var/www }",
+        ] {
+            let config = good(text);
+            let Certificate::Automatic { issuer, names, .. } = &config.sites[0].tls.certificate else { panic!("{text}") };
+            assert_eq!(names, &["example.com", "*.example.com"]);
+            assert_eq!(config.issuers[*issuer].dns, Some(Dns::Run("/bin/my-dns".into())));
+        }
+        let config = good("certificates letsencrypt dns cloudflare /etc/a.token\n*.example.com { files /var/www }");
+        assert_eq!(config.issuers.last().unwrap().dns, Some(Dns::Token(DnsHost::Cloudflare, "/etc/a.token".into())));
+        for (word, host) in [("hetzner", DnsHost::Hetzner), ("digitalocean", DnsHost::DigitalOcean)] {
+            let config = good(&format!("certificates letsencrypt dns {word} /etc/a.token\n*.example.com {{ files /var/www }}"));
+            assert_eq!(config.issuers.last().unwrap().dns, Some(Dns::Token(host, "/etc/a.token".into())));
+        }
+    }
+
+    #[test]
     fn public_addresses_have_certificates_too() {
         let public = ["example.com", "a.b.example.org", "*.example.com", "8.8.8.8", "[2606:4700::1111]"];
         let others = ["localhost", "nas", "a.local", "10.0.0.1", "192.0.2.1", "[::1]", "[fd00::1]", "100.64.0.1", "~^a", ""];
@@ -5460,6 +5738,8 @@ mod tests {
 
     #[test]
     fn reads_sizes_times_rates_and_nets() {
+        assert_eq!(time("18446744073709551615s1000ms"), None);
+        assert_eq!(time("1s1000ms"), Some(Duration::from_secs(2)));
         assert_eq!((size("512KB"), size("1g"), size("7"), size("x")), (Some(512 << 10), Some(1 << 30), Some(7), None));
         assert_eq!(
             (time("1h30m"), time("500ms"), time("5"), time("x")),

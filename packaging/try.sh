@@ -26,9 +26,15 @@ try() {
   within "$install /first/$4"
   within 'jetgate check /etc/jetgate'
   within 'getent passwd jetgate'
-  docker exec --detach "$box" sh -c 'exec jetgate /etc/jetgate >/tmp/log 2>&1'
+  case "$image" in
+    alpine:*)
+      within 'apk add --no-cache openrc && mkdir -p /run/openrc && touch /run/openrc/softlevel'
+      within 'rc-update add jetgate default && rc-service --nodeps jetgate start'
+      ;;
+    *) docker exec --detach "$box" sh -c 'exec jetgate /etc/jetgate >/tmp/log 2>&1' ;;
+  esac
   for _ in 1 2 3 4 5 6 7 8 9 10; do [ "$(status /)" = 200 ] && break; sleep 0.5; done
-  [ "$(status /)" = 200 ] || { docker exec "$box" cat /tmp/log >&2; fail "no answer"; }
+  [ "$(status /)" = 200 ] || { docker exec "$box" sh -c 'cat /tmp/log || cat /var/log/jetgate/messages.log' >&2; fail "no answer"; }
   grep -q '<h1>jetgate is running</h1>' "$work/page" || fail "another page than the first one"
   [ "$(status '/?file=../../etc/passwd')" = 403 ] || fail "the firewall does not work"
   before=$(processes)
@@ -49,7 +55,17 @@ try() {
   [ "$before" != "$after" ] || fail "the update has not started the new version"
   within 'jetgate status /etc/jetgate'
 
-  within "echo '# mine' >>/etc/jetgate/jetgate.conf; jetgate stop /etc/jetgate; $remove"
+  within "echo '# mine' >>/etc/jetgate/jetgate.conf"
+  case "$image" in
+    alpine:*)
+      within 'rc-service jetgate status'
+      within "$remove"
+      if grep -q '^ERROR:' "$work/said"; then cat "$work/said" >&2; fail "the removal script failed"; fi
+      within 'test ! -L /etc/runlevels/default/jetgate && grep -q "^# mine" /etc/jetgate/jetgate.conf && test -f /etc/jetgate/sites/own.conf'
+      [ "$(status /)" = 000 ] || fail "jetgate still answers after removal"
+      ;;
+    *) within "jetgate stop /etc/jetgate; $remove" ;;
+  esac
   within '! command -v jetgate'
   echo "$image: installed, updated without losing one of $count requests, removed."
   docker rm --force "$box" >/dev/null && box=''

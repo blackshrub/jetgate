@@ -1,7 +1,7 @@
 //! What stands in the block of "reverse_proxy".
-use super::{Sites, has_placeholder, proxy::shown};
+use super::{Sites, has_placeholder, proxy::shown, smaller::byte_limit};
 use crate::{
-    load::{size, time},
+    load::time,
     nginx::{make, word},
     tree::{Line, Word},
 };
@@ -43,8 +43,8 @@ const VALUES: &[Value] = &[
     (&["health_status"], status, "a status", "2xx"),
     (
         &["request_buffers", "response_buffers"],
-        |text| (text == "unlimited" || size(text).is_some()).then(|| text.to_owned()),
-        "a size in whole numbers",
+        |text| if text == "unlimited" { Some(text.to_owned()) } else { byte_limit(text, "off") },
+        "a size or unlimited",
         "4MB",
     ),
 ];

@@ -17,6 +17,7 @@ mod memo;
 pub mod memory;
 pub mod operator;
 pub mod pattern;
+pub mod profiles;
 pub mod program;
 mod script;
 pub mod seclang;

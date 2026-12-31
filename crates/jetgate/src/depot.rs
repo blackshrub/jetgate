@@ -29,7 +29,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicU64, AtomicUsize,
+            Ordering::{Acquire, Relaxed, Release},
+        },
         mpsc::{self, RecvTimeoutError},
     },
     thread,
@@ -80,6 +83,8 @@ struct Inner {
     now: Mutex<Option<Now>>,
     /// Orders that are not done yet.
     waiting: AtomicUsize,
+    /// The writer took a purge off the queue but could not record it yet.
+    unrecorded: AtomicBool,
     /// Its thread is gone after a fault, so nobody waits for it, and nothing comes back from the disk either.
     is_gone: AtomicBool,
     hits: AtomicU64,
@@ -114,6 +119,7 @@ enum Order {
 }
 
 /// What must not come back.
+#[derive(Clone)]
 struct Gone {
     key: Vec<u8>,
     is_beginning: bool,
@@ -167,6 +173,7 @@ impl Depot {
             index: RwLock::default(),
             now: Mutex::default(),
             waiting: AtomicUsize::new(0),
+            unrecorded: AtomicBool::new(false),
             is_gone: AtomicBool::new(false),
             hits: AtomicU64::new(0),
             is_over: AtomicBool::new(false),
@@ -210,12 +217,13 @@ impl Depot {
             later::let_others_go_first(10);
             let name = inner.name.clone();
             if let Some(Err(e)) = rights.map(|rights| rights.take()) {
+                inner.is_gone.store(true, Release);
                 return say::warning!("the cache-store \"{name}\" keeps its pages in memory only, because its thread cannot start: {e}");
             }
             if let Some(before) = before {
                 let _ = lock(&before).recv_timeout(BEFORE);
             }
-            Writer { inner, orders, next: VecDeque::new(), room: None, oldest: 0, has_said: None }.work();
+            Writer::new(inner, orders).work();
         };
         match thread::Builder::new().name("disk".to_owned()).spawn(work) {
             Ok(_) => {
@@ -223,6 +231,7 @@ impl Depot {
                 self.inner.store.put_behind(own);
             }
             Err(e) => {
+                self.inner.is_gone.store(true, Release);
                 say::warning!("the cache-store \"{}\" keeps its pages in memory only, because a thread is missing: {e}", self.inner.name)
             }
         }
@@ -256,13 +265,14 @@ impl Depot {
     fn have_done(&self, order: Order) {
         self.inner.waiting.fetch_add(1, Relaxed);
         if self.orders.send(order).is_err() {
-            self.inner.waiting.fetch_sub(1, Relaxed);
+            self.inner.is_gone.store(true, Release);
+            self.inner.waiting.fetch_sub(1, Release);
         }
     }
 
     /// Whether every order is done.
     fn is_idle(&self) -> bool {
-        self.inner.waiting.load(Relaxed) == 0 || self.inner.is_gone.load(Relaxed)
+        self.inner.waiting.load(Acquire) == 0 && self.inner.recorded()
     }
 
     /// The page for a request with this head, if the disk gives it back in time.
@@ -323,19 +333,27 @@ impl Behind for Depot {
     }
 
     fn went(&self, key: &[u8], is_beginning: bool) -> usize {
+        self.went_counted(key, is_beginning, &cache::Removed::default())
+    }
+
+    fn went_counted(&self, key: &[u8], is_beginning: bool, memory: &cache::Removed) -> usize {
         let inner = &self.inner;
         // No page comes into the index until this is over, and none begins to be used.
         let mut now = lock(&inner.now);
         inner.take_back(&mut now, key, is_beginning);
-        let count = inner.index_mut().remove(key, is_beginning);
+        let (count, total) = inner.index_mut().remove_counted(key, is_beginning, memory);
         if count > 0 || inner.disk.get().is_none() || !self.is_idle() {
             self.have_done(Order::Gone(Gone { key: key.to_vec(), is_beginning, until: clock::since_1970(), is_sure: true }));
         }
-        count
+        total
     }
 }
 
 impl Inner {
+    fn recorded(&self) -> bool {
+        !self.unrecorded.load(Acquire) && !self.is_gone.load(Acquire)
+    }
+
     fn index(&self) -> RwLockReadGuard<'_, Index<Place>> {
         self.index.read().unwrap_or_else(PoisonError::into_inner)
     }
@@ -381,7 +399,7 @@ struct Done<'a>(&'a AtomicUsize, usize);
 
 impl Drop for Done<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(self.1, Relaxed);
+        self.0.fetch_sub(self.1, Release);
     }
 }
 
@@ -391,6 +409,8 @@ struct Writer {
     orders: mpsc::Receiver<Order>,
     /// Orders that have come already.
     next: VecDeque<Order>,
+    /// Removals that neither a note nor a full clear could make permanent.
+    retry: Vec<Gone>,
     /// The index takes its memory from that of the store.
     room: Option<Room>,
     /// The number of the oldest file, when somebody has last looked.
@@ -400,10 +420,14 @@ struct Writer {
 }
 
 impl Writer {
+    fn new(inner: Arc<Inner>, orders: mpsc::Receiver<Order>) -> Self {
+        Self { inner, orders, next: VecDeque::new(), retry: Vec::new(), room: None, oldest: 0, has_said: None }
+    }
+
     /// It ends when nobody can give it an order any more, and the last file ends properly with it.
     fn work(mut self) {
         if faults::only(|| self.open()).is_none_or(|is_open| !is_open) {
-            return self.inner.is_gone.store(true, Relaxed);
+            return self.inner.is_gone.store(true, Release);
         }
         while let Some(order) = self.next.pop_front().or_else(|| self.orders.recv().ok()) {
             faults::only(|| self.handle(order));
@@ -432,10 +456,12 @@ impl Writer {
                     reason = why;
                 }
             }
+            // A regular file in place of the folder cannot contain any saved pages.
+            let may_have_pages = !inner.folder.is_file();
             let until = Instant::now() + AGAIN;
             loop {
                 match self.orders.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                    Ok(order) => self.put_off(order, &mut gone),
+                    Ok(order) => self.put_off(order, &mut gone, may_have_pages),
                     Err(RecvTimeoutError::Timeout) => break,
                     Err(RecvTimeoutError::Disconnected) => return false,
                 }
@@ -444,12 +470,15 @@ impl Writer {
     }
 
     /// Without a disk no page goes there, but what was taken out is noted as soon as there is one.
-    fn put_off(&self, order: Order, gone: &mut Vec<Gone>) {
+    fn put_off(&self, order: Order, gone: &mut Vec<Gone>, may_have_pages: bool) {
         match order {
             Order::Page { .. } | Order::Alone => drop(Done(&self.inner.waiting, 1)),
             Order::Gone(one) => {
                 let _done = Done(&self.inner.waiting, 1);
                 if one.is_sure {
+                    if may_have_pages {
+                        self.inner.unrecorded.store(true, Release);
+                    }
                     gone.push(one);
                 }
                 if gone.len() > MOST {
@@ -533,7 +562,10 @@ impl Writer {
                     self.note(disk, &[Gone::all()]);
                 }
             }
-            Order::Tell(done) => done(),
+            Order::Tell(done) => {
+                self.note(disk, &[]);
+                done();
+            }
             Order::Close { is_forgotten } => {
                 if is_forgotten {
                     self.note(disk, &[Gone::all()]);
@@ -593,27 +625,34 @@ impl Writer {
     }
 
     /// Notes what must not come back, and waits until the disk has it.
-    fn note(&self, disk: &Disk, all: &[Gone]) {
-        if all.is_empty() {
+    fn note(&mut self, disk: &Disk, all: &[Gone]) {
+        if all.is_empty() && self.retry.is_empty() {
             return;
         }
-        let texts: Vec<_> = all.iter().map(Gone::write).collect();
+        let texts: Vec<_> = self.retry.iter().chain(all).map(Gone::write).collect();
         // The disk may only be full.
         let result = disk.notes(&texts).or_else(|_| disk.drop_oldest().and_then(|_| disk.notes(&texts)));
-        let Err(e) = result else { return };
-        let (name, folder) = (&self.inner.name, self.inner.folder.display());
-        match disk.clear() {
-            Ok(()) => {
-                *self.inner.index_mut() = Index::default();
-                say::warning!(
-                    "the cache-store \"{name}\" cannot note in {folder} what was taken out, so it has deleted all pages there: {e}"
-                );
+        if let Err(e) = result {
+            let (name, folder) = (&self.inner.name, self.inner.folder.display());
+            if disk.clear().is_err() {
+                if self.retry.is_empty() {
+                    say::error!(
+                        "the cache-store \"{name}\" cannot note in {folder} what was taken out: {e}. Delete the files there before the server starts \
+                         again, or old pages come back"
+                    );
+                }
+                self.retry.extend_from_slice(all);
+                if self.retry.len() > MOST {
+                    self.retry = vec![Gone::all()];
+                }
+                self.inner.unrecorded.store(true, Release);
+                return;
             }
-            Err(_) => say::error!(
-                "the cache-store \"{name}\" cannot note in {folder} what was taken out: {e}. Delete the files there before the server starts \
-                 again, or old pages come back"
-            ),
+            *self.inner.index_mut() = Index::default();
+            say::warning!("the cache-store \"{name}\" cannot note in {folder} what was taken out, so it has deleted all pages there: {e}");
         }
+        self.retry.clear();
+        self.inner.unrecorded.store(false, Release);
     }
 
     /// Forgets what the disk has deleted, and has the memory for the rest.
@@ -751,14 +790,17 @@ pub fn is_noted(live: &Live) -> bool {
     live.depots.iter().flatten().all(|depot| depot.is_idle())
 }
 
-/// Waits for that. False: it takes too long.
+/// Waits for that. False if a disk could not record the purge in time.
 pub async fn noted(live: &Live) -> bool {
     for depot in live.depots.iter().flatten().filter(|depot| !depot.is_idle()) {
+        if depot.inner.is_gone.load(Acquire) {
+            return false;
+        }
         let Some((worker, shared)) = server::place() else { return false };
         let (call, make) = runtime::call();
         depot.send(Order::Tell(Box::new(move || shared.tell(worker, make))));
         here().limit(NOTING);
-        if call.wait().await.is_err() {
+        if call.wait().await.is_err() || !depot.inner.recorded() {
             return false;
         }
     }
@@ -767,7 +809,14 @@ pub async fn noted(live: &Live) -> bool {
 
 /// The same for a thread that is no worker. What it gives back waits.
 pub fn noting(live: &Live) -> impl FnOnce(Duration) -> bool + use<> {
-    all_of(live.depots.iter().flatten().filter(|depot| !depot.is_idle()).map(|depot| depot.told()).collect())
+    wait_for(&live.depots)
+}
+
+fn wait_for(depots: &[Option<Arc<Depot>>]) -> impl FnOnce(Duration) -> bool + use<> {
+    let waiting = depots.iter().flatten().filter(|depot| !depot.is_idle());
+    let (told, disks): (_, Vec<_>) = waiting.map(|depot| (depot.told(), depot.inner.clone())).unzip();
+    let done = all_of(told);
+    move |time| done(time) && disks.iter().all(|disk| disk.recorded())
 }
 
 /// From now on no page goes to the disk, because the next server looks at what lies there. What it gives back waits until everything until
@@ -803,6 +852,71 @@ fn all_of(told: Vec<mpsc::Receiver<()>>) -> impl FnOnce(Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn writing(name: &str) -> (Depot, Writer) {
+        let folder = std::env::temp_dir().join(format!("jetgate-depot-{}-{name}", std::process::id()));
+        let store = Store::new(1 << 20, Duration::from_secs(600));
+        let depot = Depot::new("one", folder, store, 1 << 20, 64 << 20);
+        let orders = lock(&depot.hears).take().unwrap();
+        let writer = Writer::new(depot.inner.clone(), orders);
+        (depot, writer)
+    }
+
+    fn notes_on_disk(depot: &Depot) -> Vec<Vec<u8>> {
+        depot.inner.disk.get().unwrap().close();
+        let mut notes = Vec::new();
+        let folder = &depot.inner.folder;
+        Disk::open(folder, 64 << 20, &mut |seen| {
+            if let Seen::Note(note) = seen {
+                notes.push(note.to_vec());
+            }
+        })
+        .unwrap();
+        fs::remove_dir_all(folder).unwrap();
+        notes
+    }
+
+    #[test]
+    fn a_purge_awaits_the_disk_even_when_the_order_queue_is_empty() {
+        let (depot, mut writer) = writing("start");
+        let depot = Arc::new(depot);
+        let depots = [Some(depot.clone())];
+        let mut later = Vec::new();
+        depot.went(b"/news", true);
+        let done = wait_for(&depots);
+        writer.put_off(writer.orders.try_recv().unwrap(), &mut later, true);
+        writer.put_off(writer.orders.try_recv().unwrap(), &mut later, true);
+        assert!(!done(Duration::ZERO));
+        assert!(!depot.is_idle());
+        let wanted = later[0].write();
+        fs::create_dir(&depot.inner.folder).unwrap();
+        writer.begin(Disk::open(&depot.inner.folder, 64 << 20, &mut |_| {}).unwrap(), There::default(), later);
+        assert!(depot.is_idle());
+        assert!(wait_for(&depots)(Duration::ZERO));
+        assert_eq!(notes_on_disk(&depot), [wanted]);
+    }
+
+    #[test]
+    fn a_failed_note_is_kept_until_the_disk_takes_it() {
+        let (depot, mut writer) = writing("offline");
+        let folder = &depot.inner.folder;
+        fs::create_dir(folder).unwrap();
+        writer.begin(Disk::open(folder, 64 << 20, &mut |_| {}).unwrap(), There::default(), Vec::new());
+        fs::remove_dir(folder).unwrap();
+        // A missing directory alone is created again by the next write.
+        fs::write(folder, b"offline").unwrap();
+        let first = gone("/one", 100);
+        depot.have_done(Order::Gone(Gone::read(&first).unwrap()));
+        writer.handle(writer.orders.try_recv().unwrap());
+        assert!(!depot.is_idle());
+        fs::remove_file(folder).unwrap();
+        fs::create_dir(folder).unwrap();
+        let second = gone("/two", 120);
+        depot.have_done(Order::Gone(Gone::read(&second).unwrap()));
+        writer.handle(writer.orders.try_recv().unwrap());
+        assert!(depot.is_idle());
+        assert_eq!(notes_on_disk(&depot), [first, second]);
+    }
 
     fn gone(key: &str, until: u64) -> Vec<u8> {
         let (key, is_beginning) = key.strip_suffix('*').map_or((key, false), |key| (key, true));

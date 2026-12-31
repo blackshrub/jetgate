@@ -322,6 +322,10 @@ fn a_browser_calls_over_any_protocol() {
     stream.write_all(&from_browser("/talk", BINARY, &format!("accept: {TEXT}\r\n"), b"hello")).unwrap();
     let said = read_one(&mut stream);
     assert!(said.head.contains(TEXT) && said.messages == b"hello", "{}", said.head);
+    let accept = format!("accept: {TEXT};q=0.5\r\naccept: {BINARY}\r\n");
+    stream.write_all(&from_browser("/talk", BINARY, &accept, b"hello")).unwrap();
+    let said = read_one(&mut stream);
+    assert!(said.head.contains(BINARY) && said.messages == b"hello", "{}", said.head);
 }
 
 #[test]

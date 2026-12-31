@@ -10,6 +10,7 @@ mod unpack;
 
 pub use extensions::{Packed, agreed};
 pub use frames::Frames;
+use std::ops::Range;
 use unpack::{Content, Unpacker};
 
 /// The longest head of a frame: two bytes, eight for the length and four for the mask.
@@ -142,19 +143,43 @@ impl Messages {
     /// message that is not complete yet wait, together with the control frames inside it. A close frame
     /// completes the message that it interrupts: `judge` gets what has come of it, marked as cut.
     pub fn read(&mut self, bytes: &[u8], judge: &mut dyn FnMut(Message<'_>) -> bool) -> Next {
+        self.read_with_controls(bytes, judge, None)
+    }
+
+    /// Like `read`, but a caller with a queue may forward a complete Ping or Pong immediately.
+    /// The ranges in `controls` follow the prefix of `may_go` bytes and use the same origin. Remove
+    /// both the prefix and those ranges from the queue before the next call.
+    pub fn read_with_controls(
+        &mut self,
+        bytes: &[u8],
+        judge: &mut dyn FnMut(Message<'_>) -> bool,
+        mut controls: Option<&mut Vec<Range<usize>>>,
+    ) -> Next {
         let mut may_go = 0;
+        if let Some(list) = &mut controls {
+            list.clear();
+        }
         if !self.is_refused && self.wrong.is_none() {
-            match self.follow(bytes, judge, &mut may_go) {
+            match self.follow(bytes, judge, &mut may_go, &mut controls) {
                 Ok(is_fine) => self.is_refused = !is_fine,
                 Err(wrong) => self.wrong = Some(wrong),
             }
         }
         self.waiting = self.waiting + bytes.len() - may_go;
+        if let Some(list) = controls {
+            self.waiting -= list.iter().map(Range::len).sum::<usize>();
+        }
         Next { may_go, is_refused: self.is_refused, wrong: self.wrong }
     }
 
     /// Goes from frame to frame. False: a message was refused.
-    fn follow(&mut self, bytes: &[u8], judge: &mut dyn FnMut(Message<'_>) -> bool, may_go: &mut usize) -> Result<bool, Wrong> {
+    fn follow(
+        &mut self,
+        bytes: &[u8],
+        judge: &mut dyn FnMut(Message<'_>) -> bool,
+        may_go: &mut usize,
+        controls: &mut Option<&mut Vec<Range<usize>>>,
+    ) -> Result<bool, Wrong> {
         let mut rest = bytes;
         while !rest.is_empty() {
             if self.is_closed {
@@ -177,8 +202,18 @@ impl Messages {
             if !self.end(&frame, judge)? {
                 return Ok(false);
             }
+            let end = self.waiting + bytes.len() - rest.len();
             if self.kind.is_none() {
-                *may_go = self.waiting + bytes.len() - rest.len();
+                *may_go = end;
+                // These frames now belong to the contiguous prefix.
+                if let Some(list) = controls {
+                    list.clear();
+                }
+            } else if matches!(frame.opcode, PING | PONG)
+                && let Some(list) = controls
+            {
+                let length = 2 + usize::from(self.head[1] & 0x7f) + if self.is_client { 4 } else { 0 };
+                list.push(end - length..end);
             }
         }
         Ok(true)

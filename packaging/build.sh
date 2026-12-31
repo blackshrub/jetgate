@@ -103,6 +103,14 @@ case ${1:-} in
     ;;
   packages)
     rm -rf "${out:?}/files" && mkdir -p "$out/files"
+    # The scripts for the Tab key are the same for every processor. A program for the one of this machine prints them.
+    export COMPLETION="$out/completion"
+    rm -rf "$COMPLETION" && mkdir -p "$COMPLETION"
+    for one in "$out/programs/$(uname -m)"-*/jetgate; do
+      [ -f "$one" ] || stop "The packages need a program that runs here: packaging/build.sh programs $(uname -m)-musl"
+      for shell in bash zsh fish; do "$one" completion "$shell" >"$COMPLETION/$shell"; done
+      break
+    done
     export KEY_RPM="${KEYS:+$KEYS/openpgp.key}" KEY_APK="${KEYS:+$KEYS/jetgate.rsa}"
     for kind in x86_64:amd64 aarch64:arm64; do
       cpu=${kind%:*}

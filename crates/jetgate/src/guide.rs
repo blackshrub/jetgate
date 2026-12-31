@@ -1,10 +1,13 @@
 //! `jetgate setup`: leads somebody from a fresh installation to a site that answers, without a word of the configuration.
 mod around;
-mod screen;
+mod beside;
+mod found;
+pub mod screen;
+pub mod switch;
 
 use crate::{USUAL, commands::Place, control::Server, fail};
 use around::{Care, Holder, Listener};
-use config::{report::count, secret};
+use config::secret;
 use screen::{Choice, Screen};
 use std::{
     fmt::Write as _,
@@ -49,7 +52,7 @@ enum Leads {
 #[derive(Default)]
 struct Changes {
     made: Vec<PathBuf>,
-    before: Option<(PathBuf, String)>,
+    before: Vec<(PathBuf, String)>,
 }
 
 /// Does all of it. `words` are what stands behind the command, and with `is_agreed` nobody is asked for consent.
@@ -68,34 +71,34 @@ pub fn run(words: &[String], is_agreed: bool) -> bool {
     let all = around::listeners();
     let holder = around::holder(&all);
     match words {
-        [path] if Path::new(path).exists() => move_here(&screen, Path::new(path), holder, is_agreed),
+        [path] if Path::new(path).exists() => switch::run(&switch::Wish { words, all: true, is_agreed, json: false }),
         [_, _, more, ..] => fail(format_args!("A name and what it shows are enough, and \"{more}\" is one more.")),
         _ => match holder {
-            Some(holder) => meet(&screen, holder, is_agreed),
+            Some(holder) => meet(&screen, &holder, is_agreed),
             None => new_site(&screen, &all, words, is_agreed),
         },
     }
 }
 
 /// Another program has the ports of the web.
-fn meet(screen: &Screen, holder: Holder, is_agreed: bool) -> bool {
+fn meet(screen: &Screen, holder: &Holder, is_agreed: bool) -> bool {
     let ports = holder.ports.iter().map(u16::to_string).collect::<Vec<_>>().join(" and ");
     screen.warn(format_args!("{} answers on port {ports} of this server (process {}).", holder.name, holder.process));
-    let Some(path) = holder.path.clone() else {
+    if holder.path.is_none() {
         screen.warn(" \nTwo servers cannot share a port. Stop that one, then come back with: jetgate setup");
         return false;
-    };
+    }
     if !screen.is_there() {
-        screen.warn(format_args!(" \nMove its sites to jetgate first: jetgate setup {}", path.display()));
+        screen.warn(" \nMove its sites to jetgate first: jetgate switch");
         return false;
     }
     println!();
     let choices = [
-        Choice { what: "Move its sites to jetgate".to_owned(), more: format!("{} is checked first, and stays as it is", path.display()) },
+        Choice { what: "Move sites from it to jetgate".to_owned(), more: "you choose which, and its files stay as they are".to_owned() },
         Choice { what: "Leave everything as it is".to_owned(), more: String::new() },
     ];
     match screen.choose("", "What should happen?", &choices) {
-        0 => move_here(screen, &path, Some(holder), is_agreed),
+        0 => switch::run(&switch::Wish { words: &[], all: false, is_agreed, json: false }),
         _ => {
             println!("  Nothing was changed.");
             false
@@ -174,7 +177,7 @@ fn new_site(screen: &Screen, all: &[Listener], words: &[String], is_agreed: bool
     }
     println!();
     let mut changes = Changes::default();
-    if let Err(why) = site.write(&file, &text, &mut changes).and_then(|()| check(screen, &file)) {
+    if let Err(why) = site.write(&file, &text, &mut changes).and_then(|()| check(screen, std::slice::from_ref(&file))) {
         return give_up(screen, changes, &why);
     }
     screen.done("Written", file.display());
@@ -414,6 +417,13 @@ impl Changes {
         written.map_err(|e| format!("{} cannot be written: {e}", path.display()))
     }
 
+    /// A file with a text of its own, whether it is there or not.
+    fn write(&mut self, path: &Path, text: &str) -> Result<(), String> {
+        let Ok(old) = fs::read_to_string(path) else { return self.file(path, text) };
+        self.before.push((path.to_owned(), old));
+        replace(path, text)
+    }
+
     /// Sees to it that the configuration reads the folder of the sites. `is_for_all`: the start page would be in the way.
     fn main(&mut self, is_for_all: bool) -> Result<(), String> {
         self.folder(&Path::new(USUAL).join("sites"), 0o755)?;
@@ -428,15 +438,15 @@ impl Changes {
         }
         if let Some(new) = without_start_page(&text).filter(|_| is_for_all) {
             replace(&path, &new)?;
-            self.before = Some((path, text));
+            self.before.push((path, text));
         }
         Ok(())
     }
 
     /// Everything is as it was.
     fn undo(self) {
-        if let Some((path, text)) = self.before {
-            let _ = replace(&path, &text);
+        for (path, text) in self.before.iter().rev() {
+            let _ = replace(path, text);
         }
         for path in self.made.iter().rev() {
             // A folder that has got something else in it stays.
@@ -460,15 +470,19 @@ fn without_start_page(text: &str) -> Option<String> {
 }
 
 /// Reads all of the configuration, as a start does.
-fn check(screen: &Screen, file: &Path) -> Result<(), String> {
+fn check(screen: &Screen, files: &[PathBuf]) -> Result<(), String> {
     let mut found = Place::usual().read();
     if found.prepare(true, None).is_none() {
         return Err(found.checked.report(&found.path, false).trim_end().to_owned());
     }
     let sources = &found.checked.sources;
+    let mut said = Vec::new();
     for note in &found.checked.notes {
-        if note.at.line == 0 || sources.path(note.at.file) == file {
+        // Many sites from one server often have the same one. That the firewall watches at first stands below all of it.
+        let is_new = !said.contains(&&note.text) && !note.text.starts_with("the firewall only watches");
+        if is_new && (note.at.line == 0 || files.iter().any(|file| sources.path(note.at.file) == file)) {
             screen.warn(sources.hide(note.at, &note.text));
+            said.push(&note.text);
         }
     }
     Ok(())
@@ -575,98 +589,6 @@ fn state(said: &str, name: &str) -> Option<State> {
         Some((_, why)) if !why.contains("not here yet") => Some(State::Trouble(why.to_owned())),
         _ => Some(State::Coming),
     }
-}
-
-/// Takes over the sites of another server.
-fn move_here(screen: &Screen, path: &Path, holder: Option<Holder>, is_agreed: bool) -> bool {
-    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut found = Place::of(&path).read();
-    let live = found.prepare(true, None);
-    found.checked.config = live.map(|live| live.config);
-    let base = found.base.clone();
-    let text = match found.checked.is_fine() {
-        true if found.checked.kind.name().is_none() => {
-            fail(format_args!("{} is written in the words of jetgate already. Start it with: jetgate {}", path.display(), path.display()))
-        }
-        true => found.checked.converted(&base),
-        false => Err(Vec::new()),
-    };
-    let text = match text {
-        Ok(text) => text,
-        Err(problems) => {
-            found.checked.problems.extend(problems);
-            println!("{}\n", found.checked.report(&found.path, false).trim_end());
-            println!("  Nothing was changed. Correct these lines, then come back with: jetgate setup {}", path.display());
-            return false;
-        }
-    };
-    let kind = found.checked.kind.name().unwrap_or("other");
-    let sites = found.checked.config.as_ref().map_or(0, |config| config.sites.len() + config.streams.len());
-    let file = Path::new(USUAL).join("sites").join(format!("{kind}.conf"));
-    if file.exists() {
-        fail(format_args!("These sites are there already, in {}. Apply a change in it with: jetgate reload", file.display()));
-    }
-    screen.done("Checked", format_args!("{} in {}, no mistakes", count(sites, "site"), count(found.checked.files().len(), "file")));
-    let care = Care::find();
-    // The one that has the ports, if it is the one with these files.
-    let other = holder.as_ref().and_then(|holder| Some((holder, holder.service.as_deref()?))).filter(|_| care != Care::Nobody);
-    let blocked = holder.as_ref().filter(|_| other.is_none());
-    println!("\n  {}", screen.bold(format_args!("Write {}", file.display())));
-    println!("  {}", screen.quiet(format_args!("{} stays as it is.", path.display())));
-    if let Some((holder, _)) = other {
-        println!("  Stop {}, then start jetgate", holder.name);
-        println!(
-            "  {}",
-            screen.quiet(format_args!(
-                "For a moment nobody gets an answer. If jetgate does not start, {} comes back by itself.",
-                holder.name
-            ))
-        );
-    } else if blocked.is_none() {
-        println!("  Start jetgate, now and whenever this machine starts");
-    }
-    if !is_agreed && !screen.is_there() {
-        screen.warn("Nobody can agree here, so nothing was changed. To do it without a question, add --yes");
-        return false;
-    }
-    if !is_agreed && !screen.agree("Go ahead?", "Yes", "No. Nothing is changed") {
-        println!("  Nothing was changed.");
-        return false;
-    }
-    println!();
-    let mut changes = Changes::default();
-    if let Err(why) = changes.main(true).and_then(|()| changes.file(&file, &text)).and_then(|()| check(screen, &file)) {
-        return give_up(screen, changes, &why);
-    }
-    screen.done("Written", file.display());
-    if let Some(holder) = blocked {
-        screen.warn(format_args!("{} still has the ports (process {}). Stop it, then start jetgate.", holder.name, holder.process));
-        return false;
-    }
-    if let Some((holder, service)) = other {
-        if let Err(why) = care.stop(service) {
-            return give_up(screen, changes, &format!("{} does not stop: {why}", holder.name));
-        }
-        if !go(screen, care) {
-            changes.undo();
-            let _ = care.stop("jetgate").and_then(|()| care.forget("jetgate"));
-            match care.start(service) {
-                Ok(()) => screen.done("Back", format_args!("{} answers again, and nothing was changed", holder.name)),
-                Err(why) => screen.warn(format_args!("{} has to be started by hand: {why}", holder.name)),
-            }
-            return false;
-        }
-        if let Err(why) = care.forget(service) {
-            screen.warn(format_args!("{} would come back with the next start of this machine: {why}", holder.name));
-        }
-        screen.note(format_args!("Back to {}: {}", holder.name, care.change("jetgate", service)));
-    } else if !go(screen, care) {
-        return false;
-    }
-    println!("\n  {} jetgate now.\n", screen.strong(format_args!("{} on", count(sites, "site"))));
-    println!("  {}jetgate certificates", screen.quiet(format_args!("{:<14}", "Look at them")));
-    println!("  {}{DOCS}switching/\n", screen.quiet(format_args!("{:<14}", "Read more")));
-    true
 }
 
 #[cfg(test)]

@@ -5,11 +5,11 @@ use super::{
 };
 use crate::{
     application::health,
-    certificates,
+    certificates, containers,
     control::{Call, Control},
     depot, drive,
     handover::{self, Gift, LANGUAGE, Line, Message, Older, Said},
-    issuers, mates, rules, say, systemd,
+    issuers, mates, rules, say, systemd, why,
 };
 use config::report::count;
 use std::{
@@ -229,6 +229,7 @@ impl Keeper {
         let due = self.live.config.finish.map(|limit| Instant::now() + limit);
         self.ending = Some(Ending { due, is_soon: false, is_leaving: true, calls: Vec::new() });
         self.certificates.iter().chain(&self.issuers).chain(&self.rules).for_each(certificates::Running::stop);
+        self.containers.iter().for_each(containers::Running::stop);
         // The next one can only hear the others of a cluster when their port is free.
         self.mates.iter().for_each(mates::Running::stop);
         // Commands and scripts find the new one from now on.
@@ -265,6 +266,8 @@ impl Keeper {
         self.notify(&format!("MAINPID={number}"));
         (self.is_main, self.pulse) = (false, None);
         let _ = self.heir_line().map(|line| line.say("main"));
+        // From here on there is no way back, and the new one waits for the store.
+        why::close();
     }
 
     /// The new server is gone, or has to go. `why` says it if it cannot say so by itself.
@@ -312,6 +315,7 @@ impl Keeper {
         self.certificates = certificates::start(self.live.clone(), &self.base, self.certificates.take());
         self.issuers = issuers::start(&self.live, self.issuers.take());
         self.rules = rules::start(&self.live, self.rules.take());
+        self.containers = containers::start(&self.live, self.containers.take());
         self.mates = mates::start(&self.live, self.mates.take());
         self.control = Control::open().ok();
         let trouble = self.write_number().err().map_or(String::new(), |why| why + "\n");

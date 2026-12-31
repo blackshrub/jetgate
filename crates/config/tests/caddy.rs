@@ -355,8 +355,12 @@ fn the_options_of_an_application_become_lines() {
     let turns = ["lb_policy round_robin", "lb_retries 3", "lb_try_duration 5s", "lb_try_interval 250ms"];
     let others = ["flush_interval -1", "verbose_logs", "stream_buffer_size 4KB", "max_fails 3", "health_interval 5s"];
     one("nothing", &[&turns[..], &others].concat(), &[app, FOR, LONG]);
-    let buffers = ["buffer requests 1MB", "buffer answers unlimited"];
+    let buffers = ["buffer requests 1000000", "buffer answers unlimited"];
     one("buffers", &["request_buffers 1MB", "response_buffers unlimited"], &[app, FOR, buffers[0], buffers[1], LONG]);
+    let precise = ["request_buffers 1.001KB", "response_buffers 0"];
+    one("exact-buffers", &precise, &[app, FOR, "buffer requests 1001", "buffer answers off", LONG]);
+    let sizes = ["request_buffers 1MiB", "response_buffers 1.5KB"];
+    one("buffer-units", &sizes, &[app, FOR, "buffer requests 1MiB", "buffer answers 1500", LONG]);
     let headers = [
         "header_up X-Real-IP {remote_host}",
         "header_up -X-A",
@@ -412,7 +416,7 @@ fn transports_say_how_an_application_is_reached() {
 fn options_hold_for_their_own_application_only() {
     let options = "header_up X-A b\n\t\theader_down X-B c\n\t\trequest_buffers 1MB\n\t\ttrusted_proxies 10.0.0.0/8";
     let app = format!("\treverse_proxy :3002 {{\n\t\t{options}\n\t\ttransport http {{\n\t\t\tdial_timeout 9s\n\t\t}}\n\t}}\n");
-    let site = ["app 127.0.0.1:3002", "trust 10.0.0.0/8", FOR, "app-header X-A b", "header X-B c", "buffer requests 1MB"];
+    let site = ["app 127.0.0.1:3002", "trust 10.0.0.0/8", FOR, "app-header X-A b", "header X-B c", "buffer requests 1000000"];
     let health = ["timeout connect 9s", LONG, "/health {", "header none", "respond 200 OK", "}"];
     let api = ["/api/* {", "header none", "app-header default", "trust", "buffer requests off", "timeout connect 3s"];
     let end = ["app 127.0.0.1:3000", FOR, LONG, "}"];
@@ -490,6 +494,9 @@ fn redirects_come_before_blocks() {
     let docs = ["/docs/* {", "redirect 302 https://docs.example.com", "}"];
     assert_eq!(inside("redir", text), [&["respond 204"][..], &old, &hop, &docs].concat());
     assert_eq!(inside("redir-all", "\tredir https://www.example.com{uri}\n"), ["redirect 302 https://www.example.com{uri}"]);
+    let both = "http://example.com {\n\tredir https://example.com{uri} 302\n}\nexample.com {\n\trespond 204\n}\n";
+    let moved = sites("redir-both", both);
+    assert_eq!(moved, "http://example.com {\n    redirect 302 https://example.com{uri}\n}\n\nhttps://example.com {\n    respond 204\n}");
 }
 
 #[test]
@@ -513,8 +520,8 @@ fn a_site_says_what_it_compresses_and_how_much_it_takes() {
     };
     let text = "example.com {\n\tencode /a/* {\n\t\tgzip 6\n\t\tzstd better\n\t\tbr\n\t\tminimum_length 1024\n\t\tmatch status 200\n\t}\n\
         \trequest_body {\n\t\tmax_size 10MB\n\t}\n\trespond 204\n}\n";
-    let site = "example.com {\n    upload 10MB\n    compress gzip 6 zstd 7 brotli over 1024\n    respond 204\n}";
-    assert_eq!(notes("encode-more", text), (site.to_owned(), vec![2, 7, 10]));
+    let site = "example.com {\n    upload 10000000\n    compress gzip 6 zstd 7 brotli over 1024\n    respond 204\n}";
+    assert_eq!(notes("encode-more", text), (site.to_owned(), vec![2, 7]));
     // Without a line Caddy compresses nothing.
     assert_eq!(notes("encode-none", "\nexample.com {\n\trespond 204\n}\n").1, [2]);
 }

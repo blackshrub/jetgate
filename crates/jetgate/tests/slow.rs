@@ -363,6 +363,46 @@ fn an_upload_that_no_file_takes_goes_on_as_it_comes() {
     assert!(server.logged("No such file or directory"));
 }
 
+fn half_an_upload(times: &str) -> (Server, TcpStream, BufReader<TcpStream>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = Server::answering(&format!("app {address}\nbuffer requests off\n{times}"), None);
+    let mut client = server.connect();
+    client.write_all(b"POST / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\nContent-Length: 8\r\n\r\nabcd").unwrap();
+    let mut app = BufReader::new(listener.accept().unwrap().0);
+    app.get_ref().set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        assert!(app.read_line(&mut head).unwrap() > 0);
+    }
+    let mut part = [0; 4];
+    app.read_exact(&mut part).unwrap();
+    assert_eq!(&part, b"abcd");
+    (server, client, app)
+}
+
+#[test]
+fn an_informational_response_does_not_end_a_streamed_upload() {
+    let (_server, mut client, mut app) = half_an_upload("timeout answer 3s");
+    app.get_mut().write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </one.css>\r\n\r\nHTTP/1.1 102 Processing\r\n\r\n").unwrap();
+    client.write_all(b"efgh").unwrap();
+    let mut part = [0; 4];
+    app.read_exact(&mut part).unwrap();
+    assert_eq!(&part, b"efgh");
+    app.get_mut().write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok").unwrap();
+    assert_eq!(next_answer(&mut BufReader::new(client)), (201, b"ok".to_vec()));
+}
+
+#[test]
+fn the_rest_of_an_early_answer_uses_the_answer_timeout() {
+    let (_server, client, mut app) = half_an_upload("timeout body 1s\ntimeout answer 10s");
+    app.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 409 Conflict\r\n").unwrap();
+    // Leave a gap longer than the body timeout but well within the answer timeout.
+    thread::sleep(Duration::from_millis(1800));
+    app.get_mut().write_all(b"Content-Length: 4\r\nConnection: close\r\n\r\nbusy").unwrap();
+    assert_eq!(next_answer(&mut BufReader::new(client)), (409, b"busy".to_vec()));
+}
+
 #[test]
 fn an_answer_may_come_before_a_body_from_a_file_has_left() {
     // It answers as soon as it has the head, and reads no more.

@@ -1,0 +1,123 @@
+//! A configuration of another server comes apart into its sites, so that some of them can move and others stay.
+use std::{fs, path::PathBuf};
+
+fn folder(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let folder = std::env::temp_dir().join(format!("jetgate-pieces-{}-{name}", std::process::id()));
+    for (file, text) in files {
+        let path = folder.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    folder
+}
+
+#[test]
+fn the_sites_of_nginx_come_apart() {
+    let folder = folder(
+        "nginx",
+        &[
+            (
+                "nginx.conf",
+                "events {}\nhttp {\nupstream shop { server 127.0.0.1:3000; server 127.0.0.1:3001; }\n\
+                 limit_req_zone $binary_remote_addr zone=one:10m rate=5r/s;\ninclude sites-enabled/*;\n}\n",
+            ),
+            (
+                "sites-enabled/shop",
+                "server { listen 80; server_name shop.test www.shop.test; return 301 https://$host$request_uri; }\n\
+                 server { listen 443 ssl; server_name shop.test www.shop.test; ssl_certificate /etc/a.pem; ssl_certificate_key /etc/a.key;\n\
+                 location / { limit_req zone=one; proxy_pass http://shop; } }\n",
+            ),
+            ("sites-enabled/blog", "server { listen 80; server_name blog.test; root /var/www/blog; }\n"),
+            ("sites-enabled/rest", "server { listen 80 default_server; server_name _; return 444; }\n"),
+        ],
+    );
+    let checked = config::report::check(&folder.join("nginx.conf"));
+    assert!(checked.is_fine(), "{}", checked.report(&folder, true));
+    let pieces = checked.pieces(&folder).map_err(|problems| problems[0].text.clone()).unwrap();
+    let all: Vec<_> = pieces.sites.iter().map(|site| (&*site.name, site.file(), site.parts.len())).collect();
+    // Whoever asks for another name is refused without a site of its own.
+    assert_eq!(all, [("blog.test", "blog.test".to_owned(), 1), ("shop.test", "shop.test".to_owned(), 1)]);
+    // Each file of its own, with what is shared, says the same as before. What holds for all sites does not hold for those of others.
+    let shared = config::tree::write(&pieces.shared);
+    assert!(!shared.contains("rules watch") && !shared.contains("upload") && shared.contains("group shop {"), "{shared}");
+    assert!(pieces.sites.iter().all(|site| site.text().contains("    rules watch\n") && site.text().contains("    upload 1MB\n")));
+    for site in &pieces.sites {
+        let new = config::report::check_text("site.conf", format!("{shared}\n{}", site.text()), "");
+        assert!(new.is_fine(), "{}", new.report(&folder, true));
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// One site with a line that this server cannot follow does not keep the others from moving.
+#[test]
+fn a_site_that_cannot_move_is_left_out() {
+    let folder = folder(
+        "left",
+        &[
+            ("nginx.conf", "events {}\nhttp {\ninclude sites-enabled/*;\n}\n"),
+            ("sites-enabled/a", "server { listen 80; server_name a.test; root /var/www/a; }\n"),
+            ("sites-enabled/b", "server {\nlisten 80;\nserver_name b.test www.b.test;\ninclude parts/lua.conf;\n}\n"),
+            (
+                "sites-enabled/c",
+                "server { listen 80; server_name c.test; include parts/lua.conf; }\nserver { listen 80; server_name d.test; }\n",
+            ),
+            ("parts/lua.conf", "content_by_lua_block { ngx.say(1) }\n"),
+        ],
+    );
+    let (checked, left) = config::apart::check(&folder.join("nginx.conf"), |checked| checked);
+    assert!(checked.is_fine(), "{}", checked.report(&folder, true));
+    let left: Vec<_> = left.iter().map(|left| (&*left.names, left.why.text.contains("lua"))).collect();
+    assert_eq!(left, [("b.test, www.b.test", true), ("c.test", true)]);
+    let pieces = checked.pieces(&folder).map_err(|problems| problems[0].text.clone()).unwrap();
+    assert_eq!(pieces.sites.iter().map(|site| &*site.name).collect::<Vec<_>>(), ["a.test", "d.test"]);
+    // What stands outside of all sites concerns all of them.
+    fs::write(folder.join("nginx.conf"), "http {\nlua_shared_dict a 1m;\ninclude sites-enabled/*;\n}\n").unwrap();
+    assert!(!config::apart::check(&folder.join("nginx.conf"), |checked| checked).0.is_fine());
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn the_sites_of_caddy_come_apart() {
+    let text = "{\n email me@example.com\n}\n(common) {\n header X-A b\n}\napi.example.com {\n import common\n reverse_proxy 127.0.0.1:9000 127.0.0.1:9001\n}\n\
+                docs.example.com, www.docs.example.com {\n root * /var/www/docs\n file_server\n}\nhttp://plain.example.com {\n respond hi\n}\n";
+    let folder = folder("caddy", &[("Caddyfile", text)]);
+    let (checked, left) = config::apart::check(&folder.join("Caddyfile"), |checked| checked);
+    assert!(checked.is_fine() && left.is_empty(), "{}", checked.report(&folder, true));
+    let pieces = checked.pieces(&folder).map_err(|problems| problems[0].text.clone()).unwrap();
+    assert_eq!(
+        pieces.sites.iter().map(|site| &*site.name).collect::<Vec<_>>(),
+        ["api.example.com", "docs.example.com", "plain.example.com"]
+    );
+    assert!(pieces.sites.iter().all(|site| site.text().contains("certificates letsencrypt me@example.com\n")));
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// The files that Debian brings, with one site.
+#[test]
+fn the_usual_files_of_debian_come_apart() {
+    let text = "user www-data;\nworker_processes auto;\npid /run/nginx.pid;\nerror_log /var/log/nginx/error.log;\nevents { worker_connections 768; }\nhttp {\n\
+                sendfile on;\ntcp_nopush on;\ntypes_hash_max_size 2048;\nserver_tokens build;\ntypes { text/html html htm; image/x-own own; }\ndefault_type application/octet-stream;\n\
+                ssl_protocols TLSv1.2 TLSv1.3;\nssl_prefer_server_ciphers off;\naccess_log /var/log/nginx/access.log;\ngzip on;\n\
+                add_header X-All yes;\nproxy_set_header X-Real-IP $remote_addr;\ninclude sites-enabled/*;\n}\n";
+    let folder = folder(
+        "debian",
+        &[
+            ("nginx.conf", text),
+            (
+                "sites-enabled/a",
+                "server { listen 80; server_name a.example.com; return 301 https://$host$request_uri; }\n\
+                 server { listen 443 ssl; server_name a.example.com; root /var/www/a; ssl_certificate a.pem; ssl_certificate_key a.key; }\n",
+            ),
+            (
+                "sites-enabled/b",
+                "server { listen 80; server_name b.example.com; add_header X-Own b; location / { proxy_pass http://127.0.0.1:3000; } }\n",
+            ),
+        ],
+    );
+    let (checked, _) = config::apart::check(&folder.join("nginx.conf"), |checked| checked);
+    let pieces = checked.pieces(&folder).map_err(|problems| problems[0].text.clone()).unwrap();
+    assert_eq!(pieces.sites.len(), 2);
+    // The file with the number of the process belongs to nginx.
+    assert!(!config::tree::write(&pieces.shared).contains("pid-file"));
+    fs::remove_dir_all(folder).unwrap();
+}

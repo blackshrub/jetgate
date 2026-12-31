@@ -687,9 +687,13 @@ fn a_connection_outlives_a_change_and_ends_with_its_answers() {
 
         // At the end of the server, whoever has asked for something gets it.
         let held = client.get(&format!("/held/end-{has_ring}"));
-        client.until(|_| application.saw(&format!("GET /held/end-{has_ring} ")));
+        let other = client.get(&format!("/held/also-{has_ring}"));
+        client.until(|_| application.saw(&format!("GET /held/end-{has_ring} ")) && application.saw(&format!("GET /held/also-{has_ring} ")));
         server.signal(libc::SIGQUIT);
         idle.end();
+        application.let_go(&format!("/held/also-{has_ring}"));
+        assert_eq!(client.answer(other).body, b"held");
+        assert!(!client.answers[&held].is_over);
         application.let_go(&format!("/held/end-{has_ring}"));
         assert_eq!(client.answer(held).body, b"held");
         client.end();

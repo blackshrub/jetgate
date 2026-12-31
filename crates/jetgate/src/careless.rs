@@ -79,7 +79,7 @@ pub fn notes(config: &Config, base: &Path, sources: &[PathBuf]) -> Vec<(At, Stri
     let is_moved = config.sites.iter().any(|site| site.area.settings.guard == Guard::Scripts);
     if is_moved && config.sites.iter().any(|site| site.area.settings.watch) {
         let text = "the firewall only watches, because this file is one of another server: it writes down what it would refuse, and lets it \
-                    through. \"jetgate setup\" makes a file of jetgate out of it. Write \"rules on\" there once the log shows no request of a \
+                    through. \"jetgate switch\" makes files of jetgate out of it. Write \"rules on\" there once the log shows no request of a \
                     real visitor";
         all.push((At::default(), text.to_owned()));
     }

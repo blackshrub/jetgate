@@ -1,7 +1,7 @@
 //! Checks what the command line says, where it says it, and how it ends.
 mod common;
 
-use common::{authority::signed_between, has};
+use common::{Application, Server, authority::signed_between, has, parts};
 use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
@@ -357,6 +357,10 @@ fn in_the_background_its_messages_go_where_nginx_writes_them() {
     has(&run(&["reopen", "nginx.conf"]), &["2 logs were opened again"]);
     run(&["reload", "nginx.conf"]);
     has(&fs::read_to_string(&log).unwrap(), &["is in use as it is now"]);
+    // Messages and requests can go to the same file. Both handles must move, but only one file was opened.
+    fs::write(folder.0.join("nginx.conf"), nginx.replace("logs/error.log", "logs/access.log")).unwrap();
+    run(&["reload", "nginx.conf"]);
+    has(&run(&["reopen", "nginx.conf"]), &["1 log was opened again"]);
 }
 
 #[test]
@@ -370,12 +374,14 @@ fn a_wrong_command_gets_one_line_that_helps() {
         (&["--jsn"], "Did you mean: --json"),
         (&["-x"], "jetgate has no option -x"),
         (&["-c"], "-c needs a file"),
+        (&["explain", "http://example.org/", "--from"], "--from 203.0.113.7"),
+        (&["words", "--method", "GET"], "This belongs to \"jetgate explain\"."),
         (&["-s", "relod"], "Did you mean: jetgate -s reload"),
         (&["reload", "good.conf", "other.conf"], "good.conf and other.conf"),
         (&["convert"], "Which configuration? For example: jetgate convert /etc/nginx/nginx.conf"),
         (
             &["words", "--json"],
-            "\"jetgate words\" does not take --json. This belongs to \"jetgate check\", \"jetgate apps\" and \"jetgate rules\".",
+            "\"jetgate words\" does not take --json. This belongs to \"jetgate check\", \"jetgate why\", \"jetgate allow\", \"jetgate top\", \"jetgate apps\", \"jetgate rules\" and \"jetgate switch\".",
         ),
         (&["--force"], "A start does not take --force. This belongs to \"jetgate pause\"."),
         (&["pause", "8004", "--wait", "30"], "A time needs its unit: --wait 30s."),
@@ -396,6 +402,17 @@ fn a_wrong_command_gets_one_line_that_helps() {
     assert_eq!(end, 0);
     has(&out, &["good.conf is valid"]);
     has(&errors, &["jetgate ./check"]);
+}
+
+#[test]
+fn the_command_lists_every_available_application_profile() {
+    let folder = Folder::with(&[("jetgate.conf", GOOD)]);
+    let (end, out, errors) = folder.run(&["words", "profile"]);
+    assert_eq!((end, &*errors), (0, ""));
+    for name in firewall::profiles::names() {
+        assert!(out.contains(name), "{name} is missing from {out}");
+        assert!(config::report::words(Some(name)).contains("profile wordpress"), "{name}");
+    }
 }
 
 #[test]
@@ -420,4 +437,229 @@ fn it_explains_itself() {
     assert_eq!((end, &*out, short.lines().count()), (0, "", 1));
     let (_, _, long) = folder.run(&["-V"]);
     has(&long, &[short.trim(), "rustls 0.", "io_uring", "core"]);
+}
+
+/// The commands that `jetgate help` lists, each with what may follow, and the options that stand alone.
+fn listed(folder: &Folder) -> (Vec<(String, String)>, Vec<String>) {
+    let (_, help, _) = folder.run(&["help"]);
+    let (commands, options) = help.split_once("The options of nginx").unwrap();
+    let names = commands.lines().filter_map(|line| line.strip_prefix("  ")).filter(|line| line.starts_with(|c: char| c.is_lowercase()));
+    let takes = |name: &str| {
+        let (_, about, _) = folder.run(&["help", name]);
+        about.lines().next().unwrap().strip_prefix(&format!("jetgate {name} ")).unwrap().to_owned()
+    };
+    let names = names.map(|line| line.split(' ').next().unwrap()).map(|name| (name.to_owned(), takes(name)));
+    let letters = options.split([' ', '\n', ',', '.']).filter(|word| word.len() == 2 && word.starts_with('-'));
+    (names.collect(), letters.chain(["--help", "--version"]).map(str::to_owned).collect())
+}
+
+fn options(takes: &str) -> Vec<&str> {
+    takes.split([' ', '[', ']']).filter(|word| word.starts_with("--")).collect()
+}
+
+#[test]
+fn the_manual_page_has_every_command() {
+    let page = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/files/jetgate.8")).unwrap();
+    let (commands, alone) = listed(&Folder::with(&[]));
+    assert!(commands.len() > 20, "{commands:?}");
+    for (name, takes) in &commands {
+        let start = format!(".It Cm {name}");
+        let line = page.lines().find(|line| line.strip_prefix(&start).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')));
+        let line = line.unwrap_or_else(|| panic!("packaging/files/jetgate.8 needs a part \"{start}\""));
+        for option in options(takes) {
+            assert!(line.contains(&format!("Fl {}", &option[1..])), "packaging/files/jetgate.8 needs {option} here: {line}");
+        }
+    }
+    for option in alone {
+        let is_there = page.lines().any(|line| line.starts_with(".It Fl") && line.contains(&format!("Fl {}", &option[1..])));
+        assert!(is_there, "packaging/files/jetgate.8 needs {option}");
+    }
+}
+
+#[test]
+fn the_tab_key_offers_every_command_and_option() {
+    let folder = Folder::with(&[]);
+    let (commands, alone) = listed(&folder);
+    for shell in ["bash", "zsh", "fish"] {
+        let (end, script, errors) = folder.run(&["completion", shell]);
+        assert_eq!((end, &*errors), (0, ""));
+        // What the script offers behind this command.
+        let offers = |name: &str, what: &str| {
+            let start = match shell {
+                "fish" => format!("complete -c jetgate -n '__jetgate_is \"{name}\"' "),
+                _ => format!("        {}) ", if name.is_empty() { "''" } else { name }),
+            };
+            let what = match (shell, what.trim_start_matches('-')) {
+                ("fish", "files=yes") => "-F".to_owned(),
+                ("fish", letter) if letter.len() == 1 => format!("-s {letter}"),
+                ("fish", long) if what.starts_with("--") => format!("-l {long}"),
+                _ => what.to_owned(),
+            };
+            let mut lines = script.lines().filter_map(|line| line.strip_prefix(&start));
+            assert!(
+                lines.any(|line| line.split([' ', '\'', '(', ')']).collect::<Vec<_>>().join(" ").contains(&what)),
+                "{shell}: {name} {what}"
+            );
+        };
+        for (name, takes) in &commands {
+            assert!(script.contains(&format!("{}{name}", if shell == "fish" { "-a " } else { "" })), "{shell}: {name}");
+            options(takes).iter().for_each(|option| offers(name, option));
+            offers(name, "--help");
+            if takes.contains("PATH") {
+                offers(name, "files=yes");
+            }
+        }
+        alone.iter().for_each(|option| offers("", option));
+        offers("", "files=yes");
+    }
+    let (end, _, errors) = folder.run(&["completion"]);
+    assert_eq!(end, 2);
+    has(&errors, &["bash, zsh or fish"]);
+}
+
+#[test]
+fn bash_completes_what_fits() {
+    let folder = Folder::with(&[]);
+    let (commands, _) = listed(&folder);
+    let (_, script, _) = folder.run(&["completion", "bash"]);
+    fs::write(folder.0.join("script"), script).unwrap();
+    let offered = |line: &[&str]| {
+        const ASK: &str = "source ./script; COMP_WORDS=(\"$@\") COMP_CWORD=$(($# - 1)); _jetgate 2>/dev/null; echo \"${COMPREPLY[*]}\"";
+        let (_, out, errors) = folder.run_as("bash", &[&["-c", ASK, "bash", "jetgate"], line].concat());
+        assert_eq!(errors, "", "{line:?}");
+        out.trim_end().to_owned()
+    };
+    for (name, takes) in &commands {
+        assert_eq!(offered(&[name, "-"]), [options(takes), vec!["--help"]].concat().join(" "), "{name}");
+    }
+    let names: Vec<_> = commands.iter().map(|(name, _)| &**name).collect();
+    for (line, wanted) in [
+        (&[""][..], &*names.join(" ")),
+        (&["help", ""], &names.join(" ")),
+        (&["re"], "reload restart reopen resume"),
+        (&["-c", "stop", "ch"], "check changes"),
+        (&["-s", "re"], "reload reopen"),
+        (&["rules", ""], "now back off on"),
+        (&["rules", "back", "--"], "--json --help"),
+        (&["explain", "--from", ""], ""),
+        (&["cluster-key", ""], ""),
+    ] {
+        assert_eq!(offered(line), wanted, "{line:?}");
+    }
+}
+
+/// Tries a request, written as `METHOD PATH`, with `explain` and then with the running server: the page of the one and the status of the
+/// other.
+fn both(server: &Server, request: &str, headers: &[&str]) -> (String, u16) {
+    let (method, path) = request.split_once(' ').unwrap();
+    // The port is 0 in the file, and the system has given the server another one.
+    let url = format!("http://example.org:0{path}");
+    let mut args = vec!["explain", &url, "jetgate.conf", "--from", "127.0.0.1", "--method", method];
+    headers.iter().for_each(|header| args.extend(["--header", header]));
+    let Output { status, stdout, stderr } =
+        Command::new(env!("CARGO_BIN_EXE_jetgate")).args(args).current_dir(&server.folder).output().unwrap();
+    assert!(status.success(), "{request}: {}", String::from_utf8_lossy(&stderr));
+    let lines: String = headers.iter().map(|header| format!("{header}\r\n")).collect();
+    let answer = server.send(&format!("{method} {path} HTTP/1.1\r\nHost: example.org:0\r\n{lines}Connection: close\r\n\r\n"));
+    (String::from_utf8(stdout).unwrap(), parts(&answer).0)
+}
+
+#[test]
+fn it_explains_what_the_running_server_does() {
+    let origin = Application::start();
+    let app = format!("app http://{}", origin.address);
+    let site = format!(
+        "example.org {{
+listen 127.0.0.1:0
+trust 127.0.0.1 from X-Forwarded-For
+rules rules.conf
+rewrite ^/old/(.*)$ /new/{{1}} go-on
+if {{header.user-agent}} ~* bot {{
+respond 410 gone
+}}
+{app}
+/shut/* {{
+allow 192.0.2.7
+deny all
+}}
+/open/* {{
+allow 127.0.0.1
+deny all
+}}
+/get/* {{
+except GET {{ deny all }}
+}}
+/new/* {{
+deny all
+}}
+/front/* {{
+deny 203.0.113.9
+}}
+/staff/* {{
+login ./users \"Staff\"
+}}
+}}
+"
+    );
+    let rules = "SecRuleEngine On\nSecRule ARGS \"@contains attack\" \"id:17,phase:2,deny,status:403,log,msg:'A bad word'\"\n";
+    // The password is hidden-word.
+    let users = "bob:$apr1$12345678$rb/fpImftOmgZ04e5SC.K1\n";
+    let own = Server::with(&site, &[("rules.conf", rules), ("users", users)]);
+    let (chain, key) = signed_between("example.org", -1, 30);
+    let secured = "example.org {\nlisten 127.0.0.1:0 tls\ncertificate a.pem a.key\nrespond 200 open\n}\n";
+    let secured = Server::with(secured, &[("a.pem", &chain), ("a.key", &key)]);
+    let nginx = format!(
+        "events {{}}\nhttp {{\nserver {{\nlisten 127.0.0.1:0;\nserver_name example.org;\nlocation /admin {{\nallow 192.0.2.7;\ndeny all;\n\
+         proxy_pass http://{};\n}}\n}}\n}}\n",
+        origin.address
+    );
+    let nginx = Server::with(&nginx, &[]);
+    for (server, request, headers, wanted) in [
+        (&own, "GET /shut/x", &[][..], &["403, refused", "deny all\n", "This address may not come in here."][..]),
+        (&own, "GET /open/x", &[], &["goes to app"]),
+        (&own, "POST /get/x", &[], &["403, refused", "This address may not send POST here."]),
+        (&own, "GET /", &["User-Agent: A Bot"], &["410, "]),
+        (&secured, "GET /a?b=c", &[], &[", sent on to https://example.org"]),
+        (&own, "GET /old/x", &[], &["403, refused", "/new/*"]),
+        (
+            &own,
+            "GET /front/x",
+            &["X-Forwarded-For: 203.0.113.9"],
+            &["  visitor   203.0.113.9, named by", "403, refused", "deny 203.0.113.9"],
+        ),
+        (&own, "GET /?q=attack", &[], &["403, refused", "rule 17 A bad word"]),
+        (&own, "GET /staff/x", &[], &["401, "]),
+        (&own, "GET /staff/right", &["Authorization: Basic Ym9iOmhpZGRlbi13b3Jk"], &["goes to app"]),
+        (&nginx, "GET /admin", &[], &["403, refused", "deny all;"]),
+    ] {
+        let (page, status) = both(server, request, headers);
+        has(&page, wanted);
+        let result = page.lines().find_map(|line| line.strip_prefix("  result    ")).unwrap();
+        if result.starts_with("goes to app") {
+            assert!(origin.saw(request), "{request} has not reached the application: {status}\n{page}");
+        } else {
+            assert!(result.starts_with(&format!("{status}, ")), "{request}: the server says {status}\n{page}");
+        }
+    }
+}
+
+#[test]
+fn a_trial_needs_a_valid_question_and_leaves_nothing_behind() {
+    let folder = Folder::with(&[("jetgate.conf", GOOD), ("wrong.conf", "example.org {\nnonsense\n}\n")]);
+    let ask = |more: &[&str]| folder.run(&[&["explain"], more].concat());
+    let (end, page, _) = ask(&["http://example.org/a", "jetgate.conf", "--method", "head"]);
+    assert_eq!(end, 0);
+    has(&page, &["example.org/a on port 80\n", "  visitor   192.0.2.1, an example.", "  result    200, "]);
+    for (args, wanted) in [
+        (&["http://example.org/", "jetgate.conf", "--from", "nobody"][..], "\"nobody\" is not an IP address"),
+        (&["http://example.org/", "jetgate.conf", "--header", "nonsense"], "\"nonsense\" is not a header"),
+        (&["http://example.org/", "jetgate.conf", "--method", "G T"], "\"G T\" is not a method"),
+        (&["tcp://example.org", "jetgate.conf", "--from", "192.0.2.7"], "Leave them out here"),
+        (&["http://example.org/", "wrong.conf", "--from", "192.0.2.7"], "nonsense"),
+    ] {
+        let (end, page, errors) = ask(args);
+        assert_eq!((end, &*page), (1, ""), "{args:?}: {errors}");
+        has(&errors, &[wanted]);
+    }
+    assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 2);
 }

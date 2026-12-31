@@ -24,7 +24,7 @@ use crate::{
     handover::Line,
     later,
     list::short,
-    mates::LONGEST_SILENCE,
+    mates::Mates,
     memory, say,
     server::Shared,
     setup::{Live, remembered},
@@ -502,8 +502,8 @@ impl Kept {
         if let Ok(before) = before
             && is_first
         {
-            let (taking, has_mates) = (Taking::new(here, None), live.mates.is_some());
-            let work = move || _ = faults::only(|| open(before, has_mates).map(|input| taking.all(input, None)));
+            let (taking, mates) = (Taking::new(here, None), live.mates.clone());
+            let work = move || _ = faults::only(|| open(before, mates.as_deref()).map(|input| taking.all(input, None)));
             let _ = thread::Builder::new().name("pages".to_owned()).spawn(work);
         }
         Self::create(path).ok()
@@ -575,12 +575,11 @@ impl Kept {
 }
 
 /// What the last server has left, if it can be used.
-fn open(mut file: File, has_mates: bool) -> Option<impl Read> {
+fn open(mut file: File, mates: Option<&Mates>) -> Option<impl Read> {
     let (mut start, mut time) = ([0; START.len()], [0; 8]);
     file.read_exact(&mut start).and_then(|()| file.read_exact(&mut time)).ok()?;
     // What the others have taken out in the meantime is not repeated for ever.
-    let age = clock::since_1970().saturating_sub(u64::from_le_bytes(time));
-    let is_good = start == START && !(has_mates && age > LONGEST_SILENCE);
+    let is_good = start == START && mates.is_none_or(|mates| mates.can_restore(u64::from_le_bytes(time)));
     is_good.then(|| Opening { input: BufReader::with_capacity(PIECE, file), piece: Vec::new(), at: 0 })
 }
 

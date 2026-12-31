@@ -152,12 +152,12 @@ impl Apps<'_> {
 }
 
 /// Whether a line for one address takes another one too. `/api/` does not take `/api`.
-fn covers(wide: &str, path: &str) -> bool {
+pub(super) fn covers(wide: &str, path: &str) -> bool {
     path.strip_prefix(wide).is_some_and(|rest| wide.ends_with('/') || rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Seconds, or thousandths of them with `ms`.
-fn time(text: &str) -> Option<String> {
+pub(super) fn time(text: &str) -> Option<String> {
     let number = text.trim_end_matches(|sign: char| sign.is_ascii_alphabetic());
     let unit = match &text[number.len()..] {
         "" | "s" => "s",
@@ -567,6 +567,14 @@ impl<'a> Sites<'a> {
             let is_sent = redirects.filter_map(redirect).any(|one| !one.is_pattern && covers(&one.from.text, &way.from.text));
             let is_there = blocks.iter().any(|one| one.words[0].text.trim_end_matches("/*") == way.start());
             if way.is_app || is_sent || is_there || !around.is_some_and(|wide| wide.is_app) {
+                continue;
+            }
+            self.kept.push(way.start().to_owned());
+            let mut sections = lists.iter().flat_map(|&lines| all(lines, "location"));
+            let is_page = |line: &Line| super::sections::page(line).is_some();
+            if sections.any(|one| {
+                one.words.last().is_some_and(|about| covers(&about.text, way.start())) && one.block.iter().flatten().any(is_page)
+            }) {
                 continue;
             }
             let alias = lists.iter().flat_map(|&lines| all(lines, "alias")).find_map(|line| match &line.words[..] {

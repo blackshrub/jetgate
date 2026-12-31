@@ -224,6 +224,12 @@ lines! {
          sites, the OWASP rules stay as they are.",
     ),
     (
+        "profile",
+        Anywhere,
+        "profile wordpress\nprofile off",
+        "Exceptions to the OWASP rules for common actions in an application. Write one line for each application.",
+    ),
+    (
         "trust",
         Anywhere,
         "trust 10.0.0.0/8 from X-Forwarded-For\ntrust 10.0.0.0/8 from proxy",
@@ -432,8 +438,10 @@ lines! {
     (
         "certificates",
         Anywhere,
-        "certificates letsencrypt me@example.com\ncertificates zerossl me@example.com",
-        "Who gives the certificates, and whom to write to.",
+        "certificates letsencrypt me@example.com\ncertificates zerossl me@example.com\n\
+         certificates letsencrypt me@example.com dns run /usr/local/bin/my-dns\n\
+         certificates letsencrypt me@example.com dns cloudflare /etc/jetgate/cloudflare.token",
+        "Who gives the certificates, whom to write to, and who proves names in the DNS: a program, or Cloudflare, Hetzner or DigitalOcean with a token.",
     ),
     ("dns", Top, "dns 1.1.1.1", "Where names are looked up."),
     // Connections that are sent on without looking into them.
@@ -458,6 +466,14 @@ lines! {
          A page that nobody asks for leaves the memory after the time behind idle.",
     ),
     (
+        "docker",
+        Top,
+        "docker\ndocker /run/podman/podman.sock\ndocker tcp://socket-proxy:2375",
+        "Containers get sites through their labels: jetgate.site has the names of the site, jetgate.port the port inside of the container if \
+         there are several, and jetgate.profile the name of the application for the firewall. Sites come and go with the containers, without \
+         a reload. The names of your own sites come first.",
+    ),
+    (
         "countries",
         Top,
         "countries /var/lib/countries/country.mmdb\ncountries /var/lib/countries/city.mmdb /var/lib/countries/networks.mmdb",
@@ -468,8 +484,18 @@ lines! {
 
 /// The name of every line, its examples, and what it does.
 pub fn all() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    static PROFILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let mut parts = LINES.split_terminator('\0');
-    std::iter::from_fn(move || Some((parts.next()?, parts.next()?, parts.next()?)))
+    std::iter::from_fn(move || {
+        let (name, example, mut about) = (parts.next()?, parts.next()?, parts.next()?);
+        if name == "profile" {
+            about = PROFILE.get_or_init(|| {
+                let names = firewall::profiles::names().collect::<Vec<_>>().join(", ");
+                format!("{about} Choose from {names}.")
+            });
+        }
+        Some((name, example, about))
+    })
 }
 
 /// The names of all lines.
@@ -490,7 +516,7 @@ pub fn most(name: &str, first: &str) -> usize {
         "files" | "file" | "metrics" | "list" | "guard-files" | "default-type" | "errors-from-app" | "app-underscore" | "expires"
         | "ready-made" | "compress-learn" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "cache-parts"
         | "workers" | "http3" | "pid-file" | "temporary-files" | "finish-within" | "messages" | "app-finishes" | "early-hints"
-        | "app-proxy" | "app-from" | "idle" | "answers" => 1,
+        | "app-proxy" | "app-from" | "idle" | "answers" | "docker" => 1,
         "login"
         | "app-redirect"
         | "timeout"

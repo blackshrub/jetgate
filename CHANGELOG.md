@@ -3,6 +3,76 @@
 jetgate follows [semantic versioning](https://semver.org/). [Versions and compatibility](docs/compatibility.md) describes what stays the same
 within version 1.
 
+## Changes since 1.0.0
+
+### Moving from another web server
+
+- [`jetgate switch`](docs/switching.md#change-over) finds the web servers of the machine, lists all their sites, and moves those that you tick.
+  The others stay with nginx, Angie or Caddy, behind jetgate. It compares the answers before and after, and takes the move back if a site
+  answers worse. `jetgate switch back` returns to the previous servers at any time.
+- Each site gets a file of its own. Before, `jetgate setup FILE` wrote one file for all of them.
+
+### Firewall
+
+- Applications can save with `PUT` and `PATCH` and remove with `DELETE`. Until now the firewall refused these methods unless a rule file
+  allowed them.
+- [`profile immich`](docs/firewall.md#application-profiles) lets the users of an application work with code, queries and templates that look
+  like an attack. There are 15 profiles, among them n8n, Grafana, Gitea, Forgejo, Vaultwarden, Jellyfin, Home Assistant and Ghost, each
+  tried with the application itself. Its login and everything else that strangers can reach stay checked.
+
+### Certificates through the DNS
+
+- [`certificates letsencrypt you@example.com dns cloudflare FILE`](docs/certificates.md) proves a domain with a record in its DNS, so names
+  with a star and servers without port 80 get a certificate too. `hetzner` and `digitalocean` work the same way, and `dns run` calls a program of yours.
+
+### Sites from labels of containers
+
+- [`jetgate.site=shop.example.com`](docs/running.md#sites-from-labels) as a label gives a container its site, with a certificate. Sites come
+  and go with their containers, without a reload. `docker` in the configuration switches this on, and in the container image it is enough
+  to mount the socket of Docker.
+
+### All sites at a glance
+
+- [`jetgate top`](docs/running.md#all-sites-at-a-glance) shows whether all is well: what is wrong, the busiest sites with their errors and
+  response times, and the last refusals.
+
+### When somebody is refused
+
+- The page of a refused visitor shows a reference number. [`jetgate why`](docs/help.md#a-visitor-is-refused) names the reason, the line of
+  the configuration, and what to write if that was a mistake.
+- [`jetgate allow`](docs/help.md#the-firewall-was-wrong) lets a request through that the firewall refused by mistake: this rule, this field,
+  this address, and nothing else. Exceptions work beside the files of nginx, Apache, HAProxy and Caddy as well.
+- While the firewall only watches, `jetgate why` lists what it would have refused, so the exceptions can be there before it refuses anything.
+- [`jetgate explain`](docs/help.md#try-it-as-this-visitor) tries the request of one visitor and shows which line decides.
+
+### Changes of the configuration
+
+- `jetgate changes` lists every configuration that was in use, and `jetgate back` returns to an earlier one.
+
+### Reliability and HTTP
+
+- Conditional requests use entity tags before dates. A client that already has the file can receive a 304 even if its copy is newer than
+  the file on the server. Range requests with a different validator return the entire file.
+- The [cache](docs/cache.md#time-to-live) accounts for time already spent in other caches and respects the revalidation required by
+  `s-maxage`. A successful revalidation starts a new age calculation.
+- `respond` omits content for 204, 205 and 304. The configuration check rejects an interim status as a final response.
+- Enabling health checks during a failure no longer keeps a recovered application out of service.
+- Imports from Caddy preserve upload and buffer limits in bytes. Configuration history shows when a link points to a different file with
+  identical contents.
+- Certificate renewal checks calendar dates and time zone offsets. Request duration totals in metrics and `jetgate top` stay accurate on
+  busy servers that run for weeks.
+- During a graceful shutdown, jetgate finishes complete HTTP/1.1 requests it has already read on the same connection.
+- An interim response from an application lets an upload continue. If the application sends its final response in parts, the
+  remaining headers use the configured response timeout.
+- A cache purge counts each stored variant once, even when it is present both in memory and on disk.
+- WebDAV reports all active shared locks. A shallow copy of a folder preserves its properties without copying its children.
+- Imports from nginx and Apache keep temporary redirects temporary when the destination site also serves HTTPS.
+
+### On the command line
+
+- [A manual page, and commands and options with the Tab key](docs/running.md#manual-page-and-shell-completion) in bash, zsh and fish.
+- [Colors for the configuration](editors/README.md) in VS Code, Vim and Neovim.
+
 ## 1.0.0
 
 The first stable version: web server, load balancer, cache, firewall and certificate manager in one program. From now on, an update never

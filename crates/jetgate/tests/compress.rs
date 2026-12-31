@@ -257,7 +257,7 @@ fn an_application_gets_the_names_back_that_it_has_given() {
     let origin = Origin::new(|head, _, stream| {
         let is_known = head.to_ascii_lowercase().contains("if-none-match: \"one\"");
         if is_known {
-            stream.write_all(b"HTTP/1.1 304 Fine\r\nETag: \"one\"\r\n\r\n").unwrap();
+            stream.write_all(b"HTTP/1.1 304 Fine\r\nETag: \"one\"\r\nContent-Length: 2000\r\nVary: Origin\r\n\r\n").unwrap();
         } else {
             reply(stream, 200, &format!("{HTML}ETag: \"one\"\r\n"), page(2000).as_bytes());
         }
@@ -270,6 +270,8 @@ fn an_application_gets_the_names_back_that_it_has_given() {
     assert_eq!((seen.status, seen.text.len()), (200, 2000), "the application here only knows a single one");
     let seen = get(&server, "/", &format!("{ALL}If-None-Match: {tag}\r\n"));
     assert_eq!((seen.status, seen.field("etag"), seen.sent), (304, &*tag, 0), "the visitor hears the name that it knows");
+    has(&seen.head.to_ascii_lowercase(), &["vary: origin\r\n", "vary: accept-encoding\r\n"]);
+    assert_eq!(seen.field("content-length"), "");
     // Whoever has it as it is hears that name.
     let seen = get(&server, "/", &format!("{ALL}If-None-Match: \"one\"\r\n"));
     assert_eq!((seen.status, seen.field("etag")), (304, "\"one\""));

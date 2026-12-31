@@ -235,3 +235,33 @@ fn a_form_that_can_be_read_in_two_ways_is_refused() {
     // What the rules do not know they read up to the same length as a form.
     assert!([403, 413].contains(&send("application/unknown", &"x".repeat(2 << 20))));
 }
+
+#[test]
+fn a_check_finds_out_whether_the_dns_can_be_changed() {
+    let folder = tempfile("dns");
+    fs::create_dir_all(&folder).unwrap();
+    for (name, mode) in [("run", 0o755), ("no-program", 0o644), ("open.token", 0o644), ("good.token", 0o600)] {
+        fs::write(folder.join(name), "top-secret").unwrap();
+        fs::set_permissions(folder.join(name), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    for (dns, wanted) in [
+        ("run ./run", ""),
+        ("run ./nothing", "nothing cannot be found: No such file or directory"),
+        ("run ./no-program", "no-program cannot be run\n"),
+        ("cloudflare good.token", ""),
+        ("cloudflare no.token", "no.token cannot be read: No such file or directory"),
+        ("cloudflare open.token", "every user of this machine can open the token"),
+        ("hetzner good.token", ""),
+        ("hetzner open.token", "every user of this machine can open the token"),
+        ("digitalocean good.token", ""),
+        ("digitalocean no.token", "Make a token at DigitalOcean and write it into this file"),
+        ("cloudflare v1x0ABCDEFGHIJKLMNOPQRSTUVWXYZ-abcdefghi", "\"cloudflare\" needs the path of a file with the token"),
+    ] {
+        let said = said(&folder, "dns.conf", &format!("certificates letsencrypt dns {dns}\n*.example.com {{\napp 127.0.0.1:3000\n}}"));
+        assert_eq!(said.contains("1 mistake in 1 file"), !wanted.is_empty(), "{said}");
+        assert!(said.contains(wanted), "{said}");
+        assert!(wanted.is_empty() || said.contains("dns.conf:1:"), "{said}");
+        assert!(!said.contains("ABCDEFG") && !said.contains("top-secret"), "{said}");
+    }
+    fs::remove_dir_all(folder).unwrap();
+}

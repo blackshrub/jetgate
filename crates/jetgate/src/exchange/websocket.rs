@@ -161,13 +161,18 @@ impl<'a, 's, E: End> Guarded<'a, 's, E> {
         if self.end.get().is_some() {
             return part;
         }
-        let next = self.messages.borrow_mut().read(&part, &mut |message| match self.judge(message) {
-            Ok(()) => true,
-            Err(wrong) => {
-                self.end.set(Some(wrong));
-                false
-            }
-        });
+        let mut controls = Vec::new();
+        let next = self.messages.borrow_mut().read_with_controls(
+            &part,
+            &mut |message| match self.judge(message) {
+                Ok(()) => true,
+                Err(wrong) => {
+                    self.end.set(Some(wrong));
+                    false
+                }
+            },
+            (!self.only_watches).then_some(&mut controls),
+        );
         if let Some(wrong) = next.wrong
             && self.end.replace(Some(wrong)).is_none()
         {
@@ -177,6 +182,22 @@ impl<'a, 's, E: End> Guarded<'a, 's, E> {
         let before = waiting.len();
         let goes = if self.only_watches || before == 0 && next.may_go == part.len() {
             part
+        } else if !controls.is_empty() {
+            // Extract complete heartbeats once and keep the data fragments in wire order.
+            waiting.extend_from_slice(&part);
+            let mut goes = Text::new();
+            goes.extend_from_slice(&waiting[..next.may_go]);
+            let (mut from, mut kept) = (next.may_go, 0);
+            for range in controls {
+                goes.extend_from_slice(&waiting[range.clone()]);
+                waiting.copy_within(from..range.start, kept);
+                kept += range.start - from;
+                from = range.end;
+            }
+            let left = kept + waiting.len() - from;
+            waiting.copy_within(from.., kept);
+            waiting.truncate(left);
+            goes.into()
         } else {
             let (mut goes, rest) = part.split(next.may_go.saturating_sub(before));
             if next.may_go > 0 && before > 0 {

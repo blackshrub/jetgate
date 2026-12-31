@@ -231,6 +231,32 @@ pub fn read(sources: &mut Sources, path: &Path) -> Result<Vec<Line>, Problem> {
     Ok(all)
 }
 
+/// All sites of a configuration.
+pub(crate) fn servers(lines: &[Line]) -> impl Iterator<Item = &Line> {
+    let inside = lines.iter().filter(|line| matches!(line.name(), "http" | "stream")).filter_map(|line| line.block.as_ref()).flatten();
+    lines.iter().chain(inside).filter(|line| line.name() == "server" && line.block.is_some())
+}
+
+/// The names of a site as they stand there, or its port if it has none.
+pub(crate) fn names(server: &Line) -> String {
+    let all = |name: &str| -> Vec<&str> {
+        let lines = server.block.iter().flatten().filter(|line| line.name() == name);
+        lines.flat_map(|line| &line.words[1..]).map(|word| &*word.text).filter(|word| !matches!(*word, "" | "_")).collect()
+    };
+    match (&*all("server_name"), all("listen").first()) {
+        ([], port) => format!("port {}", port.map_or("80", |port| port.rsplit(':').next().unwrap_or(port))),
+        (names, _) => names.join(", "),
+    }
+}
+
+/// Takes the sites out that begin in one of these places.
+pub(crate) fn leave_out(lines: &mut Vec<Line>, places: &[At]) {
+    lines.retain(|line| line.name() != "server" || !places.contains(&line.at()));
+    for line in lines.iter_mut().filter(|line| matches!(line.name(), "http" | "stream")) {
+        line.block.iter_mut().for_each(|block| leave_out(block, places));
+    }
+}
+
 pub(crate) fn include(sources: &mut Sources, lines: Vec<Line>, base: &Path, depth: usize, out: &mut Vec<Line>) -> Result<(), Problem> {
     for mut line in lines {
         if line.name() != "include" {
@@ -2864,7 +2890,7 @@ pub fn value_for_page(name: &str) -> Option<Value> {
 
 // Servers and locations.
 
-/// Whether a line sends visitors to the same address with HTTPS, and nothing else.
+/// Only the permanent redirect can be replaced by the automatic move to HTTPS.
 fn sends_to_https(line: &Line, names: &[Word]) -> bool {
     let is_there = |to: &str| {
         let Some(rest) = to.strip_prefix("https://") else { return false };
@@ -2876,8 +2902,8 @@ fn sends_to_https(line: &Line, names: &[Word]) -> bool {
         host.is_some_and(|host| matches!(&rest[host.len()..], "$request_uri" | "${request_uri}" | "$uri$is_args$args"))
     };
     match line.name() {
-        "return" => line.words.last().is_some_and(|to| is_there(&to.text)),
-        "rewrite" => line.words.get(2).is_some_and(|to| {
+        "return" if line.words.get(1).is_some_and(|code| code.text == "301") => line.words.get(2).is_some_and(|to| is_there(&to.text)),
+        "rewrite" if line.words.get(3).is_some_and(|flag| flag.text == "permanent") => line.words.get(2).is_some_and(|to| {
             let to = to.text.trim_end_matches('?');
             is_there(to) || to.strip_suffix("$1").is_some_and(|start| is_there(&format!("{}$request_uri", start.trim_end_matches('/'))))
         }),
@@ -3798,6 +3824,24 @@ mod tests {
         assert!(new.contains("upload 1MB") && config.sites[0].area.settings.upload == 1 << 20, "{new}");
         for text in [format!("http {{ client_max_body_size 8m; {site} }}"), site.to_owned()] {
             assert!(!good(&text).0.contains("upload 1MB"), "{text}");
+        }
+    }
+
+    #[test]
+    fn explicit_temporary_redirects_survive_an_https_site() {
+        for (expected, rule) in [
+            ("redirect 302 https://", "return 302 https://$host$request_uri"),
+            ("redirect 302 https://", "return https://$host$request_uri"),
+            ("rewrite ^/(.*)$ https://{host}/{1} 302", "rewrite ^/(.*)$ https://$host/$1 redirect"),
+            ("rewrite ^/(.*)$ https://{host}/{1} 302", "rewrite ^/(.*)$ https://$host/$1"),
+            ("redirect 307 https://", "return 307 https://$host$request_uri"),
+            ("redirect 308 https://", "return 308 https://$host$request_uri"),
+        ] {
+            let (new, _) = good(&format!(
+                "server {{ listen 80; server_name shop.example.com; {rule}; }}\n\
+                 server {{ listen 443 ssl; server_name shop.example.com; root /shop; }}"
+            ));
+            assert!(new.contains(expected), "{rule}: {new}");
         }
     }
 

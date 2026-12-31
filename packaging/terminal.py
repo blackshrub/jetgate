@@ -1,7 +1,7 @@
 """Runs a command in a terminal of its own and answers it: terminal.py "TEXT=>KEYS"... -- COMMAND...
 
 Waits for each TEXT, then presses KEYS, in which \\r and \\x1b work as in Python. Prints what the terminal has shown without the colors, and
-ends with the code of the command. It is 1 if a TEXT has not come, or if the terminal does not show what somebody types after that.
+ends with the code of the command. SIZE=20x60 makes another one. It is 1 if a TEXT has not come, or if the terminal does not show what somebody types after that.
 """
 
 import fcntl
@@ -20,7 +20,7 @@ process, terminal = pty.fork()
 if process == 0:
     os.environ["TERM"] = "xterm-256color"
     os.execvp(sys.argv[at + 1], sys.argv[at + 1 :])
-fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 110, 0, 0))
+fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", *map(int, os.environ.get("SIZE", "40x110").split("x")), 0, 0))
 shown, seen, end = b"", 0, time.time() + 120
 while time.time() < end:
     if select.select([terminal], [], [], 0.1)[0]:

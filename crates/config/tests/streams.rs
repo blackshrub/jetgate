@@ -98,8 +98,8 @@ fn a_site_says_how_its_connections_go_on() {
     assert_eq!((first.connect, second.connect), (Duration::from_secs(1), Duration::from_secs(3)));
     assert_eq!((first.app, first.logs.len(), second.logs.len()), (second.app, 1, 0));
     // Whoever is let in keeps all others out, and what stands above the sites holds here too.
-    assert!(matches!(first.access[..], [(true, Some(_)), (false, None)]), "{:?}", first.access);
-    assert!(matches!(second.access[..], [(false, Some(_))]), "{:?}", second.access);
+    assert!(matches!(first.access[..], [(true, Some(_), _), (false, None, _)]), "{:?}", first.access);
+    assert!(matches!(second.access[..], [(false, Some(_), _)]), "{:?}", second.access);
     assert_eq!(port(&config, 3306).address.to_string(), "10.0.0.1:3306");
     assert!(port(&config, 3306).proxy && !port(&config, 3307).proxy);
 }

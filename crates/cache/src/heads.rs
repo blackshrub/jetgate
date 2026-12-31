@@ -86,7 +86,9 @@ pub(crate) fn lasting(head: &[u8]) -> Vec<u8> {
 /// The old lines, with those of the new head in place of the ones with the same name.
 pub(crate) fn renewed(old: &[u8], new: &[u8]) -> Vec<u8> {
     let mut all = Vec::with_capacity(old.len() + new.len());
-    for (name, value) in lines(old).filter(|(name, _)| values(new, name).next().is_none()) {
+    // Without a Date on the 304, count from receipt of the validation, not the original response.
+    let keep = |name: &[u8]| !name.eq_ignore_ascii_case(b"date") && values(new, name).next().is_none();
+    for (name, value) in lines(old).filter(|(name, _)| keep(name)) {
         push(&mut all, name, value);
     }
     for (name, value) in lines(new) {

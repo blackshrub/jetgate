@@ -1,5 +1,5 @@
 //! Requests that wait while all applications of a group are at their limit. All workers share the line, and whoever came first is next.
-use super::{Busy, Group, Refused, Tried};
+use super::{Busy, Group, Member, Refused, Tried};
 use crate::runtime::{call, here};
 use std::{
     collections::{HashMap, VecDeque},
@@ -23,11 +23,37 @@ pub struct Queue {
     last: AtomicU64,
 }
 
+/// A member's position and limit in the configuration that admitted a request.
+pub(super) type Members = HashMap<usize, (usize, u32)>;
+
 struct Waiting {
+    members: Arc<Members>,
+    tried: Tried,
     number: u64,
     /// The only one that it waits for, because the visitor stays there. Without this it takes any.
     own: Option<usize>,
     wake: Option<Wake>,
+}
+
+impl Waiting {
+    /// The limit when this request joined the line, if it can use this member.
+    fn limit_at(&self, member: &Member) -> Option<u32> {
+        let id = member.id();
+        let &(n, limit) = self.members.get(&id)?;
+        if self.own.is_some_and(|own| own != id) || self.tried.contains(n) {
+            return None;
+        }
+        if self.own.is_none() && member.health.is_paused() {
+            return None;
+        }
+        Some(limit)
+    }
+
+    /// Reserve a place even if it opens during selection, unless it is above the earlier limit.
+    fn has_priority(&self, member: &Member) -> bool {
+        self.limit_at(member)
+            .is_some_and(|limit| limit == 0 || (member.limit != 0 && member.limit <= limit) || member.health.has_place(limit))
+    }
 }
 
 /// What those in front wait for.
@@ -40,19 +66,30 @@ pub struct Front {
 /// Somebody in the line. When this is dropped, the next one may go on.
 struct Place<'a> {
     queue: &'a Queue,
+    group: &'a Group,
     number: u64,
 }
 
 impl Front {
-    pub(super) fn add(&mut self, own: Option<usize>) {
-        match own {
-            Some(own) if !self.wants(own) => self.wanted.push(own),
-            Some(_) => {}
-            None => self.takes_any = true,
+    /// Reserve only the places that an earlier request can use, including after a reload or retry.
+    fn before(group: &Group, line: &VecDeque<Waiting>, place: usize) -> Self {
+        let mut front = Self::default();
+        if place > 0 {
+            for member in &group.members {
+                if line.range(..place).any(|waiting| waiting.has_priority(member)) {
+                    front.add(member.id());
+                }
+            }
+            front.takes_any = front.wanted.len() == group.members.len();
         }
+        front
     }
 
-    /// Whether somebody in front waits for this one alone.
+    pub(super) fn add(&mut self, member: usize) {
+        self.wanted.push(member);
+    }
+
+    /// Whether somebody in front has priority at this member.
     pub fn wants(&self, member: usize) -> bool {
         self.wanted.contains(&member)
     }
@@ -87,67 +124,53 @@ impl Queue {
     }
 
     /// What everybody in the line waits for.
-    pub fn front(&self) -> Front {
-        let mut front = Front::default();
-        for waiting in self.line().iter() {
-            front.add(waiting.own);
-            if front.takes_any {
-                break;
-            }
-        }
-        front
+    pub fn front(&self, group: &Group) -> Front {
+        let line = self.line();
+        Front::before(group, &line, line.len())
     }
 
     /// Has the first one who can use it look whether there is room at this one.
-    pub fn call(&self, member: usize) {
+    pub fn call(&self, member: &Member) {
         if self.length() == 0 {
             return;
         }
-        let wake = self.line().iter_mut().find(|waiting| waiting.own.is_none_or(|own| own == member)).and_then(|first| first.wake.take());
+        let wake = Self::first(&mut self.line(), member);
         if let Some(wake) = wake {
             wake();
         }
     }
 
-    /// Has everybody look who has nobody in front for the same place.
-    fn call_all_first(&self) {
-        let (mut front, mut wakes) = (Front::default(), Vec::new());
-        for waiting in self.line().iter_mut() {
-            if front.leaves(waiting.own) {
-                wakes.extend(waiting.wake.take());
-            }
-            front.add(waiting.own);
-            if front.takes_any {
-                break;
-            }
-        }
-        wakes.into_iter().for_each(|wake| wake());
+    /// A return can leave the application full under an older, lower limit.
+    fn first(line: &mut VecDeque<Waiting>, member: &Member) -> Option<Wake> {
+        let first =
+            line.iter_mut().find(|waiting| waiting.limit_at(member).is_some_and(|limit| limit == 0 || member.health.has_place(limit)))?;
+        first.wake.take()
     }
 
-    fn line_up(&self, most: usize, own: Option<usize>) -> Option<Place<'_>> {
+    fn line_up<'a>(&'a self, most: usize, own: Option<usize>, group: &'a Group, tried: &Tried) -> Option<Place<'a>> {
+        let members = group.queue_members.get_or_init(|| {
+            let available = group.members.iter().enumerate().filter(|(_, member)| !member.is_down);
+            Arc::new(available.map(|(n, member)| (member.id(), (n, member.limit))).collect())
+        });
         let mut line = self.line();
         if line.len() >= most {
             return None;
         }
         let number = self.last.fetch_add(1, SeqCst);
-        line.push_back(Waiting { number, own, wake: None });
+        line.push_back(Waiting { number, own, wake: None, members: members.clone(), tried: tried.clone() });
         self.length.store(line.len(), SeqCst);
-        Some(Place { queue: self, number })
+        Some(Place { queue: self, group, number })
     }
 }
 
 impl Place<'_> {
     /// Says how to call it from now on, and what it waits for. Returns what those in front of it wait for.
     fn listen(&self, wake: Wake, own: Option<usize>) -> Front {
-        let (mut line, mut front) = (self.queue.line(), Front::default());
-        for waiting in line.iter_mut() {
-            if waiting.number == self.number {
-                (waiting.wake, waiting.own) = (Some(wake), own);
-                break;
-            }
-            front.add(waiting.own);
-        }
-        front
+        let mut line = self.queue.line();
+        let place = line.iter().position(|waiting| waiting.number == self.number).expect("still in line");
+        let waiting = &mut line[place];
+        (waiting.wake, waiting.own) = (Some(wake), own);
+        Front::before(self.group, &line, place)
     }
 }
 
@@ -155,15 +178,20 @@ impl Drop for Place<'_> {
     fn drop(&mut self) {
         let mut line = self.queue.line();
         let Some(place) = line.iter().position(|waiting| waiting.number == self.number) else { return };
-        let mut front = Front::default();
-        line.iter().take(place).for_each(|waiting| front.add(waiting.own));
-        let was_first = line.remove(place).is_some_and(|gone| front.leaves(gone.own));
+        let gone = line.remove(place).unwrap();
         self.queue.length.store(line.len(), SeqCst);
-        drop(line);
-        // It may have been called for room that it does not need, and there may be more room than for one.
-        if was_first {
-            self.queue.call_all_first();
+        if place == line.len() {
+            return;
         }
+        // One call may stand for several returned places. Those ahead may belong to a different configuration.
+        let mut wakes = Vec::new();
+        for member in &self.group.members {
+            if gone.limit_at(member).is_some() {
+                wakes.extend(Queue::first(&mut line, member));
+            }
+        }
+        drop(line);
+        wakes.into_iter().for_each(|wake| wake());
     }
 }
 
@@ -176,18 +204,17 @@ impl Group {
         let id = |own: usize| self.members[own].id();
         let elsewhere = || {
             own_now().ok_or(Refused::Full)?;
-            let front = queue.front();
+            let front = queue.front(self);
             if front.leaves(None) { self.look_behind(&front, key, tried) } else { Err(Refused::Full) }
         };
-        let Some(place) = queue.line_up(*most, own_now().map(id)) else { return elsewhere() };
+        let Some(place) = queue.line_up(*most, own_now().map(id), self, tried) else { return elsewhere() };
         let until = here().now() + time.as_millis() as u64;
-        let mut is_late = false;
         loop {
             let (call, wake) = call();
             let own = own_now();
             // Whoever ends between this look and the last one has called nobody. That is why it looks after it can be called.
             let front = place.listen(Box::new(wake), own.map(id));
-            if front.leaves(own.map(id)) || is_late {
+            if front.leaves(own.map(id)) {
                 let chosen = match own {
                     Some(own) => self.take(own).ok_or(Refused::Full),
                     None => self.look_behind(&front, key, tried),
@@ -204,7 +231,93 @@ impl Group {
             }
             here().limit(left.min(LOOK_AGAIN));
             // The first one may wait for another application than the rest, so everybody looks now and then.
-            is_late = call.wait().await.is_err();
+            let _ = call.wait().await;
         }
+    }
+}
+
+#[test]
+fn a_periodic_check_does_not_pass_the_first_waiter() {
+    use super::{Names, single};
+    use crate::runtime::tests::in_both;
+    use std::rc::Rc;
+
+    in_both(|| async {
+        let mut group = single("127.0.0.1:8078", &Names::default()).unwrap();
+        let queue = Arc::new(Queue::default());
+        let member = Rc::get_mut(&mut group.members[0]).unwrap();
+        member.limit = 1;
+        member.queue = Some(queue.clone());
+        group.queue = Some((queue.clone(), 2, LOOK_AGAIN + Duration::from_millis(20)));
+        for own in [None, Some(0)] {
+            let busy = Busy::new(&group.members[0]).unwrap();
+            let first = queue.line_up(2, own.map(|_| group.members[0].id()), &group, &Tried::default()).unwrap();
+            // The first worker has been called but has not run yet.
+            drop(busy);
+            assert!(matches!(group.wait(b"", &Tried::default(), own).await, Err(Refused::Full)));
+            drop(first);
+            assert!(group.choose(b"", &Tried::default(), own).is_ok());
+        }
+    });
+}
+
+#[cfg(test)]
+mod reload {
+    use super::*;
+    use crate::application::{Names, single};
+    use std::{rc::Rc, sync::mpsc};
+
+    fn group(queue: &Arc<Queue>, address: &str, limit: u32) -> Group {
+        let mut group = single(address, &Names::default()).unwrap();
+        let member = Rc::get_mut(&mut group.members[0]).unwrap();
+        member.limit = limit;
+        member.queue = Some(queue.clone());
+        group
+    }
+
+    fn waiting<'a>(queue: &'a Queue, group: &'a Group) -> (Place<'a>, mpsc::Receiver<()>) {
+        let place = queue.line_up(3, None, group, &Tried::default()).unwrap();
+        let (send, received) = mpsc::channel();
+        place.listen(
+            Box::new(move || {
+                let _ = send.send(());
+            }),
+            None,
+        );
+        (place, received)
+    }
+
+    #[test]
+    fn returning_a_place_calls_the_first_whose_limit_allows_it() {
+        let queue = Arc::new(Queue::default());
+        let old = group(&queue, "127.0.0.1:8079", 1);
+        let first = Busy::new(&old.members[0]).unwrap();
+        let (_old, before) = waiting(&queue, &old);
+        let new = group(&queue, "127.0.0.1:8079", 2);
+        let second = Busy::new(&new.members[0]).unwrap();
+        let (_new, after) = waiting(&queue, &new);
+        drop(first);
+        assert_eq!(after.try_recv(), Ok(()));
+        assert!(before.try_recv().is_err());
+        drop(second);
+        assert_eq!(before.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn two_places_returned_together_reach_both_waiters_for_a_new_member() {
+        let queue = Arc::new(Queue::default());
+        let old = group(&queue, "127.0.0.1:8081", 1);
+        let _held = Busy::new(&old.members[0]).unwrap();
+        let (_old, before) = waiting(&queue, &old);
+        let new = group(&queue, "127.0.0.1:8082", 2);
+        let busy = [0, 1].map(|_| Busy::new(&new.members[0]).unwrap());
+        let (first, one) = waiting(&queue, &new);
+        let (_second, two) = waiting(&queue, &new);
+        drop(busy);
+        assert_eq!(one.try_recv(), Ok(()));
+        let _taken = Busy::new(&new.members[0]).unwrap();
+        drop(first);
+        assert_eq!(two.try_recv(), Ok(()));
+        assert!(before.try_recv().is_err());
     }
 }

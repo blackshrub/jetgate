@@ -10,7 +10,7 @@ use crate::{
     runtime::{here, sleep},
     say,
     shares::{Share, Shares},
-    token,
+    token, why,
 };
 use ::signin::{Attempt, Exchange, Expected, Provider, Purpose, Seal, Session, printable};
 use aws_lc_rs::{
@@ -71,6 +71,9 @@ const PAUSE: Duration = Duration::from_millis(20);
 const ANSWER: usize = 1 << 18;
 /// When the log last heard of somebody without an open sign-in. Anybody can cause that line, so it takes the place of no other.
 static STRAYS: AtomicU64 = AtomicU64::new(0);
+
+/// Why nobody gets in without TLS.
+const BY_HTTP: &str = "The request came over http, and a session travels only over https.";
 
 /// What somebody reads whose sign-in did not work, or who signs out: the status, what has happened, and more about it. Nothing that they
 /// or the provider have sent is in it.
@@ -219,10 +222,16 @@ fn answer<'s>(known: &mut Known<'s>, rule: &'s Arc<SignIn>) -> Next<'s> {
              this way. Send visitors to https.",
             rule.issuer
         ));
+        why::because(known, why::Kind::SignIn, Some(rule.at), BY_HTTP);
         return Next::Refuse(403);
     }
-    if door.session(known, rule).is_some() {
-        return sentence(403, "You are signed in, but this page is not open to your account.");
+    if let Some(session) = door.session(known, rule) {
+        let missing = missing(&session, rule).unwrap_or_default();
+        let detail = format!("Signed in with {}, but the account has none of the values that \"for {missing}\" names.", rule.issuer);
+        why::because(known, why::Kind::SignIn, Some(rule.at), detail);
+        why::note(known, 403);
+        let number = number(known).map(|number| format!("\nReference number: {number}")).unwrap_or_default();
+        return sentence(403, &format!("You are signed in, but this page is not open to your account.{number}"));
     }
     // The way back never leads to the provider again, or a browser would go in circles.
     let back = way_back(known, rule).filter(|_| is_for_a_page(known) && known.path() != rule.back.as_bytes());
@@ -275,6 +284,8 @@ pub async fn come_back<'s>(known: &mut Known<'s>) -> Next<'s> {
     write_field(b"referrer-policy", b"no-referrer", &mut known.extra);
     let Some(origin) = origin(known).filter(|_| is_safe(known)) else {
         note(&STRAYS, "Somebody came back from the provider of a login over http. A session travels only over https.");
+        let at = backs(known).first().map(|rule| rule.at);
+        why::because(known, why::Kind::SignIn, at, BY_HTTP);
         return Next::Refuse(403);
     };
     let Some((rule, door, attempt)) = open_attempt(known) else {
@@ -285,10 +296,10 @@ pub async fn come_back<'s>(known: &mut Known<'s>) -> Next<'s> {
         // The provider has signed them out. Not every one sends the state along.
         let is_bare = ["code", "error", "state"].into_iter().all(|name| known.fields(name).next().is_none());
         if is_bare || field(known, "state").as_deref() == Some(SIGNED_OUT) {
-            return page(&OUT, "Sign in again", "/");
+            return page(known, &OUT, "Sign in again", "/");
         }
         note(&STRAYS, "Somebody came back from the provider of a login without an open sign-in.");
-        return page(&OVER, "Try again", &format!("{origin}/"));
+        return page(known, &OVER, "Try again", &format!("{origin}/"));
     };
     set_cookie(known, &name_of(&attempt.state), "", 0);
     let wanted = format!("{origin}{}", attempt.wanted);
@@ -296,7 +307,13 @@ pub async fn come_back<'s>(known: &mut Known<'s>) -> Next<'s> {
         Ok(()) => Next::Move(303, wanted.into_bytes()),
         Err((what, why)) => {
             door.say(&format!("Somebody could not sign in with {}: {why}", rule.issuer));
-            page(&what, "Try again", &wanted)
+            if what.0 == 403 {
+                // What the provider says about it stands in the log. It came in the address, so it may be anything.
+                let detail = format!("{} did not let them in, or they stopped there.", rule.issuer);
+                why::because(known, why::Kind::SignIn, Some(rule.at), detail);
+                why::note(known, 403);
+            }
+            page(known, &what, "Try again", &wanted)
         }
     }
 }
@@ -306,11 +323,13 @@ pub async fn sign_out<'s>(known: &mut Known<'s>) -> Next<'s> {
     write_field(b"cache-control", b"no-store", &mut known.extra);
     let Some(origin) = origin(known).filter(|_| is_safe(known)) else {
         note(&STRAYS, "Somebody wanted to sign out over http. A session travels only over https.");
+        let at = rules(known).next().map(|rule| rule.at);
+        why::because(known, why::Kind::SignIn, at, BY_HTTP);
         return Next::Refuse(403);
     };
     // Nobody signs out by a link that they did not expect. A click on this page comes from the site itself.
     if known.header(b"sec-fetch-site").any(|from| from == b"cross-site") {
-        return page(&SURE, "Sign out", LEAVE);
+        return page(known, &SURE, "Sign out", LEAVE);
     }
     let found = rules(known).find_map(|rule| {
         let door = door(known, rule)?;
@@ -319,13 +338,13 @@ pub async fn sign_out<'s>(known: &mut Known<'s>) -> Next<'s> {
         Some((rule, door))
     });
     set_cookie(known, SESSION, "", 0);
-    let Some((rule, door)) = found else { return page(&OUT, "Sign in again", "/") };
+    let Some((rule, door)) = found else { return page(known, &OUT, "Sign in again", "/") };
     // Right after a start the provider may not have answered yet.
     door.has_answer().await;
     let (back, provider) = (origin + &rule.back, door.source.provider().and_then(Result::ok));
     match provider.and_then(|provider| provider.way_out(&rule.client, &back, SIGNED_OUT)) {
         Some(address) => Next::Move(303, address.into_bytes()),
-        None => page(&OUT_HERE, "Sign in again", "/"),
+        None => page(known, &OUT_HERE, "Sign in again", "/"),
     }
 }
 
@@ -340,8 +359,14 @@ fn end(sum: [u8; 32], until: u64) {
     }
 }
 
-fn page(page: &Page, link: &str, to: &str) -> Next<'static> {
-    Next::Say(page.0, "text/html", errors::signed_out(page.0, page.1, page.2, link, to))
+/// Makes one of these pages, with the number if somebody was refused.
+fn page(known: &Known, page: &Page, link: &str, to: &str) -> Next<'static> {
+    Next::Say(page.0, "text/html", errors::signed_out(page.0, page.1, page.2, link, to, number(known)))
+}
+
+/// The number that a refusal has got.
+fn number(known: &Known) -> Option<u64> {
+    known.why.as_ref()?.number
 }
 
 /// The rules of this site.
@@ -655,7 +680,12 @@ fn origin(known: &Known) -> Option<String> {
 
 /// Whether somebody is one of those that `for` names.
 fn is_meant(session: &Session, rule: &SignIn) -> bool {
-    rule.needs.iter().all(|(name, wanted)| {
+    missing(session, rule).is_none()
+}
+
+/// The first claim that `for` wants and that has none of the right values.
+fn missing<'r>(session: &Session, rule: &'r SignIn) -> Option<&'r str> {
+    let has = |(name, wanted): &&(String, Vec<String>)| {
         let is_wanted = |text: &str| wanted.iter().any(|one| one == text);
         match name.as_str() {
             "sub" => is_wanted(&session.sub),
@@ -666,7 +696,8 @@ fn is_meant(session: &Session, rule: &SignIn) -> bool {
                 one => token::text(one).is_some_and(is_wanted),
             }),
         }
-    })
+    };
+    rule.needs.iter().find(|need| !has(need)).map(|(name, _)| name.as_str())
 }
 
 /// What `{login}` and `{login.NAME}` stand for. Nothing in it begins a line of its own.

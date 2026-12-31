@@ -38,7 +38,7 @@ impl Web {
         let mut kinds = known.header(b"content-type");
         let (Some(kind), None, b"POST") = (kinds.next(), kinds.next(), known.method()) else { return None };
         let (form, kind) = grpcweb::form(kind)?;
-        Some(Self { form, wanted: grpcweb::wanted(form, known.header(b"accept").next()), kind })
+        Some(Self { form, wanted: grpcweb::wanted(form, known.header(b"accept")), kind })
     }
 
     /// Whether this field of the request is about the way between the browser and here, which ends here.
@@ -252,8 +252,7 @@ pub async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s 
         }
         tries += 1;
         let is_wanted = retry.on_failure || retry.statuses.contains(&status);
-        let has_time = retry.time.is_zero() || here().now() - started < retry.time.as_millis() as u64;
-        if !is_untouched || !is_wanted || !has_time || tries >= most {
+        if !is_untouched || !is_wanted || !super::in_time(started, retry.time) || tries >= most {
             return refuse(client, plan, app, (is_call.then_some((code, sentence)), packs), status).await;
         }
         tried.insert(number);
@@ -423,7 +422,7 @@ async fn pass_answer(
     (reply.status, reply.head) = (status, here().now() - started);
     reply.connected = marks.connected.get().unwrap_or_default();
     reply.count(is_copy);
-    reply.member.iter().for_each(|member| member.health.has_answered());
+    super::note_answer(&plan.known);
     let mut text = Text::new();
     let _ = write!(text, "HTTP/1.1 {status} {}\r\n", http::reason(status));
     let is_web = marks.packs.get().is_some();

@@ -32,6 +32,16 @@ struct Row<'a> {
 }
 
 impl Row<'_> {
+    /// How it is, for scripts.
+    fn word(&self) -> &'static str {
+        match self.health.state().0 {
+            _ if self.about.down => "down",
+            State::Well => "well",
+            State::Out(_) => "out",
+            State::Unsure => "unsure",
+        }
+    }
+
     /// Whether requests go there, and nothing speaks against it.
     fn can_answer(&self) -> bool {
         !self.about.down && !self.health.is_paused() && self.health.state().0 == State::Well
@@ -98,7 +108,18 @@ pub(super) fn file(kind: &str, config: &Path) -> PathBuf {
 /// Goes on without the applications that were paused when the server ran last.
 pub(super) fn remember(path: &Path, config: &Config) {
     let known: BTreeSet<String> = config.groups.iter().flat_map(|group| &group.members).map(|member| written(&member.address)).collect();
-    let text = fs::read_to_string(file(PAUSED, path)).unwrap_or_default();
+    let file = file(PAUSED, path);
+    let text = match fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => {
+            say::warning!(
+                "Cannot read {}: {e}. No pauses were restored. Check jetgate apps and pause the affected servers again.",
+                file.display()
+            );
+            return;
+        }
+    };
     let paused = text.lines().filter_map(|line| line.rsplit_once(' '));
     for (address, since) in paused.filter(|(address, _)| known.contains(*address)) {
         if since == health::ENDED {
@@ -112,17 +133,19 @@ pub(super) fn remember(path: &Path, config: &Config) {
 }
 
 fn save(path: &Path) -> Result<(), String> {
-    let (file, paused) = (file(PAUSED, path), health::paused());
+    let (file, paused) = (file(PAUSED, path), health::list());
     let result = if paused.is_empty() {
         fs::remove_file(&file).or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
     } else {
-        let new = file.with_extension("new");
+        // A configuration can itself end in .new. Its encoded absolute path always starts with %2f.
+        let new = file.with_file_name(format!(".paused-{}", std::process::id()));
         let folder = file.parent().map_or(Ok(()), fs::create_dir_all);
-        folder.and_then(|()| fs::write(&new, health::list())).and_then(|()| fs::rename(&new, &file))
+        folder.and_then(|()| fs::write(&new, paused)).and_then(|()| fs::rename(&new, &file)).inspect_err(|_| {
+            let _ = fs::remove_file(&new);
+        })
     };
     result.map_err(|e| {
-        let cure = "Start jetgate as root, or with JETGATE_STATE=FOLDER for a folder of its own";
-        format!("After the next start, nothing will be known of this, because {} cannot be written: {e}. {cure}.\n", file.display())
+        format!("The saved pauses are out of date because {} cannot be written: {e}. Restore write access and run the command again before restarting.\n", file.display())
     })
 }
 
@@ -137,8 +160,16 @@ impl Keeper {
         row.health.busy() + self.held(&health::in_group(row.group, &row.address))
     }
 
-    pub(super) fn apps(&self) -> Result<String, String> {
-        let (rows, paused) = (rows(&self.live.config), health::paused());
+    pub(super) fn apps(&self, json: bool) -> Result<String, String> {
+        let rows = rows(&self.live.config);
+        let mut lost: Vec<(usize, &str)> = rows.iter().map(|row| (row.number, row.group)).collect();
+        lost.dedup();
+        lost.retain(|(number, _)| !can_answer(&rows, *number, ""));
+        if json {
+            let out = self.apps_json(&rows);
+            return if lost.is_empty() { Ok(out) } else { Err(out) };
+        }
+        let paused = health::paused();
         if rows.is_empty() {
             return Ok("No site here has an application behind it.\n".to_owned());
         }
@@ -157,9 +188,6 @@ impl Keeper {
         if !paused.is_empty() {
             out += "\nSend requests to one that is paused again with: jetgate resume ADDRESS\n";
         }
-        let mut lost: Vec<(usize, &str)> = rows.iter().map(|row| (row.number, row.group)).collect();
-        lost.dedup();
-        lost.retain(|(number, _)| !can_answer(&rows, *number, ""));
         let mut lost: Vec<&str> = lost.into_iter().map(|(_, group)| group).collect();
         lost.dedup();
         if lost.is_empty() {
@@ -169,16 +197,11 @@ impl Keeper {
     }
 
     /// The same for scripts.
-    pub(super) fn apps_json(&self) -> String {
+    fn apps_json(&self, rows: &[Row]) -> String {
         let paused = health::paused();
         let one = |row: &Row| {
-            let (state, since, why) = row.health.state();
-            let state = match state {
-                _ if row.about.down => "down",
-                State::Well => "well",
-                State::Out(_) => "out",
-                State::Unsure => "unsure",
-            };
+            let (_, since, why) = row.health.state();
+            let state = row.word();
             let number = |number: Option<u64>| number.map_or("null".to_owned(), |number| number.to_string());
             format!(
                 "{{\"address\":{},\"group\":{},\"state\":\"{state}\",\"since\":{},\"why\":{},\"paused\":{},\"backup\":{},\"requests\":{}}}",
@@ -191,8 +214,17 @@ impl Keeper {
                 self.under_way(row)
             )
         };
-        let all: Vec<String> = rows(&self.live.config).iter().map(one).collect();
+        let all: Vec<String> = rows.iter().map(one).collect();
         format!("{{\"applications\":[{}]}}\n", all.join(","))
+    }
+
+    /// The same for `jetgate top`, one in a line. One in several groups has several lines.
+    pub(super) fn apps_lines(&self) -> String {
+        let line = |row: &Row| {
+            let why = row.health.state().2.replace(|c: char| c.is_control(), " ");
+            format!("application {} {} {why}\n", row.word(), row.address)
+        };
+        rows(&self.live.config).iter().map(line).collect::<BTreeSet<_>>().into_iter().collect()
     }
 
     /// The whole address of the application that somebody means. Its port is enough if no other one has it.
@@ -241,9 +273,7 @@ impl Keeper {
             let _ = write!(said, " It still works on {}.", count(busy as usize, "request"));
         }
         said.push('\n');
-        if let Err(why) = save(&self.place.path) {
-            said += &why;
-        }
+        save(&self.place.path).map_err(|why| format!("{said}{why}"))?;
         Ok(said)
     }
 
@@ -258,10 +288,8 @@ impl Keeper {
         self.shared.wake();
         self.tell_older(&format!("end {address}"));
         say::info!("{address} does not go on with what it had ({left}), because somebody has said \"jetgate pause --end\"");
-        let mut said = format!("Ended there: {left}.\n");
-        if let Err(why) = save(&self.place.path) {
-            said += &why;
-        }
+        let said = format!("Ended there: {left}.\n");
+        save(&self.place.path).map_err(|why| format!("{said}{why}"))?;
         Ok(said)
     }
 
@@ -269,6 +297,8 @@ impl Keeper {
         // It may be gone from the configuration since then.
         let address = if health::paused().contains_key(text) { text.to_owned() } else { self.meant(text)? };
         if !health::resume(&address) {
+            // A previous resume may have taken effect but failed to update the file.
+            save(&self.place.path)?;
             return Ok(format!("{address} was not paused. See how it is with: jetgate apps\n"));
         }
         self.tell_older(&format!("resume {address}"));
@@ -278,9 +308,7 @@ impl Keeper {
         if let Some((State::Out(None), _, why)) = rows.iter().find(|row| row.address == address).map(|row| row.health.state()) {
             said = format!("{address} gets requests again as soon as its checks pass. At the moment they do not: {why}\n");
         }
-        if let Err(why) = save(&self.place.path) {
-            said += &why;
-        }
+        save(&self.place.path).map_err(|why| format!("{said}{why}"))?;
         Ok(said)
     }
 

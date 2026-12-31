@@ -13,6 +13,7 @@ use crate::{
     signature, signin,
     token::Checked,
     told::Told,
+    why::Why,
 };
 use config::{
     model::{Answer, Area, Ask, CopyTo, Folder, Links, Purge, Settings, Signed, Site, To, Token},
@@ -219,6 +220,8 @@ pub struct Known<'s> {
     /// What the check of the name and the password has found.
     pub login: crate::login::Found<'s>,
     depth: Cell<u8>,
+    /// Why it was refused, if it was.
+    pub why: Option<Box<Why>>,
 }
 
 /// With these a visitor asks for a part, or only for something that is new.
@@ -361,6 +364,8 @@ pub struct Within {
     pub deep: u8,
     /// So many parts may still be fetched for the visitor, for all these pages together.
     pub left: Rc<Cell<u32>>,
+    /// A local file shares its variables with the page even when its output is captured.
+    pub variables: Option<Rc<RefCell<includes::Variables>>>,
 }
 
 /// What a request that goes out beside another one knows from it.
@@ -495,6 +500,7 @@ impl<'s> Known<'s> {
             token: RefCell::default(),
             login: None,
             depth: Cell::new(0),
+            why: None,
         }
     }
 
@@ -645,6 +651,13 @@ impl<'s> Known<'s> {
         // Most of the names that are asked for are not there.
         let is_there = self.names & http::mark(name) != 0;
         self.places.lines(&self.head).take_while(move |_| is_there).filter_map(move |line| http::value(line, name))
+    }
+
+    /// A field that may occur only once.
+    pub fn single_header<'a>(&'a self, name: &'a [u8]) -> Option<&'a [u8]> {
+        let mut values = self.header(name);
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
     }
 
     pub fn set(&mut self, slot: usize, text: Vec<u8>) {

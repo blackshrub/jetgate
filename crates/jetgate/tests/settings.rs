@@ -16,6 +16,17 @@ fn site(lines: &str) -> Server {
 }
 
 #[test]
+fn responses_without_content_end_after_the_headers() {
+    let server = Server::answering("/empty { respond 204 unused }\n/reset { respond 205 unused }\n/same { respond 304 unused }", None);
+    for (path, status) in [("/empty", 204), ("/reset", 205), ("/same", 304)] {
+        let answer = ask(&server, path, "");
+        assert!(answer.starts_with(&format!("HTTP/1.1 {status} ")) && answer.ends_with("\r\n\r\n"), "{answer}");
+        assert_eq!(answer.contains("content-length: "), status == 205, "{answer}");
+        assert!(!answer.contains("content-type: "), "{answer}");
+    }
+}
+
+#[test]
 fn files_come_as_browsers_want_them() {
     let files = [
         ("www/index.html", "<h1>home"),
@@ -61,6 +72,30 @@ fn files_come_as_browsers_want_them() {
     while !ask(&server, "/a.txt", "").ends_with("\r\n\r\nnew") {
         assert!(start.elapsed() < PATIENCE, "the old file is still shown");
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn an_equal_size_edit_in_the_same_second_changes_the_tag() {
+    let config = "workers 1\nexample.org {\nlisten 127.0.0.1:0\nrules off\nfiles www\n}";
+    let server = Server::with(config, &[("www/a.txt", "first")]);
+    let path = server.folder.join("www/a.txt");
+    let update = |millis: u32| {
+        let time = std::time::UNIX_EPOCH + Duration::new(1_700_000_000, millis * 1_000_000);
+        fs::File::open(&path).unwrap().set_modified(time).unwrap();
+    };
+    update(100);
+    let first = ask(&server, "/a.txt", "");
+    let tag = first.lines().find_map(|line| line.strip_prefix("etag: ")).unwrap();
+    fs::write(&path, "other").unwrap();
+    update(800);
+    let start = Instant::now();
+    while server.get("/a.txt").1 != b"other" {
+        assert!(start.elapsed() < PATIENCE, "the old file is still shown");
+        thread::sleep(Duration::from_millis(20));
+    }
+    for test in [format!("If-None-Match: {tag}\r\n"), format!("If-Range: {tag}\r\nRange: bytes=2-\r\n")] {
+        has(&ask(&server, "/a.txt", &test), &["200 OK", "\r\n\r\nother"]);
     }
 }
 
@@ -1034,7 +1069,10 @@ fn what_nginx_never_sends_stays_here() {
     ] {
         let answer = server.send(&format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"));
         let (is, body) = parts(&answer);
-        assert_eq!((is, &*String::from_utf8_lossy(&body)), (status, text), "{host}{path}");
+        // The number of a refusal may follow.
+        let body = String::from_utf8_lossy(&body);
+        let body = body.split_inclusive('\n').filter(|line| !line.starts_with("Reference number: ")).collect::<String>();
+        assert_eq!((is, &*body), (status, text), "{host}{path}");
     }
     let _ = fs::remove_dir_all(folder);
 }

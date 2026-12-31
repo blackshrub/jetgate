@@ -28,6 +28,9 @@ page() { curl -s --max-time 5 -H "Host: $1" "http://127.0.0.1${2:-/}"; }
 is() { [ "$1" = "$2" ] || fail "\"$1\" instead of \"$2\""; }
 ask() { python3 /terminal.py "$@"; }
 untouched() { is "$(ls -A /etc/jetgate/sites)" ""; cmp /first.conf /etc/jetgate/jetgate.conf; }
+# Its own first page has gone to make room for the sites.
+untouched_but_start_page() { is "$(ls -A /etc/jetgate/sites)" ""; }
+wait_for() { n=0; until [ "$(page "$1")" = "$2" ]; do n=$((n + 1)); [ $n -lt 50 ] || fail "$1 does not answer $2"; sleep 0.1; done; }
 app() { mkdir -p /opt/app && echo app >/opt/app/index.html && systemd-run -q python3 -m http.server "$1" --directory /opt/app; until curl -s "http://127.0.0.1:$1" >/dev/null; do sleep 0.1; done; }
 nginx_site() {
   printf 'server { listen 80; server_name one.example.com; location / { return 200 one; } }\n' >/etc/nginx/conf.d/sites.conf
@@ -111,20 +114,22 @@ CASE
 cat >"$work/nginx" <<'CASE'
 nginx_site
 ! jetgate setup shop.example.com 3000 </dev/null >/said 2>&1 || fail 'two servers on one port'
-has /said 'nginx answers on port 80' 'jetgate setup /etc/nginx/nginx.conf'
-! jetgate setup /etc/nginx/nginx.conf </dev/null >/said 2>&1 || fail 'nobody has agreed'
+has /said 'nginx answers on port 80' 'jetgate switch'
+! jetgate switch </dev/null >/said 2>&1 || fail 'nobody has chosen'
+has /said 'one.example.com' '--all --yes'
+! jetgate switch --all </dev/null >/said 2>&1 || fail 'nobody has agreed'
 has /said '--yes'
 untouched
-ask 'happen?=>\r' 'ahead=>\r' -- jetgate setup >/said
+ask 'happen?=>\r' 'take over?=>\r' 'ahead?=>\r' -- jetgate setup >/said
 is "$(page one.example.com)" one
 is "$(systemctl is-active nginx jetgate | tr '\n' ' ')" 'inactive active '
 is "$(systemctl is-enabled nginx jetgate | tr '\n' ' ')" 'disabled enabled '
 systemctl restart jetgate
 is "$(page one.example.com)" one
-# The way back that it has told.
-sh -c "$(sed -n 's/.*Back to nginx: //p' /said)"
+ask 'back?=>\r' -- jetgate switch back >/said
 is "$(page one.example.com)" one
 is "$(systemctl is-active nginx jetgate | tr '\n' ' ')" 'active inactive '
+untouched_but_start_page
 CASE
 
 cat >"$work/return" <<'CASE'
@@ -132,16 +137,16 @@ nginx_site
 mkdir -p /etc/systemd/system/jetgate.service.d
 printf '[Service]\nExecStart=\nExecStart=/bin/sh -c "echo a reason; exit 1"\nRestart=no\n' >/etc/systemd/system/jetgate.service.d/broken.conf
 systemctl daemon-reload
-! jetgate setup /etc/nginx/nginx.conf --yes </dev/null >/said 2>&1 || fail 'it says that all is well'
+! jetgate switch --all --yes </dev/null >/said 2>&1 || fail 'it says that all is well'
 has /said 'a reason' 'nginx answers again'
 is "$(page one.example.com)" one
 is "$(systemctl is-active nginx) $(systemctl is-enabled nginx) $(systemctl is-enabled jetgate || true)" 'active enabled disabled'
 untouched
-# A line that jetgate does not know is said before anything stops.
-echo 'no_such_line on;' >>/etc/nginx/conf.d/sites.conf
-! jetgate setup /etc/nginx/nginx.conf --yes </dev/null >/said 2>&1 || fail 'it does not know that line'
-has /said 'sites.conf:2:1' 'no_such_line' 'Nothing was changed'
-is "$(systemctl is-active nginx)" active
+# A site with a line that jetgate does not know stays, and the others can move.
+rm /etc/systemd/system/jetgate.service.d/broken.conf && systemctl daemon-reload
+echo 'server { listen 80; server_name two.example.com; no_such_line on; }' >/etc/nginx/conf.d/two.conf
+! jetgate switch </dev/null >/said 2>&1 || fail 'nobody has chosen'
+has /said 'two.example.com' 'cannot move' 'no_such_line' 'two.conf:1'
 CASE
 
 cat >"$work/apache" <<'CASE'
@@ -150,6 +155,34 @@ systemctl enable -q --now apache2
 jetgate setup /etc/apache2/apache2.conf --yes </dev/null >/said 2>&1 || { cat /said; fail 'not moved'; }
 is "$(page localhost)" '<h1>of apache</h1>'
 is "$(systemctl is-active apache2) $(systemctl is-enabled apache2)" 'inactive disabled'
+jetgate switch back --yes </dev/null >/said 2>&1
+is "$(systemctl is-active apache2) $(systemctl is-enabled apache2)" 'active enabled'
+CASE
+
+# Some sites move, the others stay with nginx, which has other ports from then on.
+cat >"$work/some" <<'CASE'
+nginx_site
+printf 'server { listen 80; server_name two.example.com; return 200 "two $remote_addr $server_port"; }\n' >/etc/nginx/conf.d/two.conf
+systemctl reload nginx
+sum=$(cat /etc/nginx/nginx.conf /etc/nginx/conf.d/* | sha256sum)
+jetgate switch one.example.com --yes </dev/null >/said 2>&1 || { cat /said; fail 'not moved'; }
+is "$(cat /etc/nginx/nginx.conf /etc/nginx/conf.d/* | sha256sum)" "$sum"
+is "$(systemctl is-active nginx jetgate | tr '\n' ' ')" 'active active '
+is "$(page one.example.com)" one
+is "$(page two.example.com)" 'two 127.0.0.1 80'
+# A new site in the files of nginx is there by itself. A mistake changes nothing.
+echo 'server { listen 80; server_name new.example.com; location / { return 200 new; } }' >/etc/nginx/conf.d/new.conf
+wait_for new.example.com new
+echo 'nonsense' >/etc/nginx/conf.d/wrong.conf; sleep 1
+is "$(page new.example.com)" new
+rm /etc/nginx/conf.d/wrong.conf
+jetgate switch --all --yes </dev/null >/said 2>&1 || { cat /said; fail 'the rest has not moved'; }
+is "$(systemctl is-active nginx jetgate | tr '\n' ' ')" 'inactive active '
+is "$(page one.example.com) $(page two.example.com) $(page new.example.com)" 'one two 127.0.0.1 80 new'
+jetgate switch back --yes </dev/null >/said 2>&1
+is "$(page one.example.com) $(page two.example.com)" 'one two 127.0.0.1 80'
+is "$(systemctl is-active nginx jetgate | tr '\n' ' ')" 'active inactive '
+[ ! -e /etc/nginx/nginx.conf.jetgate ] && ! systemctl cat nginx | grep -q jetgate || fail 'something is left behind'
 CASE
 
 cat >"$work/firewall" <<'CASE'
@@ -179,6 +212,6 @@ try() {
 }
 
 failed=0 waiting=''
-for case in ${2:-ask address leave line php nginx return apache firewall}; do try "$case" & waiting="$waiting $!"; done
+for case in ${2:-ask address leave line php nginx some return apache firewall}; do try "$case" & waiting="$waiting $!"; done
 for one in $waiting; do wait "$one" || failed=1; done
 exit $failed

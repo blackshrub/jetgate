@@ -1,0 +1,710 @@
+//! `jetgate switch`: moves sites of the other web servers here, those that somebody ticks, and back again.
+use super::{
+    Changes, DOCS,
+    around::{self, Care},
+    beside::{self, Beside},
+    check, fail,
+    found::{self, One, Source},
+    give_up, go, running,
+    screen::{Row, Screen, Tick},
+};
+use crate::{USUAL, certificates};
+use config::{report::count, tree};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{Read, Write as _},
+    net::{Ipv4Addr, TcpStream},
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+use tokens::json::quote;
+
+/// How long the new server has until each site answers as before.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// What somebody wants, as it stands on the command line.
+pub struct Wish<'a> {
+    pub words: &'a [String],
+    /// Every site that can move.
+    pub all: bool,
+    pub is_agreed: bool,
+    pub json: bool,
+}
+
+pub fn run(wish: &Wish) -> bool {
+    // SAFETY: this call only reads.
+    if unsafe { libc::geteuid() } != 0 {
+        fail("This reads the certificates of other servers and starts and stops them, so it needs root: sudo jetgate switch");
+    }
+    let screen = Screen::open();
+    match wish.words {
+        [word, service] if word == "copy" => return beside::copy(service),
+        [word, service] if word == "follow" => return beside::follow(service),
+        _ => {}
+    }
+    if wish.words == ["back"] {
+        return back(&screen, wish.is_agreed);
+    }
+    let (files, names): (Vec<&String>, Vec<&String>) = wish.words.iter().partition(|word| word.contains('/') || Path::new(word).is_file());
+    let mut sources = found::all();
+    if !files.is_empty() {
+        sources = files.iter().map(|file| of(&mut sources, Path::new(file))).collect();
+    }
+    if wish.json {
+        println!("{}", json(&sources));
+        return true;
+    }
+    println!("\n  {}  {}\n", screen.badge(" jetgate switch "), screen.quiet("Moves sites from other web servers. Ctrl+C ends it."));
+    if sources.iter().all(|source| source.sites.is_empty()) {
+        return nothing(&screen, &sources);
+    }
+    let mut rows = rows(&sources);
+    for name in &names {
+        if !rows.iter().any(|(_, place)| names_at(&sources, *place).any(|one| one == name.as_str())) {
+            fail(format_args!("No server here has a site with the name {name}. See all of them with: jetgate switch"));
+        }
+    }
+    if !names.is_empty() {
+        for (row, place) in rows.iter_mut().filter(|(row, _)| row.tick == Tick::On || row.tick == Tick::Off) {
+            row.tick = if names_at(&sources, *place).any(|one| names.iter().any(|name| *name == one)) { Tick::On } else { Tick::Off };
+        }
+    } else if !wish.all && files.is_empty() && screen.is_there() {
+        let twins = twins(&sources, &rows);
+        let (mut shown, places): (Vec<Row>, Vec<_>) = rows.into_iter().unzip();
+        screen.tick("Which sites should jetgate take over?", &mut shown, |at| twins[at].clone());
+        rows = shown.into_iter().zip(places).collect();
+    } else if !wish.all && files.is_empty() {
+        list(&screen, &rows);
+        screen.warn(
+            "Nobody can choose here, so nothing was changed. Say it in one line: jetgate switch --all --yes, or with the names of sites",
+        );
+        return false;
+    }
+    let chosen: Vec<(usize, usize)> =
+        rows.iter().filter(|(row, _)| row.tick == Tick::On).filter_map(|(_, (source, site))| Some((*source, (*site)?))).collect();
+    if chosen.is_empty() {
+        println!("  Nothing was changed.");
+        return false;
+    }
+    move_them(&screen, &sources, &chosen, wish.is_agreed)
+}
+
+/// The server with these files, or only the files if none runs with them.
+fn of(sources: &mut Vec<Source>, file: &Path) -> Source {
+    let file = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+    match sources.iter().position(|source| source.path == file) {
+        Some(at) => sources.remove(at),
+        None => found::of_file(&file),
+    }
+}
+
+/// Nobody has a site that could move.
+fn nothing(screen: &Screen, sources: &[Source]) -> bool {
+    for source in sources {
+        let place = if source.path.as_os_str().is_empty() { String::new() } else { format!(" ({})", source.path.display()) };
+        match &source.trouble {
+            Some(why) => screen.warn(format_args!("{}{place}: {why}", source.name)),
+            None => screen.note(format_args!("{}{place} has no site.", source.name)),
+        }
+    }
+    if sources.is_empty() {
+        println!("  No other web server runs here.");
+        asleep(screen, sources);
+        println!("\n  A new site: jetgate setup");
+    } else {
+        println!("\n  Nothing was changed.");
+    }
+    false
+}
+
+fn asleep(screen: &Screen, sources: &[Source]) {
+    let holders: Vec<_> = sources.iter().filter_map(|source| source.holder.clone()).collect();
+    for (name, path) in around::asleep(&holders) {
+        println!("  {}", screen.quiet(format_args!("{name} is installed, but does not run. Its sites: jetgate switch {}", path.display())));
+    }
+}
+
+type Placed = (Row, (usize, Option<usize>));
+
+/// What there is, as a list. Everything that can move is ticked, and of two sites with one name the one that visitors get today.
+fn rows(sources: &[Source]) -> Vec<Placed> {
+    let mut rows: Vec<Placed> = Vec::new();
+    let mut known: BTreeMap<&str, &str> = BTreeMap::new();
+    for (number, source) in sources.iter().enumerate() {
+        let more = match &source.trouble {
+            Some(why) => format!("cannot move: {why}"),
+            None if source.is_beside => format!("{}, runs behind jetgate", source.path.display()),
+            None => source.path.display().to_string(),
+        };
+        rows.push((Row { what: source.name.clone(), more, tick: Tick::Title }, (number, None)));
+        for (at, site) in source.sites.iter().enumerate() {
+            let twin = names(&site.names).find_map(|name| known.get(name).copied());
+            let (tick, more) = match (&site.why, twin) {
+                (Some(why), _) => (Tick::Never, why.clone()),
+                (None, Some(other)) => (Tick::Off, format!("{}, also in {other}, which answers today", site.does)),
+                (None, None) => (Tick::On, site.does.clone()),
+            };
+            names(&site.names).for_each(|name| _ = known.entry(name).or_insert(&source.name));
+            rows.push((Row { what: shown(site), more, tick }, (number, Some(at))));
+        }
+    }
+    rows
+}
+
+fn names(all: &str) -> impl Iterator<Item = &str> {
+    all.split(", ").filter(|name| *name != "*")
+}
+
+fn names_at(sources: &[Source], (source, site): (usize, Option<usize>)) -> impl Iterator<Item = &str> {
+    site.into_iter().flat_map(move |site| names(&sources[source].sites[site].names))
+}
+
+/// The names of a site as people say them.
+fn shown(site: &One) -> String {
+    match site.names.strip_suffix(", *") {
+        Some(named) => format!("{named} and all other names"),
+        None if site.names == "*" => "all other names".to_owned(),
+        None => site.names.clone(),
+    }
+}
+
+/// For each line those with the same name in another server: only one of them can have it here.
+fn twins(sources: &[Source], rows: &[Placed]) -> Vec<Vec<usize>> {
+    let same = |one: &Placed, other: &Placed| {
+        one.1.0 != other.1.0 && names_at(sources, one.1).any(|name| names_at(sources, other.1).any(|other| other == name))
+    };
+    rows.iter().map(|row| (0..rows.len()).filter(|&other| same(row, &rows[other]) && rows[other].0.tick != Tick::Title).collect()).collect()
+}
+
+fn list(screen: &Screen, rows: &[Placed]) {
+    let width = rows.iter().filter(|(row, _)| row.tick != Tick::Title).map(|(row, _)| row.what.chars().count()).max().unwrap_or(0);
+    for (Row { what, more, tick }, _) in rows {
+        match tick {
+            Tick::Title => println!("  {}  {}", screen.bold(what), screen.quiet(more)),
+            Tick::Never => println!("    {what:<width$}   cannot move: {more}"),
+            _ => println!("    {what:<width$}   {more}"),
+        }
+    }
+    println!();
+}
+
+fn json(sources: &[Source]) -> String {
+    let text = |text: &str| quote(text);
+    let site = |site: &One| {
+        let why = site.why.as_deref().map_or_else(|| "null".to_owned(), text);
+        format!(
+            "{{\"names\":[{}],\"does\":{},\"can_move\":{},\"why_not\":{why}}}",
+            names(&site.names).map(text).collect::<Vec<_>>().join(","),
+            text(&site.does),
+            site.piece.is_some()
+        )
+    };
+    let all = sources.iter().map(|source| {
+        let (sites, trouble) = (
+            source.sites.iter().map(site).collect::<Vec<_>>().join(","),
+            source.trouble.as_deref().map_or_else(|| "null".to_owned(), text),
+        );
+        format!(
+            "{{\"server\":{},\"file\":{},\"runs\":{},\"why_not\":{trouble},\"sites\":[{sites}]}}",
+            text(&source.name),
+            text(&source.path.display().to_string()),
+            source.holder.is_some()
+        )
+    });
+    format!("[{}]", all.collect::<Vec<_>>().join(","))
+}
+
+/// The ports that a site needs here.
+fn ports(site: &One) -> Vec<u16> {
+    let parts = site.piece.iter().flat_map(|piece| &piece.parts).flat_map(|(ports, _)| ports.split(' '));
+    parts
+        .flat_map(|port| match port.rsplit_once(':') {
+            Some((_, number)) => number.parse().ok().into_iter().collect(),
+            // Visitors who come without encryption are sent on from port 80.
+            None if port == "https" => vec![443, 80],
+            None => vec![80],
+        })
+        .collect()
+}
+
+/// What happens to a server whose ports are needed.
+enum Fate<'a> {
+    Stops(&'a Source, String),
+    /// It goes on with the rest, behind this one.
+    Beside(&'a Source, String, Vec<&'a One>),
+    /// It runs behind this one already, and keeps fewer sites.
+    Less(&'a Source, String, Vec<&'a One>),
+}
+
+impl Fate<'_> {
+    /// The service that has to let go of its ports.
+    fn stops(&self) -> Option<&String> {
+        match self {
+            Self::Stops(_, service) | Self::Beside(_, service, _) => Some(service),
+            Self::Less(..) => None,
+        }
+    }
+
+    fn rest(&self) -> Option<(&Source, &String, &[&One])> {
+        match self {
+            Self::Stops(..) => None,
+            Self::Beside(source, service, rest) | Self::Less(source, service, rest) => Some((source, service, rest)),
+        }
+    }
+}
+
+fn move_them(screen: &Screen, sources: &[Source], chosen: &[(usize, usize)], is_agreed: bool) -> bool {
+    let care = Care::find();
+    let is_chosen = |source: usize, site: usize| chosen.contains(&(source, site));
+    let sites: Vec<(&Source, &One)> = chosen.iter().map(|&(source, site)| (&sources[source], &sources[source].sites[site])).collect();
+    let needed: Vec<u16> = sites.iter().flat_map(|(_, site)| ports(site)).collect();
+
+    let mut fates = Vec::new();
+    let is_touched = |source: &Source| {
+        let has_port = source.holder.as_ref().is_some_and(|one| one.ports.iter().any(|port| needed.contains(port)));
+        has_port || (source.is_beside && sites.iter().any(|(from, _)| from.path == source.path))
+    };
+    for source in found::all().into_iter().filter(is_touched) {
+        let known = sources.iter().position(|one| one.path == source.path && !one.path.as_os_str().is_empty());
+        let holder = source.holder.as_ref();
+        let (Some(number), Some(service)) = (known, holder.and_then(|holder| holder.service.clone())) else {
+            let process = holder.map_or(0, |holder| holder.process);
+            screen.warn(format_args!(
+                "{} has the ports that these sites need (process {process}), and jetgate cannot move its sites.",
+                source.name
+            ));
+            println!("  Stop it first, then come back with: jetgate switch\n\n  Nothing was changed.");
+            return false;
+        };
+        let source = &sources[number];
+        let rest: Vec<&One> = source.sites.iter().enumerate().filter(|(at, _)| !is_chosen(number, *at)).map(|(_, site)| site).collect();
+        if rest.is_empty() {
+            fates.push(Fate::Stops(source, service));
+            continue;
+        }
+        if source.is_beside {
+            fates.push(Fate::Less(source, service, rest));
+            continue;
+        }
+        if let Err(why) = beside::can(source, &rest, &needed, care) {
+            let stay = rest.iter().map(|site| shown(site)).collect::<Vec<_>>().join(", ");
+            screen.warn(format_args!("{} cannot go on with the rest of its sites ({stay}) behind jetgate: {why}.", source.name));
+            println!("  Move all of its sites, or none.\n\n  Nothing was changed.");
+            return false;
+        }
+        fates.push(Fate::Beside(source, service, rest));
+    }
+    if care == Care::Nobody && !fates.is_empty() {
+        screen.warn("Nothing on this machine starts and stops services, so this has to be done by hand.");
+        println!("  Write the sites with: jetgate convert FILE\n  How to go on: {DOCS}switching/");
+        return false;
+    }
+
+    say(screen, &sites, &fates);
+    if !is_agreed && !screen.is_there() {
+        screen.warn("Nobody can agree here, so nothing was changed. To do it without a question, add --yes");
+        return false;
+    }
+    if !is_agreed && !screen.agree("Go ahead?", "Yes", "No. Nothing is changed") {
+        println!("  Nothing was changed.");
+        return false;
+    }
+    println!();
+
+    // How each site answers until now.
+    let staying = fates.iter().filter_map(Fate::rest).flat_map(|(source, _, rest)| rest.iter().map(move |site| (source, *site)));
+    let asked: Vec<Asked> = sites.iter().copied().chain(staying).flat_map(|(source, site)| Asked::all(source, site)).collect();
+    let mut changes = Changes::default();
+    let written = write(&sites, &mut changes);
+    let mut made: Vec<Beside> = Vec::new();
+    let ready = written.and_then(|files| {
+        let mut taken = Record::read().names();
+        taken.extend(sites.iter().flat_map(|(_, site)| names(&site.names)).map(str::to_owned));
+        for (source, service, rest) in fates.iter().filter_map(Fate::rest) {
+            made.extend(beside::prepare(source, service, rest, &mut taken, &mut changes)?);
+        }
+        for fate in &fates {
+            if let Fate::Stops(source, service) = fate
+                && source.is_beside
+            {
+                changes.write(&beside::hands_on(service), "")?;
+            }
+        }
+        check(screen, &files).map(|()| files)
+    });
+    let files = match ready {
+        Ok(files) => files,
+        Err(why) => {
+            let is_done = give_up(screen, changes, &why);
+            made.into_iter().for_each(Beside::undo);
+            return is_done;
+        }
+    };
+    screen.done("Written", format_args!("{} in {USUAL}/sites", count(files.len(), "file")));
+
+    let stopped: Vec<&String> = fates.iter().filter_map(Fate::stops).collect();
+    let was_running = running().is_some();
+    let done =
+        stopped.iter().try_for_each(|service| care.stop(service)).and_then(|()| made.iter().try_for_each(|beside| beside.start(care)));
+    let done = done.and_then(|()| if go(screen, care) { Ok(()) } else { Err("jetgate has not taken the sites over".to_owned()) });
+    let done = done.and_then(|()| {
+        let worse = worse(&asked);
+        if worse.is_empty() { Ok(()) } else { Err(worse.join("\n")) }
+    });
+    if let Err(why) = done {
+        screen.warn(why);
+        changes.undo();
+        made.into_iter().for_each(Beside::undo);
+        if was_running {
+            let _ = running().map(|server| server.ask("reload"));
+        } else {
+            let _ = care.stop("jetgate").and_then(|()| care.forget("jetgate"));
+        }
+        for service in stopped {
+            let _ = care.stop(service);
+            match care.start(service) {
+                Ok(()) => screen.done("Back", format_args!("{} answers again, and nothing was changed", around::proper(service))),
+                Err(why) => screen.warn(format_args!("{service} has to be started by hand: {why}")),
+            }
+        }
+        return false;
+    }
+    let compared: BTreeSet<&str> = asked.iter().filter(|one| one.is_fine_before()).map(|one| one.site).collect();
+    match compared.len() {
+        0 => {}
+        1 => screen.done("Compared", "1 site answers as before"),
+        number => screen.done("Compared", format_args!("{number} sites answer as before")),
+    }
+    let mut record = Record::read();
+    for fate in &fates {
+        if let Fate::Stops(source, service) = fate {
+            if source.is_beside {
+                beside::forget(service);
+                let _ = fs::remove_file(beside::hands_on(service));
+                record.beside.retain(|one| one != service);
+            }
+            if let Err(why) = care.forget(service) {
+                screen.warn(format_args!("{service} would come back with the next start of this machine: {why}"));
+            }
+            record.stopped.push(service.clone());
+        }
+    }
+    let folder = Path::new(USUAL).join("sites");
+    record.made.extend(changes.made.iter().filter(|path| path.is_file() && path.starts_with(&folder)).cloned());
+    for (source, site) in &sites {
+        let service = source.holder.as_ref().and_then(|holder| holder.service.clone()).unwrap_or_default();
+        record.moved.push((service, site.names.clone()));
+    }
+    record.beside.extend(made.iter().map(Beside::service));
+    if let Err(why) = record.write() {
+        screen.warn(format_args!("\"jetgate switch back\" will not know what to do: {why}"));
+    }
+    println!("\n  {} jetgate now.\n", screen.strong(format_args!("{} on", count(sites.len(), "site"))));
+    for (what, how) in [
+        ("Go back", "jetgate switch back"),
+        ("Look at them", "jetgate status, jetgate certificates"),
+        ("Firewall", "jetgate why. Take out \"rules watch\" when it lists nobody who is welcome"),
+    ] {
+        println!("  {}{how}", screen.quiet(format_args!("{what:<14}")));
+    }
+    println!("  {}{DOCS}switching/\n", screen.quiet(format_args!("{:<14}", "Read more")));
+    true
+}
+
+/// Says what is about to happen.
+fn say(screen: &Screen, sites: &[(&Source, &One)], fates: &[Fate]) {
+    println!("\n  {}", screen.bold(format_args!("Move {} to jetgate", count(sites.len(), "site"))));
+    let width = sites.iter().map(|(_, site)| shown(site).chars().count()).max().unwrap_or(0).min(44);
+    for (source, site) in sites.iter().take(12) {
+        println!("      {:<width$}   {}", shown(site), screen.quiet(format_args!("from {}", source.name)));
+    }
+    if sites.len() > 12 {
+        println!("      and {} more", sites.len() - 12);
+    }
+    let stops: Vec<&str> =
+        fates.iter().filter_map(|fate| if let Fate::Stops(source, _) = fate { Some(&*source.name) } else { None }).collect();
+    println!();
+    if !stops.is_empty() {
+        println!("  Stop {}, then start jetgate", stops.join(" and "));
+    }
+    for (source, _, rest) in fates.iter().filter_map(Fate::rest) {
+        let stay = rest.iter().map(|site| shown(site)).collect::<Vec<_>>().join(", ");
+        println!("  Keep {} for {stay}. jetgate has the ports, and hands these on to it", source.name);
+    }
+    if fates.is_empty() {
+        println!("  Start jetgate, or have it take them over");
+    } else {
+        println!(
+            "  {}",
+            screen.quiet("For a moment nobody gets an answer. If a site then answers worse than before, all of it is taken back.")
+        );
+    }
+    println!("  {}", screen.quiet("The files of the other servers stay as they are. The way back, at any time: jetgate switch back"));
+}
+
+/// Whether our own files have this line, apart from the one that is written now.
+fn is_said(word: &str, but: &Path) -> bool {
+    let sites = fs::read_dir(Path::new(USUAL).join("sites")).into_iter().flatten().flatten().map(|entry| entry.path());
+    let files = sites.chain([Path::new(USUAL).join("jetgate.conf")]).filter(|path| path != but);
+    let has = |text: String| text.lines().any(|line| line.strip_prefix(word).is_some_and(|rest| rest.starts_with(' ')));
+    files.filter_map(|path| fs::read_to_string(path).ok()).any(has)
+}
+
+/// Writes a file for each site, and one for what several of them use.
+fn write(sites: &[(&Source, &One)], changes: &mut Changes) -> Result<Vec<PathBuf>, String> {
+    changes.main(true)?;
+    let folder = Path::new(USUAL).join("sites");
+    let mut files = Vec::new();
+    for (source, site) in sites {
+        let Some(piece) = &site.piece else { continue };
+        let shared = folder.join(format!("shared-{}.conf", source.name.to_lowercase()));
+        // Two servers may both say who they are. Only one can.
+        let lines: Vec<_> =
+            source.shared.iter().filter(|line| !matches!(line.name(), "user" | "dns") || !is_said(line.name(), &shared)).collect();
+        if !lines.is_empty() && !files.contains(&shared) {
+            let text = tree::write(&lines.into_iter().cloned().collect::<Vec<_>>());
+            changes.write(&shared, &format!("# What several sites of {} use, from {}\n{text}", source.name, source.path.display()))?;
+            files.push(shared);
+        }
+        let file = folder.join(format!("{}.conf", piece.file()));
+        if file.exists() {
+            return Err(format!("{} is there already. Take its site out of this move, or rename the file.", file.display()));
+        }
+        changes.file(&file, &piece.text())?;
+        files.push(file);
+    }
+    Ok(files)
+}
+
+/// How a site answered on one port before the move.
+struct Asked<'a> {
+    server: &'a str,
+    site: &'a str,
+    host: String,
+    port: u16,
+    is_encrypted: bool,
+    before: Option<u16>,
+}
+
+impl<'a> Asked<'a> {
+    /// Each port of a site, asked now.
+    fn all(source: &'a Source, site: &'a One) -> Vec<Self> {
+        let first = names(&site.names).find(|name| !name.starts_with('~')).unwrap_or("localhost");
+        let host = first.split(':').next().unwrap_or(first).replace('*', "www");
+        let host = host.strip_prefix('.').map_or_else(|| host.clone(), str::to_owned);
+        let mut ports: Vec<&str> = match &site.piece {
+            Some(piece) => piece.parts.iter().flat_map(|(ports, _)| ports.split(' ')).collect(),
+            None => vec!["http", "https"],
+        };
+        if ports.contains(&"https") && !ports.contains(&"http") {
+            ports.push("http");
+        }
+        let ask = |port: &str| {
+            let (kind, number) = port.split_once(':').map_or((port, None), |(kind, number)| (kind, number.parse().ok()));
+            let is_encrypted = kind == "https";
+            let port = number.unwrap_or(if is_encrypted { 443 } else { 80 });
+            let mut one = Self { server: &source.name, site: &site.names, host: host.clone(), port, is_encrypted, before: None };
+            one.before = one.look();
+            one
+        };
+        ports.into_iter().map(ask).collect()
+    }
+
+    fn is_fine_before(&self) -> bool {
+        self.before.is_some_and(|status| status < 500)
+    }
+
+    /// The status with which it answers on this machine.
+    fn look(&self) -> Option<u16> {
+        let mut stream = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, self.port).into(), Duration::from_secs(1)).ok()?;
+        stream.set_read_timeout(Some(PATIENCE)).ok()?;
+        let request = format!("GET / HTTP/1.1\r\nHost: {}\r\nUser-Agent: jetgate switch\r\nConnection: close\r\n\r\n", self.host);
+        let answer = if self.is_encrypted {
+            ask_encrypted(&mut stream, &self.host, request.as_bytes())?
+        } else {
+            let mut start = vec![0; 12];
+            stream.write_all(request.as_bytes()).and_then(|()| stream.read_exact(&mut start)).ok()?;
+            start
+        };
+        std::str::from_utf8(answer.get(..12)?).ok()?.split(' ').nth(1)?.parse().ok()
+    }
+}
+
+/// The beginning of an answer that comes over TLS. Nobody checks the certificate: both servers are on this machine.
+fn ask_encrypted(stream: &mut TcpStream, name: &str, request: &[u8]) -> Option<Vec<u8>> {
+    let mut session = ::tls::Client::any().connect(name).ok()?;
+    let (mut input, mut plain, mut out, mut answer) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut is_asked = false;
+    session.receive(&mut [], &mut plain, &mut out).ok()?;
+    loop {
+        stream.write_all(&out).ok()?;
+        out.clear();
+        if answer.len() >= 12 {
+            return Some(answer);
+        }
+        let start = input.len();
+        input.resize(start + 20_000, 0);
+        let length = stream.read(&mut input[start..]).ok().filter(|&length| length > 0)?;
+        input.truncate(start + length);
+        let received = session.receive(&mut input, &mut plain, &mut out).ok()?;
+        plain.iter().for_each(|part| answer.extend_from_slice(&input[part.clone()]));
+        input.drain(..received.used);
+        if received.ready && !is_asked {
+            session.send(&[request], &mut out).ok()?;
+            is_asked = true;
+        }
+    }
+}
+
+/// The sites that answered before, and do not now.
+fn worse(asked: &[Asked]) -> Vec<String> {
+    let start = Instant::now();
+    loop {
+        let compare = |one: &Asked| {
+            let before = one.before.filter(|_| one.is_fine_before())?;
+            let now = one.look();
+            let is_fine = now.is_some_and(|now| now / 100 == before / 100);
+            let now = now.map_or_else(|| "not at all".to_owned(), |now| format!("with {now}"));
+            (!is_fine).then(|| format!("{} answers {now} on port {}, and with {before} from {}.", one.site, one.port, one.server))
+        };
+        let worse: Vec<String> = asked.iter().filter_map(compare).collect();
+        if worse.is_empty() || start.elapsed() > PATIENCE {
+            return worse;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// What was changed, for the way back.
+#[derive(Default)]
+pub struct Record {
+    pub made: Vec<PathBuf>,
+    pub stopped: Vec<String>,
+    pub beside: Vec<String>,
+    /// The service and the names of each site.
+    pub moved: Vec<(String, String)>,
+}
+
+impl Record {
+    fn path() -> PathBuf {
+        certificates::state().join("switched")
+    }
+
+    /// Whether a site of this service has moved, also when it has got one more name since then.
+    pub fn has(&self, service: &str, site: &str) -> bool {
+        self.moved
+            .iter()
+            .any(|(from, moved)| from == service && (moved == site || names(moved).any(|one| names(site).any(|name| name == one))))
+    }
+
+    /// All names that have moved.
+    pub fn names(&self) -> BTreeSet<String> {
+        self.moved.iter().flat_map(|(_, moved)| names(moved)).map(str::to_owned).collect()
+    }
+
+    pub fn read() -> Self {
+        let mut record = Self::default();
+        for line in fs::read_to_string(Self::path()).unwrap_or_default().lines() {
+            match line.split_once(' ') {
+                Some(("made", path)) => record.made.push(path.into()),
+                Some(("stopped", service)) => record.stopped.push(service.to_owned()),
+                Some(("beside", service)) => record.beside.push(service.to_owned()),
+                Some(("moved", site)) => {
+                    let (service, site) = site.split_once(' ').unwrap_or(("", site));
+                    record.moved.push((service.to_owned(), site.to_owned()));
+                }
+                _ => {}
+            }
+        }
+        record
+    }
+
+    fn write(&self) -> Result<(), String> {
+        let made = self.made.iter().map(|path| format!("made {}\n", path.display()));
+        let stopped = self.stopped.iter().map(|service| format!("stopped {service}\n"));
+        let beside = self.beside.iter().map(|service| format!("beside {service}\n"));
+        let moved = self.moved.iter().map(|(service, site)| format!("moved {service} {site}\n"));
+        let text: String = made.chain(stopped).chain(beside).chain(moved).collect();
+        let _ = fs::create_dir_all(certificates::state());
+        fs::write(Self::path(), text).map_err(|e| format!("{} cannot be written: {e}", Self::path().display()))
+    }
+}
+
+/// Everything as it was before the first move.
+fn back(screen: &Screen, is_agreed: bool) -> bool {
+    println!("\n  {}  {}\n", screen.badge(" jetgate switch back "), screen.quiet("The other servers answer again."));
+    let record = Record::read();
+    if record.stopped.is_empty() && record.beside.is_empty() && record.made.is_empty() {
+        println!("  Nothing has been moved here with \"jetgate switch\", so there is nothing to take back.");
+        return false;
+    }
+    let care = Care::find();
+    let services: Vec<&String> = record.stopped.iter().chain(&record.beside).collect();
+    let names: Vec<&str> = services.iter().map(|service| around::proper(service)).collect();
+    let made: Vec<&PathBuf> = record.made.iter().filter(|path| path.is_file()).collect();
+    let folder = Path::new(USUAL).join("sites");
+    let others = fs::read_dir(&folder).into_iter().flatten().flatten().filter(|entry| {
+        let path = entry.path();
+        path.extension().is_some_and(|ending| ending == "conf") && !record.made.contains(&path)
+    });
+    let others = others.count();
+    println!("  Take {} out of {}", count(made.len(), "file"), folder.display());
+    println!("  {}", screen.quiet(format_args!("They are kept in {}", kept().display())));
+    println!("  Start {} again, now and whenever this machine starts", names.join(" and "));
+    if others > 0 {
+        println!(
+            "  {}",
+            screen.quiet(format_args!(
+                "jetgate has {} besides these, which nobody serves then. They stay in the folder.",
+                count(others, "file")
+            ))
+        );
+    }
+    if !is_agreed && !screen.is_there() {
+        screen.warn("Nobody can agree here, so nothing was changed. To do it without a question, add --yes");
+        return false;
+    }
+    if !is_agreed && !screen.agree("Go back?", "Yes", "No. Nothing is changed") {
+        println!("  Nothing was changed.");
+        return false;
+    }
+    println!();
+    if let Err(why) = care.stop("jetgate").and_then(|()| care.forget("jetgate")) {
+        screen.warn(format_args!("jetgate does not stop: {why}"));
+        return false;
+    }
+    let keep = kept();
+    let moved = fs::create_dir_all(&keep).and_then(|()| {
+        made.iter().try_for_each(|path| {
+            let to = keep.join(path.file_name().unwrap_or_default());
+            fs::copy(path, to).and_then(|_| fs::remove_file(path))
+        })
+    });
+    if let Err(e) = moved {
+        screen.warn(format_args!("Some files are still in {}: {e}", folder.display()));
+    }
+    let mut is_fine = true;
+    for service in &record.beside {
+        beside::forget(service);
+    }
+    for service in services {
+        match care.stop(service).and_then(|()| care.start(service)) {
+            Ok(()) => screen.done("Back", format_args!("{} answers again", around::proper(service))),
+            Err(why) => {
+                is_fine = false;
+                screen.warn(format_args!("{service} has not started: {why}\n{}", care.said(service).trim_end()));
+            }
+        }
+    }
+    if is_fine {
+        let _ = fs::remove_file(Record::path());
+        println!("\n  To move them once more: jetgate switch\n");
+    }
+    is_fine
+}
+
+fn kept() -> PathBuf {
+    certificates::state().join("switched-back")
+}

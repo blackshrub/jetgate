@@ -65,11 +65,15 @@ pub async fn send(client: &mut Client<'_>, known: &mut Known<'_>, text: &[u8], m
     }
     // Nobody knows how long it gets, and what the visitor wanted of it has been decided.
     (sender.range, sender.at) = (0..u64::MAX, 0);
-    let within = known.within.clone().unwrap_or_else(|| Within { deep: 0, left: Rc::new(Cell::new(MOST)) });
+    let within = known.within.clone().unwrap_or_else(|| Within { deep: 0, left: Rc::new(Cell::new(MOST)), variables: None });
     let (path, deep) = (known.path().to_vec(), within.deep);
     let mut walk =
         Walk { client, known, sender, left: within.left, ready: Vec::new(), pieces: VecDeque::new(), head: None, compared: Cell::new(0) };
-    walk.page(Source { text, path: &path, modified, deep }, Variables::default()).await?;
+    let variables = within.variables.as_deref().map(RefCell::take).unwrap_or_default();
+    let variables = walk.page(Source { text, path: &path, modified, deep }, variables).await?;
+    if let Some(shared) = within.variables {
+        shared.replace(variables);
+    }
     while !walk.pieces.is_empty() {
         walk.advance().await?;
     }
@@ -224,7 +228,7 @@ impl<'s> Walk<'_, '_, 's> {
         let known = &*self.known;
         let head = self.head.get_or_insert_with(|| Rc::new(beside::for_part(known))).clone();
         let mut asked = Known::nothing(known.setup, known.visitor, known.site);
-        let within = Within { deep: own.deep + 1, left: self.left.clone() };
+        let within = Within { deep: own.deep + 1, left: self.left.clone(), variables: None };
         let next = begin(&mut asked, &head, known.carried(), within.clone(), &target);
 
         // What lies here is read at once, and in the order of the page.
@@ -240,18 +244,21 @@ impl<'s> Walk<'_, '_, 's> {
                     text => text,
                 };
                 match text {
-                    Ok(Some(text)) if is_page && wish.set.is_none() && !text.is_empty() => {
+                    Ok(Some(text)) if is_page && wish.set.is_none() && wish.stub.is_none() && !text.is_empty() => {
                         let variables = mem::take(&mut page.variables);
                         let inner = Source { text: &text, path: asked.path(), modified: modified.as_bytes(), deep: within.deep };
                         page.variables = Box::pin(self.page(inner, variables)).await?;
                         return Ok(());
                     }
                     Ok(Some(text)) if !is_page || text.is_empty() => Ok(text),
-                    // What the page in it makes is wanted as a value.
+                    // Both set and stub need the rendered bytes, including any nested parts, in order.
                     Ok(Some(_)) => {
-                        let errand = self.start(head, target.clone(), within);
+                        let variables = Rc::new(RefCell::new(mem::take(&mut page.variables)));
+                        let errand = self.start(head, target.clone(), Within { variables: Some(variables.clone()), ..within });
                         self.send_ready().await?;
-                        errand.take().await?
+                        let received = errand.take().await?;
+                        page.variables = variables.take();
+                        received
                     }
                     Ok(None) => Err(format!("it is larger than {} MB", if is_page { LONGEST_PAGE } else { LONGEST_PART } >> 20)),
                     Err(e) => Err(format!("it cannot be read: {e}")),

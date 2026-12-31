@@ -1,0 +1,371 @@
+.Dd December 30, 2026
+.Dt JETGATE 8
+.Os
+.Sh NAME
+.Nm jetgate
+.Nd web server, load balancer, cache and firewall
+.Sh SYNOPSIS
+.Nm
+.Op Fl c Ar file
+.Op Fl p Ar folder
+.Op Fl g Ar lines
+.Op Ar file | folder
+.Nm
+.Ar command
+.Op Ar argument ...
+.Nm
+.Fl t | T
+.Op Fl q
+.Op Ar path
+.Nm
+.Fl s Ar signal
+.Nm
+.Fl h | v | V
+.Sh DESCRIPTION
+.Nm
+serves files and forwards requests to applications over HTTP/1.1, HTTP/2 and
+HTTP/3.
+It inspects every request with the OWASP Core Rule Set, and it obtains and
+renews TLS certificates.
+.Pp
+Without a command,
+.Nm
+starts the server with the given configuration and stays in the foreground.
+The configuration is a file or a folder in the language of jetgate, nginx,
+Angie, OpenResty, Apache, HAProxy or Caddy.
+Without a name, it is the one in
+.Pa /etc/jetgate .
+A folder without a configuration is served as it is on http://localhost:8080.
+.Pp
+The other commands find the running server without further options.
+If several servers run, the last argument selects one of them, either by the
+path of its configuration or by its process number.
+Each command returns when the operation is complete.
+.Sh COMMANDS
+.Bl -tag -width Ds
+.It Cm setup Oo Ar domain Oc Oo Ar what Oc Oo Fl -yes Oc
+Set up a site step by step and start the server.
+The command finds the applications of the machine, shows what it is about to
+do, and changes nothing without consent.
+.Ar what
+is a port, an address or a folder.
+.Fl -yes
+agrees to every step, for use in scripts.
+.It Cm switch Oo Ar file | site ... Oc Oo Fl -all Oc Oo Fl -yes Oc Oo Fl -json Oc
+Move sites from other web servers of this machine to jetgate.
+The command finds these servers and lists their sites, moves the chosen ones,
+and takes the move back if a site then answers worse than before.
+Sites that are not chosen stay with their server.
+.Fl -all
+chooses every site that can move,
+.Fl -yes
+agrees to the move, and
+.Fl -json
+only prints the list.
+.It Cm switch back Oo Fl -yes Oc
+Return all sites to the servers they came from.
+.It Cm check Oo Ar path Oc Oo Fl -all Oc Oo Fl -json Oc
+Check a configuration and state how to correct it.
+The command performs all steps of a start except opening the ports, and it
+changes nothing.
+.Fl -all
+shows every message in full, and
+.Fl -json
+is intended for editors and scripts.
+.It Cm explain Ar URL Oo Ar path Oc Oo Fl -from Ar address Oc Oo Fl -method Ar method Oc Oo Fl -header Ar name : value Oc
+Show which site answers an address, and with what.
+With one of the options, the command states what happens to this particular
+request and which line of the configuration decides.
+It reads the configuration files as they are, also before a reload.
+No server has to run, and no application receives the request.
+.Fl -from
+alone stands for a GET request, and
+.Fl -header
+may be repeated.
+.It Cm words Op Ar name
+List the words of a configuration, each with an example.
+With
+.Ar name ,
+list only those related to it.
+.It Cm values Op Ar name
+List the values that a configuration can contain in braces, such as {host}.
+With
+.Ar name ,
+list only those related to it.
+.It Cm help Op Ar command
+List all commands, or describe one of them.
+.It Cm version
+Print the version.
+.It Cm reload Op Ar path
+Apply a changed configuration while clients stay connected.
+If the configuration contains a mistake, the command reports it and the server
+continues as before.
+.It Cm changes Oo Ar number Oc Oo Ar path Oc
+List the configurations that were in use, the newest first, with their time,
+their author and the changed files.
+With
+.Ar number ,
+show the content of this change.
+.It Cm back Ar number Oo Ar path Oc Oo Fl -try Oc
+Restore the files of an earlier configuration and apply it.
+.Cm changes
+lists the numbers.
+If the earlier configuration no longer works, the files and the server stay as
+they are.
+Keys and password files are never copied and remain unchanged.
+.Fl -try
+only shows what would change.
+.It Cm why Oo Ar number Oc Oo Ar path Oc Oo Fl -json Oc
+Show why a request was refused: the line of the configuration, the reason, and
+what to write if the refusal was a mistake.
+.Ar number
+is the reference number on the page that the visitor sees.
+Without it, the command lists the last 20 refusals.
+Each one is kept for 30 days.
+.Fl -json
+is intended for scripts.
+.It Cm allow Oo Ar number Oc Oo Ar path Oc Oo Fl -try Oc Oo Fl -yes Oc Oo Fl -json Oc
+Let a request through that the firewall refused by mistake.
+.Ar number
+is the reference number on the page that the visitor sees.
+The command shows what the rule found, asks where the request should pass, and
+takes effect immediately.
+Everything else is refused as before.
+Without a number, it lists all exceptions.
+.Fl -try
+only shows the lines,
+.Fl -yes
+takes the first suggestion without a question, and
+.Fl -json
+is intended for scripts.
+.It Cm restart Op Ar path
+Start the program again, for example after an update, and hand the open ports
+and connections over to the new process.
+If the new process does not start, or fails within 10 seconds, the server
+continues with the previous one.
+A changed configuration only needs
+.Cm reload .
+.It Cm stop Op Ar path
+Stop the server.
+It accepts no further connections and allows five seconds for the remaining
+responses.
+.It Cm quit Op Ar path
+Stop the server when all responses are complete, or after the time that
+.Ql finish-within
+in the configuration allows.
+.It Cm reopen Op Ar path
+Open the log files again after they were moved.
+.It Cm purge Ar address Op Ar path
+Remove a page from the cache.
+A star at the end of
+.Ar address
+stands for all addresses with this beginning, and a star alone for the whole
+cache.
+If the configuration contains
+.Ql cache-key ,
+the key of the page replaces its address.
+.It Cm status Op Ar path
+Show the state of the server.
+.It Cm convert Ar path
+Print the configuration of another server in the language of jetgate.
+.Ar path
+is a file or a folder of nginx, Angie, OpenResty, Apache, HAProxy or Caddy, and
+remains unchanged.
+The result is one file that includes everything
+.Ar path
+refers to.
+.It Cm certificates Op Ar path
+Show how long the certificate of each name is valid and who renews it.
+.It Cm top Oo Ar path Oc Oo Fl -once Oc Oo Fl -json Oc
+Show whether all is well, and what each site does at this moment: requests,
+errors, and how long answers take.
+What is wrong stands first, below it the busiest sites and the last refusals
+with their numbers for
+.Cm why .
+The picture changes every second, and
+.Ql q
+ends it.
+.Fl -once
+shows it once, and
+.Fl -json
+is for scripts.
+Both exit with 0 if all is well, and with 1 if not.
+.It Cm apps Oo Ar path Oc Oo Fl -json Oc
+Show the state of the applications behind the server and their open requests.
+.Fl -json
+is intended for scripts.
+.It Cm pause Ar address Oo Ar path Oc Oo Fl -wait Oo Ar time Oc Oc Oo Fl -end Oc Oo Fl -force Oc
+Send no new requests to an application, for example before it is updated.
+The other applications of its group answer instead, and open requests are
+completed.
+The application stays paused until
+.Cm resume ,
+also after a restart of the server.
+.Fl -wait
+returns when no request is open any more, or fails after
+.Ar time .
+.Fl -end
+closes the connections that are still open, WebSocket included.
+Together with
+.Fl -wait
+it does so after
+.Ar time .
+.Fl -force
+is required to pause the last application that can answer.
+The port is sufficient as
+.Ar address
+if no other application uses it.
+.It Cm resume Ar address Oo Ar path Oc Oo Fl -wait Oo Ar time Oc Oc
+Send requests to a paused application again.
+.Fl -wait
+returns when the application can answer.
+.It Cm cluster-key
+Print a new key for a cluster of servers that share their limits and purges.
+Each server needs the same file, and only its owner should be able to read it.
+.It Cm rules Oo Cm now | back | off | on Oc Oo Ar path Oc Oo Fl -json Oc
+Show which version of the OWASP Core Rule Set is in use, which one is on trial,
+and whether the server looks for updates.
+.Cm now
+looks for an update at once.
+.Cm back
+returns to the previous version and excludes the present one.
+.Cm off
+ends the daily search for updates, and
+.Cm on
+starts it again.
+.Fl -json
+is intended for scripts.
+.It Cm completion Cm bash | zsh | fish
+Print the script with which the Tab key of this shell completes commands,
+options and file names.
+The packages contain it for all three shells.
+.El
+.Sh OPTIONS
+The options of nginx have the same meaning here:
+.Bl -tag -width Ds
+.It Fl c Ar file
+Use this configuration.
+.It Fl p Ar folder
+Resolve
+.Ar file
+and the relative paths of the configuration from this folder.
+.It Fl g Ar lines
+Apply these lines before the first line of the configuration.
+.It Fl t
+Check the configuration, as
+.Cm check
+does.
+.It Fl T
+Check the configuration and print every file that was read.
+.It Fl q
+Print nothing with
+.Fl t
+if the configuration is correct.
+.It Fl s Ar signal
+Run one of these commands:
+.Cm reload , quit , stop
+or
+.Cm reopen .
+.It Fl v , Fl -version
+Print the version.
+.It Fl V
+Print the version and details about the program and the machine.
+.It Fl h , Fl -help
+List all commands.
+After a command, describe this command.
+.El
+.Pp
+A time consists of a number and a unit, such as 30s, 5m or 1h.
+.Sh SIGNALS
+.Bl -tag -width "TERM, INT"
+.It HUP
+Apply the configuration again, as
+.Cm reload
+does.
+.It USR1
+Open the log files again, as
+.Cm reopen
+does.
+.It USR2
+Start the program again, as
+.Cm restart
+does.
+.It QUIT
+Stop when all responses are complete, as
+.Cm quit
+does.
+.It TERM , INT
+Stop, as
+.Cm stop
+does.
+A second signal ends the server immediately.
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /etc/jetgate/jetgate.conf
+The configuration.
+.It Pa /etc/jetgate/allowed.rules
+The exceptions of the firewall, which
+.Nm
+.Cm allow
+writes.
+.It Pa /etc/jetgate/sites/
+The sites, one file for each.
+The configuration of the packages includes every file whose name ends in .conf.
+.It Pa /var/lib/jetgate/
+The certificates and other data that the server keeps between two starts.
+.It Pa /var/log/jetgate/
+The log files.
+.El
+.Sh EXIT STATUS
+.Bl -tag -width Ds
+.It 0
+The operation was successful.
+.Cm check
+found a valid configuration,
+.Cm certificates
+found every certificate valid, and
+.Cm apps
+found an application that can answer in every group.
+.It 1
+The operation failed, or one of these commands found a problem.
+.Cm certificates
+also reports a certificate that expires soon in this way, and
+.Cm pause Fl -wait
+requests that are still open after the given time.
+.It 2
+The command line contains a mistake.
+.It 3
+.Cm status
+found no running server.
+.El
+.Sh EXAMPLES
+Set up a site in front of an application on port 3000:
+.Pp
+.Dl jetgate setup shop.example.com 3000
+.Pp
+Check a changed configuration and apply it:
+.Pp
+.Dl jetgate check && jetgate reload
+.Pp
+Show what a certain visitor receives:
+.Pp
+.Dl jetgate explain https://example.org/admin --from 203.0.113.7
+.Pp
+Convert the configuration of nginx:
+.Pp
+.Dl jetgate convert /etc/nginx/nginx.conf > jetgate.conf
+.Pp
+Update an application without failed requests:
+.Bd -literal -offset indent
+jetgate pause 10.0.0.5:8080 --wait 5m
+# update the application
+jetgate resume 10.0.0.5:8080 --wait
+.Ed
+.Pp
+Remove all news pages from the cache:
+.Pp
+.Dl jetgate purge 'https://example.org/news/*'
+.Sh SEE ALSO
+The complete documentation:
+.Lk https://jetgate.io/docs/

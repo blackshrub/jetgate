@@ -1,4 +1,4 @@
-use crate::behind::{Behind, Label};
+use crate::behind::{Behind, Label, Removed};
 use crate::carry::PageId;
 use crate::fill::{Fill, Job};
 use crate::room::{Budget, Room};
@@ -255,15 +255,17 @@ impl Store {
 
     /// The same for one key or for all that begin like it, and nobody who watches this store hears of it.
     pub fn remove(&self, key: &[u8], is_beginning: bool) -> usize {
+        let behind = self.0.behind();
+        let mut memory = Removed { mixer: self.0.mixer.clone(), pages: Default::default() };
+        let mut record = behind.as_ref().and(Some(&mut memory));
         let count = if is_beginning {
             let fits = |other: &[u8]| other.starts_with(key);
-            self.0.parts.iter().map(|part| part.purge(|shard| shard.matching(fits), fits)).sum()
+            self.0.parts.iter().map(|part| part.purge(|shard| shard.matching(fits), fits, record.as_deref_mut())).sum()
         } else {
             let number = self.0.mixer.hash_one(key);
-            self.0.part(number).purge(|_| vec![number], |other| other == key)
+            self.0.part(number).purge(|_| vec![number], |other| other == key, record)
         };
-        // Nearly all that is here lies there too.
-        self.0.behind().map_or(count, |behind| count.max(behind.went(key, is_beginning)))
+        behind.map_or(count, |behind| behind.went_counted(key, is_beginning, &memory))
     }
 
     pub fn purge_all(&self) -> usize {
@@ -315,16 +317,25 @@ impl Part {
         }
     }
 
-    fn purge(&self, find: impl Fn(&Shard) -> Vec<u64>, fits: impl Fn(&[u8]) -> bool) -> usize {
+    fn purge(&self, find: impl Fn(&Shard) -> Vec<u64>, fits: impl Fn(&[u8]) -> bool, mut record: Option<&mut Removed>) -> usize {
         let stopped = self.write().stop(|_, fetching| fits(&fetching.key));
         // The long search holds the lock only for reading.
         let numbers = find(&self.read());
         let mut count = 0;
+        let mut batch = Vec::new();
         for some in numbers.chunks(32) {
             let mut gone = Vec::new();
             let mut shard = self.write();
-            some.iter().for_each(|number| shard.forget(*number, &mut gone));
+            for &number in some {
+                let forms = shard.forget(number, &mut gone);
+                if record.is_some() {
+                    batch.extend(forms.into_iter().map(|form| (number, form)));
+                }
+            }
             drop(shard);
+            if let Some(memory) = &mut record {
+                memory.pages.extend(batch.drain(..));
+            }
             count += gone.len();
         }
         stopped.iter().for_each(|fetching| fetching.finish(End::GivenUp));

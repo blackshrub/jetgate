@@ -262,12 +262,15 @@ fn a_second_application_gets_copies_and_nobody_waits_for_it() {
             thread::sleep(Duration::from_secs(20));
             reply(stream, 500, "Set-Cookie: second=1\r\n", b"second");
         });
+        let headers = house();
         let (gate, house) = (gate(), house());
         let site = format!(
-            "example.org {{\nlisten 127.0.0.1:0\nrules off\ncopy {second}\napp {house}\n/short/* copy 127.0.0.1:1 without body
+            "example.org {{\nlisten 127.0.0.1:0\nrules off\ncopy {second}\napp {house}\n/short/* {{\ncopy 127.0.0.1:1 without body
+            copy {headers} without body\n}}
             /none/* copy off\n/said respond 200 said\n/closed/* deny all\n/ask/* ask {gate}/verify {{ pass Remote-User }}
             /other/* {{\ncopy off\ncopy /new/place\n}}\n/new/* {{\ninternal\napp {second}/moved/\n}}\n}}\n",
             second = second.address,
+            headers = headers.address,
             house = house.address,
             gate = gate.address
         );
@@ -292,6 +295,9 @@ fn a_second_application_gets_copies_and_nobody_waits_for_it() {
         has(&String::from_utf8_lossy(&server.send(&post("/short/a", "", "a body"))), &["HTTP/1.1 200 ", "house /short/a"]);
         let copy = came(&second, "/short/a", 1).remove(0);
         has(&copy, &["\r\n\r\na body"]);
+        let short = came(&headers, "/short/a", 1).remove(0);
+        assert!(short.starts_with("POST /short/a HTTP/1.1\r\n") && short.ends_with("\r\n\r\n"), "{short}");
+        assert!(house.asked("/short/a")[0].ends_with("\r\n\r\na body"));
         assert!(server.logged("127.0.0.1:1: nobody listens there"));
         assert!(server.logged("(a copy of POST example.org/short/a)"));
 

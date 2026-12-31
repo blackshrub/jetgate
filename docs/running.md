@@ -8,6 +8,7 @@ jetgate /etc/jetgate    # starts the server
 jetgate reload          # applies a changed configuration
 jetgate restart         # switches to a new version
 jetgate status          # shows the state of the server
+jetgate top             # shows what each site does at this moment
 jetgate apps            # shows the state of the application servers
 jetgate stop            # stops the server
 ```
@@ -17,6 +18,15 @@ with code 0 only if it was successful. `jetgate help` lists all commands, and
 [Configuration language](configuration.md) explains how a configuration is written.
 
 [When something is wrong](help.md) leads from what visitors see to the cause.
+
+## All sites at a glance
+
+`jetgate top` shows within a second whether all is well. What is wrong stands first: application servers that are down, sites with errors,
+certificates. Below are the busiest sites with their requests per second, errors and response times, and the last refusals, each with its
+number for `jetgate why`. The picture changes every second and covers the last 10 seconds. `q` ends it.
+
+It needs no line in the configuration: jetgate counts while somebody looks. `jetgate top --once` shows the picture once, and `--json` gives
+the same as data. Both exit with code 0 if all is well, and with 1 if not.
 
 ## Fail-Safe Configuration
 
@@ -28,6 +38,29 @@ all clients connected to it have received their last response.
 before. It is therefore not necessary to run `jetgate check` first, although it is possible.
 
 Changes to the lines `workers` and `user` take effect with the next `jetgate restart`. The command reports when one of them has changed.
+
+## Returning to an Earlier Configuration
+
+jetgate keeps every configuration that was in use. `jetgate changes` lists them with the time, the user and the files that changed, and
+`jetgate back` puts one of them back and takes it over at once:
+
+```text
+$ jetgate changes
+Change  Time (UTC)           By     Files
+    12  2026-12-29 14:05:31  maria  shop.conf
+    11  2026-12-28 09:12:04  root   jetgate.conf, shop.conf
+$ jetgate changes 12
+$ jetgate back 11 --try
+$ jetgate back 11
+```
+
+`jetgate changes 12` shows the lines that change 12 altered. With `--try`, `jetgate back` shows what it would alter and leaves everything as
+it is. If the earlier configuration no longer works, for example because a certificate is missing, the command states the reason, all files
+are as before, and the server continues as before. The return is a change of its own, so it can be reversed in the same way.
+
+The history contains the files of the configuration only. Keys, password files and files behind `secret file` are never copied: jetgate
+records only that they changed, and a return leaves them as they are. **A secret written directly into a configuration file is kept with that
+file.** Store it in a file of its own instead. The history is in `/var/lib/jetgate/history`, which only the user that runs jetgate can open.
 
 ## Zero-Loss Upgrades
 
@@ -132,7 +165,56 @@ docker run --detach --name jetgate --publish 80:80 --publish 443:443 --publish 4
   --volume jetgate-state:/var/lib/jetgate ghcr.io/blackshrub/jetgate:1
 ```
 
-To place jetgate in front of an application, create the file `compose.yaml`. The application of this example listens on port 3000 of its
+### Sites from labels
+
+A container receives its site through a label. This `compose.yaml` requires no configuration file:
+
+```yaml
+services:
+  jetgate:
+    image: ghcr.io/blackshrub/jetgate:1
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp" # HTTP/3
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - state:/var/lib/jetgate
+  shop:
+    image: registry.example.com/shop:1.4
+    restart: unless-stopped
+    labels:
+      jetgate.site: shop.example.com
+volumes:
+  state:
+```
+
+`docker compose up --detach` starts both, and jetgate orders the certificate. Each further container with this label receives its site when it
+starts, without a reload.
+
+| Label | Meaning | Without the label |
+| --- | --- | --- |
+| `jetgate.site` | The names of the site, separated by commas. For a trial without a certificate: `http://shop.localhost` | The container has no site |
+| `jetgate.port` | The port inside the container | The port that the image names, if there is only one |
+| `jetgate.profile` | The application, for the [exceptions of the firewall](firewall.md#application-profiles) | All rules apply |
+
+- **Several containers of one service** share the requests. A container with a health check receives requests when it is healthy.
+- **New versions:** `docker compose up` stops the old container before the new one starts, and visitors receive the error 502 in between.
+  Without this gap: `docker compose up --detach --no-recreate --scale shop=2`, then stop the old container.
+- **Priority:** a name in your configuration files always comes before the same name in a label. If two services ask for one name, the older
+  container keeps it. A label that contains an error affects only its own container, and `docker compose logs jetgate` shows the reason.
+- **Networks:** jetgate and the application need a common network, as in every `compose.yaml` without `networks`.
+- **Access to the socket:** whoever can write to the socket of Docker controls the whole machine, also if it is mounted with `:ro`. jetgate
+  only reads the list of containers. The threads that communicate with clients have no access to the socket. For a stricter separation, place a
+  proxy in front of it that permits only `GET /containers/json` and `GET /events`, and name it in the configuration:
+  `docker tcp://socket-proxy:2375`.
+- **jetgate directly on the system** reads the labels as well. Write the line `docker` above the sites, or `docker /run/podman/podman.sock`
+  for Podman.
+
+### With a configuration file
+
+For everything that a label cannot say, mount a folder with a configuration. The application of this example listens on port 3000 of its
 container:
 
 ```yaml
@@ -345,6 +427,20 @@ The line also applies to the old process after `jetgate restart`.
 | `USR2` | `jetgate restart` |
 | `QUIT` | `jetgate quit` |
 | `TERM`, `INT` | `jetgate stop`. A second signal ends the server immediately. |
+
+## Manual page and shell completion
+
+`man jetgate` describes all commands, options, signals and files. In bash, zsh and fish, the Tab key completes commands, options and file
+names. The packages contain both. If you have built jetgate from source, run these commands as root, with the line of your shell:
+
+```sh
+install -D -m 644 packaging/files/jetgate.8 /usr/local/share/man/man8/jetgate.8
+jetgate completion bash > /etc/bash_completion.d/jetgate
+jetgate completion zsh > /usr/local/share/zsh/site-functions/_jetgate
+jetgate completion fish > /etc/fish/completions/jetgate.fish
+```
+
+The completion is available in every new shell. bash needs the package `bash-completion` for it.
 
 ## Directive reference
 

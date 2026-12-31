@@ -174,7 +174,7 @@ fn together(one: &[Ask], other: &[Ask]) -> Vec<Ask> {
 }
 
 /// `10.1` and `10.1.0.0/255.255.0.0` are both `10.1.0.0/16`.
-fn net(text: &str) -> Option<String> {
+pub(super) fn net(text: &str) -> Option<String> {
     let (address, mask) = text.split_once('/').map_or((text, None), |(address, mask)| (address, Some(mask)));
     if let Ok(six) = address.parse::<Ipv6Addr>() {
         let Some(mask) = mask else { return Some(six.to_string()) };
@@ -214,6 +214,8 @@ pub(super) struct Section<'a> {
     /// `Require`, and `Order` with its lines. Both have to agree.
     new: Option<Who>,
     old: Option<Who>,
+    /// The line that keeps visitors out. With several of them it is not known which one did, so it is that of the section.
+    asks: Option<&'a Line>,
     /// `Satisfy Any`, which belongs to `Order` and its lines: one of both is enough.
     any: bool,
     /// How somebody logs in.
@@ -244,13 +246,30 @@ struct State<'a> {
     fills: bool,
     /// The last section with a rule about visitors.
     rule: Option<&'a Line>,
+    asks: Option<&'a Line>,
     lines: Vec<Line>,
+}
+
+/// The one line among these that can keep somebody out, also if it stands in a group.
+fn only_one<'a>(lines: &mut dyn Iterator<Item = &'a Line>) -> Option<&'a Line> {
+    fn find<'a>(line: &'a Line, all: &mut Vec<&'a Line>) {
+        let is_open = line.words.last().is_some_and(|word| word.text.eq_ignore_ascii_case("granted"));
+        match &line.block {
+            Some(lines) => lines.iter().for_each(|line| find(line, all)),
+            None if is_open || matches!(line.name(), "order" | "satisfy") => {}
+            None => all.push(line),
+        }
+    }
+    let mut all = Vec::new();
+    lines.for_each(|line| find(line, &mut all));
+    if let [one] = all[..] { Some(one) } else { None }
 }
 
 impl<'a> State<'a> {
     fn add(&mut self, section: &Section<'a>) {
         section.is_used.set(true);
         self.rule = section.new.as_ref().or(section.old.as_ref()).map(|_| section.line).or(self.rule);
+        self.asks = section.asks.or(self.asks);
         self.new = section.new.clone().or(self.new.take());
         self.any = if section.old.is_some() { section.any } else { self.any };
         self.how.extend(section.how.iter().map(|&line| (line.name(), line)));
@@ -316,6 +335,17 @@ fn add(nodes: &mut Vec<Node>, url: &str, folder: Option<String>, has_twin: bool)
         Some(node) => node.has_twin |= has_twin && !has_exact && node.way.is_none(),
         None => nodes.push(Node { url: url.to_owned(), folder, lines: Vec::new(), is_exact: false, has_twin, way: None }),
     }
+}
+
+/// Our line for a page that Apache makes itself.
+pub(super) fn page(line: &Line) -> Option<Line> {
+    let words = match line.words.get(1).map(|word| word.text.to_ascii_lowercase()).as_deref() {
+        Some("server-status") => ["metrics", ""],
+        Some("server-info") => ["respond", "404"],
+        _ => return None,
+    };
+    let more = words[1..].iter().filter(|text| !text.is_empty()).map(|text| word(&line.words[1], *text)).collect();
+    (line.name() == "sethandler").then(|| make(line, words[0], more))
 }
 
 /// Whether an application answers here.
@@ -637,7 +667,9 @@ impl<'a> Sites<'a> {
             let is_access = line.name() == htaccess::FILE;
             let is_folder = (is_access || line.name().starts_with("directory")) && line.block.is_some();
             let is_file = is_in(" files filesmatch ", line.name());
-            if !is_folder && !is_file && !is_in(" location locationmatch ", line.name()) {
+            // `<Proxy>` with an address of the site, as `plain` writes it.
+            let is_guard = line.name() == "proxy" && line.words.get(1).is_some_and(|about| about.text.starts_with('/'));
+            if !is_folder && !is_file && !is_guard && !is_in(" location locationmatch ", line.name()) {
                 continue;
             }
             let is_pattern = line.name().ends_with("match") || line.words.get(1).is_some_and(|word| word.text == "~");
@@ -693,12 +725,13 @@ impl<'a> Sites<'a> {
                     let is_inside = around.last().is_some_and(|one| one.name() == htaccess::FILE);
                     (2, within.map_or(0, |folder| 1 + depth(folder, is_inside)))
                 }
+                _ if is_guard => (2, usize::MAX),
                 _ => (3, 0),
             };
             let mut section = Section::new(line, place, rank);
             if usual::is_own_page(line) {
-                let text = "the page of Apache about itself is not there, so nobody gets in here. \"jetgate status\" shows how the server is, \
-                    and in our own language the line \"metrics\"";
+                let text = "jetgate does not know the names of clients, so nobody gets in to this page about the server. Name addresses instead, \
+                    such as: Require ip 10.0.0.0/8";
                 self.once(line.at(), text.to_owned(), None);
                 section.new = Some(Who::nobody());
                 all.push(section);
@@ -772,6 +805,17 @@ impl<'a> Sites<'a> {
                         let words = ["{path}".to_owned(), "{path}/".to_owned(), format!("{}{{?query}}", line.words[1].text)];
                         section.lines.push(make(line, "try", words.map(|text| word(&line.words[0], text)).to_vec()));
                     }
+                    "sethandler"
+                        if page(line).is_some() && matches!(section.place, Place::Address(_) | Place::Pattern(_, None)) && !is_file =>
+                    {
+                        let text = if super::values(line).eq_ignore_ascii_case("server-status") {
+                            "this page shows the numbers of jetgate, in the form that Prometheus reads"
+                        } else {
+                            "jetgate shows its configuration to nobody here, so this page answers with 404. \"jetgate check\" shows it"
+                        };
+                        self.once(line.at(), text.to_owned(), None);
+                        section.lines.extend(page(line));
+                    }
                     "files" | "filesmatch" if is_folder => {}
                     name if is_in(super::rewrite::NAMES, name) && matches!(section.place, Place::Folder(_)) => {}
                     name if is_in(super::proxy::IN_SECTIONS, name) && matches!(section.place, Place::Address(_)) => {}
@@ -797,6 +841,7 @@ impl<'a> Sites<'a> {
                     all.push((method, who.unwrap_or_default()));
                 }
                 section.new = Some(self.with_methods(line, all));
+                section.asks = Some(only_one(&mut new.iter().map(|(_, line, _)| *line)).unwrap_or(section.line));
                 self.limits_without_use(&new);
             }
             if !old.is_empty() {
@@ -809,6 +854,8 @@ impl<'a> Sites<'a> {
                     .collect();
                 section.old = whos.map(|all| self.with_methods(line, all));
                 let old: Vec<_> = old.iter().map(|(_, line, ())| *line).collect();
+                let one = only_one(&mut old.iter().copied()).filter(|_| section.new.is_none());
+                section.asks = Some(one.unwrap_or(section.line));
                 section.any = old.iter().rfind(|line| line.name() == "satisfy").is_some_and(|line| logins::is(line, "any"));
                 if section.any && old.iter().all(|line| line.name() == "satisfy") {
                     let text = "\"Satisfy Any\" lets in everybody, because no line like \"Deny from all\" goes with it".to_owned();
@@ -1101,6 +1148,12 @@ impl<'a> Sites<'a> {
         if has_no_files {
             state.list = outer.list;
         }
+        // An application answers instead of a page of the server, unless `ProxyPass` keeps the address from it.
+        let around = nodes.iter().filter(|one| below(&node.url, &one.url).is_some() && (is_app(&one.lines) || one.folder.is_some()));
+        let is_handed_on = around.max_by_key(|one| one.url.len()).is_some_and(|one| is_app(&one.lines));
+        if is_handed_on && !self.kept.iter().any(|kept| below(&node.url, kept).is_some()) {
+            state.lines.retain(|line| !is_in(" metrics respond ", line.name()));
+        }
         // The files that this place shows: its own, or those of the block around it.
         let near =
             nodes.iter().skip(1).filter(|one| !is_app(&one.lines) && php::has_own(&one.lines) && below(&node.url, &one.url).is_some());
@@ -1208,7 +1261,7 @@ impl<'a> Sites<'a> {
         self.allowed(state, outer, from, &mut out);
         let has_lines = has_rule || (&who.not, &who.only, who.is_either()) != (&around.not, &around.only, around.is_either());
         if has_lines {
-            out.extend(who.lines(from));
+            out.extend(who.lines(state.asks.unwrap_or(from)));
         }
         let place = &from.words[0];
         let mut login = |state: &State<'a>, who: &Who| who.login.as_ref().map(|login| self.login(login, &state.how, from));
@@ -1335,6 +1388,7 @@ impl<'a> Section<'a> {
             rank,
             new: None,
             old: None,
+            asks: None,
             any: false,
             how: Vec::new(),
             methods: None,

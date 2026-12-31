@@ -113,6 +113,8 @@ shop.example.com {
 - When both servers have reached 100 requests, up to 50 more wait for a maximum of 10 seconds, in the order of their arrival. Any further
   request receives status 503 immediately, and so does a request whose waiting time has expired. Without `queue`, no request waits.
 - A client that disconnects gives up its place in the queue.
+- After a reload, waiting requests keep their original servers and limits. Each free place goes to the first request that can use it.
+  For example, if the limit rises from 100 to 120, new requests can use the 20 extra places while earlier requests wait for one of the first 100.
 - A `backup` server receives requests when all other servers have reached their limit.
 
 ## Sticky sessions
@@ -171,7 +173,9 @@ scripts can rely on them.
   and reports how many were closed. Clients that connect again reach another server of the group.
 - If the application server closes a WebSocket connection and the client does not respond, the connection ends after ten seconds.
   `timeout half-closed 5s` changes this time.
-- A server stays paused until `jetgate resume`, including after a restart of jetgate or of the machine.
+- A server stays paused until `jetgate resume`, including after a restart of jetgate or of the machine. If a pause or a resume
+  takes effect but cannot be saved, the command returns exit code 1. Restore write access to the named folder and repeat the command
+  before restarting.
 - The last available server of a group is paused only with `--force`, so a typing error does not interrupt the service.
 - If no other application server uses the same port, the port is sufficient: `jetgate pause 8080`.
 

@@ -1,0 +1,36 @@
+{
+  "name": "jetgate",
+  "displayName": "jetgate",
+  "description": "Syntax highlighting for the configuration of the jetgate web server",
+  "version": "1.1.0",
+  "publisher": "blackshrub",
+  "license": "LGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/blackshrub/jetgate.git",
+    "directory": "editors/vscode"
+  },
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "jetgate",
+        "aliases": ["jetgate"],
+        "extensions": [".jetgate"],
+        "filenames": ["jetgate.conf"],
+        "filenamePatterns": ["**/jetgate/sites/*.conf"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "jetgate",
+        "scopeName": "source.jetgate",
+        "path": "./syntaxes/jetgate.tmLanguage.json"
+      }
+    ]
+  }
+}

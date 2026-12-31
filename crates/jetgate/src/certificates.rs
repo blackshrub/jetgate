@@ -1,20 +1,25 @@
 //! Certificates that the server gets and renews by itself. One thread orders them, and the workers answer when an issuer checks a name.
 mod files;
 mod list;
+mod local;
 
 pub use files::{Files, Stamp, stamp};
 pub use list::{list, numbers};
 
 use crate::{clock, faults, say, setup::Live};
-use certificates::{Control, Event, Issuer, Settings, Wanted, covers, run};
-use config::model::{self, Certificate, Config};
+use certificates::{Control, Dns, DnsHost, Event, Issuer, Settings, Wanted, Way, covers, run};
+use config::{
+    model::{self, Certificate, Config},
+    tree::At,
+};
+use local::Local;
 use std::{
     collections::HashMap,
     env,
-    fs::{self, DirBuilder},
+    fs::{self, DirBuilder, File},
     io,
-    os::unix::fs::DirBuilderExt,
-    path::{self, Path, PathBuf},
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::{self, Path},
     process, slice,
     sync::{Arc, Mutex, PoisonError},
     thread,
@@ -22,13 +27,7 @@ use std::{
 };
 use tls::rustls::{RootCertStore, pki_types::CertificateDer};
 
-/// Where the server keeps what it has to know after a restart, if nobody says it.
-const STATE: &str = "/var/lib/jetgate";
-
-/// The folder for what the server has to know after a restart.
-pub fn state() -> PathBuf {
-    env::var_os("JETGATE_STATE").filter(|state| !state.is_empty()).map_or_else(|| STATE.into(), PathBuf::from)
-}
+pub use config::containers::state;
 
 /// One certificate that is wanted, and what has become of it.
 struct Order {
@@ -95,9 +94,18 @@ impl Running {
 pub fn start(live: Arc<Live>, base: &Path, before: Option<Running>) -> Option<Running> {
     before.iter().for_each(Running::stop);
     let is_start = before.is_none();
+    let mut local = Local::new(&live);
+    local.iter_mut().for_each(Local::look);
     let mut keeper = Keeper::new(live, base);
     if keeper.orders.is_empty() {
-        return None;
+        let mut local = local?;
+        let control = Arc::<Control>::default();
+        let own = control.clone();
+        let thread = thread::spawn(move || {
+            before.into_iter().for_each(|before| _ = before.thread.join());
+            local.keep(&own);
+        });
+        return Some(Running { control, thread });
     }
     let wanted: Vec<_> = keeper.orders.iter().map(|order| order.wanted.clone()).collect();
     let answers = keeper.live.ports.answers.clone();
@@ -121,6 +129,10 @@ pub fn start(live: Arc<Live>, base: &Path, before: Option<Running>) -> Option<Ru
     let control = Arc::<Control>::default();
     let settings = settings(control.clone());
     let thread = thread::spawn(move || {
+        // It has to renew also while the others wait for their issuer.
+        let own = Arc::<Control>::default();
+        let stopper = own.clone();
+        let house = local.map(|mut local| thread::spawn(move || local.keep(&stopper)));
         before.into_iter().for_each(|before| _ = before.thread.join());
         wait_for(&settings.folder, &settings.control, |why| {
             say::warning!("{why}");
@@ -128,6 +140,8 @@ pub fn start(live: Arc<Live>, base: &Path, before: Option<Running>) -> Option<Ru
         });
         let mut look = || run(&settings, &wanted, &answers, |place, event| keeper.take(place, event, false));
         faults::again(&mut look, |pause| _ = settings.control.wait(pause));
+        own.stop();
+        house.into_iter().for_each(|house| _ = house.join());
     });
     Some(Running { control, thread })
 }
@@ -151,7 +165,7 @@ impl Keeper {
             let Certificate::Automatic { issuer, names, files } = &tls.certificate else { continue };
             let place = names.iter().find_map(|name| places.get(name)).copied().unwrap_or(orders.len());
             if place == orders.len() {
-                let issuer = issuer_from(&live.config.issuers[*issuer]);
+                let issuer = issuer_from(&live.config.issuers[*issuer], base);
                 let wanted = Wanted { names: Vec::new(), issuer, profile: None, files: Vec::new() };
                 orders.push(Order { wanted, sites: Vec::new(), shown: None, said: String::new() });
             }
@@ -191,6 +205,7 @@ impl Keeper {
             }
             Event::Failed { names, why, again } => self.note(names, why, *again),
             Event::Proof(answer) => return self.live.mates.iter().for_each(|mates| mates.hand_on(answer)),
+            Event::Left(why) => return say::warning!("{why}"),
         }
         let order = &mut self.orders[place];
         match event {
@@ -216,16 +231,57 @@ impl Keeper {
                     order.said = problem;
                 }
             }
-            Event::Failed { .. } | Event::Proof(_) => {}
+            Event::Failed { .. } | Event::Proof(_) | Event::Left(_) => {}
         }
     }
 }
 
-fn issuer_from(issuer: &model::Issuer) -> Issuer {
+fn issuer_from(issuer: &model::Issuer, base: &Path) -> Issuer {
     let usual = Issuer::default();
     // The test server does not know the accounts that others have made.
     let staging = usual.staging.filter(|_| issuer.url == usual.directory && issuer.account.is_none());
-    Issuer { directory: issuer.url.clone(), staging, email: issuer.email.clone(), binding: issuer.account.clone() }
+    let dns = issuer.dns.as_ref().map(|dns| match dns {
+        model::Dns::Run(program) => Way::Run(base.join(program)),
+        model::Dns::Token(host, token) => {
+            let host = match host {
+                model::DnsHost::Cloudflare => DnsHost::Cloudflare,
+                model::DnsHost::Hetzner => DnsHost::Hetzner,
+                model::DnsHost::DigitalOcean => DnsHost::DigitalOcean,
+            };
+            Way::Token { host, token: base.join(token), api: None }
+        }
+    });
+    let dns = dns.map(|way| Dns { way, seen_at: None });
+    Issuer { directory: issuer.url.clone(), staging, email: issuer.email.clone(), binding: issuer.account.clone(), dns }
+}
+
+/// What keeps those that change the DNS from doing it. Without this look it would show only at the first order.
+pub fn complain(config: &Config, base: &Path, place: &dyn Fn(At) -> String) -> Vec<String> {
+    let complain = |issuer: &model::Issuer| {
+        let why = match issuer.dns.as_ref()? {
+            model::Dns::Run(program) => {
+                let (about, path) = (fs::metadata(base.join(program)), base.join(program));
+                let path = path.display();
+                match about {
+                    Err(e) => format!("the program {path} cannot be found: {e}. Write the path of the program that changes the DNS."),
+                    Ok(about) if about.is_file() && about.permissions().mode() & 0o111 != 0 => return None,
+                    Ok(_) => format!("{path} cannot be run. Write the path of a program, or allow it with \"chmod 755 {path}\"."),
+                }
+            }
+            model::Dns::Token(host, token) => {
+                let path = base.join(token);
+                let mode = File::open(&path).and_then(|file| Ok(file.metadata()?.permissions().mode()));
+                let path = path.display();
+                match mode {
+                    Err(e) => format!("the token {path} cannot be read: {e}. Make a token at {host:?} and write it into this file."),
+                    Ok(mode) if mode & 0o007 == 0 => return None,
+                    Ok(_) => format!("every user of this machine can open the token {path}. Close it with \"chmod 600 {path}\"."),
+                }
+            }
+        };
+        Some(format!("{}: {why}", place(issuer.at)))
+    };
+    config.issuers.iter().filter_map(complain).collect()
 }
 
 /// Authorities that this machine trusts besides the public ones, for an issuer of one's own. Many programs read the same variable.
