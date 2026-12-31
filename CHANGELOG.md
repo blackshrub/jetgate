@@ -331,7 +331,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 ### All sites at a glance
 
 - [`jetgate top`](docs/running.md#all-sites-at-a-glance) shows current problems, errors and response times for the busiest sites,
-  and the most recent rejected requests.
+  and the most recent rejected requests. TCP and UDP services appear with their open connections, new connections per second and traffic.
 
 ### When somebody is refused
 

@@ -34,6 +34,18 @@ struct Site {
     steps: Vec<u64>,
 }
 
+/// The same for a service, whose connections are sent on.
+#[derive(Default)]
+struct Service {
+    open: u64,
+    /// How many there have been, those that are open included. The sessions of UDP count like connections.
+    all: u64,
+    failed: u64,
+    refused: u64,
+    received: u64,
+    sent: u64,
+}
+
 struct Application {
     address: String,
     state: String,
@@ -49,6 +61,7 @@ struct Sample {
     certificates: Vec<(String, &'static str)>,
     applications: Vec<Application>,
     sites: BTreeMap<String, Site>,
+    services: BTreeMap<String, Service>,
     /// The last refusals, as `jetgate why` gets them.
     refusals: String,
 }
@@ -69,11 +82,25 @@ struct Row<'s> {
     most: Option<f64>,
 }
 
+/// What has happened at a service between two moments.
+struct Flow<'s> {
+    name: &'s str,
+    open: u64,
+    new: u64,
+    failed: u64,
+    refused: u64,
+    /// For each second.
+    rate: f64,
+    received: f64,
+    sent: f64,
+}
+
 struct Picture<'s> {
     now: &'s Sample,
     seconds: f64,
     troubles: Vec<String>,
     rows: Vec<Row<'s>>,
+    flows: Vec<Flow<'s>>,
 }
 
 pub fn top(asked: &mut Asked) -> bool {
@@ -120,6 +147,7 @@ impl Sample {
             certificates: Vec::new(),
             applications: Vec::new(),
             sites: BTreeMap::new(),
+            services: BTreeMap::new(),
             refusals,
         };
         for line in text.lines() {
@@ -141,6 +169,11 @@ impl Sample {
                     let site =
                         Site { busy, answers, failed, refused: number(4), sent: number(5), time: parts[6].parse().unwrap_or(0), steps };
                     new.sites.insert(name.to_owned(), site);
+                }
+                ["service", ..] if parts.len() > 7 => {
+                    let (open, all, failed, refused) = (number(1), number(2), number(3), number(4));
+                    let service = Service { open, all, failed, refused, received: number(5), sent: number(6) };
+                    new.services.insert(parts[7..].join(" "), service);
                 }
                 _ => {}
             }
@@ -184,6 +217,17 @@ impl<'s> Row<'s> {
     }
 }
 
+impl<'s> Flow<'s> {
+    fn new(name: &'s str, before: &Service, now: &Service, seconds: f64) -> Self {
+        let counters: [fn(&Service) -> u64; 5] = [|one| one.all, |one| one.failed, |one| one.refused, |one| one.received, |one| one.sent];
+        // One that was removed and added again starts at zero.
+        let is_reset = counters.iter().any(|of| of(now) < of(before));
+        let [new, failed, refused, received, sent] = counters.map(|of| of(now) - if is_reset { 0 } else { of(before) });
+        let each = |number: u64| number as f64 / seconds;
+        Self { name, open: now.open, new, failed, refused, rate: each(new), received: each(received), sent: each(sent) }
+    }
+}
+
 impl<'s> Picture<'s> {
     fn new(before: &Sample, now: &'s Sample) -> Self {
         let seconds = (now.at - before.at).as_secs_f64().max(0.001);
@@ -191,6 +235,11 @@ impl<'s> Picture<'s> {
         let row = |(name, site): (&'s String, _)| Row::new(name, before.sites.get(name).unwrap_or(&nothing), site, seconds);
         let mut rows: Vec<Row> = now.sites.iter().map(row).collect();
         rows.sort_by(|a, b| b.answers.cmp(&a.answers).then(b.busy.cmp(&a.busy)).then(a.name.cmp(b.name)));
+        let nothing = Service::default();
+        let flow = |(name, service): (&'s String, _)| Flow::new(name, before.services.get(name).unwrap_or(&nothing), service, seconds);
+        let mut flows: Vec<Flow> = now.services.iter().map(flow).collect();
+        let moved = |flow: &Flow| flow.received + flow.sent;
+        flows.sort_by(|a, b| moved(b).total_cmp(&moved(a)).then(b.open.cmp(&a.open)).then(a.name.cmp(b.name)));
         let mut troubles = Vec::new();
         for one in now.applications.iter().filter(|one| one.state == "out") {
             // The rest of it says what to do, and "jetgate apps" shows that as well.
@@ -204,13 +253,17 @@ impl<'s> Picture<'s> {
         for row in rows.iter().filter(|row| row.failed > 0) {
             troubles.push(format!("{} has failed to answer {} of {} requests.", row.name, row.failed, row.answers));
         }
+        for flow in flows.iter().filter(|flow| flow.failed > 0) {
+            let of = many(flow.new, "new connection");
+            troubles.push(format!("{} has reached no application for {} of {of}.", flow.name, flow.failed));
+        }
         for (name, what) in &now.certificates {
             troubles.push(format!("The certificate of {name} {what}. See: jetgate certificates"));
         }
         if !now.is_accepted {
             troubles.push("The changed configuration has a mistake, and the one before is in use. See: jetgate check".to_owned());
         }
-        Self { now, seconds, troubles, rows }
+        Self { now, seconds, troubles, rows, flows }
     }
 
     fn sum(&self, of: impl Fn(&Row) -> u64) -> u64 {
@@ -243,15 +296,37 @@ impl<'s> Picture<'s> {
         lines.extend(self.totals(width));
 
         let mut refusals = self.refusals();
+        // Where only one would not fit, it stands in the line that would say so.
+        let fit = |all: usize, room: usize| if all <= room.saturating_add(1) { all } else { room };
+        // The services get a quarter of the height, or all that the sites leave.
+        let left = height.saturating_sub(lines.len() + self.rows.len() + 14);
+        let few = if self.rows.is_empty() { usize::MAX } else { left.max(height / 4) };
+        let mut services = fit(self.flows.len(), few);
+        let below = if services == 0 { 0 } else { services + 2 + usize::from(services < self.flows.len()) };
         // On a low terminal three sites go before the refusals.
-        refusals.truncate(height.saturating_sub(lines.len() + self.rows.len().min(3) + 7));
-        let below = if refusals.is_empty() { 0 } else { refusals.len() + 2 } + 2 * usize::from(is_moving);
+        refusals.truncate(height.saturating_sub(lines.len() + self.rows.len().min(3) + below + 7));
+        let last = if refusals.is_empty() { 0 } else { refusals.len() + 2 } + 2 * usize::from(is_moving);
         // The empty line, the heads of the columns, and the line for those that do not fit.
-        let room = height.saturating_sub(lines.len() + below + 3).max(1);
-        lines.push(String::new());
-        lines.extend(self.table(screen, width, room));
-        if self.rows.len() > room {
-            lines.push(screen.quiet(cut(&format!("and {} more sites with fewer requests", self.rows.len() - room), width)));
+        let room = height.saturating_sub(lines.len() + last + 3).max(1);
+        let names = self.rows.iter().map(|row| row.name).chain(self.flows.iter().map(|flow| flow.name));
+        let table = Table { screen, width, longest: names.map(|name| name.chars().count()).max().unwrap_or(0) };
+        let has_sites = !self.rows.is_empty() || self.flows.is_empty();
+        if has_sites {
+            let room = fit(self.rows.len(), room.saturating_sub(below).max(1));
+            lines.push(String::new());
+            lines.extend(table.lines(&self.rows[..room]));
+            if self.rows.len() > room {
+                lines.push(screen.quiet(cut(&format!("and {} more sites with fewer requests", self.rows.len() - room), width)));
+            }
+        } else {
+            services = fit(self.flows.len(), room);
+        }
+        if services > 0 {
+            lines.push(String::new());
+            lines.extend(table.lines(&self.flows[..services]));
+            if self.flows.len() > services {
+                lines.push(screen.quiet(cut(&format!("and {} more services with less traffic", self.flows.len() - services), width)));
+            }
         }
         if !refusals.is_empty() {
             lines.push(String::new());
@@ -277,7 +352,7 @@ impl<'s> Picture<'s> {
             many(self.sum(|row| row.failed), "error"),
             format!("{} refused by the firewall", self.sum(|row| row.refused)),
             many(self.now.connections, "connection"),
-            format!("{}/s sent", bytes(self.rows.iter().fold(0.0, |sum, row| sum + row.sent))),
+            format!("{}/s sent", bytes(self.rows.iter().map(|row| row.sent).chain(self.flows.iter().map(|flow| flow.sent)).sum::<f64>())),
         ];
         let timed = self.rows.iter().filter(|row| row.average.is_some());
         if let (Some(slowest), true) =
@@ -296,44 +371,6 @@ impl<'s> Picture<'s> {
                 lines.push(cut(&part, width));
             }
         }
-        lines
-    }
-
-    fn table(&self, screen: &Screen, width: usize, room: usize) -> Vec<String> {
-        /// What stands above a column, how wide it is, and what a site has there.
-        type Column = (&'static str, usize, fn(&Row) -> String);
-        const COLUMNS: [Column; 6] = [
-            ("Requests/s", 12, |row| rate(row.rate)),
-            ("Errors", 8, |row| row.failed.to_string()),
-            ("Average", 9, |row| time(row.average)),
-            ("95% within", 12, |row| time(row.most)),
-            ("Refused", 9, |row| row.refused.to_string()),
-            ("Sent/s", 10, |row| bytes(row.sent)),
-        ];
-        // The last columns are only there if the names have enough room beside them.
-        let columns = match width {
-            84.. => &COLUMNS[..],
-            74.. => &COLUMNS[..5],
-            56.. => &COLUMNS[..4],
-            _ => &COLUMNS[..2],
-        };
-        let shown = &self.rows[..room.min(self.rows.len())];
-        let longest = shown.iter().map(|row| row.name.chars().count()).max().unwrap_or(0).max(4);
-        let names = longest.min(width.saturating_sub(columns.iter().map(|(_, wide, _)| wide).sum())).max(4);
-        let line = |name: &str, cell: &dyn Fn(&Column) -> String| {
-            let mut line = format!("{:<names$}", cut(name, names));
-            columns.iter().for_each(|column| _ = write!(line, "{:>1$}", cell(column), column.1));
-            cut(&line, width)
-        };
-        let mut lines = vec![screen.bold(line("Site", &|column| column.0.to_owned()))];
-        lines.extend(shown.iter().map(|row| {
-            let line = line(row.name, &|column| column.2(row));
-            match row.answers {
-                0 => screen.quiet(line),
-                _ if row.failed > 0 => screen.alarm(line),
-                _ => line,
-            }
-        }));
         lines
     }
 
@@ -356,12 +393,26 @@ impl<'s> Picture<'s> {
                 row.sent
             )
         };
+        let service = |flow: &Flow| {
+            format!(
+                "{{\"name\":{},\"open\":{},\"new_per_second\":{:.3},\"new\":{},\"errors\":{},\"refused\":{},\
+                 \"received_bytes_per_second\":{:.0},\"sent_bytes_per_second\":{:.0}}}",
+                quoted(flow.name),
+                flow.open,
+                flow.rate,
+                flow.new,
+                flow.failed,
+                flow.refused,
+                flow.received,
+                flow.sent
+            )
+        };
         let application = |one: &Application| {
             format!("{{\"address\":{},\"state\":{},\"why\":{}}}", quoted(&one.address), quoted(&one.state), quoted(&one.why))
         };
         format!(
             "{{\"well\":{},\"problems\":[{}],\"seconds\":{:.3},\"connections\":{},\"requests\":{},\"errors\":{},\"refused\":{},\
-             \"sites\":[{}],\"applications\":[{}],\"refusals\":[{}]}}\n",
+             \"sites\":[{}],\"services\":[{}],\"applications\":[{}],\"refusals\":[{}]}}\n",
             self.troubles.is_empty(),
             self.troubles.iter().map(|trouble| quoted(trouble)).collect::<Vec<_>>().join(","),
             self.seconds,
@@ -370,9 +421,109 @@ impl<'s> Picture<'s> {
             self.sum(|row| row.failed),
             self.sum(|row| row.refused),
             self.rows.iter().map(site).collect::<Vec<_>>().join(","),
+            self.flows.iter().map(service).collect::<Vec<_>>().join(","),
             self.now.applications.iter().map(application).collect::<Vec<_>>().join(","),
             self.refusals().iter().map(why::Refusal::json).collect::<Vec<_>>().join(",")
         )
+    }
+}
+
+/// What stands above a column, how wide it is, and what a row has there.
+type Column<T> = (&'static str, usize, fn(&T) -> String);
+
+/// What a table shows a line of.
+trait Line: Sized {
+    const HEAD: &'static str;
+    /// The most important ones come first. The last ones are only there if the names have enough room beside them.
+    const COLUMNS: [Column<Self>; 6];
+
+    fn name(&self) -> &str;
+    fn is_quiet(&self) -> bool;
+    fn has_failed(&self) -> bool;
+}
+
+impl Line for Row<'_> {
+    const HEAD: &'static str = "Site";
+    const COLUMNS: [Column<Self>; 6] = [
+        ("Requests/s", 12, |row| rate(row.rate)),
+        ("Errors", 8, |row| row.failed.to_string()),
+        ("Average", 9, |row| time(row.average)),
+        ("95% within", 12, |row| time(row.most)),
+        ("Refused", 9, |row| row.refused.to_string()),
+        ("Sent/s", 10, |row| bytes(row.sent)),
+    ];
+
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn is_quiet(&self) -> bool {
+        self.answers == 0
+    }
+
+    fn has_failed(&self) -> bool {
+        self.failed > 0
+    }
+}
+
+impl Line for Flow<'_> {
+    const HEAD: &'static str = "Service";
+    /// As wide as those of the sites, so that what both have stands in one column.
+    const COLUMNS: [Column<Self>; 6] = [
+        ("Open", 12, |flow| flow.open.to_string()),
+        ("Errors", 8, |flow| flow.failed.to_string()),
+        ("New/s", 9, |flow| rate(flow.rate)),
+        ("Received/s", 12, |flow| bytes(flow.received)),
+        ("Refused", 9, |flow| flow.refused.to_string()),
+        ("Sent/s", 10, |flow| bytes(flow.sent)),
+    ];
+
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn is_quiet(&self) -> bool {
+        self.open + self.new == 0
+    }
+
+    fn has_failed(&self) -> bool {
+        self.failed > 0
+    }
+}
+
+struct Table<'t> {
+    screen: &'t Screen,
+    width: usize,
+    /// The longest name of all tables, whose columns stand below each other.
+    longest: usize,
+}
+
+impl Table<'_> {
+    fn lines<T: Line>(&self, shown: &[T]) -> Vec<String> {
+        let count = match self.width {
+            84.. => 6,
+            74.. => 5,
+            56.. => 4,
+            _ => 2,
+        };
+        let columns = &T::COLUMNS[..count];
+        let beside = self.width.saturating_sub(columns.iter().map(|(_, wide, _)| wide).sum());
+        let names = self.longest.max(T::HEAD.len()).min(beside).max(4);
+        let line = |name: &str, cell: &dyn Fn(&Column<T>) -> String| {
+            let mut line = format!("{:<names$}", cut(name, names));
+            columns.iter().for_each(|column| _ = write!(line, "{:>1$}", cell(column), column.1));
+            cut(&line, self.width)
+        };
+        let mut lines = vec![self.screen.bold(line(T::HEAD, &|column| column.0.to_owned()))];
+        lines.extend(shown.iter().map(|row| {
+            let line = line(row.name(), &|column| column.2(row));
+            match (row.has_failed(), row.is_quiet()) {
+                (true, _) => self.screen.alarm(line),
+                (_, true) => self.screen.quiet(line),
+                _ => line,
+            }
+        }));
+        lines
     }
 }
 
@@ -432,4 +583,16 @@ fn averages_use_the_interval_even_after_the_total_passes_64_bits() {
     let row = Row::new("example.org", &before, &now, 1.0);
     assert_eq!(row.average, Some(1.5));
     assert_eq!(row.most, Some(0.25));
+}
+
+#[test]
+fn a_service_counts_what_has_come_since_the_first_look() {
+    let before = Service { open: 2, all: 10, failed: 1, refused: 0, received: 4_000, sent: 9_000 };
+    let now = Service { open: 3, all: 14, failed: 1, refused: 2, received: 6_000, sent: 9_500 };
+    let flow = Flow::new("tcp://:3306", &before, &now, 2.0);
+    assert_eq!((flow.open, flow.new, flow.failed, flow.refused), (3, 4, 0, 2));
+    assert_eq!((flow.rate, flow.received, flow.sent), (2.0, 1000.0, 250.0));
+    // It was removed and added again.
+    let flow = Flow::new("tcp://:3306", &now, &before, 2.0);
+    assert_eq!((flow.new, flow.failed, flow.received), (10, 1, 2000.0));
 }

@@ -7,8 +7,7 @@ use rustls::{ClientConnection, StreamOwned, pki_types::ServerName};
 use std::{
     fs,
     io::{self, ErrorKind, Read, Write},
-    mem,
-    net::{Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    net::{Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     os::{
         fd::AsRawFd,
         unix::{fs::PermissionsExt, net::UnixListener},
@@ -17,7 +16,7 @@ use std::{
     process,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU16, Ordering::Relaxed},
+        atomic::{AtomicBool, Ordering::Relaxed},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -40,21 +39,7 @@ fn for_all(lines: &str, has_ring: bool) -> (Server, SocketAddr) {
     (Server::begin(&format!("tcp://:{} {{\n {lines}\n}}\n", free.port()), &[], has_ring), free)
 }
 
-/// An address where nobody listens. The system could give one that it has chosen to somebody else a moment later, but not these.
-fn nobody() -> SocketAddr {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    loop {
-        let port = 61_000 + (process::id() as u16 % 40 * 100 + NEXT.fetch_add(1, Relaxed)) % 4_000;
-        // Other tests that run at the same time see this mark, and take another port until this process ends.
-        let Ok(mark) = UdpSocket::bind(("127.0.0.9", port)) else { continue };
-        if is_free(("127.0.0.1", port)) {
-            mem::forget(mark);
-            return SocketAddr::from(([127, 0, 0, 1], port));
-        }
-    }
-}
-
-/// The same in IPv6, where somebody else may have the port.
+/// An address of IPv6 where nobody listens.
 fn nobody_in_ipv6() -> SocketAddr {
     loop {
         let address = SocketAddr::from((Ipv6Addr::LOCALHOST, nobody().port()));

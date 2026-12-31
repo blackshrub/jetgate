@@ -107,7 +107,7 @@ pub struct Live {
     pub machine: String,
     /// What the sites are called in the numbers of the server.
     pub names: Vec<String>,
-    /// Whether the configuration has a line "metrics". Without one, only `jetgate top` has the requests counted.
+    /// Whether the configuration has a line "metrics". Without one, only `jetgate top` has the requests of sites counted.
     is_counted: bool,
     /// The folder for what does not fit into memory.
     pub temporary: Arc<Path>,
@@ -971,7 +971,8 @@ pub struct Setup {
     is_old: Cell<bool>,
     /// What this worker has counted for each site, by the names in `live`.
     pub counted: Vec<Rc<RefCell<OfSite>>>,
-    /// The same for those whose connections are sent on, by their name.
+    /// The same for those whose connections are sent on, by their name. They count at all times, because such a connection may be open for
+    /// days before somebody looks.
     pub counted_streams: HashMap<String, Rc<RefCell<OfStream>>>,
 }
 
@@ -997,7 +998,7 @@ impl Setup {
             let same = before.and_then(|before| Some(&before.counted[before.live.names.iter().position(|old| old == name)?]));
             same.cloned().unwrap_or_default()
         });
-        let streams = live.config.streams.iter().filter(|_| live.is_counted).map(|stream| {
+        let streams = live.config.streams.iter().map(|stream| {
             let same = before.and_then(|before| before.counted_streams.get(stream_name(stream)));
             (stream_name(stream).to_owned(), same.cloned().unwrap_or_default())
         });

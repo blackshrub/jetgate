@@ -1,10 +1,11 @@
 //! `jetgate top`: whether all is well, and what each site does at this moment.
 mod common;
-use common::{Application, Server, ask, has};
+use common::{Application, Server, ask, has, nobody};
 use std::{
     fs::File,
-    io::Read,
+    io::{self, Read, Write},
     mem,
+    net::{SocketAddr, TcpListener, TcpStream},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::process::ExitStatusExt,
@@ -77,6 +78,63 @@ fn it_says_whether_all_is_well() {
         ],
     );
     assert!(!said.contains("\"errors\":0") && !said.contains("\"refused\":0") && !said.contains("\"p95_ms\":null"), "{said}");
+}
+
+/// A connection may have been open for days before somebody looks, and the configuration has no "metrics".
+#[test]
+fn it_shows_the_services_whose_connections_are_sent_on() {
+    let echo = TcpListener::bind("127.0.0.1:0").unwrap();
+    let there = echo.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in echo.incoming().flatten() {
+            thread::spawn(move || io::copy(&mut &stream, &mut &stream));
+        }
+    });
+    let [good, dead, closed] = [(); 3].map(|()| nobody());
+    let name = |address: SocketAddr| format!("tcp://:{}", address.port());
+    let service = |address: SocketAddr, lines: &str| format!("{} {{\nlisten {address}\n{lines}\n}}\n", name(address));
+    let config = [
+        "http:// {\nlisten 127.0.0.1:0\nrules off\nrespond 200\n}\n",
+        &service(good, &format!("app {there}")),
+        &service(dead, "app 127.0.0.1:1"),
+        &service(closed, &format!("deny all\napp {there}")),
+    ]
+    .concat();
+    let server = Server::with(&config, &[]);
+    let mut open = TcpStream::connect(good).unwrap();
+    let echoed = |stream: &mut TcpStream| {
+        stream.write_all(&[7; 1000]).unwrap();
+        stream.read_exact(&mut [0; 1000]).unwrap();
+    };
+    echoed(&mut open);
+
+    let is_done = AtomicBool::new(false);
+    let look = |option: &str, others: &[SocketAddr]| {
+        is_done.store(false, Relaxed);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while !is_done.load(Relaxed) {
+                    others.iter().for_each(|other| _ = TcpStream::connect(other).unwrap().read(&mut [0]));
+                    thread::sleep(Duration::from_millis(20));
+                }
+            });
+            let run = Command::new(env!("CARGO_BIN_EXE_jetgate")).args(["top", option]).arg(&server.folder).output();
+            is_done.store(true, Relaxed);
+            let run = run.unwrap();
+            (run.status.success(), String::from_utf8(run.stdout).unwrap())
+        })
+    };
+    let (is_well, said) = look("--once", &[]);
+    let line = said.lines().find(|line| line.starts_with(&format!("{} ", name(good)))).unwrap_or_else(|| panic!("{said}"));
+    assert_eq!(line.split_whitespace().nth(1), Some("1"), "{said}");
+    assert!(is_well && said.contains("\nService ") && said.contains("  New/s  Received/s "), "{said}");
+
+    let (is_well, said) = look("--json", &[dead, closed]);
+    assert!(!is_well && said.contains(&format!("\"{} has reached no application for ", name(dead))), "{said}");
+    let about = |address| said.split("{\"name\":").find(|part| part.starts_with(&format!("\"{}\"", name(address)))).unwrap();
+    assert!(about(good).contains("\"open\":1,") && about(good).contains("\"errors\":0,\"refused\":0,"), "{said}");
+    assert!(!about(dead).contains("\"errors\":0,") && about(dead).contains("\"refused\":0,"), "{said}");
+    assert!(about(closed).contains("\"errors\":0,") && !about(closed).contains("\"refused\":0,"), "{said}");
 }
 
 #[test]

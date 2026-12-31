@@ -584,6 +584,12 @@ impl Sum {
             let (sent, time, steps) = (site.sent, site.times.sum, steps.join(","));
             let _ = writeln!(said, "site {busy} {answered} {failed} {refused} {sent} {time} {steps} {name}");
         }
+        for (name, OfStream { open, ended, moved: [received, sent] }) in &self.streams {
+            // An application that ends a connection hard may well be done with it, so only those count as failed that it has not taken.
+            let (failed, refused) = (ended[Ended::Unreachable as usize], ended[Ended::Denied as usize]);
+            let all = open + ended.iter().sum::<u64>();
+            let _ = writeln!(said, "service {open} {all} {failed} {refused} {received} {sent} {name}");
+        }
         said
     }
 

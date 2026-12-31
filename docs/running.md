@@ -23,10 +23,12 @@ Use [When something is wrong](help.md) to trace a problem from the symptoms visi
 
 Run `jetgate top` to see server health within a second. The display lists problems first, including unavailable application servers,
 sites with errors and certificate issues. Below that, you can see requests per second, errors and response times for the busiest sites.
+[TCP](tcp.md) and [UDP](udp.md) services have a table of their own with open connections, new connections per second and traffic. "Errors"
+are connections for which no application was available, and "Refused" are clients that an access rule kept out.
 Each recent refusal includes a reference number for `jetgate why`. The display covers the last 10 seconds and refreshes every second.
 Press `q` to quit.
 
-No configuration is required. jetgate collects these counts only while you monitor it. Use `jetgate top --once` for a single snapshot
+No configuration is required. jetgate counts the requests of sites only while you monitor it. Use `jetgate top --once` for a single snapshot
 or `--json` for the same data in JSON. Both return exit code 0 when all checks pass and 1 otherwise.
 
 ## Fail-Safe Configuration

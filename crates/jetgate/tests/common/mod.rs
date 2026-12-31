@@ -13,13 +13,14 @@ use compress::{Coding, Encoder, Then};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
+    mem,
+    net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket},
     os::{fd::AsRawFd, unix::process::CommandExt},
     path::{Path, PathBuf},
     process::{self, Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU16, AtomicU32, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -695,4 +696,18 @@ pub fn newer_rules(address: impl std::fmt::Display, state: &str) -> Server {
 pub fn on_trial() -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     format!("used 4.99.0\ntrial {now}\n")
+}
+
+/// An address where nobody listens. The system could give one that it has chosen to somebody else a moment later, but not these.
+pub fn nobody() -> SocketAddr {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    loop {
+        let port = 61_000 + (process::id() as u16 % 40 * 100 + NEXT.fetch_add(1, Ordering::Relaxed)) % 4_000;
+        // Other tests that run at the same time see this mark, and take another port until this process ends.
+        let Ok(mark) = UdpSocket::bind(("127.0.0.9", port)) else { continue };
+        if is_free(("127.0.0.1", port)) {
+            mem::forget(mark);
+            return SocketAddr::from(([127, 0, 0, 1], port));
+        }
+    }
 }
