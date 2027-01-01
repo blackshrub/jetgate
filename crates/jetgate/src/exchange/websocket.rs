@@ -122,7 +122,8 @@ struct Guarded<'a, 's, E> {
     /// Whether these rules can take long, or those before them while they are on trial.
     is_slow: bool,
     /// A message that is judged on another thread, and its bytes as they came. They go on after everything before it, and once it is judged.
-    later: RefCell<Option<(Vec<u8>, Part)>>,
+    /// Both count until then, because the application can be slow to take what comes before.
+    later: RefCell<Option<(Vec<u8>, Part, Weight)>>,
     /// What these rules have made of the head of the request, for the other messages of this piece.
     heads: RefCell<Vec<(usize, Verdict, Box<Inspection>)>>,
     /// The time that may pass between two pieces, even of one message.
@@ -287,12 +288,22 @@ impl<'a, 's, E: End> Guarded<'a, 's, E> {
             *self.messages.borrow_mut() = Messages::of_client(None, 0);
             self.weight.take(self.weight.get());
         }
-        let Some((_, held)) = &mut *self.later.borrow_mut() else { return goes };
+        let mut later = self.later.borrow_mut();
+        let Some((content, held, weight)) = &mut *later else { return goes };
         // Those who only watch have let the start of the message go already, and nobody loses what stands before it.
         let start = if self.only_watches { 0 } else { goes.len() - next.last };
         let (goes, last) = goes.split(start);
         *held = kept_apart(last);
         self.early.set(kept_apart(self.early.replace(Part::EMPTY)));
+        weight.add(content.len() + held.len());
+        if weight.get() > LITTLE && Weight::is_too_much() {
+            self.note(TOO_MANY.reason, "");
+            let held = later.take().map(|later| later.1);
+            if self.only_watches {
+                return held.unwrap_or(Part::EMPTY);
+            }
+            self.end.set(Some(TOO_MANY));
+        }
         goes
     }
 
@@ -315,7 +326,7 @@ impl<'a, 's, E: End> Guarded<'a, 's, E> {
             return Ok(());
         }
         if self.is_slow || message.content.len() > AT_ONCE {
-            *self.later.borrow_mut() = Some((message.content.to_vec(), Part::EMPTY));
+            *self.later.borrow_mut() = Some((message.content.to_vec(), Part::EMPTY, Weight::default()));
             return Ok(());
         }
         let number = self.rules.get();
@@ -326,15 +337,10 @@ impl<'a, 's, E: End> Guarded<'a, 's, E> {
         result
     }
 
-    /// The same for a message that can take long. Another thread judges it, and the other visitors of this worker do not wait. So many bytes
-    /// are held until then.
-    async fn judge_elsewhere(&self, content: Vec<u8>, held: usize) -> Result<(), Wrong> {
-        let (number, weight) = (self.rules.get(), Weight::default());
-        weight.add(held + content.len());
+    /// The same for a message that can take long. Another thread judges it, and the other visitors of this worker do not wait.
+    async fn judge_elsewhere(&self, content: Vec<u8>) -> Result<(), Wrong> {
+        let number = self.rules.get();
         let opinions = async {
-            if weight.get() > LITTLE && Weight::is_too_much() {
-                return None;
-            }
             let (now, content) = self.ask_elsewhere(number, content).await?;
             let before = match self.known.setup.trial(number).filter(|_| !now.0) {
                 Some(trial) => Some(self.ask_elsewhere(trial.before, content).await?.0),
@@ -455,8 +461,8 @@ impl<E: End> End for Guarded<'_, '_, E> {
                 return Err(ErrorKind::PermissionDenied.into());
             }
             let later = self.later.take();
-            if let Some((content, held)) = later {
-                if let Err(wrong) = Reused::beside(|| self.judge_elsewhere(content, held.len())).await {
+            if let Some((content, held, _weight)) = later {
+                if let Err(wrong) = Reused::beside(|| self.judge_elsewhere(content)).await {
                     self.end.set(Some(wrong));
                     continue;
                 }
@@ -516,6 +522,86 @@ fn is_text(content: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        doors::Door,
+        exchange,
+        known::Visitor,
+        runtime,
+        setup::{Live, Setup},
+        why::Quotes,
+    };
+    use std::{net::SocketAddr, path::Path, rc::Rc, sync::Arc};
+
+    const TEXT: u8 = 0x81;
+
+    /// A visitor whose connection nobody reads or writes here.
+    struct Silent;
+
+    impl End for Silent {
+        async fn next(&self) -> io::Result<Part> {
+            Ok(Part::EMPTY)
+        }
+
+        async fn pass(&self, _: Part) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn close(&self) -> io::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    /// A long message waits until the application has taken what came before it. It takes room all that time, not only while it is judged.
+    #[test]
+    fn a_long_message_counts_from_the_moment_it_has_come() {
+        let server: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        // The mask of these frames changes nothing.
+        let short = [&[TEXT, 0x80 | 5, 0, 0, 0, 0], &b"hello"[..]].concat();
+        let long = [&[TEXT, 0xff][..], &1_000_000_u64.to_be_bytes(), &[0; 4], &[b'a'; 1_000_000]].concat();
+        runtime::stand_in().unwrap();
+        for only_watches in [false, true] {
+            let rules = if only_watches { "rules watch\n" } else { "" };
+            let text = format!("log off\nhttp://example.org {{\n{rules}rules websocket on\napp http://127.0.0.1:1\n}}\n");
+            let mut checked = config::report::check_text("jetgate.conf", text, "");
+            let config = checked.config.take().unwrap();
+            let place = |at| checked.sources.place(at);
+            let mut live =
+                Live::new(config, Path::new("."), &place, &|config| Arc::new(Quotes::new(config, &checked)), None, true).unwrap();
+            live.doors = vec![Some(Door { address: Some(server), listener: 0, has_quic: false })];
+            let (setup, visitor) = (Rc::new(Setup::new(Arc::new(live), None, 0)), Visitor::new(server, server));
+            let mut fields = http::Fields::new();
+            let http::Head::Ok(r) = http::request(b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n", &mut fields) else { panic!() };
+            let plan = exchange::tried(&setup, &visitor, &r);
+            let reading = Reading { number: 0, packed: None };
+            // What goes on at once after this piece has come.
+            let come = |piece: &[u8]| {
+                let guarded = Guarded::new(&Silent, plan.outcome().0, &reading, Part::EMPTY, Frames::default(), GOODBYE);
+                assert_eq!(guarded.only_watches, only_watches);
+                let goes = guarded.read(Text::from(piece.to_vec()).into()).len();
+                (guarded, goes)
+            };
+            let waits = |guarded: &Guarded<'_, '_, Silent>| guarded.later.borrow().is_some();
+            let mut all = Vec::new();
+            let (last, goes) = loop {
+                let (next, goes) = come(&long);
+                if !waits(&next) {
+                    break (next, goes);
+                }
+                assert_eq!((next.end.get(), goes), (None, 0));
+                all.push(next);
+                assert!(all.len() < 100, "{} long messages wait", all.len());
+            };
+            // Without room the connection ends, and whoever only watches lets the message go unread.
+            let wanted = if only_watches { (None, long.len()) } else { (Some(TOO_MANY), 0) };
+            assert_eq!((last.end.get(), goes), wanted);
+            // A short message needs no room.
+            let (next, goes) = come(&short);
+            assert_eq!((next.end.get(), goes), (None, short.len()));
+            // There is room again as soon as one of them no longer waits.
+            assert!(all.pop().is_some());
+            assert!(waits(&come(&long).0));
+        }
+    }
 
     #[test]
     fn some_binary_messages_are_texts() {
