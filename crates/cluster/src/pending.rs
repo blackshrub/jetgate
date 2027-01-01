@@ -73,12 +73,10 @@ impl Pending {
         self.0.values().map(|waiting| waiting.again_ms.min(waiting.until_ms)).min()
     }
 
-    /// Gives up the oldest ones until no more than `most` are left, and says how many that were.
+    /// Leaves at most `most` messages and counts the purge messages that had to make room.
     pub fn shorten(&mut self, most: usize) -> usize {
         let too_many = self.0.len().saturating_sub(most);
-        // The numbers of a server only go up.
-        (0..too_many).for_each(|_| _ = self.0.pop_first());
-        too_many
+        (0..too_many).filter_map(|_| self.0.pop_first()).filter(|(_, waiting)| matches!(waiting.message, Message::Purge { .. })).count()
     }
 
     pub fn due(&mut self, now_ms: u64) -> Vec<Due> {
@@ -149,8 +147,20 @@ mod tests {
     fn the_oldest_make_room() {
         let mut pending = Pending::default();
         (1..=5).for_each(|number| pending.add(proof(number), vec![1], 1_000, 20_000));
-        assert_eq!((pending.shorten(3), pending.shorten(3)), (2, 0));
+        assert_eq!(pending.shorten(3), 0, "no purge among the two messages removed");
         assert_eq!((pending.silent(2), pending.silent(3)), (&[][..], &[1][..]));
+    }
+
+    #[test]
+    fn only_purges_that_make_room_count_as_lost() {
+        let mut pending = Pending::default();
+        let purge = Message::Purge { number: 1, store: 0, key: Vec::new(), is_beginning: true };
+        for message in [purge, proof(1 << 63), proof((1 << 63) + 1)] {
+            pending.add(message, vec![1], 1_000, 20_000);
+        }
+        assert_eq!(pending.shorten(1), 1);
+        assert_eq!(pending.shorten(1), 0);
+        assert_eq!(pending.silent((1 << 63) + 1), &[1]);
     }
 
     #[test]

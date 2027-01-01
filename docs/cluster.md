@@ -85,9 +85,9 @@ A purge reaches the other servers with the next message, within about a tenth of
 - **A server is stopped or updated:** it notifies the other servers, which keep their caches when it returns. A server stopped for
   more than one minute starts with an empty
   cache because it may have missed a purge.
-- **Many purges at once:** up to 10,000 messages about purges wait for their confirmation. If there are more, the oldest ones are omitted.
-  `jetgate_cluster_purges_lost_total` counts them, and the servers that lack them clear their caches. For a large number of pages, use one
-  purge with an asterisk at the end.
+- **Many purges at once:** up to 10,000 messages can wait for confirmation. Purges share this queue with other messages.
+  When the queue fills up, `jetgate_cluster_purges_lost_total` counts only the purge messages that have to make room.
+  Servers that miss a purge clear their caches. For a large number of pages, use one purge with an asterisk at the end.
 
 After a restart, a server does not repeat purges that were still awaiting confirmation when it stopped. The servers that lack one of them
 clear their caches.
