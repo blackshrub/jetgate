@@ -591,6 +591,39 @@ intern.example.com {
 - **Firewall:** it reads the form, so the block needs `rules on`, `rules owasp` or `rules watch`. With `rules off`, `jetgate check` reports the
   line as a mistake.
 
+## Flood protection
+
+A single client can try to occupy a server with very little traffic, for example by starting requests and cancelling them at once. jetgate
+limits what one connection can demand. These limits are active for every site without a line in the configuration, also with `rules off`.
+
+| Attack | Limit | Result |
+| --- | --- | --- |
+| Rapid Reset ([CVE-2023-44487](https://nvd.nist.gov/vuln/detail/CVE-2023-44487)): requests that are started and cancelled immediately | 512 cancelled requests for each connection over HTTP/2, and 200 over HTTP/3. A completed request makes room for another one. | The connection is closed. |
+| Many requests at the same time | 128 in progress for each connection over HTTP/2, and 100 over HTTP/3 | Further requests are not accepted until one of them is complete. |
+| CONTINUATION flood: headers in an endless series of small pieces over HTTP/2 | [48 KB](errors.md#size-of-the-request-headers) for all pieces together | The connection is closed. |
+| Floods of HTTP/2 frames without content, such as PING, SETTINGS, empty DATA and empty CONTINUATION | About 1,000 frames in quick succession. A connection that transfers data may send more. | The connection is closed. |
+| Slow headers (Slowloris): a request that never becomes complete | 15 seconds over HTTP/1.1 and HTTP/3, and 60 seconds over HTTP/2 | The request ends. Over HTTP/1.1 and HTTP/2, so does the connection. |
+| Slow uploads and slow reading | 100 bytes per second on average, after 60 seconds | [The request or the response ends](applications.md#slow-clients). |
+| Many connections that occupy memory | The available memory | [The slowest responses end first, then new connections are closed](running.md#memory-limit). |
+
+`timeout head 5s` and `timeout idle 30s` shorten the times for headers and for connections without a request. The
+[directive reference](applications.md#directive-reference) lists all of them.
+
+These limits apply to each connection. To limit a client that opens many of them, add `limit 50 connections per client` or another
+[rate limit](#rate-limits). An attack that fills the network connection of the server has to be stopped by the network provider.
+
+### Ambiguous requests
+
+If two programs read the same request differently, an attacker can hide a second request in it
+([request smuggling](https://portswigger.net/web-security/request-smuggling)). jetgate refuses such a request with status 400 before the
+firewall, the cache or an application receives it, also with `rules off`. Examples over HTTP/1.1:
+
+- `Content-Length` together with `Transfer-Encoding`, or two different lengths
+- a `Transfer-Encoding` other than `chunked`
+- a space between the name of a header and its colon
+- a header that continues on the next line
+- more than one `Host`
+
 ## Restrictions by request method
 
 `except` contains rules for all methods other than the listed ones. In this example, all clients can read, and only the internal network can

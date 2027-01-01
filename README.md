@@ -315,12 +315,17 @@ has the details and a source for every entry. Please report errors in the [issue
   raises the level. [What the firewall checks](docs/firewall.md#what-is-checked)
 - **One parser.** Firewall, cache and proxy work on the same parsed request, and ambiguous requests are rejected. This prevents
   [request smuggling](https://portswigger.net/web-security/request-smuggling) between them.
+  [Examples of refused requests](docs/access.md#ambiguous-requests)
+- **Flood protection.** Limits for each connection stop HTTP/2 Rapid Reset, CONTINUATION floods and clients that send their headers endlessly
+  slowly. They are active without configuration, also with the firewall off. When memory runs short, jetgate ends the slowest responses
+  first. [All limits](docs/access.md#flood-protection)
 - **Memory safety.** The request parser, firewall and cache forbid unsafe code in their own source. Optional custom rules can use
   native libraries for Lua scripts and extended regular expressions.
 - **Bounded inspection time.** Inspection time with the built-in rules grows in proportion to the size of a request.
   See the [test results](docs/security-testing.md) and [limits for custom rules](docs/firewall.md#custom-rule-limits).
 - **Encryption.** The hybrid post-quantum key exchange X25519MLKEM768 is active by default and does not depend on the OpenSSL version of
-  the operating system.
+  the operating system. The keys with which returning clients resume their sessions
+  [change every six hours](docs/certificates.md#keys-for-returning-clients).
 - **Data protection.** Requests are inspected on your own server. jetgate sends no usage data and needs no licence server.
   It contacts the certificate authority and, once a day, `github.com` for new firewall rules. `rules update off` ends that query.
 

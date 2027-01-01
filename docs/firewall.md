@@ -147,6 +147,8 @@ and the values of a JSON or XML document.
 - **A type that is sent twice:** some pages set `Content-Type` twice, and browsers join both, as in `application/json, application/json`. The engine
   accepts that for JSON, plain text and plain forms, and reads the body in every one of these ways. A list with any other type receives status
   400. An empty `Content-Type` counts as none.
+- **Nested JSON:** a document with more than 512 levels of objects and arrays receives status 400, because reading it can exhaust an application.
+  `SecRequestBodyJsonDepthLimit 1000` in a [rule file](#custom-rules-and-exceptions) raises the limit.
 - **Ambiguous forms:** applications read some forms with uploads in different ways, for example one with two names for the same field. Such a
   form receives status 400. Browsers and common libraries do not send any.
 - **gRPC calls:** the address and the header fields are inspected. The [messages](applications.md#grpc) are binary and are not. A form or a

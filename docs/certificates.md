@@ -41,6 +41,15 @@ jetgate implements these methods directly, so they work regardless of the operat
 are still conventional, because public certificate authorities do not issue others yet. They protect the connection while it is
 established, and a recording cannot be decrypted by forging them later.
 
+### Keys for returning clients
+
+A returning client resumes its earlier TLS session with an encrypted ticket, which makes the connection faster. jetgate replaces the key for
+these tickets every six hours and discards it six hours after that. An earlier key cannot be calculated from a later one, so a person who
+obtains the keys of a server today cannot decrypt the tickets of the day before.
+
+No configuration is required. All sites and CPU cores use the same keys, and a new version of jetgate receives them from the previous one, so
+clients can also resume their sessions after an [upgrade](running.md). jetgate does not write the keys to disk.
+
 ## Certificate status
 
 ```sh
@@ -362,7 +371,8 @@ certificates zerossl me@example.com account KEY-ID KEY
 
 jetgate supports `letsencrypt`, `zerossl`, `google` and `buypass` by name, and any other certificate authority with ACME by its `https://`
 address. The email address is optional. `account` contains the key ID and the key for certificate authorities that require an existing
-account. For a certificate authority in your own network, start jetgate with `SSL_CERT_FILE=/etc/ssl/own-root.pem`.
+account. `letsencrypt-staging` is the test environment of Let's Encrypt. Use it to try a configuration without reaching the limits for real
+certificates. Browsers do not trust its certificates. For a certificate authority in your own network, start jetgate with `SSL_CERT_FILE=/etc/ssl/own-root.pem`.
 
 ## Storage
 

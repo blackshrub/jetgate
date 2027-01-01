@@ -718,6 +718,11 @@ For a site or a path:
 | `timeout answer 5m` | Maximum time without data from the application server before the client receives [an error](errors.md). | `60s` |
 | `timeout websocket 1h` | Maximum time without data in both directions on a WebSocket connection. Each piece of a message counts as data, even while the rules wait for the rest. | the longer of `timeout answer` and `5m` |
 | `timeout half-closed 5s` | Maximum time without data once the client or the application server has closed its side of a WebSocket connection. The connection then ends. | `10s` |
+| `timeout app-send 2m` | Maximum time for which the application server accepts no data of a request. | `60s` |
+| `timeout head 5s` | Maximum time for the headers of a request to arrive. For a site, not for a path. | `15s` |
+| `timeout body 2m` | Time after which a [slow upload](#slow-clients) ends. | `60s` |
+| `timeout idle 30s` | Maximum time for which a client keeps a connection open without a request. For a site, not for a path. | `60s` |
+| `timeout send 2m` | Time after which a response ends that [the client does not accept](#slow-clients). | `60s` |
 | `retry failure timeout 502 503` | Conditions for a retry with the next server of the group. `off` disables retries. A server without a page (`404`) stays in use. With `429` and from `500` on, its answer counts as a failure. | `failure timeout` |
 | `retry failure tries 2 within 10s` | `tries` limits the number of attempts, and `within` the time in which a further attempt can begin. | every server once |
 | `retry failure timeout unsafe` | Also repeats requests that change data, such as `POST`. The application can then receive the same request twice. | not repeated |
