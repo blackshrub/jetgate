@@ -461,6 +461,34 @@ fn each_backend_keeps_its_own_times() {
 }
 
 #[test]
+fn each_backend_keeps_its_own_websocket_timeout() {
+    let text = "defaults\nmode http\ntimeout server 15m\nfrontend web\nbind :8080\n\
+                use_backend reports if { path_beg /reports }\nuse_backend news if { path_beg /news }\n\
+                use_backend chat if { path_beg /chat }\ndefault_backend shop\n\
+                backend shop\ntimeout tunnel 1h\nserver a 127.0.0.1:8081\n\
+                backend reports\nserver b 127.0.0.1:8082\n\
+                backend news\ntimeout server 30s\nserver c 127.0.0.1:8083\n\
+                backend chat\ntimeout tunnel 2m\nserver d 127.0.0.1:8084\n";
+    let said = file("websocket-times", text);
+    assert_eq!(said.problems, [""; 0], "{}", said.lines);
+    let times: Vec<_> =
+        said.lines.lines().map(str::trim).filter(|line| line.starts_with("app ") || line.starts_with("timeout websocket ")).collect();
+    assert_eq!(
+        times,
+        [
+            "app shop",
+            "timeout websocket 1h",
+            "app reports",
+            "timeout websocket 15m",
+            "app news",
+            "timeout websocket 5m",
+            "app chat",
+            "timeout websocket 2m",
+        ]
+    );
+}
+
+#[test]
 fn a_condition_that_cannot_be_read_is_a_problem() {
     let read = " of HAProxy yet, and visitors may get something else without it";
     let mistakes = [

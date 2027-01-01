@@ -732,6 +732,10 @@ A frontend, backend or listener inherits the preceding `defaults` section unless
 The last `enabled` or `disabled` setting applies, including inherited settings. If a route names a disabled backend,
 `check` and `convert` stop and identify the route. Choose an active backend or remove the route before switching.
 
+Each backend sets its own WebSocket idle timeout with `timeout tunnel`. If the backend neither sets nor inherits it,
+jetgate uses the longer of `timeout server` and five minutes. For example, a backend with `timeout server 15m` keeps
+idle WebSocket connections open for 15 minutes even if the default backend sets `timeout tunnel 1h`.
+
 | HAProxy | jetgate |
 | --- | --- |
 | `server a 10.0.0.5:8080 check inter 2s fall 3 rise 2` | `10.0.0.5:8080`, and for the group `check every 2s fails 3 passes 2` |

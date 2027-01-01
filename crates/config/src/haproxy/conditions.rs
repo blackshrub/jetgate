@@ -768,7 +768,14 @@ impl<'a> Sites<'a> {
             for (name, usual) in usual {
                 let says = |lines: &[Line]| lines.iter().any(|line| text(line).starts_with(name));
                 if says(&site) && !says(&lines) {
-                    let words = name.split(' ').chain(usual.split(' ')).map(|text| word(&choice.line.words[0], text)).collect();
+                    let mut words: Vec<_> = name.split(' ').chain(usual.split(' ')).map(|text| word(&choice.line.words[0], text)).collect();
+                    // Without a tunnel timeout, WebSockets wait at least as long as this backend's answers.
+                    if name == "timeout websocket"
+                        && let Some(answer) = choice.to.timeout("server")
+                        && load::time(&answer.text) > load::time(usual)
+                    {
+                        words[2] = answer;
+                    }
                     own.push(Line { words, ..Line::default() });
                 }
             }
