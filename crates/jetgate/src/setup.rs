@@ -1252,8 +1252,24 @@ impl Setup {
     fn is_tidy(self: &Rc<Self>) -> bool {
         self.write_logs();
         if self.is_old.get() {
+            // The worker keeps files, encoders and connections to unchanged applications across reloads.
+            // Even a last answer from an old configuration can leave some of them for the next one.
+            if let Some(current) = crate::server::current()
+                && !current.is_tidied.get()
+                && !current.tidy_resources()
+            {
+                current.tidy();
+            }
             return Rc::strong_count(self) == 1;
         }
+        let is_done = self.tidy_resources();
+        if is_done {
+            self.is_tidied.set(false);
+        }
+        is_done
+    }
+
+    fn tidy_resources(&self) -> bool {
         let mut is_done = self.files.tidy(here().now()) & self.encoders.tidy();
         for near in self.near.iter().filter_map(OnceCell::get) {
             is_done &= near.tidy(here().time());
@@ -1261,9 +1277,6 @@ impl Setup {
         let others: Vec<_> = self.others.borrow().values().cloned().collect();
         for member in self.groups.iter().chain(&others).flat_map(|group| group.members()) {
             is_done &= !member.look_after();
-        }
-        if is_done {
-            self.is_tidied.set(false);
         }
         is_done
     }

@@ -688,3 +688,41 @@ fn a_late_message_does_not_close_a_returned_connection() {
     late();
     assert_eq!(closed.get(), 1);
 }
+
+#[test]
+fn a_quiet_worker_keeps_closing_files_after_two_reloads() {
+    use crate::runtime::tests::{in_both, task_count};
+    use crate::why::Quotes;
+    use std::{path::Path, sync::LazyLock, time::Instant};
+
+    static SHARED: LazyLock<Shared> = LazyLock::new(|| Shared::new(1, [0; 32], 0).unwrap());
+
+    async fn visit() -> (bool, bool, usize) {
+        let mut checked = config::report::check_text("jetgate.conf", "log off\nrules off\nhttp://example.org { files . }\n".to_owned(), "");
+        let config = checked.config.take().unwrap();
+        let place = |at| checked.sources.place(at);
+        let live = Live::new(config, Path::new("."), &place, &|cfg| Arc::new(Quotes::new(cfg, &checked)), None, true).unwrap();
+        let live = Arc::new(live);
+        employ(0, live.clone(), &SHARED);
+        let before = task_count();
+        let old = current().unwrap();
+        let path = std::env::current_exe().unwrap();
+        let file = old.look(path.as_os_str().as_encoded_bytes(), None, false);
+        assert!(file.file().is_some());
+        let entry = Rc::downgrade(&file);
+        drop(file);
+        let previous = Rc::downgrade(&old);
+        drop(old);
+        change(live.clone());
+        change(live);
+        let start = Instant::now();
+        while previous.strong_count() != 0 && start.elapsed() < Duration::from_secs(5) {
+            sleep(Duration::from_millis(20)).await;
+        }
+        // The first configuration can go. The file stays for reuse, with just one task to close it later.
+        let result = (previous.strong_count() == 0, entry.strong_count() > 0, task_count() - before);
+        WORKER.set(None);
+        result
+    }
+    assert_eq!(in_both(visit), [(true, true, 1); 2]);
+}

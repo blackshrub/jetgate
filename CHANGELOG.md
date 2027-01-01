@@ -659,6 +659,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   to wait until the clock reached the time the alert was created.
 - Workers now release idle static files after about a minute even with [access logging](docs/running.md#access-log) off.
   Previously, files could stay open until the worker handled other requests or stopped.
+- After a [reload](docs/running.md#fail-safe-configuration), a worker with no further requests still closes idle files and
+  [connections to applications](docs/applications.md#directive-reference) and frees unused compressors on the usual schedule.
 - Sending a [copy of an upload](docs/copy.md) no longer makes the first application wait for the whole body with
   `buffer requests off`. The second application still gets the complete upload.
 - A [response speed](docs/applications.md#limiting-the-speed-of-a-response) such as `speed 5B` now allows five bytes per second.

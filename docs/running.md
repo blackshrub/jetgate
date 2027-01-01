@@ -44,6 +44,10 @@ HTTP/3 and WebSocket. The pages in the cache and the counters of all limits are 
 all clients connected to it have received their last response. When jetgate frees the old configuration, workers using `epoll` keep their
 list of connections that are ready to read or write.
 
+Workers can reuse open files, compressors and connections to unchanged applications after a reload. A worker that receives
+no further requests still releases idle files and compressors. The [time limit](applications.md#directive-reference) in
+`keep` still applies to idle connections.
+
 **A mistake changes nothing.** jetgate checks the entire configuration before applying it. If a check fails, the command identifies
 the file and line and explains how to fix the error. The server keeps its current configuration. Running `jetgate check` first is optional.
 
@@ -359,7 +363,8 @@ have the combined format that Apache and nginx use as well, so existing evaluati
 In one entry, `{time}`, `{time.iso}` and `{time.unix}` all refer to the same moment, even when a field occurs twice.
 
 Use `log off` to disable the access log. On sites that serve static files, each worker can keep recently requested files
-open for reuse. Even with logging off, it releases idle files after about a minute. Downloads in progress can finish.
+open for reuse. Even with logging off, it releases idle files after about a minute. This also works if you reload the
+configuration and the worker receives no further requests. Downloads in progress can finish.
 
 ```jetgate
 log-format json '\{"time":"{time.iso}","client":"{client}","host":"{host}","request":"{method} {path}","status":{status},"bytes":{sent.body},"seconds":{seconds}}'
