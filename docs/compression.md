@@ -104,14 +104,18 @@ If you store `style.css.br`, `style.css.zst` or `style.css.gz` alongside `style.
 compressing it again. If you forget to rebuild the compressed file, jetgate ignores it whenever it is older than the original so
 clients still receive the current style sheet.
 
+The `compress` line controls compression while serving a response. Precompressed files have a separate switch. For example,
+with `compress zstd`, a client that asks for gzip can still get `style.css.gz`. Set `ready-made off` to skip these files.
+To serve the original files without compression, use both `compress off` and `ready-made off`.
+
 ## Directive reference
 
 These lines are valid above the sites, in a site and in a part of a site.
 
 | Line | Description | Default |
 | --- | --- | --- |
-| `compress off` | Disables compression. | `compress on` |
-| `compress brotli gzip` | Uses only the named methods. | `zstd brotli gzip` |
+| `compress off` | Stops compression while serving a response. | `compress on` |
+| `compress brotli gzip` | Compresses responses with only the named methods. | `zstd brotli gzip` |
 | `compress zstd 6 brotli 6 gzip 9` | Sets the level for responses that a client is waiting for. Zstandard: 1 to 19, Brotli: 0 to 11, gzip: 1 to 6 with the engine of jetgate, 7 to 9 with zlib-rs. | `zstd 3 brotli 5 gzip 5` |
 | `compress over 4KB` | Sets the minimum size of a response. | `over 1000` |
 | `compress types application/x-own` | Adds content types. | |
@@ -124,6 +128,8 @@ jetgate reads `gzip`, `gzip_types` and the lines of the Brotli and Zstandard mod
 
 - **Activation:** jetgate offers all three methods by default. If you turn compression off with `gzip off`, `brotli off` or
   `zstd off`, it stops when no other method is on. Turning any one of them on in a `location` enables all three there.
+  If switches disagree, even across blocks, `jetgate check` tells you which methods to name in the converted file.
+  For example, with `gzip on` and `brotli off`, write `compress gzip` to compress with gzip alone. Keep extra `types` on that line.
 - **Content types:** `gzip_types` can only add types. The types that jetgate knows need no line.
 - **Lines without effect:** `gzip_comp_level`, `gzip_min_length`, `gzip_vary`, `gzip_proxied`, `gzip_buffers` and `gzip_disable`. `Vary` is
   always present if a response exists in more than one form.

@@ -2349,12 +2349,31 @@ impl Translator<'_> {
     fn compress(&mut self, level: &Level, line: &Line, out: &mut Vec<Line>) {
         let kinds = ["gzip", "brotli", "zstd"];
         let here = Word { ..line.words[0].clone() };
+        let switches = level.here(&kinds);
+        let off = |line: &&Line| line.words.get(1).is_some_and(|word| word.text == "off");
         if !kinds.iter().any(|kind| level.is_on(kind)) {
             // Only if it is said. Texts are compressed anyway.
-            if level.here(&kinds).iter().any(|line| line.words.get(1).is_some_and(|word| word.text == "off")) {
+            if switches.iter().any(off) {
                 out.push(make(line, "compress", vec![word(&here, "off")]));
             }
             return;
+        }
+        // An inner block can mix a switch of its own with one from the surrounding block.
+        if let Some(local) = switches.iter().copied().find(off).or_else(|| switches.first().copied()) {
+            let disabled: Vec<_> =
+                kinds.iter().filter_map(|kind| level.one(kind)).filter(off).map(|l| format!("\"{} off\"", l.name())).collect();
+            if !disabled.is_empty() {
+                let disabled = disabled.join(" and ");
+                let enabled = kinds.into_iter().filter(|kind| level.is_on(kind)).collect::<Vec<_>>().join(" ");
+                self.note(
+                    local.at(),
+                    format!(
+                        "jetgate offers all three compression methods here despite {disabled}. To compress with only the methods you turned on, \
+                         write \"compress {enabled}\" in the converted file. Keep extra types on that line. \
+                         To skip precompressed files too, add \"ready-made off\""
+                    ),
+                );
+            }
         }
         let was_off = level.has_above(&kinds) && level.up.is_some_and(|up| !kinds.iter().any(|kind| up.is_on(kind)));
         let mut more: Vec<Word> = Vec::new();
@@ -4853,6 +4872,31 @@ mod tests {
             }
             let (_, problems, notes) = say(&format!("server {{ root /srv; {name}_static off; }}"));
             assert!(problems.is_empty() && notes.iter().any(|note| note.contains("ready-made off")), "{problems:?} {notes:?}");
+        }
+    }
+
+    #[test]
+    fn mixed_compression_switches_say_which_methods_are_offered() {
+        for (input, wanted) in [
+            ("server { root /srv; gzip on; brotli off; gzip_types application/x-shop; }", "gzip"),
+            ("http { zstd off; server { root /srv; gzip on; brotli on; } }", "gzip brotli"),
+            ("server { root /srv; zstd on; location /shop { gzip OFF; brotli off; } }", "zstd"),
+        ] {
+            let (_, problems, notes) = say(input);
+            assert!(problems.is_empty(), "{problems:?}");
+            let hint = format!("\"compress {wanted}\"");
+            assert_eq!(
+                notes.iter().filter(|n| n.contains(&hint) && n.contains("extra types") && n.contains("ready-made off")).count(),
+                1,
+                "{notes:?}"
+            );
+            let (_, config) = good(input);
+            let actual = &config.sites[0].find(b"/shop").settings.compress;
+            assert!(actual.gzip.is_some() && actual.brotli.is_some() && actual.zstd.is_some());
+        }
+        for switches in ["gzip on", "brotli off", "gzip on; zstd on", "gzip off; zstd off"] {
+            let (_, _, notes) = say(&format!("server {{ root /srv; {switches}; }}"));
+            assert!(!notes.iter().any(|note| note.contains("all three compression methods")), "{notes:?}");
         }
     }
 
