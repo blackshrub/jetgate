@@ -371,6 +371,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Documentation
 
+- The [gRPC guide](docs/applications.md#grpc) now explains why an idle connection to the application closes after 5 seconds with
+  `app-proxy` and after 60 seconds without it.
 - [Lines that jetgate reads from other servers](docs/directives.md) lists every directive of nginx, Apache, HAProxy and Caddy that jetgate reads,
   and those that it accepts without effect. A test compares the page with the program.
 - [The language of rule files](docs/rules.md) lists everything that a rule file of your own can contain: variables, operators, transformations,

@@ -657,7 +657,7 @@ Each message is forwarded as soon as it arrives. Clients connect over HTTP/2 or 
 | Subject | Behaviour |
 | --- | --- |
 | Load balancing | Each call is distributed separately, also when a client sends all its calls over one connection. The [methods](#load-balancing-methods), [limits and the queue](#connection-limits-and-request-queue) of the group apply. |
-| Connections | Up to 100 concurrent calls share a connection to the application server. It closes after 60 seconds without a call. |
+| Connections | Up to 100 concurrent calls share a connection to the application server. jetgate closes it after 60 seconds without a call. With `app-proxy v1` or `app-proxy v2`, only calls from the same client can share it and the idle time is 5 seconds. |
 | Retries | If a server cannot be reached or rejects the call before it processes it, the next server of the group receives the call, provided that the request is not larger than 64 KB. |
 | Deadlines | The deadline of the client applies. `timeout answer` applies only if it is in the configuration. |
 | Quiet streams | A stream may remain without messages for hours. jetgate verifies in the background that both sides are still reachable: after 20 seconds of silence it asks the application, which has 10 seconds to reply. |
