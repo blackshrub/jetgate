@@ -381,7 +381,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 ### Changes of the configuration
 
 - **Rules that a folder leaves out:** with `*.key deny all` and `/downloads/* expires 30d`, `/downloads/a.key` can be read, because a block for
-  the start of a path comes first. `jetgate check` now names such rules and [where to repeat the line](docs/configuration.md#paths).
+  the start of a path comes first. `jetgate check` now names such rules, also if they close only under a condition, and
+  [where to repeat the line](docs/configuration.md#paths).
 - The [configuration guide](docs/configuration.md) explains how to name a file such as `access` where a keyword is also valid.
 
 - [`jetgate changes`](docs/running.md#returning-to-an-earlier-configuration) lists saved configurations and backups. After a rejected

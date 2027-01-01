@@ -1,7 +1,7 @@
 //! Names the rules of an ending or a pattern that a block for a folder keeps from its paths: `*.sec deny all` says nothing about `/dl/a.sec`
 //! if there is a block `/dl/*`.
 use crate::{
-    model::{Answer, Area, Config, Settings},
+    model::{Answer, Area, Branch, Config, Settings, Step},
     pattern::Pattern,
     tree::Problem,
 };
@@ -19,12 +19,12 @@ pub fn notes(config: &Config) -> Vec<Problem> {
 fn look(area: &Area, notes: &mut Vec<Problem>) {
     for (pattern, number) in &area.patterns {
         let block = &area.below[*number];
-        if !closes(block, area) || notes.iter().any(|note| note.at == block.at) {
+        if !keeps_out(block, area) || notes.iter().any(|note| note.at == block.at) {
             continue;
         }
         let is_passed = |start: &[u8], folder: &Area| {
             let has_own = folder.patterns.iter().any(|(own, _)| own.text() == pattern.text());
-            may_meet(pattern, start) && !has_own && !shuts(folder) && closes(block, folder)
+            may_meet(pattern, start) && !has_own && !shuts(folder) && keeps_out(block, folder)
         };
         let folders: Vec<_> = area.starts.iter().map(|(start, number, _)| (start, &area.below[*number])).collect();
         let mut folders: Vec<_> = folders.into_iter().filter(|(start, folder)| is_passed(start, folder)).collect();
@@ -41,6 +41,29 @@ fn look(area: &Area, notes: &mut Vec<Problem>) {
         notes.push(Problem::note(block.at, text).see(first.at));
     }
     area.below.iter().for_each(|below| look(below, notes));
+}
+
+/// Whether a block keeps somebody out whom the other one lets in, always or while a condition of its own is met.
+fn keeps_out(block: &Area, other: &Area) -> bool {
+    closes(block, other) || closes_if(block, &block.steps, 0, other)
+}
+
+/// The same for conditions, which stand in the case with this number. One that the other block has too, and that closes there as well, says
+/// nothing new.
+fn closes_if(block: &Area, steps: &[Step], case: usize, other: &Area) -> bool {
+    let shuts = |area: &Area, case: usize, branch: &Branch| {
+        branch.case.is_some() && closes(area.in_case(case), other)
+            || branch.steps.iter().any(|step| matches!(step.inner(), Step::Respond(said) if said.status >= 400))
+    };
+    branches(steps).any(|branch| {
+        let inner = case + branch.case.unwrap_or(0);
+        let is_same = |own: &Branch| own.test == branch.test && shuts(other, own.case.unwrap_or(0), own);
+        shuts(block, inner, branch) && !branches(&other.steps).any(is_same) || closes_if(block, &branch.steps, inner, other)
+    })
+}
+
+fn branches(steps: &[Step]) -> impl Iterator<Item = &Branch> {
+    steps.iter().filter_map(|step| if let Step::If(branches) = step.inner() { Some(branches) } else { None }).flatten()
 }
 
 /// Whether a block keeps somebody out whom the other one lets in.

@@ -5909,6 +5909,31 @@ mod tests {
             assert_eq!(notes(fine), [], "{fine}");
         }
         assert_eq!(notes("~ ^/dl?/.*[.]sec$ deny all\n/dl/* expires 30d").len(), 1);
+        // A condition in the rule decides here, also below another one.
+        for rule in [
+            "if {client} is not 192.0.2.1 { deny all }",
+            "if {client} is not 192.0.2.1 { respond 403 }",
+            "if {client} is not 192.0.2.1 { login /etc/users }",
+            "if {method} is POST { expires 1d }\nif {method} is GET { expires 2d\nif {client} is not 192.0.2.1 { deny all } }",
+        ] {
+            let rule = rule.replace(" {", " {\n").replace(" }", "\n}").replace("{\nclient", "{client").replace("{\nmethod", "{method");
+            let said = notes(&format!("~ [.]sec$ {{\n{rule}\n}}\n/dl/* expires 30d"));
+            assert_eq!((said.len(), said.first().map(|note| note.0)), (1, Some(3)), "{rule} {said:?}");
+        }
+        let inner = "if {client} is not 192.0.2.1 {\ndeny all\n}";
+        let other = "if {client} is not 192.0.2.1 {\nexpires 1d\n}";
+        assert_eq!(notes(&format!("~ [.]sec$ {{\n{inner}\n}}\n/dl/* {{\n{other}\n}}")).len(), 1);
+        for fine in [
+            format!("~ [.]sec$ {{\n{inner}\n}}"),
+            format!("~ [.]sec$ {{\n{inner}\n}}\n/dl/* deny all"),
+            format!("~ [.]sec$ {{\n{inner}\n}}\n/dl/* {{\nexpires 30d\n{inner}\n}}"),
+            "*.sec allow 10.0.0.0/8\n/dl/* allow 10.0.0.0/8".to_owned(),
+            // This one counts in every block.
+            format!("{inner}\n~ [.]sec$ expires 1d\n/dl/* expires 30d"),
+            format!("{inner}\n~ [.]sec$ {{\nif {{method}} is POST {{\nexpires 1d\n}}\n}}\n/dl/* expires 30d"),
+        ] {
+            assert_eq!(notes(&fine), [], "{fine}");
+        }
     }
 
     #[test]
