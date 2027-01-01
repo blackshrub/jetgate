@@ -301,6 +301,18 @@ if the folder can be empty. Keep a path that contains spaces in quotes, as in `I
 - **Folders:** `<Directory>` counts with `*`, `?` and `[...]` in its name, and the deepest folder has the last word, as in Apache. A path
   without a slash at its start is a mistake, because Apache then looks in the folder in which somebody started it. As in Apache, rules for the
   target of a symbolic link do not count for an address that leads through the link. `jetgate check` names sections that no address leads to.
+- **Symbolic links:** `Options` with or without `FollowSymLinks` and `SymLinksIfOwnerMatch` becomes the line
+  [`links`](access.md#symbolic-links), which begins to count at the folder of its section. `Options None` and `Options Indexes` also switch links
+  off, as in Apache. If a folder is named with `*` and lies below the folder of the site, links on the way to it do not count either.
+  A section for a folder behind a link does not open that link, because Apache asks for it before. jetgate looks for such links when it reads
+  the configuration. A section with `*` below the folder of the site opens no links that a line around it forbids, and `jetgate check` says so.
+- **Names of sites:** Apache uses the first site with a matching name, including names with `*`. If `ServerAlias *.example.com` stands in an
+  earlier site, `shop.example.com` in a later one is never used. jetgate does the same, and `jetgate check` names the site to move up.
+- **Groups of rules:** a `<RequireAll>` that is empty or only has lines with `Require not` lets nobody in with Apache. It stops the start, and the
+  message says what to add.
+- **Encoded slashes:** Apache answers an address with `%2F` with status 404, unless `AllowEncodedSlashes` allows it. jetgate does this on sites with
+  a `RewriteCond` for `%{THE_REQUEST}`, because such a condition sees the address before it is decoded. With `NoDecode`, only the addresses of
+  `ProxyPass` lead to the application with `%2F`.
 - **Rules for specific methods:** jetgate reads `<Limit>`, `<LimitExcept>`, `AllowMethods` and `SSLRequireSSL`, including in `.htaccess` files.
   If another directive grants everyone access and makes a `<Limit>` ineffective, jetgate explains how to correct it.
 - **Patterns and shared settings:** `ProxyPassMatch` with a pattern about beginnings, such as `^/(app|api)/(.*)$`, `ProxySet`, and the

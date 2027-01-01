@@ -351,8 +351,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **`<Directory>` in files of Apache:** jetgate left out a section with `*`, `?` or `[...]` below the folder of the site, such as
   `<Directory "/var/www/*/private">`, and one whose path contains `//`, `/./` or `/../`. Visitors could open what the section closes, and
   `jetgate check` only showed a note. These sections now [count as in Apache](docs/switching.md#apache), also for `AllowOverride`. A section
-  for a single file did not count either. It now does if the file is there when jetgate reads the configuration. A path that does not begin
-  with a slash now stops the start, and the message says what to write.
+  for a single file did not count either, and now it does, also if the file is created later. A path that does not begin with a slash now stops
+  the start, and the message says what to write.
 
 ### Building from source
 
@@ -671,6 +671,13 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - [`trust ... from X-Forwarded-For public`](docs/behind.md#header-in-each-request) ignores private addresses that a CDN or another server on
   the internet names as the client. `except` lists your own servers that may still name them. An Apache configuration with
   `RemoteIPTrustedProxy` now means the same in jetgate as in Apache, and also works next to `Require local`.
+- `Options -FollowSymLinks`, `Options None` and `SymLinksIfOwnerMatch` in [files of Apache](docs/switching.md#apache) now become the line
+  `links`. Before, jetgate followed all links there, and a note said that it does not look at who owns one.
+- If an earlier Apache site has a name with `*` that matches the name of a later site, the
+  [earlier site answers](docs/switching.md#apache), as in Apache. Before, jetgate chose the exact name.
+- On an Apache site with `RewriteCond %{THE_REQUEST}`, an address with `%2F` now gets status 404, as in Apache, unless `AllowEncodedSlashes`
+  allows it. An empty `<RequireAll>`, `<RequireAny>` or `<RequireNone>` stops the start, because Apache does not accept it either, and so does
+  a `<RequireAll>` that only has lines with `Require not`.
 - `<Proxy>` in an [Apache configuration](docs/switching.md#apache) with `Order allow,deny` and no `Allow` line now refuses every request, as in
   Apache. Before, jetgate ignored this in the `<Proxy>` of a balancer.
 - [Configuration checks](docs/running.md#fail-safe-configuration) keep a file named `check` when `-t` or `-T` follows the command.
