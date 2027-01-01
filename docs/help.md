@@ -160,6 +160,8 @@ shop.example.com/files/*    202009
 
 Use `jetgate explain` to test a visitor's request against the configuration files, even before you run `jetgate reload`.
 The command tells you whether the request would pass and identifies the line that determines the result.
+You can paste a URL such as `'https://example.org?color=blue'`. The path is `/`. A link in the query, for example
+`'example.org/cart/1?ref=https://shop.example.org/'`, belongs to the query. A fragment after `#` stays in the browser.
 
 ```sh
 jetgate explain example.org/admin --from 203.0.113.7

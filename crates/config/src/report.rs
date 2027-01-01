@@ -721,14 +721,14 @@ fn describe(config: &Config, area: &Area) -> String {
 /// What happens to a request for this address, as far as that is known without one.
 pub fn explain(checked: &Checked, url: &str) -> Result<String, String> {
     let config = checked.config.as_ref().ok_or("The configuration has mistakes. See them with: jetgate check")?;
-    let (tls, rest) = match url.split_once("://") {
+    let (tls, rest) = match url.split_once("://").filter(|(scheme, _)| !scheme.contains(['/', '?', '#'])) {
         Some(("http", rest)) => (false, rest),
         Some(("https" | "tcp" | "tls", rest)) => (true, rest),
         Some(_) => return Err("The address has to begin with http://, https://, tcp:// or tls://".to_owned()),
         None => (true, url),
     };
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
     let (host, path) = rest.find('/').map_or((rest, "/"), |at| rest.split_at(at));
-    let path = path.split(['?', '#']).next().unwrap_or("/");
     let (name, port) =
         host.rsplit_once(':').and_then(|(name, port)| Some((name, port.parse().ok()?))).unwrap_or((host, if tls { 443 } else { 80 }));
     let is_port = |listener: &&crate::model::Listener| matches!(&listener.address, crate::model::Address::Ip(_, known) if *known == port);

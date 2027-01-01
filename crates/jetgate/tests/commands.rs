@@ -748,6 +748,25 @@ login ./users \"Staff\"
 }
 
 #[test]
+fn explain_keeps_a_query_out_of_the_site_name() {
+    let folder = Folder::with(&[("jetgate.conf", "example.org {\n    respond 200 hello\n}\n")]);
+    for (url, full) in [
+        ("https://example.org?color=blue", "https://example.org/?color=blue"),
+        ("example.org#sale", "https://example.org/"),
+        ("example.org/cart/1?ref=https://shop.example.org/", "https://example.org/cart/1?ref=https://shop.example.org/"),
+    ] {
+        for options in [&[][..], &["--method", "GET"][..]] {
+            let show = |url| {
+                let (end, page, errors) = folder.run(&[&["explain", url, "jetgate.conf"][..], options].concat());
+                assert_eq!(end, 0, "{url}: {errors}");
+                page
+            };
+            assert_eq!(show(url), show(full));
+        }
+    }
+}
+
+#[test]
 fn a_trial_needs_a_valid_question_and_leaves_nothing_behind() {
     let folder = Folder::with(&[("jetgate.conf", GOOD), ("wrong.conf", "example.org {\nnonsense\n}\n")]);
     let ask = |more: &[&str]| folder.run(&[&["explain"], more].concat());

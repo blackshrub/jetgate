@@ -39,7 +39,7 @@ pub fn visitor(asked: &Asked, url: &str, mut found: Found) -> bool {
 
 /// The request that the command line describes.
 fn request(asked: &Asked, url: &str) -> Result<trial::Asked, String> {
-    let (is_secure, rest) = match url.split_once("://") {
+    let (is_secure, rest) = match url.split_once("://").filter(|(scheme, _)| !scheme.contains(['/', '?', '#'])) {
         Some(("http", rest)) => (false, rest),
         Some(("https", rest)) => (true, rest),
         Some(("tcp" | "tls", _)) => {
