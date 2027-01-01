@@ -627,6 +627,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   and go with their containers, without a reload. `docker` in the configuration switches this on, and in the container image it is enough
   to mount the socket of Docker. Replicas of one service now share requests even when the aliases
   after the first name are in a different order.
+- A misspelled [label](docs/running.md#sites-from-labels) such as `jetgate.siet` now gets a warning even when it is the only label.
 - **`app shop:3000`** also finds a [container by its name](docs/running.md#containers-as-applications), without a label and without a published
   port, and follows it to its new address. A command started with `docker compose run` no longer receives requests for the
   service.

@@ -264,7 +264,8 @@ starts, without a reload.
 - **Docker does not answer:** the sites stay as they are, and jetgate asks again after 1 second and then at intervals of up to 30 seconds. They
   are also saved in a file, so they are there after a restart of jetgate before Docker has answered.
 - **Spelling:** a label beginning with `jetgate.` that does not exist, or a profile with an unknown name, is reported in the log together with
-  the names that exist. The site works without it.
+  the names that exist. If the label reads `jetgate.siet`, for example, change it to `jetgate.site` for the site to appear.
+  If `jetgate.profile` names an unknown profile, the site works without that profile.
 - **Priority:** a name in your configuration files always comes before the same name in a label. If two services ask for one name, the older
   container keeps it. A label that contains an error affects only its own container, and `docker compose logs jetgate` shows the reason.
 - **Networks:** jetgate and the application need a common network, as in every `compose.yaml` without `networks`.

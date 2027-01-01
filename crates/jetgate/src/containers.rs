@@ -576,8 +576,12 @@ struct Wish<'a> {
 /// jetgate runs.
 fn sites(list: &Value, own: Option<&Networks>, profiles: &[&str]) -> (Vec<Site>, Vec<String>) {
     let mut warnings = Vec::new();
-    // The others have no wish. They are only in the list because an application may have their name.
-    let mut containers: Vec<&Value> = list.list().iter().filter(|one| one.get("Labels").get("jetgate.site").text().is_some()).collect();
+    // Also check spelling when the misspelled label is the only one.
+    let mut containers: Vec<&Value> = list
+        .list()
+        .iter()
+        .filter(|one| matches!(one.get("Labels"), Value::Object(labels) if labels.iter().any(|(name, _)| name.starts_with("jetgate."))))
+        .collect();
     let name = |container: &'_ Value| {
         container.get("Names").list().first().and_then(Value::text).map(|name| name.trim_start_matches('/').to_owned())
     };
@@ -663,9 +667,10 @@ fn wish<'a>(
             }
         }
     }
-    let Some(site) = label("jetgate.site") else {
+    let Some(site) = labels.get("jetgate.site").text().map(str::trim) else { return Ok(None) };
+    if site.is_empty() {
         return Err("the label jetgate.site is empty. It needs a name like shop.example.com".to_owned());
-    };
+    }
     let mut names: Vec<String> = Vec::new();
     for name in site.split([',', ' ']).map(str::trim).filter(|name| !name.is_empty()) {
         let name = name_of(name)?;
@@ -965,6 +970,21 @@ mod tests {
         }
         let (text, _) = read(&[container("web", r#""jetgate.site":"*.example.com http://nas""#, "")]);
         assert!(text.starts_with("*.example.com, http://nas {\n"), "{text}");
+    }
+
+    #[test]
+    fn a_label_can_be_misspelled_even_when_it_is_the_only_one() {
+        let typo = r#""jetgate.siet":"shop.example.com""#;
+        let (text, warnings) = read(&[
+            container("shop", typo, ""),
+            container("port", r#""jetgate.port":"3000""#, ""),
+            container("other", r#""other.siet":"shop.example.com""#, ""),
+            container("once", &format!(r#""com.docker.compose.oneoff":"True",{typo}"#), ""),
+        ]);
+        assert!(text.is_empty());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let warning = &warnings[0];
+        assert!(warning.contains("shop") && warning.contains("jetgate.siet") && warning.contains("jetgate.site"), "{warning}");
     }
 
     #[test]
