@@ -316,6 +316,11 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Moving from another web server
 
+- [Switches in nginx files](docs/switching.md#directives-of-nginx) keep their meaning with capital letters.
+  For example, `proxy_buffering OFF` now sends the answer on as it arrives, just like `proxy_buffering off`.
+  `add_header_inherit` also accepts `ON`, `OFF` and `MERGE`.
+- A `location` with `brotli on` or `zstd on` can turn [compression](docs/compression.md#migrating-from-nginx) back on under
+  a block that turned it off. The check also points out unknown settings and says when jetgate still uses precompressed files.
 - A `server` of nginx that listens on port 80 alone can have a [pattern as its name](docs/switching.md), such as
   `server_name ~^(.+)\.example\.com$`. jetgate refused such a file with "is not the name of a site".
 - Each [HAProxy backend](docs/applications.md#migrating-from-haproxy) keeps its own WebSocket idle timeout.

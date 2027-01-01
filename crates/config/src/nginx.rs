@@ -831,7 +831,7 @@ fn signs(pattern: &str) -> impl Iterator<Item = usize> {
 
 /// Whether these lines tell nginx to stay in the foreground.
 pub fn stays_in_front(lines: &[Line]) -> bool {
-    lines.iter().any(|line| line.name() == "daemon" && line.words.get(1).is_some_and(|word| word.text == "off"))
+    lines.iter().any(|line| line.name() == "daemon" && line.words.get(1).is_some_and(|word| word.text.eq_ignore_ascii_case("off")))
 }
 
 /// The first file that these lines name for the messages of the server.
@@ -861,7 +861,10 @@ pub fn translate(lines: &[Line]) -> Translated {
     // A single file of `conf.d` or `sites-enabled` is the inside of `http`.
     let is_piece = !has("http") && !has("stream");
     let (mut http, mut streams) = (if is_piece { lines.to_vec() } else { inside("http") }, inside("stream"));
-    [&mut http, &mut streams].into_iter().for_each(keep_last_tables);
+    for lines in [&mut http, &mut streams] {
+        keep_last_tables(lines);
+        behind::nginx_flags(lines);
+    }
     let http = &http[..];
     let mut out = Vec::new();
     if !is_piece {
@@ -1115,7 +1118,7 @@ impl<'a> Translator<'a> {
             ("worker_processes", _) => {}
             ("pid", Some(_)) => out.push(make(line, "pid-file", line.words[1..].to_vec())),
             ("worker_shutdown_timeout", Some(_)) => out.push(make(line, "finish-within", line.words[1..].to_vec())),
-            ("daemon", Some(word)) if word.text == "on" => self.note(line.at(), STAYS),
+            ("daemon", Some(word)) if word.text.eq_ignore_ascii_case("on") => self.note(line.at(), STAYS),
             _ => self.other(line),
         }
     }
@@ -1783,11 +1786,16 @@ impl Translator<'_> {
                 self.compress(level, line, out)
             }
             // Files that lie there compressed are always used.
-            "gzip_static" | "brotli_static" | "zstd_static" => {
-                if line.words.get(1).is_some_and(|word| word.text == "always") {
-                    self.note(line.at(), "a compressed file is sent only if the file itself lies beside it, so unpack those without one");
+            "gzip_static" | "brotli_static" | "zstd_static" => match line.words.get(1).map(|word| word.text.as_str()) {
+                Some("always") => {
+                    self.note(line.at(), "a compressed file is sent only if the file itself lies beside it, so unpack those without one")
                 }
-            }
+                Some("off") => self.note(
+                    line.at(),
+                    "jetgate still uses precompressed files. To ignore them all, write \"ready-made off\" in the converted file",
+                ),
+                _ => {}
+            },
             "gunzip" => {}
             "limit_rate" | "limit_rate_after" if once("speed") => {
                 let Some(rate) = level.word("limit_rate") else {
@@ -2290,7 +2298,7 @@ impl Translator<'_> {
             }
             return;
         }
-        let was_off = level.up.is_some_and(|up| up.one("gzip").is_some() && !kinds.iter().any(|kind| up.is_on(kind)));
+        let was_off = level.has_above(&kinds) && level.up.is_some_and(|up| !kinds.iter().any(|kind| up.is_on(kind)));
         let mut more: Vec<Word> = Vec::new();
         for line in ["gzip_types", "brotli_types", "zstd_types"].iter().filter_map(|name| level.one(name)) {
             let is_new = |word: &&Word| word.text != "*" && !types::is_text(word.text.as_bytes());
@@ -4411,6 +4419,7 @@ mod tests {
             ("proxy_read_timeout 60s soft;", "\"soft\" behind \"proxy_read_timeout\""),
             ("proxy_next_upstream error http_418;", "\"http_418\" behind \"proxy_next_upstream\""),
             ("gzip auto;", "\"auto\" behind \"gzip\""),
+            ("gzip ALWAYS;", "\"ALWAYS\" behind \"gzip\""),
         ] {
             let (_, problems, _) = say(&file(line));
             assert!(problems.iter().any(|problem| problem.contains(strange)), "{line}: {problems:?}");
@@ -4733,6 +4742,60 @@ mod tests {
         assert!(problems.is_empty() && notes.iter().any(|note| note.contains("\"charset_map\" is left out")), "{problems:?} {notes:?}");
         let (_, problems, _) = say("charset_map klingon utf-8 { 80 E282AC; } server { root /w; }");
         assert!(problems[0].contains("jetgate does not know the encoding \"klingon\""), "{problems:?}");
+    }
+
+    #[test]
+    fn the_spelling_of_a_flag_does_not_change_its_meaning() {
+        for line in [
+            "autoindex on",
+            "ssi on",
+            "gzip off",
+            "brotli_static always",
+            "mirror_request_body on; mirror /part",
+            "proxy_request_buffering off; proxy_pass http://127.0.0.1:8888",
+            "proxy_buffering off; proxy_pass http://127.0.0.1:8888",
+            "proxy_cache_lock on; proxy_pass http://127.0.0.1:8888",
+        ] {
+            let text = format!("server {{ root /srv; location / {{ {line}; }} }}");
+            let mixed = text.replace(" on;", " ON;").replace(" off;", " OfF;").replace(" always;", " ALWAYS;");
+            assert_ne!(text, mixed);
+            assert_eq!(say(&text), say(&mixed), "{line}");
+        }
+        let mut sources = Sources::default();
+        let file = sources.add(Path::new("nginx.conf"), "daemon OFF; map $host $answer { gzip ON; }".to_owned());
+        let mut lines = parse(&sources, file).unwrap();
+        assert!(stays_in_front(&lines));
+        behind::nginx_flags(&mut lines);
+        assert_eq!(lines[1].block.as_ref().unwrap()[0].words[1].text, "ON");
+        assert_eq!(say("daemon on; http {}"), say("daemon ON; http {}"));
+    }
+
+    #[test]
+    fn the_mode_of_add_header_inherit_leaves_the_header_values_alone() {
+        for mode in ["ON", "OfF", "MeRgE"] {
+            let text = format!(
+                r#"server {{ root /srv; add_header X-Mode "ON"; location /shop/ {{ add_header_inherit "{mode}"; add_header X-Shop "OfF"; }} }}"#
+            );
+            let (output, _) = good(&text);
+            assert!(output.contains("+X-Shop OfF") && output.contains("+X-Mode ON"), "{output}");
+            assert_eq!(output.matches("+X-Mode ON").count(), if mode == "MeRgE" { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn a_location_can_turn_compression_back_on() {
+        for name in ["gzip", "brotli", "zstd"] {
+            let (lines, _) = good(&format!("http {{ {name} off; server {{ root /srv; location /shop/ {{ {name} on; }} }} }}"));
+            assert!(lines.contains("compress off") && lines.contains("compress on"), "{name}: {lines}");
+            for setting in [name.to_owned(), format!("{name}_static")] {
+                for value in ["maybe", "on twice"] {
+                    let (_, problems, _) = say(&format!("server {{ root /srv; {setting} {value}; }}"));
+                    assert!(problems.iter().any(|problem| problem.contains(&setting)), "{setting} {value}: {problems:?}");
+                }
+            }
+            let (_, problems, notes) = say(&format!("server {{ root /srv; {name}_static off; }}"));
+            assert!(problems.is_empty() && notes.iter().any(|note| note.contains("ready-made off")), "{problems:?} {notes:?}");
+        }
     }
 
     #[test]

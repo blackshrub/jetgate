@@ -9,6 +9,7 @@ acme_max_response_size 1
 add_after_body 1
 add_before_body 1
 add_header 3 2 always
+add_header_inherit 1 0 merge off on
 add_trailer 3 2 always
 add_trailer_inherit 1 0 merge off on
 alias 1
@@ -26,6 +27,8 @@ autoindex_exact_size 1 0 off on
 autoindex_format 1 0 html json jsonp xml
 autoindex_localtime 1 0 off on
 break 0
+brotli 1 0 off on
+brotli_static 1 0 always off on
 charset 1
 charset_map 2
 client 0
@@ -484,3 +487,5 @@ xslt_last_modified 1 0 off on
 xslt_param 2
 xslt_string_param 2
 zone 2
+zstd 1 0 off on
+zstd_static 1 0 always off on

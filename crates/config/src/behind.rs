@@ -1,7 +1,7 @@
 //! What may stand behind a line of another server. A newer version adds words to lines that exist already, and nobody would notice if such a
 //! word did nothing here.
 use crate::tree::{Fix, Line, Problem, Word};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::LazyLock};
 
 /// The first two come out of the source code of nginx, Angie and Apache, and the third out of the manual of HAProxy.
 pub const NGINX: &str = include_str!("behind/nginx.txt");
@@ -10,6 +10,35 @@ pub const HAPROXY: &str = include_str!("behind/haproxy.txt");
 
 /// Blocks of nginx that have no lines. The first word in them is a name or a value that somebody chose.
 const DATA: &[&str] = &["map", "geo", "split_clients", "charset_map", "types", "match"];
+
+/// nginx reads its flags without regard to case. Names and values in tables keep their spelling.
+pub fn nginx_flags(lines: &mut [Line]) {
+    static FLAGS: LazyLock<HashMap<&str, Vec<&str>>> = LazyLock::new(|| {
+        NGINX
+            .lines()
+            .filter_map(row)
+            .filter_map(|(name, behind)| {
+                let (0, flags) = behind.named? else { return None };
+                // A store can also name a file.
+                let switch = matches!(flags.as_slice(), ["off", "on"] | ["always" | "merge", "off", "on"]);
+                (switch && behind.most == Some(1) && !name.ends_with("_store")).then_some((name, flags))
+            })
+            .collect()
+    });
+    for line in lines {
+        if DATA.contains(&line.name()) {
+            continue;
+        }
+        if let Some(block) = &mut line.block {
+            nginx_flags(block);
+        } else if let Some(flags) = FLAGS.get(line.name())
+            && let Some(value) = line.words.get_mut(1)
+            && flags.iter().any(|flag| value.text.eq_ignore_ascii_case(flag))
+        {
+            value.text.make_ascii_lowercase();
+        }
+    }
+}
 
 struct Behind {
     /// How many words, if there is a limit.

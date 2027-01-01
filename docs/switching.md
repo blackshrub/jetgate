@@ -232,6 +232,9 @@ With a file of HAProxy or Caddy, the firewall starts in detection mode as well. 
 ## Directives of nginx
 
 Each page of this documentation names the directives that jetgate reads unchanged, and the points that differ.
+For switches such as `autoindex` and `proxy_buffering`, `ON` and `OFF` work the same as `on` and `off`.
+`add_header_inherit MERGE` works like `add_header_inherit merge`. Header values keep their spelling.
+A value in a `map` keeps its spelling.
 
 | Subject | Directives | Details |
 | --- | --- | --- |
