@@ -36,6 +36,8 @@ cargo test --profile quick -p jetgate --test cache
 ```
 
 The full check before merge and release requires every test to pass. A plain `cargo test` runs the local subset.
+It builds the server and the tests with optimizations for the timing checks. Debug assertions and overflow checks stay on.
+
 The remaining tests need an isolated Linux environment. Run the [Pebble](https://github.com/letsencrypt/pebble)
 tests with the setup in [pebble.rs](crates/certificates/tests/pebble.rs). Allow at least three minutes for the idle
 gRPC connection. The UDP test needs its own network namespace and a limit of 100,000 file descriptors.

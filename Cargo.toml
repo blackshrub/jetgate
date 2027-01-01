@@ -24,3 +24,7 @@ incremental = true
 overflow-checks = true
 # What the code takes for granted is checked in each test, and costs nothing in the release.
 debug-assertions = true
+
+# Timing tests exercise the server with debug assertions and overflow checks on.
+[profile.test]
+opt-level = 1
