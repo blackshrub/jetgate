@@ -450,10 +450,9 @@ fn names_with_an_underscore_reach_a_script_only_if_they_may() {
 fn a_new_version_behind_a_link_holds() {
     let scripts = Scripts::start(|told| page(told.get("SCRIPT_FILENAME")));
     let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles current\nphp {}\n}}", scripts.address);
-    let start = |folder: &str| std::os::unix::fs::symlink(folder, folder.replace("one", "current"));
     let server = Server::with(&config, &[("one/index.php", ""), ("two/index.php", ""), ("current/none", "")]);
     fs::remove_dir_all(server.folder.join("current")).unwrap();
-    start(&server.folder.join("one").display().to_string()).unwrap();
+    std::os::unix::fs::symlink(server.folder.join("one"), server.folder.join("current")).unwrap();
     let asked = |folder: &str| {
         let begun = Instant::now();
         while !String::from_utf8(server.get("/").1).unwrap().ends_with(&format!("/{folder}/index.php")) {
