@@ -303,10 +303,15 @@ OWASP measurement.
   (profile-guided optimization). A plain `cargo build --release` gives a slower program. The other servers are the official images, or were
   built by `bench/sources.sh` and `bench/firewalls.sh`, where the options of each build can be read.
   When you build from current source, training stops if a visitor fails, the comparison client reports a difference or a fault, or a
-  scheduled visit is missing. Check the reported error and rerun `bench/learn.py` in a fresh output directory before measuring.
+  scheduled visit is missing. Training checks each host, HTTP version and page on both first and later visits. A duplicate
+  cannot make up for a missing visit. Check the error and rerun `bench/learn.py` in a fresh output directory before measuring.
   [The comparison client](../bench/compare) checks how long a response remains fresh. When both reference responses give the
   same interval from `Date` to `Expires`, a response sent one second later can expire one second later. A change to the
   interval still counts as a difference.
+  The client takes each page once per host in the order listed. For example, a second copy of `https://example.org/news`
+  adds no visits. The client sends `/?year=2026` for `https://example.org?year=2026#news`. Use `--rounds` to repeat a
+  comparison. With `--raw FOLDER`, `times.tsv` keeps the full times in milliseconds
+  that decided each pair, including fractions smaller than a microsecond.
   Pass `--rounds 0` to compare answers without timing them. For a timed run, `--largest 128` leaves pages larger than 128 KiB
   out of the timings. In `times.tsv`, the first visit names the first page that fits. A tie gives neither server a win.
   If no pairs were timed, the table shows `no times`. A dash in the percentage column means the reference value was zero.

@@ -249,10 +249,23 @@ def visit_all(visit, calls):
 
 def checked_visit(command, rounds, protocols="123"):
     """The comparison can finish successfully and still report missing or different answers."""
-    pages = Path(command[3]).read_text().splitlines()
-    hosts = {page.split("/")[2] for page in pages}
-    # One first visit per host, then each page on a connection that stays open.
-    expected = rounds * len(protocols) * (len(hosts) + len(pages))
+    # Like the comparison client, take each page once and open with the first on each host.
+    pages = {}
+    for line in Path(command[3]).read_text().splitlines():
+        url = line.strip().partition("#")[0]
+        if not url:
+            continue
+        page = re.fullmatch(r"https://([^/?]+)(.*)", url)
+        if not page:
+            raise RuntimeError(f"Check the list of pages in {command[3]}. Each address needs an HTTPS host, for example https://example.org/.")
+        host, target = page.groups()
+        pages.setdefault(host, {})["/" + target.removeprefix("/")] = None
+    expected = collections.Counter()
+    for host, targets in pages.items():
+        for protocol in protocols:
+            expected[host, protocol, "first", next(iter(targets))] += rounds
+            for target in targets:
+                expected[host, protocol, "next", target] += rounds
     with tempfile.TemporaryDirectory(prefix="visits-") as folder:
         args = [*command, "--rounds", str(rounds), "--protocols", protocols, "--raw", folder]
         done = subprocess.run(args, capture_output=True, text=True)
@@ -260,10 +273,17 @@ def checked_visit(command, rounds, protocols="123"):
             raise RuntimeError(f"The training client exited with status {done.returncode}. Check its output and run the build again.\n"
                                f"{done.stdout}{done.stderr}")
         differences = (Path(folder) / "differences.tsv").read_text()
-        visits = len((Path(folder) / "times.tsv").read_text().splitlines())
+        visits = collections.Counter()
+        for line in (Path(folder) / "times.tsv").read_text().splitlines():
+            fields = line.split("\t")
+            if len(fields) != 8:
+                raise RuntimeError("Incomplete record in times.tsv. Check the training client and run the build again.")
+            visits[tuple(fields[:4])] += 1
         if differences or not expected or visits != expected:
-            raise RuntimeError(f"The training client recorded {visits} of {expected} visits. Check its answers and run the build again.\n"
-                               f"{done.stdout}{differences[:2000]}")
+            matched = sum((visits & expected).values())
+            extra = sum(visits.values()) - matched
+            raise RuntimeError(f"The training client recorded {matched} of {sum(expected.values())} visits and {extra} extra. "
+                               f"Check its answers and run the build again.\n{done.stdout}{differences[:2000]}")
         return done
 
 

@@ -323,6 +323,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 - The [profile training client](docs/install.md#build-from-source) builds with `--locked` again. Its lockfile now includes
   the local HTTP/3 and handshake dependencies, so Cargo can also prepare the source archive.
+- The [comparison client](docs/numbers.md#test-method) counts a repeated page once and keeps the full times in
+  `times.tsv`. Two different times could previously look like a tie in that file. A query can follow the host directly,
+  and the part after `#` stays with the client. Profile training checks which visits arrived even when the count is right.
 - [Profile training](docs/numbers.md#test-method) now stops if a visitor fails or a comparison reports different answers, errors or
   missing visits. A failure in one worker could previously leave the build running with incomplete counts.
 - The [third-party notices](docs/install.md#check-a-package) in packages, containers and binary archives now include

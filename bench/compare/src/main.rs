@@ -12,7 +12,7 @@ mod visitor;
 
 use rustls::{ClientConfig, RootCertStore, client::Resumption, crypto::aws_lc_rs, pki_types::pem::PemObject};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Write as _,
     fs,
     io::Read,
@@ -337,6 +337,34 @@ fn verdict(pairs: &[Pair]) -> &'static str {
     }
 }
 
+/// Keep the first occurrence of each page, including the one used on a new connection.
+fn by_host(list: &str) -> Vec<(String, Vec<String>)> {
+    let mut hosts: Vec<(String, Vec<String>)> = Vec::new();
+    let mut seen = HashSet::new();
+    for page in list.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
+        let rest = page.strip_prefix("https://").unwrap_or_else(|| stop(&format!("{page} does not begin with https://")));
+        let rest = rest.split_once('#').map_or(rest, |(url, _)| url);
+        let (host, target) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+        if host.is_empty() {
+            stop(&format!("{page} needs a host after https://, for example https://example.org/"));
+        }
+        let target = target.strip_prefix('/').unwrap_or(target);
+        if !seen.insert((host, target)) {
+            continue;
+        }
+        let target = format!("/{target}");
+        match hosts.iter_mut().find(|(name, _)| name == host) {
+            Some((_, targets)) => targets.push(target),
+            None => hosts.push((host.to_owned(), vec![target])),
+        }
+    }
+    hosts
+}
+
+fn record(table: &mut String, host: &str, protocol: u8, kind: &str, page: &str, [old, new]: Pair) {
+    let _ = writeln!(table, "{host}\t{protocol}\t{kind}\t{page}\t{}\t{}\t{}\t{}", old.ms, new.ms, old.sent, new.sent);
+}
+
 fn main() {
     let mut words = std::env::args().skip(1);
     let (mut plain, mut options) = (Vec::new(), HashMap::new());
@@ -390,16 +418,7 @@ fn main() {
         tls: Arc::new(tls),
     };
     let list = fs::read_to_string(pages).unwrap_or_else(|e| stop(&format!("{pages} cannot be read: {e}")));
-    let mut hosts: Vec<(String, Vec<String>)> = Vec::new();
-    for page in list.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
-        let rest = page.strip_prefix("https://").unwrap_or_else(|| stop(&format!("{page} does not begin with https://")));
-        let (host, target) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-        let target = if target.is_empty() { "/" } else { target }.to_owned();
-        match hosts.iter_mut().find(|(name, _)| name == host) {
-            Some((_, targets)) => targets.push(target),
-            None => hosts.push((host.to_owned(), vec![target])),
-        }
-    }
+    let hosts = by_host(&list);
     if hosts.is_empty() {
         stop(&format!("{pages} has no pages, add one https:// URL per line"));
     }
@@ -445,9 +464,8 @@ fn main() {
                         result.errors.iter().for_each(|what| _ = writeln!(tables[1], "{host}\t{protocol}\t-\tFAULT {what}"));
                         let first = result.first.iter().map(|pair| ("first", &result.first_page, pair));
                         let next = result.next.iter().flat_map(|(page, pairs)| pairs.iter().map(move |pair| ("next", page, pair)));
-                        for (kind, page, [old, new]) in first.chain(next) {
-                            let (ms, sent) = (format_args!("{:.3}\t{:.3}", old.ms, new.ms), format_args!("{}\t{}", old.sent, new.sent));
-                            let _ = writeln!(tables[0], "{host}\t{protocol}\t{kind}\t{page}\t{ms}\t{sent}");
+                        for (kind, page, pair) in first.chain(next) {
+                            record(&mut tables[0], host, protocol, kind, page, *pair);
                         }
                         if raw.is_none() {
                             result.errors.iter().take(3).for_each(|what| _ = writeln!(lines, "    fault: {what}"));
@@ -471,6 +489,32 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_entry_per_page_on_each_host() {
+        let hosts = by_host("https://one.test/a\nhttps://one.test\nhttps://two.test/a\nhttps://one.test/a\nhttps://one.test/\n");
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0].1, ["/a", "/"]);
+        assert_eq!(hosts[1].1, ["/a"]);
+    }
+
+    #[test]
+    fn send_the_query_with_the_page_and_leave_the_fragment_at_home() {
+        let hosts = by_host(
+            "https://shop.test?year=2026\nhttps://shop.test/?year=2026#sale\nhttps://shop.test/new?q=7#top\nhttps://shop.test#home\nhttps://shop.test//info%23a\n",
+        );
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].0, "shop.test");
+        assert_eq!(hosts[0].1, ["/?year=2026", "/new?q=7", "/", "//info%23a"]);
+    }
+
+    #[test]
+    fn the_record_keeps_the_difference_that_decided_the_pair() {
+        let mut row = String::new();
+        let pair = [Took { ms: 1.0004, sent: 1024 }, Took { ms: 1.0001, sent: 768 }];
+        record(&mut row, "one.test", 2, "next", "/a", pair);
+        assert_eq!(row, "one.test\t2\tnext\t/a\t1.0004\t1.0001\t1024\t768\n");
+    }
 
     #[test]
     fn a_tie_is_neither_a_win_nor_a_loss() {
