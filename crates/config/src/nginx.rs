@@ -4258,7 +4258,7 @@ mod tests {
             ("http://shop", "h2c://shop"),
             ("https://10.0.0.5", "h2://10.0.0.5"),
             ("http://unix:/run/app.sock:/a/", "h2c://unix:/run/app.sock:/a/"),
-            ("http://$host", "h2c://{host}"),
+            ("http://$host.internal", "h2c://{host}.internal"),
         ] {
             let read = |above: &str, site: &str, here: &str| {
                 let text = format!("{above} {group} server {{ listen 80; {site} location / {{ {here} proxy_pass {theirs}; }} }}");
@@ -4298,7 +4298,7 @@ mod tests {
             ("grpcs://calls", "grpcs://calls"),
             ("calls", "grpc://calls"),
             ("unix:/run/calls.sock", "grpc://unix:/run/calls.sock"),
-            ("grpc://$http_x_to", "grpc://{header.x-to}"),
+            ("grpc://$http_x_to.internal", "grpc://{header.x-to}.internal"),
         ] {
             assert_eq!(block(&format!("grpc_pass {theirs};")).0, format!("app {own}"));
         }

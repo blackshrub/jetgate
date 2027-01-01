@@ -1,6 +1,7 @@
 //! Gives the lines of a configuration their meaning.
 use crate::{
     encodings,
+    led::Led,
     model::*,
     pattern::Pattern,
     quick::Quick,
@@ -264,6 +265,10 @@ struct Loader<'s> {
     /// What the configuration itself has given names to.
     known: HashMap<String, Value>,
     named_groups: HashMap<String, usize>,
+    /// Those names that patterns fill, wherever they stand.
+    found: HashSet<usize>,
+    /// The addresses of applications that values are filled into.
+    led: Vec<Led>,
     /// The groups that websites ask in HTTP.
     asked: HashSet<usize>,
     /// The checks that ask for a path, each with the number of its group.
@@ -454,6 +459,7 @@ impl Loader<'_> {
             let fix = Fix::Add("below".to_owned(), "example.com {\n    files /var/www\n}".to_owned());
             loader.problems.push(Problem::new(at, "there is no site here, so nobody would get an answer", fix));
         }
+        loader.look_at_addresses();
         loader.protect_sessions();
         loader.stay_inside();
         loader.ask_nobody_in_vain();
@@ -746,6 +752,7 @@ impl Loader<'_> {
                 if let Ok(pattern) = Pattern::new(word.text.trim_start_matches(['~', '*']), false) {
                     for (_, name) in pattern.names() {
                         let slot = self.slot(name);
+                        self.found.insert(slot);
                         self.known.entry(name.clone()).or_insert(Value::Slot(slot));
                     }
                 }
@@ -1479,7 +1486,9 @@ impl Loader<'_> {
         };
         let host = Word { text: host.to_owned(), ..first.clone() };
         if host.text.contains('{') {
-            return Some((To::Text(self.text(&host)), tls, path));
+            let text = self.text(&host);
+            self.led.push(Led { at: first.at, text: text.clone(), site: self.config.sites.len() });
+            return Some((To::Text(text), tls, path));
         }
         if words.len() == 1 && self.config.groups.iter().any(|group| group.name == host.text) {
             let number = self.config.groups.iter().position(|group| group.name == host.text)?;
@@ -4371,13 +4380,6 @@ impl Loader<'_> {
         self.same_scheme(words)?;
         let (to, tls, by) = self.target(line, words)?;
         self.ask_for(&to);
-        if let To::Text(text) = &to
-            && let Some(crate::value::Piece::Value(value)) = text.0.first()
-            && matches!(value, Value::Query | Value::MarkedQuery | Value::Header(_) | Value::Cookie(_) | Value::Field(_) | Value::Group(_))
-        {
-            let text = "visitors could reach every address of your network through this line, because they choose where it leads";
-            self.careless(first.at, text, Fix::Do("Write the addresses into a map, and the value of the map here.".to_owned()));
-        }
         let path = match by {
             None => None,
             Some(by) if by.contains('{') => Some(NewPath::Whole(self.text(&Word { text: by, ..first.clone() }))),
@@ -4394,6 +4396,20 @@ impl Loader<'_> {
         };
         let speaks = if is_http2(&first.text) { Speaks::Http2 } else { Speaks::Http };
         Some(App { to, tls, path, speaks })
+    }
+
+    /// Addresses in which visitors choose the machine or the port. What a name stands for is only known once all lines are read.
+    fn look_at_addresses(&mut self) {
+        let mut led = std::mem::take(&mut self.led);
+        led.retain(|led| crate::led::is_open(led, &self.config, &self.found));
+        led.sort_by_key(|led| led.at);
+        led.dedup_by_key(|led| led.at);
+        for led in led {
+            let text = "visitors could reach every address of your network through this line, because they choose where it leads";
+            let fix = "Write the addresses into a map, and the value of the map here. Or let the address end with a name of your own, as in \
+                       {1}.internal:8080.";
+            self.careless(led.at, text, Fix::Do(fix.to_owned()));
+        }
     }
 
     /// A line that opens far more than anybody means is a mistake. The files of other servers go on as before, with a note.

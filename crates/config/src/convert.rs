@@ -27,6 +27,12 @@ impl Checked {
             None if is_same(&lines, &new.lines) => return Ok(text),
             None => None,
         };
+        // The files of another server may have lines that are a mistake in our own. Then the reason helps more than the line alone.
+        if let Some(problem) = new.problems.first().filter(|problem| !matches!(problem.fix, Fix::Nothing)) {
+            let what = format!("files of jetgate cannot have this line: {}", secret::hide(place.unwrap_or_default().trim()));
+            let why = secret::hide(&problem.text);
+            return Err(vec![Problem::new(At::default(), format!("{what}\n  The reason: {why}"), problem.fix.clone())]);
+        }
         let what = format!(
             "jetgate cannot write this configuration in its own language: {}",
             secret::hide(place.unwrap_or("a line changes its meaning"))

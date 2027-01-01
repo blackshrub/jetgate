@@ -145,7 +145,7 @@ fn sending_people_to_https_takes_no_port_away() {
 fn a_check_may_ask_for_a_path_if_a_website_uses_the_group_too() {
     let group = "group web {\n 10.0.0.5:8080\n check /health every 5s\n}\ntcp://:3306 { app web }\n";
     // The second one may mean any group.
-    for lines in ["app web", "set {to} {header.x-group}\n app {to}"] {
+    for lines in ["app web", "set {to} {host}\n app {to}"] {
         let config = good(&format!("{group}example.com {{\n {lines}\n}}\n"));
         assert_eq!(config.groups[config.streams[0].app].check.as_ref().unwrap().path.as_deref(), Some("/health"), "{lines}");
     }

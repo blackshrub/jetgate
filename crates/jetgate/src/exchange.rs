@@ -2458,7 +2458,10 @@ fn group_for(known: &Known, app: &App, upgrades: bool) -> Option<(Rc<Group>, Con
         To::Group(number) if !app.tls => return Some((known.setup.groups[*number].clone(), contact)),
         To::Group(number) => (known.setup.groups[*number].clone(), known.setup.config().groups[*number].name.clone()),
         To::Text(text) => {
-            let filled = known.filled(text);
+            let Some(filled) = known.led(text) else {
+                fault::leads_away(&app.to, known);
+                return None;
+            };
             let is_tls = app.tls || filled.starts_with(b"https://");
             let (address, _) = application::split(&filled)?;
             let group = known.setup.other(address.clone(), is_tls)?;

@@ -62,6 +62,12 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Folders from a value of the request:** with `files /var/www/sites/{host}`, a request with the host name `.` reached the folder that
   contains all sites, where the access rules of the sites did not apply. Values from cookies, the query and patterns had the same gap, and so
   had `root` in the block of `php`. A value that is empty, that is `.` or `..`, or that begins with a dot now leads to no folder.
+- **Addresses from a value of the request:** in lines such as `app {customer}.internal:8080`, a client could send a value with `/` or `?` that
+  ended the host name early, and have jetgate contact any address of the internal network. With `app unix:/run/apps/{customer}.sock`, it could
+  reach sockets in other folders. Such a request now receives status 502. Lines in which the client chooses the host or the port, such as
+  `app 127.0.0.1:{query.port}` or `app {host}:8080` in a block for all names, are mistakes now, also if the value comes from `set`, `map` or a
+  pattern. jetgate does not start with them, so run `jetgate check` with the new version before you update. Files of nginx keep working, and
+  `jetgate check` lists the lines concerned. [Permitted addresses](docs/applications.md#an-address-that-depends-on-the-request).
 - **`X-Forwarded-For`:** applications and authentication services received what a client had written into this header, followed by its real
   address. Many of them take the first address, so a client could pretend to be in the own network. They now receive the address of the client
   alone. If another server stands in front of jetgate, [name it with `trust`](docs/behind.md#what-the-application-learns). The log names the

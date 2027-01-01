@@ -7,6 +7,7 @@ use crate::{
     rights,
     say::{self, Level},
 };
+use config::{model::To, report};
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -156,6 +157,13 @@ pub fn climbs(known: &Known) {
     let text = "its header X-Accel-Redirect names a path with \"..\", which may lead out of the folder that it means. The visitor gets 404. \
                 Have the application send the path without \"..\", and check the names that it puts there";
     say(format!("{}: {text}", member.name), known);
+}
+
+/// Writes down that a value of the request would lead to another machine than the one that the configuration means.
+pub fn leads_away(to: &To, known: &Known) {
+    let text = "a value of this request would change which machine or socket this leads to, so nobody is asked. The visitor gets 502. If \
+                ordinary requests end like this, write the addresses into a map, and the value of the map into this line";
+    say(format!("{}: {text}", report::target(known.setup.config(), to)), known);
 }
 
 /// Writes down that nobody may answer, and how to change that.

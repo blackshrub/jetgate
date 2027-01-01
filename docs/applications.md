@@ -227,11 +227,37 @@ shop.example.com {
 
 ## An address that depends on the request
 
-If each customer has an application of its own, its address can contain the name from the request:
+A value of the request can be a part of the address, for example to give each customer an application of their own:
 
 ```jetgate
-*.customers.example {
-  app {host}:8080
+example.com {
+  ~ ^/(?<customer>[a-z0-9-]+)/ app {customer}.internal:8080
+}
+```
+
+A client that chose the host or the port freely would reach every address of your network through the server. The configuration therefore has
+to fix the end of the host name, and the port:
+
+| Address | Permitted |
+| --- | --- |
+| `{customer}.internal:8080`, `{customer}-web:3000` | Yes. The client chooses only among the names with this end. |
+| `unix:/run/apps/{customer}.sock` | Yes. The client chooses only among the sockets in this folder. |
+| `127.0.0.1:8080{uri}` | Yes. Only a path or a query can follow an address with a port. |
+| `{host}:8080` | If the block names its hosts. In a block for all names, such as `http://:8080`, the client chooses the host. |
+| `{query.to}`, `{customer}:8080`, `127.0.0.1:{query.port}` | No. jetgate does not start and names the line. |
+
+`set`, `map` and the groups of a pattern make no difference: the value is traced back to its source. If none of the permitted forms fits, list
+the addresses in a `map`:
+
+```jetgate
+map {backend} from {cookie.region} {
+  eu 10.0.1.5:8080
+  asia 10.0.2.5:8080
+  else 10.0.0.5:8080
+}
+
+shop.example.com {
+  app {backend}
 }
 ```
 
@@ -239,8 +265,8 @@ jetgate looks up such a name when the first request needs it, and again when a r
 requests for this name wait for the DNS, and no longer than `timeout connect`. Up to 64 new names are looked up at the same time. A request
 for one more name receives status 502, while names that had an address before keep working.
 
-Visitors can invent names. List the names in the first line of the site if you know them, or write the addresses into a `map`. A site that
-answers every name must not use `{host}` as the address, because visitors could then reach every server in your network.
+If a value contains `/` or another character that would change the host, the port or the folder, the client receives status 502 and the log
+names the line. In configuration files of nginx, lines such as `proxy_pass http://$arg_to;` continue to work, and `jetgate check` lists them.
 
 ## Slow clients
 
