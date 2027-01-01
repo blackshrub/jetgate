@@ -1,13 +1,16 @@
 //! The way from a command to the server that runs. It is a local socket with a name and no file, so nothing is left behind, and it works
 //! where nothing can be written.
-use crate::{net, rights, spool};
+use crate::{certificates, net, rights, spool};
 use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     os::{
         fd::{AsRawFd, RawFd},
         linux::net::SocketAddrExt,
-        unix::net::{SocketAddr, UnixListener, UnixStream},
+        unix::{
+            fs::MetadataExt,
+            net::{SocketAddr, UnixListener, UnixStream},
+        },
     },
     process, thread,
     time::{Duration, Instant},
@@ -126,20 +129,22 @@ impl Call {
 pub struct Server {
     name: String,
     number: String,
+    /// The user that it runs as.
+    owner: u32,
     /// Where it has its configuration from, or why nobody knows.
     pub path: Result<String, &'static str>,
 }
 
 impl Server {
-    /// All servers that can be reached from here and belong to root or to whoever asks. Anybody can listen behind such a name, so those of
-    /// other users count only if there is none of these.
+    /// All servers that can be reached from here and that whoever asks can rely on. Anybody can listen behind such a name, so those of
+    /// other users are not among them.
     pub fn all() -> Vec<Self> {
-        Self::with(Self::listed(), false, LONG_ENOUGH)
+        Self::with(Self::listed(), is_ours, is_keeper, LONG_ENOUGH)
     }
 
     /// The servers of other users.
     pub fn of_others() -> Vec<Self> {
-        Self::with(Self::listed(), true, LONG_ENOUGH)
+        Self::with(Self::listed(), |owner| !is_ours(owner), |_| false, LONG_ENOUGH)
     }
 
     /// The one with this process, if it runs.
@@ -151,11 +156,11 @@ impl Server {
         if named.iter().all(|server| server.name != usual) {
             named.push(Self::new(usual, number));
         }
-        Self::with(named, false, LONG_ENOUGH).pop()
+        Self::with(named, is_ours, |_| true, LONG_ENOUGH).pop()
     }
 
     fn new(name: String, number: &str) -> Self {
-        Self { name, number: number.to_owned(), path: Err(SILENT) }
+        Self { name, number: number.to_owned(), owner: u32::MAX, path: Err(SILENT) }
     }
 
     /// Whatever has a name like a server.
@@ -178,17 +183,24 @@ impl Server {
         names.into_iter().filter_map(server).collect()
     }
 
-    /// Those of these that run, with their configurations. All of them are asked before the first answer is waited for: one that is busy
-    /// holds up nobody else, and one that hangs does so only for this long.
-    fn with(mut named: Vec<Self>, is_of_others: bool, time: Duration) -> Vec<Self> {
+    /// Those of these that run and belong to such a user, or if there is none, to one of the second kind. Each comes with its configuration.
+    /// All of them are asked before the first answer is waited for: one that is busy holds up nobody else, and one that hangs does so only
+    /// for this long.
+    fn with(mut named: Vec<Self>, is_wanted: impl Fn(u32) -> bool, or: impl Fn(u32) -> bool, time: Duration) -> Vec<Self> {
         let (begin, mut asked, mut others) = (Instant::now(), Vec::new(), Vec::new());
         loop {
             let mut full = Vec::new();
-            for server in named {
+            for mut server in named {
                 match server.reach() {
-                    Ok((stream, is_ours)) if is_ours != is_of_others => asked.push((server, stream)),
-                    // Its connection ends here. There may be thousands, and a process can hold only so many.
-                    Ok(_) => others.push(server),
+                    Ok((stream, owner)) => {
+                        server.owner = owner;
+                        if is_wanted(owner) {
+                            asked.push((server, stream));
+                        } else if or(owner) {
+                            // Its connection ends here. There may be thousands, and a process can hold only so many.
+                            others.push(server);
+                        }
+                    }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => full.push(server),
                     Err(_) => {}
                 }
@@ -199,7 +211,7 @@ impl Server {
             named = full;
             thread::sleep(Duration::from_millis(10));
         }
-        if asked.is_empty() && !is_of_others {
+        if asked.is_empty() {
             asked = others.into_iter().filter_map(|server| server.reach().ok().map(|(stream, _)| (server, stream))).collect();
         }
         asked.retain(|(_, stream)| say(stream, WHO).is_ok());
@@ -220,29 +232,52 @@ impl Server {
         &self.number
     }
 
-    /// A connection to it, and whether it belongs to root or to whoever asks.
-    fn reach(&self) -> io::Result<(UnixStream, bool)> {
+    pub fn owner(&self) -> u32 {
+        self.owner
+    }
+
+    /// Whether whoever asks can rely on what it says.
+    pub fn is_reliable(&self) -> bool {
+        is_ours(self.owner) || is_keeper(self.owner)
+    }
+
+    /// A connection to it, and the user that it belongs to.
+    fn reach(&self) -> io::Result<(UnixStream, u32)> {
         let stream = net::connect_by_name(&self.name)?;
         let who = rights::other_end(&stream)?;
         // Anybody could take such a name, but nobody the number of another process.
         if who.pid.to_string() != self.number {
             return Err(io::ErrorKind::ConnectionRefused.into());
         }
-        Ok((stream, who.uid == 0 || rights::is_own(who.uid)))
+        Ok((stream, who.uid))
     }
 
     /// Has it do something, and waits until it is done.
     pub fn ask(&self, word: &str) -> io::Result<Result<String, String>> {
         let until = Instant::now() + LONG_ENOUGH;
-        let stream = loop {
+        let (stream, owner) = loop {
             match self.reach() {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => thread::sleep(Duration::from_millis(10)),
-                reached => break reached?.0,
+                reached => break reached?,
             }
         };
+        // It may have ended, and somebody else may have got its number since.
+        if owner != self.owner {
+            return Err(io::ErrorKind::ConnectionRefused.into());
+        }
         say(&stream, word)?;
         hear(stream, None)
     }
+}
+
+/// Whether a server of this user is as good as one of whoever asks.
+fn is_ours(owner: u32) -> bool {
+    owner == 0 || rights::is_own(owner)
+}
+
+/// For root, whether this is the user that systemd starts the server as. Only root can have given that one the folder for its state.
+fn is_keeper(owner: u32) -> bool {
+    rights::is_own(0) && fs::metadata(certificates::state()).is_ok_and(|folder| folder.uid() == owner)
 }
 
 fn say(mut stream: &UnixStream, word: &str) -> io::Result<()> {
@@ -284,9 +319,13 @@ mod tests {
 
     /// Those that say they are this process.
     fn here(is_of_others: bool, milliseconds: u64) -> Vec<Result<String, &'static str>> {
+        known(|owner| is_ours(owner) != is_of_others, |_| false, milliseconds).into_iter().map(|server| server.path).collect()
+    }
+
+    fn known(is_wanted: impl Fn(u32) -> bool, or: impl Fn(u32) -> bool, milliseconds: u64) -> Vec<Server> {
         let number = process::id().to_string();
         let named = Server::listed().into_iter().filter(|server| server.number == number).collect();
-        Server::with(named, is_of_others, Duration::from_millis(milliseconds)).into_iter().map(|server| server.path).collect()
+        Server::with(named, is_wanted, or, Duration::from_millis(milliseconds))
     }
 
     /// A program starting in another test can still hold the listener until it has started.
@@ -359,10 +398,12 @@ mod tests {
         let server = answered(&control, || Server::of(&number)).unwrap();
         assert!(answered(&control, || server.ask("reload")).unwrap().is_ok());
         assert!(begin.elapsed() < LONG_ENOUGH, "{:?}", begin.elapsed());
-        // A server of another user is asked too if there is no other, or if somebody asks for it.
+        // A server of another user is asked only if somebody asks for it, or if root has given that user the state folder.
         assert_eq!(here(true, 50), [Err(SILENT)]);
         drop(control);
-        assert_eq!(here(false, 50), [Err(SILENT)]);
+        assert_eq!(here(false, 50), []);
+        let kept = known(is_ours, |owner| owner == 65534, 50);
+        assert_eq!(kept.iter().map(|server| (server.owner(), server.is_reliable())).collect::<Vec<_>>(), [(65534, false)]);
         drop(all);
         gone();
     }

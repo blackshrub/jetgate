@@ -2,7 +2,7 @@
 use crate::{
     der::{
         ADDRESS, AUTHORITY_KEY, BITS, BYTES, Certificate, DNS, IDENTIFIER, INTEGER, Key, LIST, alternative_names, common_name, element,
-        extension, named, subject,
+        extension, is_vouched, named, subject,
     },
     store::write,
     text::{from_pem, to_pem},
@@ -59,13 +59,23 @@ pub struct Root {
 impl Root {
     /// Nothing if it is not one of ours, which can vouch only for names of this machine and of private networks.
     pub fn read(text: &str) -> Option<Self> {
-        let der = from_pem("CERTIFICATE", text)?.pop()?;
-        let limits = constraints();
-        let name = common_name(&subject(&der)?)?.to_owned();
-        let is_ours = name.starts_with(NAMED.trim_end()) && der.windows(limits.len()).any(|part| part == limits);
+        let (name, der) = Self::named(text)?;
+        // The limits may stand in a place where nobody else looks for them. So all of it has to be what `Authority::new` writes.
+        let is_ours = !name.contains(char::is_control) && is_vouched(&der, &named(&name), about);
         let until = Certificate::read(&der)?.until;
         let print = digest(&SHA256, &der).as_ref().try_into().ok()?;
         is_ours.then(|| Self { name, pem: to_pem("CERTIFICATE", &der), until, print })
+    }
+
+    /// Whether it has a name like one of ours. That is enough to take it out of a list, and never to put it in.
+    pub fn has_our_name(text: &str) -> bool {
+        Self::named(text).is_some()
+    }
+
+    fn named(text: &str) -> Option<(String, Vec<u8>)> {
+        let der = from_pem("CERTIFICATE", text)?.pop()?;
+        let name = common_name(&subject(&der)?)?.to_owned();
+        name.starts_with(NAMED.trim_end()).then_some((name, der))
     }
 }
 
@@ -98,8 +108,20 @@ fn constraints() -> Vec<u8> {
 }
 
 /// What a certificate calls the key of its authority.
-fn key_name(key: &Key) -> Vec<u8> {
-    digest(&SHA256, &key.public()).as_ref()[..20].to_vec()
+fn key_name(public: &[u8]) -> Vec<u8> {
+    digest(&SHA256, public).as_ref()[..20].to_vec()
+}
+
+/// All that the certificate of an authority with this key says about what it is good for.
+fn about(public: &[u8]) -> [Vec<u8>; 5] {
+    [
+        extension(BASIC, true, &element(LIST, &[&[0x01, 1, 0xff], &[INTEGER, 1, 0]])),
+        extension(KEY_USAGE, true, &[BITS, 2, 2, 0x04]),
+        // Devices trust it for years. A stolen key could sign nothing for mail, for programs or for people.
+        extension(PURPOSE, false, &for_servers()),
+        extension(OWN_KEY, false, &element(BYTES, &[&key_name(public)])),
+        constraints(),
+    ]
 }
 
 impl Authority {
@@ -134,16 +156,8 @@ impl Authority {
         // A common name has 64 signs at most.
         let machine: String = machine.chars().filter(|sign| !sign.is_control()).take(53).collect();
         let name = named(format!("{NAMED}{machine}").trim_end());
-        let own = element(BYTES, &[&key_name(&key)]);
-        let extensions = [
-            extension(BASIC, true, &element(LIST, &[&[0x01, 1, 0xff], &[INTEGER, 1, 0]])),
-            extension(KEY_USAGE, true, &[BITS, 2, 2, 0x04]),
-            // Devices trust it for years. A stolen key could sign nothing for mail, for programs or for people.
-            extension(PURPOSE, false, &for_servers()),
-            extension(OWN_KEY, false, &own),
-            constraints(),
-        ];
         let from = now.saturating_sub(DAY);
+        let extensions = about(&key.public());
         let root = key.vouch([&name, &name], &key.public(), [from, from + TEN_YEARS], &extensions.each_ref().map(|one| &**one))?;
         write(folder, &[(ROOT_KEY, to_pem("PRIVATE KEY", &key.pkcs8)), (ROOT, to_pem("CERTIFICATE", &root))])?;
         Ok(Self { key, root, is_new: true })
@@ -152,7 +166,7 @@ impl Authority {
     /// A certificate with a key of its own for these names and addresses.
     pub fn give(&self, names: &[String], now: u64) -> Result<Leaf, String> {
         let key = Key::new()?;
-        let authority = element(LIST, &[&element(0x80, &[&key_name(&self.key)])]);
+        let authority = element(LIST, &[&element(0x80, &[&key_name(&self.key.public())])]);
         let extensions = [
             extension(KEY_USAGE, true, &[BITS, 2, 7, 0x80]),
             extension(PURPOSE, false, &for_servers()),
@@ -243,6 +257,56 @@ mod tests {
             assert!(leaf.contains(part), "{part} is missing in {leaf}");
         }
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// An authority of somebody else that looks like one of ours, apart from this.
+    fn forged(name: &[u8], change: impl FnOnce(&mut Vec<Vec<u8>>)) -> String {
+        let key = Key::new().unwrap();
+        let mut extensions = about(&key.public()).to_vec();
+        change(&mut extensions);
+        let extensions: Vec<_> = extensions.iter().map(|one| &**one).collect();
+        to_pem("CERTIFICATE", &key.vouch([name, name], &key.public(), [NOW - DAY, NOW + DAY], &extensions).unwrap())
+    }
+
+    #[test]
+    fn an_authority_is_ours_only_with_exactly_our_limits() {
+        let ours = named("jetgate on nas");
+        let good = forged(&ours, |_| ());
+        assert_eq!(Root::read(&good).map(|root| root.name).as_deref(), Some("jetgate on nas"));
+        let foreign = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x01];
+        let no_limits = extension(CONSTRAINTS, true, &element(LIST, &[]));
+        let any_depth = extension(BASIC, true, &element(LIST, &[&[0x01, 1, 0xff]]));
+        let signs_all = extension(PURPOSE, false, &element(LIST, &[&element(IDENTIFIER, &[&[0x55, 0x1d, 0x25, 0]])]));
+        let all = [
+            ("limits inside another extension", forged(&ours, |all| all[4] = extension(foreign, false, &constraints()))),
+            ("limits in the name of the key", forged(&ours, |all| all[4] = extension(OWN_KEY, false, &constraints()))),
+            ("no limits", forged(&ours, |all| _ = all.pop())),
+            ("limits that nobody has to know", forged(&ours, |all| all[4] = extension(CONSTRAINTS, false, &constraints()))),
+            ("empty limits first", forged(&ours, |all| all.insert(4, no_limits))),
+            ("more authorities below it", forged(&ours, |all| all[0] = any_depth)),
+            ("good for everything", forged(&ours, |all| all[2] = signs_all)),
+            ("one more extension", forged(&ours, |all| all.push(extension(foreign, false, &[5, 0])))),
+            ("another name", forged(&named("Office"), |_| ())),
+            ("a name that changes the terminal", forged(&named("jetgate on \u{1b}[2J"), |_| ())),
+            ("limits in a longer name", forged(&element(LIST, &[&ours[2..], &constraints()]), |all| _ = all.pop())),
+        ];
+        for (what, pem) in all {
+            assert!(Root::read(&pem).is_none(), "{what}");
+            // It can still be taken out of a list again.
+            assert_eq!(Root::has_our_name(&pem), what != "another name", "{what}");
+        }
+        // Every other way to write the same down, and whatever stands behind it.
+        let der = from_pem("CERTIFICATE", &good).unwrap().pop().unwrap();
+        assert!(Root::read(&to_pem("CERTIFICATE", &[&*der, &[0]].concat())).is_none());
+        // Only the number of the certificate and the signature, which nobody looks at in an authority, can be others.
+        let signed = 8 + usize::from(u16::from_be_bytes([der[6], der[7]]));
+        let is_free = |&at: &usize| {
+            let mut wrong = der.clone();
+            wrong[at] ^= 0x40;
+            Root::read(&to_pem("CERTIFICATE", &wrong)).is_some()
+        };
+        let free: Vec<_> = (0..signed).filter(is_free).collect();
+        assert_eq!(free, (15..31).collect::<Vec<_>>());
     }
 
     #[test]

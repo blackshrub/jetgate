@@ -265,6 +265,10 @@ installed with Snap or Flatpak.
 **What you trust:** the authority can only sign certificates for the names and addresses above. Browsers reject one that it signs for any
 other name, so it cannot be used to imitate a site on the internet. Its key never leaves the server, where only root can read it.
 
+**Which server counts:** `jetgate trust` asks a server that runs as root or as the user who owns `/var/lib/jetgate`. Every user of the machine
+can start a server, so the command refuses the one of anybody else and names this user. If you know that server, add its process ID:
+`sudo jetgate trust 4200`.
+
 ### Phones and other computers
 
 Every device that opens the site needs the certificate of the authority once. Write it into a file:

@@ -599,6 +599,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   they [begin with `https://`](docs/certificates.md#names-inside-your-network).
 - **`jetgate trust`:** the system, Firefox and Chrome accept these certificates without a warning after this command. `jetgate trust show` prints
   the file for [phones and other computers](docs/certificates.md#phones-and-other-computers), and `jetgate trust remove` undoes it.
+  The certificate has to come from a server of root, unless you name the process of another one.
 - **Files of Caddy:** `localhost` and other local names use HTTPS as in Caddy, and `tls internal` and `local_certs` are read. Version 1.0.0
   served `localhost` over HTTP and refused the others.
 - `jetgate check` names a local name with `https://` that shares a block with public names and therefore has no certificate.

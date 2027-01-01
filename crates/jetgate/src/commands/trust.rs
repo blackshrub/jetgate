@@ -88,24 +88,36 @@ pub fn trust(asked: &mut Asked) -> bool {
 
 /// The names that the server vouches for, and the certificate to trust. Without a running server, there may still be its files.
 fn find(asked: &mut Asked) -> (Vec<String>, Root) {
-    let text = if Server::all().is_empty() {
+    let named = asked.free.first().map(|word| word.to_string_lossy().into_owned());
+    let is_said = named.is_some() || asked.file.is_some() || asked.folder.is_some();
+    let text = if !is_said && Server::all().is_empty() {
         match certificates::root() {
             Ok(Some(text)) => format!("\n{text}"),
-            Ok(None) => fail(
-                "No jetgate runs here, and none has made certificates for names of this machine yet.\n\
-                 If it runs in a container, this prints what browsers have to trust: docker exec NAME jetgate trust show",
-            ),
+            Ok(None) => {
+                if let Some(server) = Server::of_others().first() {
+                    foreign(server);
+                }
+                fail(
+                    "No jetgate runs here, and none has made certificates for names of this machine yet.\n\
+                     If it runs in a container, this prints what browsers have to trust: docker exec NAME jetgate trust show",
+                )
+            }
             Err(why) => fail(why.trim_end()),
         }
     } else {
-        match asked.server("trust").ask("authority") {
+        let server = asked.server("trust");
+        // Its number is hard to mistake. A configuration is only what it says itself.
+        if !server.is_reliable() && named.as_deref() != Some(server.number()) {
+            foreign(&server);
+        }
+        match server.ask("authority") {
             Ok(Ok(text)) => text,
             Ok(Err(why)) => fail(why.trim_end()),
             Err(e) => fail(format_args!("The server has not answered: {e}")),
         }
     };
     let (names, pem) = text.split_once('\n').unwrap_or_default();
-    // Whatever stands there: what is added to a browser can vouch for this network only.
+    // Whatever the server says: what is added to a browser can vouch for this network only.
     let Some(root) = Root::read(pem) else {
         fail("The certificate of this server is broken, or it is not from jetgate. Nothing has changed.")
     };
@@ -113,6 +125,15 @@ fn find(asked: &mut Asked) -> (Vec<String>, Root) {
         fail("The certificate of this server has ended. It makes a new one at its next start: jetgate restart");
     }
     (names.split(' ').filter(|name| !name.is_empty()).map(str::to_owned).collect(), root)
+}
+
+/// Anybody can start a server here, or a program that answers like one. What is added now, all users of this machine trust.
+fn foreign(server: &Server) -> ! {
+    let (number, user) = (server.number(), rights::user_name(server.owner()));
+    fail(format_args!(
+        "The jetgate of process {number} belongs to the user {user}, so its certificate is not taken without a question. Nothing has changed.\n\
+         If you know this server, name its process: sudo jetgate trust {number}"
+    ))
 }
 
 fn show(root: &Root) -> bool {
@@ -227,7 +248,7 @@ fn out_of_system() -> Result<(), String> {
     let files = fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path());
     let is_ours = |path: &PathBuf| {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        name.starts_with(FILE) && fs::read_to_string(path).is_ok_and(|text| Root::read(&text).is_some())
+        name.starts_with(FILE) && fs::read_to_string(path).is_ok_and(|text| Root::has_our_name(&text))
     };
     let files: Vec<_> = files.filter(is_ours).collect();
     if files.is_empty() {

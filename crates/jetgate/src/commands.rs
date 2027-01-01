@@ -644,6 +644,10 @@ impl Asked {
         }
         let mut servers = Server::all();
         if servers.is_empty() {
+            // That one may be the only one, and it says itself who may command it.
+            servers = Server::of_others();
+        }
+        if servers.is_empty() {
             eprintln!(
                 "No jetgate runs here. Start it with: jetgate\nIf it runs in a container, say it there: docker exec NAME jetgate {word}"
             );

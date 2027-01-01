@@ -61,7 +61,8 @@ Changes to the lines `workers` and `user` take effect with the next `jetgate res
 
 If several servers run on the machine, name the one you mean by its process ID or its configuration: `jetgate reload 4200` or
 `jetgate reload /etc/jetgate`. All commands for a running server look for servers of root and of the user who runs the command. They address
-the server of another user only if there is no other, or if you name it.
+the server of another user only if there is no other, or if you name it. `jetgate setup`, `jetgate switch` and
+[`jetgate trust`](certificates.md#names-inside-your-network) never choose such a server themselves.
 
 If the server does not answer a command within 10 seconds, the command says so and names its process ID.
 
