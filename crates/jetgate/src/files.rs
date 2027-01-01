@@ -33,6 +33,9 @@ use std::{
 
 /// A place is looked at again after so many thousandths of a second.
 const FRESH: u64 = 1000;
+/// Files can change twice under the same time. The clock of a file system stands still for some milliseconds, that of an old one for
+/// two seconds. What has changed so many thousandths of a second ago is therefore read again.
+const SETTLED: u64 = 2000;
 /// Files up to this size stay in memory,
 const SMALL: u64 = 256 * 1024;
 /// unless all of them together would need more than this, with their smaller forms.
@@ -62,7 +65,7 @@ pub struct Entry {
     looked: Cell<u64>,
 }
 
-/// Two files that are the same in all of this have the same content.
+/// Two files that are the same in all of this have the same content, once it is settled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Id {
     device: u64,
@@ -82,10 +85,17 @@ impl Id {
             changed: (about.ctime(), about.ctime_nsec()),
         }
     }
+
+    /// Whether every later change gives another one. The time has to be from before somebody has asked the system about the file.
+    fn is_settled(&self, now: u64) -> bool {
+        let (seconds, rest) = self.changed;
+        now.abs_diff(u64::try_from(seconds * 1000 + rest / 1_000_000).unwrap_or_default()) > SETTLED
+    }
 }
 
 pub struct File {
     id: Id,
+    is_settled: bool,
     pub is_program: bool,
     pub length: u64,
     modified: u64,
@@ -140,7 +150,8 @@ impl Shared for Form {
 
 /// The files that some worker knows.
 pub struct Shelf {
-    known: Mutex<HashMap<Id, Weak<Common>>>,
+    /// Each with whether it was settled when somebody read it.
+    known: Mutex<HashMap<Id, (bool, Weak<Common>)>>,
     budget: Arc<Budget>,
 }
 
@@ -151,18 +162,25 @@ impl Default for Shelf {
 }
 
 impl Shelf {
-    /// What there is of a file. Reads it if it is small, unless another worker has done that.
-    fn share(&self, id: Id, file: &fs::File) -> Arc<Common> {
+    /// What there is of a file. Reads it if it is small, unless another worker has done that since it is settled.
+    fn share(&self, id: Id, is_settled: bool, file: &fs::File) -> Arc<Common> {
         let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(shared) = known.get(&id).and_then(Weak::upgrade) {
+        let old = known.get(&id).and_then(|(was_settled, shared)| Some((*was_settled, shared.upgrade()?)));
+        if let Some((true, shared)) = old {
             return shared;
         }
         let bytes = self.read(id.size, file);
-        let shared = Arc::new(Common { bytes, forms: Forms::default(), budget: self.budget.clone() });
+        let shared = match old {
+            // Its smaller forms stay.
+            Some((_, shared)) if bytes.as_ref().is_some_and(|(bytes, _)| shared.bytes.as_ref().is_some_and(|(old, _)| old == bytes)) => {
+                shared
+            }
+            _ => Arc::new(Common { bytes, forms: Forms::default(), budget: self.budget.clone() }),
+        };
         if known.len() > MANY {
-            known.retain(|_, shared| shared.strong_count() > 0);
+            known.retain(|_, (_, shared)| shared.strong_count() > 0);
         }
-        known.insert(id, Arc::downgrade(&shared));
+        known.insert(id, (is_settled, Arc::downgrade(&shared)));
         shared
     }
 
@@ -193,16 +211,19 @@ impl File {
     }
 
     fn new(file: fs::File, shelf: &Shelf) -> io::Result<Self> {
+        let now = clock::since_1970();
         let about = file.metadata()?;
         if !about.is_file() {
             return Err(ErrorKind::Unsupported.into());
         }
         let id = Id::of(&about);
+        let is_settled = id.is_settled(now);
         let modified = u64::try_from(id.modified.0).unwrap_or(0);
-        let shared = shelf.share(id, &file);
+        let shared = shelf.share(id, is_settled, &file);
         let is_held = shared.bytes.is_some();
         Ok(Self {
             id,
+            is_settled,
             is_program: about.mode() & 0o111 != 0,
             length: id.size,
             modified,
@@ -273,6 +294,16 @@ impl File {
     }
 }
 
+/// The file at a place: the one from before if nothing has changed, otherwise a new one.
+fn known(path: &[u8], about: &Metadata, opened: Option<fs::File>, old: Option<&Rc<File>>, shelf: &Shelf) -> io::Result<Rc<File>> {
+    let id = Id::of(about);
+    if let Some(same) = old.filter(|file| file.is_settled && file.id == id) {
+        return Ok(same.clone());
+    }
+    let file = opened.map_or_else(|| File::open(Path::new(OsStr::from_bytes(path))), Ok)?;
+    File::new(file, shelf).map(Rc::new)
+}
+
 /// What a worker knows about places in the file system. Where links are not followed or the folder is a drive, the key says it behind
 /// the path.
 #[derive(Default)]
@@ -302,20 +333,12 @@ impl Files {
             None => fs::metadata(OsStr::from_bytes(path)).map(|about| (about, None)),
             Some(rule) => links::open(path, rule),
         };
-        let known = |path: &[u8], about: &Metadata, opened: Option<fs::File>, old: Option<&Rc<File>>| {
-            let id = Id::of(about);
-            if let Some(same) = old.filter(|file| file.id == id) {
-                return Ok(same.clone());
-            }
-            let file = opened.map_or_else(|| File::open(Path::new(OsStr::from_bytes(path))), Ok)?;
-            File::new(file, shelf).map(Rc::new)
-        };
         let old = old.as_deref();
         let what = match find(path) {
             Ok((about, _)) if about.is_dir() => What::Folder,
             Ok((about, file)) if about.is_file() => {
                 let old = old.and_then(|entry| if let What::File(file) = &entry.what { Some(file) } else { None });
-                known(path, &about, file, old).map_or(What::Closed, What::File)
+                known(path, &about, file, old, shelf).map_or(What::Closed, What::File)
             }
             Ok(_) => What::Closed,
             Err(e) if e.kind() == ErrorKind::PermissionDenied => What::Closed,
@@ -330,7 +353,7 @@ impl Files {
                 let Ok((about, opened)) = find(&path) else { continue };
                 if about.is_file() && about.size() < file.length && Id::of(&about).modified >= file.id.modified {
                     let old = old.and_then(|entry| entry.lying.iter().find(|(other, _)| *other == coding).map(|(_, file)| file));
-                    lying.extend(known(&path, &about, opened, old).ok().map(|file| (coding, file)));
+                    lying.extend(known(&path, &about, opened, old, shelf).ok().map(|file| (coding, file)));
                 }
             }
             lying.sort_by_key(|(_, file)| file.length);
@@ -564,5 +587,34 @@ mod tests {
             assert_eq!(range(text.as_bytes(), 10), expected, "{text}");
         }
         assert_eq!(range(b"bytes=0-", 0), Some(Err(())), "an empty file has no part");
+    }
+
+    /// The system stamps a file with a time that stands still for some milliseconds, and gives a new file the number of one that is gone.
+    #[test]
+    fn a_file_that_has_just_changed_is_read_again() {
+        let folder = std::env::temp_dir().join(format!("jetgate-files-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let (path, other, shelf) = (folder.join("a"), folder.join("b"), Shelf::default());
+        let mut old = None;
+        let mut wrong = [0; 3];
+        for round in 1000..4000 {
+            let text = round.to_string();
+            match round % 3 {
+                0 => fs::write(&path, &text).unwrap(),
+                1 => {
+                    fs::remove_file(&path).unwrap_or_default();
+                    fs::write(&path, &text).unwrap();
+                }
+                _ => {
+                    fs::write(&other, &text).unwrap();
+                    fs::rename(&other, &path).unwrap();
+                }
+            }
+            let file = known(path.as_os_str().as_bytes(), &fs::metadata(&path).unwrap(), None, old.as_ref(), &shelf).unwrap();
+            wrong[round % 3] += usize::from(file.held() != Some(text.as_bytes()));
+            old = Some(file);
+        }
+        fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(wrong, [0; 3], "old content: written over, made anew, put in its place");
     }
 }

@@ -183,6 +183,71 @@ fn the_cache_stays_through_a_restart() {
     assert_eq!(seen(&server, "/3").0, "MISS");
 }
 
+/// Locks a file of a drive for an hour.
+fn lock(server: &Server) {
+    for place in ["www", "www/a.txt"] {
+        fs::set_permissions(server.folder.join(place), fs::Permissions::from_mode(0o777)).unwrap();
+    }
+    let wish = "<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>";
+    assert_eq!(change(server, "LOCK", wish), "200");
+    assert_eq!(change(server, "PUT", "x"), "423");
+}
+
+/// How the server answers somebody who does not have the lock.
+fn change(server: &Server, method: &str, body: &str) -> String {
+    let lines = format!("Host: example.org\r\nTimeout: Second-3600\r\nContent-Length: {}\r\nConnection: close", body.len());
+    let answer = server.send(&format!("{method} /files/a.txt HTTP/1.1\r\n{lines}\r\n\r\n{body}"));
+    String::from_utf8_lossy(&answer[9..12]).into_owned()
+}
+
+const DRIVE: &str = "/files/* {\nfiles www\nallow all\nwebdav on\n}\napp ";
+
+/// However many pages have to be read first.
+#[test]
+fn a_locked_file_is_locked_from_the_first_request_on() {
+    let (origin, state) = (application(20_000), State::new());
+    let config = site(&origin, "").replace("app ", DRIVE);
+    let mut server = Server::launch(&config, &[("www/a.txt", "a")], &[("JETGATE_STATE", state.0.to_str().unwrap())]);
+    for number in 0..150 {
+        ask(&server, &format!("/{number}"), "");
+    }
+    lock(&server);
+    for round in 0..8 {
+        assert!(server.say("stop").0);
+        server.ended();
+        server.again();
+        assert_eq!(change(&server, "PUT", "x"), "423", "start {round}");
+        // Whoever is stopped before has only a part of the pages to leave.
+        assert!(server.logged("the cache begins with 150 pages"), "start {round}");
+    }
+    assert_eq!(seen(&server, "/3"), hit("0"));
+}
+
+/// After a minute, a server of a cluster no longer knows which pages the others have taken out. That says nothing about files.
+#[test]
+fn a_file_stays_locked_when_the_pages_are_too_old_for_a_cluster() {
+    let (origin, state) = (application(200), State::new());
+    let port = std::net::UdpSocket::bind("127.0.0.4:0").unwrap().local_addr().unwrap().port();
+    fs::write(state.0.join("key"), "key".repeat(20)).unwrap();
+    fs::set_permissions(state.0.join("key"), fs::Permissions::from_mode(0o600)).unwrap();
+    let cluster = format!("cluster 127.0.0.1 127.0.0.2 {{\nkey {}\nport {port}\n}}", state.0.join("key").display());
+    let config = site(&origin, &cluster).replace("app ", DRIVE);
+    let mut server = Server::launch(&config, &[("www/a.txt", "a")], &[("JETGATE_STATE", state.0.to_str().unwrap())]);
+    ask(&server, "/3", "");
+    lock(&server);
+    for (ago, page) in [(0, hit("0")), (100_000, ("MISS".to_owned(), "1".to_owned()))] {
+        assert!(server.say("stop").0);
+        server.ended();
+        let mut bytes = fs::read(state.kept()).unwrap();
+        let time = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) - ago;
+        bytes[16..24].copy_from_slice(&time.to_le_bytes());
+        fs::write(state.kept(), bytes).unwrap();
+        server.again();
+        assert_eq!(change(&server, "PUT", "x"), "423", "after {ago} ms");
+        assert_eq!(seen(&server, "/3"), page, "after {ago} ms");
+    }
+}
+
 #[test]
 fn a_page_that_is_taken_out_does_not_come_back() {
     // Large enough that some are still on their way when the next server begins.

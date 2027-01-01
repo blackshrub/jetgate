@@ -469,9 +469,8 @@ fn write_out(arrival: &Arrival, mode: Option<u32>, changed: Option<SystemTime>) 
     if let Some(mode) = mode {
         arrival.file.set_permissions(Permissions::from_mode(mode))?;
     }
-    if let Some(changed) = changed {
-        arrival.file.set_times(FileTimes::new().set_modified(changed))?;
-    }
+    // The clock of the file system stands still for some milliseconds, and two versions of the same length would have one entity tag.
+    arrival.file.set_times(FileTimes::new().set_modified(changed.unwrap_or_else(SystemTime::now)))?;
     // Otherwise a loss of power could leave a file that is there and empty.
     arrival.file.sync_data()
 }

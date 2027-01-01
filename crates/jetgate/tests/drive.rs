@@ -241,11 +241,11 @@ fn a_file_takes_its_properties_along() {
     let author = |path: &str, depth: &str| {
         let wish = "<propfind xmlns=\"DAV:\"><prop><x:author xmlns:x=\"urn:x\"/></prop></propfind>";
         let text = ask(&server, &format!("PROPFIND /files/{path}"), &format!("Depth: {depth}\r\n"), wish).text;
-        text.split("<x:author xmlns:x=\"urn:x\">")
-            .skip(1)
-            .map(|rest| rest.split('<').next().unwrap().to_owned())
-            .collect::<Vec<_>>()
-            .join(",")
+        let all = text.split("<x:author xmlns:x=\"urn:x\">").skip(1);
+        let mut all: Vec<_> = all.map(|rest| rest.split('<').next().unwrap()).collect();
+        // A folder lists its files in any order.
+        all.sort_unstable();
+        all.join(",")
     };
     let set = |name: &str| format!("<D:set><D:prop><x:author>{name}</x:author></D:prop></D:set>");
     assert!(say("a.txt", &set("Maria")).contains("200 OK"));
@@ -787,6 +787,25 @@ fn a_folder_is_there_at_every_moment_while_it_is_replaced() {
     });
     assert_eq!(missed, 0, "the folder was gone for a moment");
     assert_eq!(tree(&server.folder.join("www")).len(), 5, "{:?}", tree(&server.folder.join("www")));
+}
+
+/// Otherwise somebody who has the version before could overwrite this one, and a browser would keep what is gone.
+#[test]
+fn every_version_has_an_entity_tag_of_its_own() {
+    let server = drive("", &[("www/a.txt", "1000")]);
+    let mut stream = std::io::BufReader::new(server.connect());
+    let mut tags = std::collections::BTreeSet::new();
+    for round in 1001..1401 {
+        let raw = format!("PUT /files/a.txt HTTP/1.1\r\nHost: example.org\r\nContent-Length: 4\r\n\r\n{round}");
+        stream.get_mut().write_all(raw.as_bytes()).unwrap();
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert!(read_line(&mut stream, &mut head) > 0, "{head:?}");
+        }
+        content(&head, &mut stream).unwrap();
+        tags.insert(head.to_lowercase().split("etag: ").nth(1).unwrap().lines().next().unwrap().to_owned());
+    }
+    assert_eq!(tags.len(), 400);
 }
 
 /// Of two who change the same version of a file, only one gets through, and the file keeps its rights.

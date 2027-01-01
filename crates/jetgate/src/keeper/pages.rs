@@ -357,6 +357,10 @@ struct Taking {
     pages: usize,
     bytes: u64,
     has_said: bool,
+    /// None of the pages is good any more.
+    is_late: bool,
+    /// Hears when everything is here that comes before the first page.
+    start: Option<mpsc::Sender<()>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -377,7 +381,7 @@ impl Taking {
                 taken.is_some()
             });
         }
-        Self { all, taken, pages: 0, bytes: 0, has_said: false }
+        Self { all, taken, pages: 0, bytes: 0, has_said: false, is_late: false, start: None }
     }
 
     fn is_taken(&self, store: usize, key: &[u8]) -> bool {
@@ -420,6 +424,7 @@ impl Taking {
                     self.all.remembered.iter().for_each(|memory| memory.take(one.clone()));
                 }
                 b'P' => {
+                    drop(self.start.take());
                     let store = store().ok_or_else(wrong)?;
                     let largest = store.map_or(0, |store| self.all.stores[store].1.largest());
                     if let (Some(page), Some(store)) = (Arrived::read(&mut input, largest)?, store) {
@@ -445,7 +450,7 @@ impl Taking {
 
     fn take(&mut self, number: usize, page: Arrived) {
         let (store, key, bytes) = (&self.all.stores[number].1, page.key().to_vec(), page.bytes());
-        if self.is_taken(number, &key) || !store.admit(page, clock::since_1970()) {
+        if self.is_late || self.is_taken(number, &key) || !store.admit(page, clock::since_1970()) {
             return;
         }
         // It may have been taken out since the question.
@@ -503,9 +508,18 @@ impl Kept {
         if let Ok(before) = before
             && is_first
         {
-            let (taking, mates) = (Taking::new(here, None), live.mates.clone());
-            let work = move || _ = faults::only(|| open(before, mates.as_deref()).map(|input| taking.all(input, None)));
+            let ((start, has_started), mut taking, mates) = (mpsc::channel(), Taking::new(here, None), live.mates.clone());
+            taking.start = Some(start);
+            let work = move || {
+                let _ = faults::only(|| {
+                    let Some((is_late, input)) = open(before, mates.as_deref()) else { return };
+                    taking.is_late = is_late;
+                    taking.all(input, None);
+                });
+            };
             let _ = thread::Builder::new().name("pages".to_owned()).spawn(work);
+            // A file that somebody works on stays locked, and whom the rules keep out stays out, from the first request on.
+            let _ = has_started.recv_timeout(PATIENCE);
         }
         Self::create(path).ok()
     }
@@ -552,6 +566,8 @@ impl Kept {
         (&self.file).write_all(START)?;
         (&self.file).write_all(&clock::since_1970().to_le_bytes())?;
         let mut out = Records::begin(BufWriter::with_capacity(PIECE, Sealing(&self.file)), all)?;
+        // The next version hears about them by another way, when its first visitors come.
+        drive::locks_for_others().iter().try_for_each(|lock| out.say(b'L', lock))?;
         for one in all.list().into_iter().rev() {
             let Some(page) = all.leaving(one) else { continue };
             spare = spare.saturating_sub(page.bytes());
@@ -568,20 +584,18 @@ impl Kept {
             out.page(one.0, &page)?;
             pages += 1;
         }
-        // The next version hears about them by another way, when its first visitors come.
-        drive::locks_for_others().iter().try_for_each(|lock| out.say(b'L', lock))?;
         out.all()?;
         Ok(pages)
     }
 }
 
-/// What the last server has left, if it can be used.
-fn open(mut file: File, mates: Option<&Mates>) -> Option<impl Read> {
+/// What the last server has left, if it can be used, and whether it is too late for its pages.
+fn open(mut file: File, mates: Option<&Mates>) -> Option<(bool, impl Read)> {
     let (mut start, mut time) = ([0; START.len()], [0; 8]);
     file.read_exact(&mut start).and_then(|()| file.read_exact(&mut time)).ok()?;
     // What the others have taken out in the meantime is not repeated for ever.
-    let is_good = start == START && mates.is_none_or(|mates| mates.can_restore(u64::from_le_bytes(time)));
-    is_good.then(|| Opening { input: BufReader::with_capacity(PIECE, file), piece: Vec::new(), at: 0 })
+    let is_late = mates.is_some_and(|mates| !mates.can_restore(u64::from_le_bytes(time)));
+    (start == START).then(|| (is_late, Opening { input: BufReader::with_capacity(PIECE, file), piece: Vec::new(), at: 0 }))
 }
 
 /// Puts a sum before each piece, because a file may be cut off or damaged.

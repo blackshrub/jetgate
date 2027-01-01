@@ -567,6 +567,12 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   remaining headers use the configured response timeout.
 - A cache purge counts each stored variant once, even when it is present both in memory and on disk.
 - WebDAV reports all active shared locks. A shallow copy of a folder preserves its properties without copying its children.
+- **Files that change twice within milliseconds:** if both versions had the same length, jetgate could go on sending the first one until the
+  file changed again. It now reads a file again until the last change is two seconds old. Two versions in a
+  [drive](docs/drive.md#security-properties) also no longer share an entity tag, so a program cannot overwrite a version it has not seen.
+- **Locks in a [drive](docs/drive.md#security-properties) after a stop and a start:** a locked file could be overwritten until the server had read
+  its cache from the disk. In a cluster, all locks were gone after a stop of more than a minute. Locks now apply from the first request on, and so does what
+  [rules](docs/firewall.md#counting-across-requests) have stored about a visitor.
 - [WebDAV](docs/drive.md#compatibility) now accepts requests that explicitly declare the standard namespace for the `xml` prefix.
 - **WebDAV:** a file with 128 or more properties lost all of them, although the program that stored them received status 200. Now only their size
   counts, [60,000 bytes per file](docs/drive.md#limits). Properties that version 1.0.0 no longer showed appear again if no program has changed
