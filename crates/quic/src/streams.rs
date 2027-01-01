@@ -533,6 +533,25 @@ impl Streams {
         }
     }
 
+    /// Gives each stream at a shared place a place of its own. Rebuild the queue just once, keeping the order of turns.
+    pub fn split_place(&mut self, shared: u32, place: impl Fn(StreamId) -> u32) {
+        for (id, stream) in &mut self.all {
+            if stream.place == shared {
+                stream.place = place(*id);
+            }
+        }
+        if self.row.is_empty() {
+            return;
+        }
+        let mut row = std::mem::take(&mut self.row).into_vec();
+        for std::cmp::Reverse(waiting) in &mut row {
+            if waiting.place == shared {
+                waiting.place = place(waiting.id);
+            }
+        }
+        self.row = row.into();
+    }
+
     /// How many streams have something that the client does not have yet, or may still get more.
     pub fn sending(&self) -> usize {
         self.all.iter().filter(|stream| stream.1.sends != Sends::Over).count()
@@ -895,6 +914,18 @@ mod tests {
                 (8, 234, true)
             ]
         );
+    }
+
+    #[test]
+    fn a_shared_place_can_split_with_data_already_queued() {
+        let mut it = streams();
+        it.on_data(id(8), 0, b"", false).unwrap();
+        for stream in [0, 4, 8] {
+            it.set_place(id(stream), if stream == 8 { 3 } else { 9 });
+            it.write(id(stream), &vec![0; 5000].into());
+        }
+        it.split_place(9, |stream| if stream == id(4) { 1 } else { 2 });
+        assert_eq!((sent(&mut it, 1000)[0].0, sent(&mut it, 1000)[0].0, it.row.len()), (4, 4, 3));
     }
 
     #[test]

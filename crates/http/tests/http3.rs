@@ -607,6 +607,18 @@ fn answers_come_as_soon_as_they_are_wanted() {
 }
 
 #[test]
+fn the_first_priority_also_orders_requests_already_waiting() {
+    let (mut pair, ids) = answered(["", "", "u=5, i"]);
+    while !pair.got[&ids[0]].1 {
+        assert!(ids[1..].iter().all(|id| pair.got[id].0.is_empty()));
+        assert!(pair.round(1) || pair.round(100));
+    }
+    // The last packet can also contain the start of the next response.
+    assert!(!pair.got[&ids[1]].1);
+    assert!(pair.got[&ids[2]].0.is_empty());
+}
+
+#[test]
 fn answers_that_help_in_parts_take_turns() {
     // So do all of a client that says nothing.
     for priorities in [["u=5, i"; 3], [""; 3]] {

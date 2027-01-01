@@ -618,6 +618,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Uploads that are refused:** over HTTP/3, Chrome did not show the response to an upload that jetgate or the application refused early, for
   example with status 413, and the page loaded without end. Over HTTP/1.1 and a slow line, Firefox reported a network error instead. jetgate now
   [accepts and discards the rest of the upload](docs/help.md#an-upload-is-refused) for up to 30 seconds, and both browsers show the response.
+- The first [priority](docs/order.md#paint-first-delivery) on an HTTP/2 or HTTP/3 connection now also orders responses already waiting.
 - When an HTTP/2 client accepts data again after a pause, the response with the highest priority goes first. Before, a picture could go before
   a style sheet.
 - A [WebSocket connection](docs/applications.md#directive-reference) now stays open while a visitor sends a message in pieces.

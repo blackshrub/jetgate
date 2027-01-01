@@ -404,7 +404,13 @@ impl<V> Connection<V> {
     }
 
     fn prioritize(&mut self, id: StreamId, priority: Option<Priority>) {
+        let first = !self.row.is_wanted && priority.is_some();
         let place = self.row.place(id.index(), priority);
+        if first {
+            // Even a finished response can still be waiting for its turn in QUIC.
+            let shared = Row::default().place(0, None);
+            self.quic.streams().split_place(shared, |earlier| Row::default().place(earlier.index(), Some(Priority::default())));
+        }
         self.quic.streams().set_place(id, place);
     }
 

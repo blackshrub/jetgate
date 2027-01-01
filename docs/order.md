@@ -48,6 +48,8 @@ the text appears after the first 8 KB.
 | `PRIORITY_UPDATE` frame | An image that scrolls into view moves forward, even while its response is being sent. |
 
 A client that states no priorities at all, such as `curl` with several downloads, receives all of its responses in turns.
+When the first priority arrives, it also puts the requests already waiting in order. For example, if a browser asks for two scripts
+and then an image with `u=5, i`, the scripts go first, one after the other.
 
 The rules are defined in [RFC 9218](https://www.rfc-editor.org/rfc/rfc9218). Chrome shows the requested priority in the Priority column of
 its network panel.

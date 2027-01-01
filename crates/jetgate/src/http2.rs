@@ -200,7 +200,14 @@ impl Shared {
 
     fn place(&self, number: u32, priority: Option<Priority>) -> u32 {
         let mut row = self.row.get();
+        let first = !row.is_wanted && priority.is_some();
         let place = row.place(number.into(), priority);
+        if first {
+            // These requests had been taking turns while the client had expressed no preference.
+            for (id, stream) in self.streams.borrow().iter() {
+                stream.place.set(row.place((*id).into(), None));
+            }
+        }
         self.row.set(row);
         place
     }

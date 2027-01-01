@@ -237,7 +237,7 @@ fn ask_without_room(client: &mut Client, priorities: &[&str]) -> Vec<u32> {
     client.answer(stored);
     let left: u32 = 65_535;
     client.reads = false;
-    let first = client.ask("GET", &format!("/bytes/{left}"), &[("priority", "u=0, i")], true);
+    let first = client.get(&format!("/bytes/{left}"));
     client.answer(first);
     fn more(priority: &str) -> Vec<(&str, &str)> {
         if priority.is_empty() { vec![] } else { vec![("priority", priority)] }
@@ -259,6 +259,16 @@ fn what_a_page_needs_first_comes_first() {
     // Scripts one after the other, pictures in turns.
     assert_eq!(client.order[..6], [style, font, script, second, picture, other]);
     assert!(client.order.len() > 8 && client.order.last() == Some(&late), "{:?}", client.order);
+}
+
+#[test]
+fn the_first_priority_also_orders_requests_already_waiting() {
+    let (_application, server) = start_storing();
+    let mut client = Client::with_window(&server, 1 << 30);
+    let asked = ask_without_room(&mut client, &["", "", "u=5, i"]);
+    client.allow(0, 1 << 30);
+    asked.iter().for_each(|&stream| assert!(client.answer(stream).body == body(200_000)));
+    assert_eq!(client.order, asked);
 }
 
 #[test]
