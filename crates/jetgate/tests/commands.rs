@@ -179,6 +179,19 @@ fn a_good_configuration_is_fine() {
 }
 
 #[test]
+fn an_option_keeps_a_file_or_topic_named_like_the_command() {
+    let folder = Folder::with(&[("conf/nginx.conf", GOOD), ("check", "bad-setting\n")]);
+    for flag in ["-t", "-T"] {
+        let (end, _, errors) = folder.run(&["check", "check", flag, "-p", "."]);
+        assert_eq!(end, 1, "{errors}");
+        has(&errors, &["check:1:1", "bad-setting"]);
+    }
+    let (end, out, _) = folder.run(&["help", "help", "--help"]);
+    assert_eq!(end, 0);
+    assert_eq!(out, folder.run(&["help", "help"]).1);
+}
+
+#[test]
 fn a_mistake_is_shown_with_its_line_and_the_cure() {
     let folder = Folder::with(&[("jetgate.conf", "http://example.org {\n    rules off\n    fils /var/www/shop\n}\n")]);
     let wanted = ["jetgate.conf:3:5: ", "3 |     fils /var/www/shop", "files /var/www/shop", "1 mistake in 1 file"];
@@ -580,7 +593,7 @@ fn the_tab_key_offers_every_command_and_option() {
             assert!(script.contains(&format!("{}{name}", if shell == "fish" { "-a " } else { "" })), "{shell}: {name}");
             options(takes).iter().for_each(|option| offers(name, option));
             offers(name, "--help");
-            if takes.contains("PATH") {
+            if takes.contains("PATH") || takes.contains("FILE") || takes.contains("WHAT") {
                 offers(name, "files=yes");
             }
         }
@@ -615,6 +628,7 @@ fn bash_completes_what_fits() {
         (&["-c", "stop", "ch"], "check changes"),
         (&["-s", "re"], "reload reopen"),
         (&["rules", ""], "now back off on"),
+        (&["switch", ""], "back"),
         (&["rules", "back", "--"], "--json --help"),
         (&["explain", "--from", ""], ""),
         (&["cluster-key", ""], ""),

@@ -40,6 +40,8 @@ all clients connected to it have received their last response.
 **A mistake changes nothing.** jetgate checks the entire configuration before applying it. If a check fails, the command identifies
 the file and line and explains how to fix the error. The server keeps its current configuration. Running `jetgate check` first is optional.
 
+For a file named `check`, use `jetgate check check` or `jetgate -t -c check`. Adding `-t` or `-T` to `jetgate check` keeps the file you named.
+
 Changes to the lines `workers` and `user` take effect with the next `jetgate restart`. The command reports when one of them has changed.
 
 ## Returning to an Earlier Configuration
@@ -493,7 +495,8 @@ The line also applies to the old process after `jetgate restart`.
 ## Manual page and shell completion
 
 `man jetgate` describes all commands, options, signals and files. In bash, zsh and fish, the Tab key completes commands, options and file
-names. The packages contain both. If you have built jetgate from source, run these commands as root, with the line of your shell:
+names, including configuration files for `jetgate try` and `jetgate switch`. The packages contain both the manual and the completion scripts.
+If you have built jetgate from source, run these commands as root, with the line of your shell:
 
 ```sh
 install -D -m 644 packaging/files/jetgate.8 /usr/local/share/man/man8/jetgate.8

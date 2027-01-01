@@ -24,19 +24,19 @@ struct Takes {
 }
 
 impl Takes {
-    fn of(takes: &'static str) -> Self {
+    fn of(name: &str, takes: &'static str) -> Self {
         let options = takes.match_indices("--").map(|(at, _)| {
             let end = takes[at..].find([' ', ']']).map_or(takes.len(), |end| at + end);
             // A value in brackets may be left out.
             (&takes[at..end], takes[end..].starts_with(' ') && !takes[end..].starts_with(" ["))
         });
-        let words = takes.split([' ', '[', ']', '|']).filter(|word| !word.is_empty());
+        let words = takes.split([' ', '[', ']', '|']).filter(|word| !word.is_empty() && *word != name);
         Self {
             options: options.collect(),
             words: words.filter(|word| word.bytes().all(|c| c.is_ascii_lowercase())).collect(),
             has_command: takes.contains("COMMAND"),
             // WHAT may be a folder, or the configuration of another server.
-            has_path: takes.contains("PATH") || takes.contains("WHAT"),
+            has_path: takes.contains("PATH") || takes.contains("FILE") || takes.contains("WHAT"),
         }
     }
 
@@ -63,7 +63,8 @@ fn alone() -> Vec<&'static str> {
 
 /// The options that a value follows, which is no command then.
 fn valued() -> Vec<&'static str> {
-    let named = COMMANDS.iter().flat_map(|(_, takes, ..)| Takes::of(takes).options).filter(|(_, needs)| *needs).map(|(option, _)| option);
+    let named =
+        COMMANDS.iter().flat_map(|(name, takes, ..)| Takes::of(name, takes).options).filter(|(_, needs)| *needs).map(|(option, _)| option);
     ["-c", "-p", "-g", "-s"].into_iter().chain(named).collect()
 }
 
@@ -81,7 +82,7 @@ fn table([open, close]: [char; 2], all: &str) -> String {
     let list = |words: &[&str]| format!("{open}{}{close}", words.join(" "));
     let mut out = format!("        '') answers={} flags={} files=yes ;;\n", list(&[all]), list(&alone()));
     for (name, takes, ..) in COMMANDS {
-        let takes = Takes::of(takes);
+        let takes = Takes::of(name, takes);
         _ = write!(out, "        {name}) flags={}", list(&takes.flags()));
         if takes.has_command || !takes.words.is_empty() {
             _ = write!(out, " answers={}", if takes.has_command { list(&[all]) } else { list(&takes.words) });
@@ -115,7 +116,7 @@ fn fish() -> String {
     }
     COMMANDS.iter().for_each(|(name, _, about, _)| offer("", &format!("-a {name} -d '{}'", short(about))));
     for (name, takes, ..) in COMMANDS {
-        let takes = Takes::of(takes);
+        let takes = Takes::of(name, takes);
         for option in takes.flags() {
             let needs = if takes.options.contains(&(option, true)) { " -x" } else { "" };
             offer(name, &format!("-l {}{needs}", &option[2..]));

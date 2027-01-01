@@ -41,6 +41,7 @@
         { "include": "#pattern" },
         { "include": "#ending" },
         { "include": "#block-path" },
+        { "include": "#string" },
         { "include": "#other-line" }
       ]
     },

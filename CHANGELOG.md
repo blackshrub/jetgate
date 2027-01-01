@@ -383,6 +383,12 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Changes of the configuration
 
+- [Configuration checks](docs/running.md#fail-safe-configuration) keep a file named `check` when `-t` or `-T` follows the command.
+  Before, the check could report success for a different file. The same fix keeps the topic in `jetgate help help --help`.
+- [Shell completion](docs/running.md#manual-page-and-shell-completion) offers files for `try` and `switch`, and suggests `back` after
+  `switch` without repeating the command.
+- [Syntax highlighting](docs/configuration.md#how-a-line-is-written) recognises directives after quoted paths. Vim and Neovim also
+  keep the rest of a site inside its block after `else`.
 - **Rules that a folder leaves out:** with `*.key deny all` and `/downloads/* expires 30d`, `/downloads/a.key` can be read, because a block for
   the start of a path comes first. `jetgate check` now names such rules, also if they close only under a condition, and
   [where to repeat the line](docs/configuration.md#paths).

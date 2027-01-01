@@ -533,9 +533,13 @@ impl Asked {
     /// What has to be done, if it is not a start. Its word is no longer among the free ones then.
     fn command(&mut self) -> Option<&'static (&'static str, &'static str, &'static str, Run)> {
         let known = |word: &str| COMMANDS.iter().find(|(name, ..)| *name == word);
-        if self.is_help {
-            self.free.retain(|word| word != "help");
-            return known("help");
+        if self.is_help || (self.is_test && self.signal.is_none()) {
+            let name = if self.is_help { "help" } else { "check" };
+            // Only the first word can be the command. The next one can be a path or a topic with the same name.
+            if self.free.first().is_some_and(|word| word == name) {
+                self.free.remove(0);
+            }
+            return known(name);
         }
         if let Some(signal) = &self.signal {
             if !SIGNALS.contains(&&**signal) {
@@ -544,10 +548,6 @@ impl Asked {
                 refuse(format_args!("-s does not know \"{signal}\". {}", near.unwrap_or_else(all)));
             }
             return known(signal);
-        }
-        if self.is_test {
-            self.free.retain(|word| word != "check");
-            return known("check");
         }
         let word = self.free.first()?.to_string_lossy().into_owned();
         let is_there = Path::new(&self.free[0]).exists();

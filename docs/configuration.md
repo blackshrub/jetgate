@@ -64,7 +64,8 @@ bare words for current and future keywords. For a file named `access`, write `lo
 jetgate ignores indentation and blank lines. A block for a path needs no braces if it contains a single line, such as `/images/* expires 30d`
 in the example above.
 
-[Syntax highlighting](../editors/README.md) is available for Visual Studio Code, Vim, Neovim and other editors.
+[Syntax highlighting](../editors/README.md) is available for Visual Studio Code, Vim, Neovim and other editors. It marks the directive
+after a quoted path, such as `expires` in `"/my files/*" expires 30d`, and shows the boundaries of nested `if` and `else` blocks.
 
 ## Sites and their names
 

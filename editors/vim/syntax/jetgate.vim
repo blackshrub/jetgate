@@ -28,7 +28,7 @@ syn match jetgateSeparator /[,;]\S\@!/
 syn keyword jetgateServer nextgroup=jetgateLine skipwhite cache-store cluster countries dns docker finish-within group include log-format map memory messages pid-file temporary-files user workers
 syn keyword jetgateSite nextgroup=jetgateLine skipwhite answers certificate client-certificates http3 idle listen match tls tls-ciphers
 syn keyword jetgateRequest nextgroup=jetgateLine skipwhite allow app app-certificate app-client-certificate app-cookie app-finishes app-from app-header app-proxy app-redirect app-underscore ask buffer cache cache-ignore cache-key cache-leave-out cache-parts cache-private cache-purge cache-skip cache-stale cache-together cache-uses certificates charset compress compress-learn copy default-type deny early-hints errors errors-from-app except expires fastcgi file files guard-files header hide includes index internal limit limit-status links list log login memcached metrics need php profile purge ready-made redirect replace respond retry rewrite rules scgi set signed speed timeout token trust try type upload uwsgi webdav
-syn keyword jetgateControl nextgroup=jetgateCondition skipwhite break else if
+syn keyword jetgateControl nextgroup=jetgateCondition,jetgateBlock skipwhite break else if
 
 " Words behind a directive.
 syn keyword jetgateOption contained as audience backup burst by check client every failures fails flags for from in issuer keep key of over param parents pass passes password pause per pick port queue renew root scope secret share slow-start split sticky tries until weight with within without
@@ -61,7 +61,7 @@ syn region jetgateBlock matchgroup=jetgateBrace start=/{\%([[:blank:];}]\|$\)\@=
 syn match jetgateComment /\S\@1<!#.*/ contains=@Spell
 
 syn cluster jetgateWords contains=jetgateOption,jetgateSwitch,jetgateQuantity,jetgatePath,jetgateAddress,jetgateEscape,jetgateOwnValue,jetgateValue,jetgatePattern,jetgateString,jetgateContinue,jetgateComment
-syn cluster jetgateInside contains=jetgateLine,jetgateSeparator,jetgateBlockPath,jetgateEnding,jetgateServer,jetgateSite,jetgateRequest,jetgateControl,jetgateOption,jetgatePattern,jetgateBlock,jetgateComment
+syn cluster jetgateInside contains=jetgateLine,jetgateSeparator,jetgateBlockPath,jetgateEnding,jetgateServer,jetgateSite,jetgateRequest,jetgateControl,jetgateOption,jetgatePattern,jetgateString,jetgateBlock,jetgateComment
 
 hi def link jetgateComment Comment
 hi def link jetgateSiteName Title
