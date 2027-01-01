@@ -551,7 +551,7 @@ async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, mut
             }
         };
         plan.known.cache = what;
-        return Ok(Some(Next::Stored(page, app)));
+        return Ok(Some(Next::Stored(page, app, None)));
     }
 }
 
@@ -624,13 +624,13 @@ pub fn read<'s>(plan: &mut Plan<'s>, app: &'s App, r: &http::Response, bytes: &[
         && let Some(page) = fill.fall_back(Stale::Status(r.status), now)
     {
         plan.known.cache = "STALE";
-        return Some(Read::Stop(Next::Stored(page, app), is_whole));
+        return Some(Read::Stop(Next::Stored(page, app, None), is_whole));
     }
     let start = bytes.iter().position(|&c| c == b'\n').map_or(0, |end| end + 1);
     let lines = &bytes[start..r.head_len];
     if r.status == 304 && plan.old.is_some() {
         plan.known.cache = "REVALIDATED";
-        return fill.refresh(lines, now).map(|page| Read::Stop(Next::Stored(page, app), is_whole));
+        return fill.refresh(lines, now).map(|page| Read::Stop(Next::Stored(page, app, None), is_whole));
     }
     let known = &plan.known;
     if bound::offer(r).is_some() {

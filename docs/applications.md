@@ -345,7 +345,10 @@ example.com {
 - For example, `speed 5B` sends one byte every 200 milliseconds, starting with the first byte.
 - Each response has its own limit. Other responses on the same HTTP/2 or HTTP/3 connection are not slowed down.
 - An application can set the limit for a single response with the header `X-Accel-Limit-Rate`, in bytes per second. `0` removes the limit.
-- A limited response is not buffered in advance. The application server remains occupied until the response has been sent.
+  With `cache-parts`, the header on the first part of a new file version sets the rate for that download.
+  Headers on later parts do not change it. Subsequent cache hits use the configured speed.
+- When a response streams straight from the application, a speed limit keeps jetgate from reading ahead. The connection to the application
+  can stay busy until the last byte. With `cache-parts`, jetgate can fetch the next part while sending the current one.
 
 ## Client disconnects
 

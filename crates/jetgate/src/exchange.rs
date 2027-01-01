@@ -309,7 +309,7 @@ impl<'s> Plan<'s> {
         match self.fill.take().and_then(|mut fill| fill.fall_back(why, now).or_else(|| fill.fall_back(Stale::Status(status), now))) {
             Some(page) => {
                 self.known.cache = "STALE";
-                Next::Stored(page, app)
+                Next::Stored(page, app, None)
             }
             None => Next::Refuse(status),
         }
@@ -1047,6 +1047,19 @@ impl<'a> Client<'a> {
         }
     }
 
+    fn is_paced(&self) -> bool {
+        match self {
+            Self::One(client) => client.pace.is_some(),
+            Self::Many(client) => {
+                let pace = client.pace.take();
+                let limited = pace.is_some();
+                client.pace.set(pace);
+                limited
+            }
+            Self::Nobody | Self::Aside(_) => false,
+        }
+    }
+
     /// Waits until all of the answer has left.
     async fn flush(&mut self) -> io::Result<()> {
         match self {
@@ -1348,7 +1361,11 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
             // This is the way to the page for an error, and the visitor reads about that error without it.
             next = Next::Refuse(if plan.known.is_refused { 403 } else { 502 });
         }
-        client.pace(plan.settings().speed, plan.settings().speed_after);
+        let speed = match &next {
+            Next::Stored(_, _, Some(speed)) => *speed,
+            _ => plan.settings().speed,
+        };
+        client.pace(speed, plan.settings().speed_after);
         let is_grpc = matches!(next, Next::Forward(app) if app.is_grpc());
         if !plan.known.copies.is_empty() && !is_grpc {
             let copies = mem::take(&mut plan.known.copies);
@@ -1371,7 +1388,7 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
                     None => return Ok(()),
                 }
             }
-            Next::Stored(page, app) => {
+            Next::Stored(page, app, _) => {
                 let way = cached::at_hand(plan, app, &page, None);
                 match cached::go(client, plan, app, way).await? {
                     Some(next) => next,
@@ -2008,7 +2025,7 @@ fn fault_of_client(error: io::Error) -> io::Result<u16> {
 struct Answer {
     /// Whether it offers to sign in the connection, and nothing else.
     offer: Option<bool>,
-    /// So many bytes in a second, if the application has said so. Zero: no limit.
+    /// Bytes per second for a new answer. Zero removes the limit, None keeps the current allowance.
     speed: Option<u64>,
     sender: Sender,
     used: usize,
@@ -2254,22 +2271,22 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], retry_since:
         }
         return Read::Stop(Next::Refuse(r.status), is_whole);
     }
+    let speed = r.header(b"x-accel-limit-rate").filter(|_| settings.listens_to("x-accel-limit-rate"));
+    let speed = speed.and_then(|said| str::from_utf8(said).ok()?.trim().parse().ok());
     if start_of.is_some() {
         // The visitor gets it out of the store.
-        let answer = Answer { used, body, reusable, is_watched, packing, start_of, ..Answer::with(Sender::NOBODY, &r, 0) };
+        let answer = Answer { used, body, reusable, is_watched, packing, start_of, speed, ..Answer::with(Sender::NOBODY, &r, 0) };
         return Read::Answer(Reused::room().fill(answer));
     }
     let shape = Shape { is_page: plan.asks_page, is_kept: plan.fill.is_some(), age: None };
     match shape.apply(&mut plan.known, app, &r, None) {
         Ok(sender) => {
             let ahead = if is_whole || upgrades { 0 } else { ahead::wanted(settings, &r) };
-            let speed = r.header(b"x-accel-limit-rate").filter(|_| settings.listens_to("x-accel-limit-rate"));
-            let speed = speed.and_then(|said| str::from_utf8(said).ok()?.trim().parse().ok());
             let learner = Learner::new(&plan.known, &r);
             Read::Answer(Reused::room().fill(Answer {
                 offer: bound::offer(&r).filter(|_| app.fcgi().is_none()),
                 sender,
-                speed,
+                speed: Some(speed.unwrap_or(settings.speed)),
                 used,
                 body,
                 reusable,
@@ -3086,9 +3103,12 @@ async fn deliver<'s>(
     let time = plan.settings().times.answer;
     let Answer { speed, mut sender, body, reusable, upgrades, reading, is_watched, packing, records, ahead, learner, start_of, .. } =
         answer.take();
-    // The application may know better than the block.
-    let speed = speed.unwrap_or(plan.settings().speed);
-    client.pace(speed, plan.settings().speed_after);
+    // A continuation of a file in parts keeps the allowance of the same response.
+    if start_of.is_none()
+        && let Some(speed) = speed
+    {
+        client.pace(speed, plan.settings().speed_after);
+    }
     if upgrades {
         let head = sender.head.take().unwrap_or_else(Text::new);
         let own = &plan.settings().times;
@@ -3127,7 +3147,7 @@ async fn deliver<'s>(
         }
     }
     if let Some(total) = start_of {
-        return Ok(Some(parts::begin(plan, app, source, part, last, total)));
+        return Ok(Some(parts::begin(plan, app, source, part, last, total, speed)));
     }
     if !sender.codings.is_empty() {
         source.link.kind.set(Kind::Long);
@@ -3197,6 +3217,7 @@ async fn deliver<'s>(
         sender.send(client, &mut plan.known, Part::EMPTY, Then::Nothing).await?;
         return Ok(None);
     }
+    let may_read_ahead = ahead > 0 && !client.is_paced();
     let room = || Room::new(ahead, &setup.live.temporary);
     let mut patience = Patience::new(ahead);
     let mut feed = if fill.is_some() {
@@ -3247,7 +3268,7 @@ async fn deliver<'s>(
         let is_done = {
             let mut sending = pin!(sender.send(client, &mut plan.known, part, then));
             match feed {
-                Feed::App(source) if ahead > 0 && speed == 0 && !matches!(next, Some(Ok((_, true)) | Err(_))) => {
+                Feed::App(source) if may_read_ahead && !matches!(next, Some(Ok((_, true)) | Err(_))) => {
                     // Nobody knows how much is left if the application has not said so.
                     let left = if let Rest::Left(left) = source.rest { left } else { 0 };
                     match patience.wait(sending.as_mut(), left).await {

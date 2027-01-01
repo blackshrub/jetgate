@@ -227,7 +227,15 @@ impl File {
 
 /// The first part of a large file is here, or coming in. Notes where its parts are from now on, and has this one kept. The visitor gets it
 /// from there, like everybody else.
-pub fn begin<'s>(plan: &mut Plan<'s>, app: &'s App, mut source: Source, part: Part, is_last: bool, total: u64) -> Next<'s> {
+pub fn begin<'s>(
+    plan: &mut Plan<'s>,
+    app: &'s App,
+    mut source: Source,
+    part: Part,
+    is_last: bool,
+    total: u64,
+    speed: Option<u64>,
+) -> Next<'s> {
     let (known, now) = (&plan.known, here().time());
     let setup = known.setup;
     let (Some(mut fill), Some(store), Some((size, settings)), Ok(number)) =
@@ -258,7 +266,7 @@ pub fn begin<'s>(plan: &mut Plan<'s>, app: &'s App, mut source: Source, part: Pa
         let folder = setup.live.temporary.clone();
         here().spawn(async move { drop(ahead::finish(source, first, &folder).await) });
     }
-    Next::Stored(page, app)
+    Next::Stored(page, app, speed)
 }
 
 /// What there is of a part.

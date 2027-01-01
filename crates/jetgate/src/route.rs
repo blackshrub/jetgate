@@ -36,8 +36,8 @@ pub enum Next<'s> {
     File(Rc<Entry>),
     /// The application has named a path inside this server that answers.
     Inside(Vec<u8>),
-    /// An answer that the application has given before.
-    Stored(Arc<cache::Stored>, &'s App),
+    /// An answer in the store. Only the request that fetched it can have a speed from the application.
+    Stored(Arc<cache::Stored>, &'s App, Option<u64>),
     /// An answer with this text, and what kind of text it is if its name does not say so.
     Say(u16, &'static str, Vec<u8>),
     /// The visitor has to go to this address.
