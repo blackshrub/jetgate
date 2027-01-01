@@ -37,6 +37,67 @@ fn lines_are_split_like_apache_does() {
     assert_eq!(names("# all \\\n of this\n<Files \"a b\">\nRequire all denied\n</FILES>"), ["files|a b"]);
 }
 
+#[test]
+fn an_include_reads_folders_and_subfolders_in_order() {
+    let host =
+        |name: &str| format!("<VirtualHost *:80>\nServerName {name}.example.org\nProxyPass / http://127.0.0.1:3000/\n</VirtualHost>\n");
+    for (n, path) in ["sites", "sites/*", "sites/*/*.conf"].iter().enumerate() {
+        let (_, result) = folder(
+            &format!("include-folders-{n}"),
+            &[
+                ("apache2.conf", &format!("Listen 80\nInclude {path}\n")),
+                ("sites/b/store.conf", &host("shop")),
+                ("sites/a/news.conf", &host("news")),
+            ],
+        );
+        assert!(result.kind == Kind::Apache && result.problems.is_empty(), "{:?}", result.problems);
+        let text = write(&result.lines);
+        assert!(text.find("news.example.org").unwrap() < text.find("shop.example.org").unwrap(), "{text}");
+    }
+}
+
+#[test]
+fn several_paths_on_one_include_are_a_jetgate_line() {
+    for name in ["httpd.conf", "apache2.conf"] {
+        let (_, result) = folder(
+            &format!("own-{name}"),
+            &[
+                (name, "include news.conf shop.conf\n"),
+                ("news.conf", "news.example.org { files news }\n"),
+                ("shop.conf", "shop.example.org { files shop }\n"),
+            ],
+        );
+        assert_eq!(result.kind, Kind::Own);
+        assert!(result.problems.is_empty(), "{:?}", result.problems);
+        let sites = write(&result.lines);
+        assert!(sites.contains("news.example.org") && sites.contains("shop.example.org"));
+    }
+}
+
+#[test]
+fn an_optional_path_with_spaces_stays_one_path() {
+    let path = r#"Include "Extra Sites/*.conf""#;
+    let main = format!(
+        "ServerName one.example.org\nListen 80\n{path}\n<VirtualHost *:80>\nServerName catalog.example.com\nDocumentRoot /var/www\n</VirtualHost>\n"
+    );
+    let (_, checked) = folder("pattern-with-spaces", &[("httpd.conf", &main)]);
+    let config::tree::Fix::Do(fix) = &checked.problems[0].fix else { panic!("missing correction") };
+    let corrected = r#"IncludeOptional "Extra Sites/*.conf""#;
+    assert!(fix.contains(corrected), "{fix}");
+    let (_, checked) = folder("quoted-optional", &[("httpd.conf", &main.replace(path, corrected))]);
+    assert!(checked.problems.is_empty(), "{:?}", checked.problems);
+}
+
+#[test]
+fn a_pattern_without_a_match_has_to_be_optional() {
+    let main = |line: &str| format!("ServerName default.example.org\nListen 80\n{line}\n");
+    let (_, required) = folder("required-include", &[("httpd.conf", &main("Include sites/*.conf"))]);
+    let problem = &required.problems[0];
+    assert_eq!((problem.at.line, &*problem.text), (3, "no file or folder matches sites/*.conf"));
+    let (_, optional) = folder("optional-include", &[("httpd.conf", &main("IncludeOptional sites/*.conf"))]);
+    assert!(!optional.problems.iter().any(|p| p.at.line == 3), "{:?}", optional.problems);
+}
+
 const DEBIAN: &[(&str, &str)] = &[
     (
         "apache2.conf",

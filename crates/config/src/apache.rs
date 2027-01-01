@@ -15,6 +15,12 @@ use std::{
 /// A letter, and the line and column where it stands.
 type Letter = (char, u32, u32);
 
+/// Only a single path after "include" suggests Apache. A jetgate line can name several files.
+pub(super) fn has_one_path(line: &str) -> bool {
+    let letters: Vec<_> = line.char_indices().map(|(at, c)| (c, 1, at as u32)).collect();
+    split(0, &letters).len() == 2
+}
+
 fn split(file: u32, text: &[Letter]) -> Vec<Word> {
     let mut words = Vec::new();
     let mut rest = text.iter().peekable();
@@ -179,7 +185,7 @@ pub fn read(sources: &mut Sources, path: &Path) -> Result<Vec<Line>, Problem> {
         reader.known.insert(name.to_owned(), value);
     }
     let mut out = Vec::new();
-    reader.file(&main, At::default(), 0, &mut out)?;
+    reader.file(&main, &Word::default(), 0, &mut out)?;
     reader.access_files(&mut out)?;
     Ok(out)
 }
@@ -188,12 +194,32 @@ pub fn read(sources: &mut Sources, path: &Path) -> Result<Vec<Line>, Problem> {
 pub const MAINS: [&str; 3] = ["apache2.conf", "httpd.conf", "conf/httpd.conf"];
 
 impl Reader<'_> {
-    fn file(&mut self, path: &Path, from: At, depth: usize, out: &mut Vec<Line>) -> Result<(), Problem> {
+    fn file(&mut self, path: &Path, from: &Word, depth: usize, out: &mut Vec<Line>) -> Result<(), Problem> {
         if depth > 16 {
             let fix = Fix::Do("Delete one of these \"Include\" lines.".to_owned());
-            return Err(Problem::new(from, "these files include each other without end", fix));
+            return Err(Problem::new(from.at, "these files include each other without end", fix));
         }
-        let file = self.sources.read(path).map_err(|why| crate::load::cannot_read(from, path, why))?;
+        if path.is_dir() {
+            let paths = std::fs::read_dir(path).and_then(|entries| entries.map(|entry| entry.map(|entry| entry.path())).collect());
+            let mut paths: Vec<PathBuf> =
+                paths.map_err(|why| crate::load::cannot_read(from.at, path, format!("{}: {why}", path.display())))?;
+            paths.sort();
+            for entry in paths {
+                if entry.is_dir() || entry.is_file() {
+                    self.file(&entry, from, depth + 1, out)?;
+                }
+            }
+            return Ok(());
+        }
+        if depth > 0
+            && let Some(engine) = rules_in(path)
+        {
+            let word = |text: String| Word { text, ..from.clone() };
+            let words = vec![word(RULES.to_owned()), word(path.to_string_lossy().into_owned()), word(engine)];
+            out.push(Line { words, block: None, remarks: Vec::new() });
+            return Ok(());
+        }
+        let file = self.sources.read(path).map_err(|why| crate::load::cannot_read(from.at, path, why))?;
         let lines = parse(self.sources, file)?;
         self.take(lines, depth, out)
     }
@@ -201,12 +227,9 @@ impl Reader<'_> {
     fn find(&self, name: &str) -> Vec<PathBuf> {
         let mut rest = name;
         loop {
-            // A folder stands for all files in it.
-            let all = |base: &PathBuf| {
-                glob::find(base, rest).into_iter().flat_map(|path| if path.is_dir() { glob::find(&path, "*") } else { vec![path] })
-            };
-            let found: Vec<PathBuf> =
-                self.bases.iter().map(|base| all(base).collect::<Vec<_>>()).find(|found| !found.is_empty()).unwrap_or_default();
+            let all =
+                |base: &PathBuf| glob::paths(base, rest).into_iter().filter(|path| path.is_file() || path.is_dir()).collect::<Vec<_>>();
+            let found = self.bases.iter().map(all).find(|found| !found.is_empty()).unwrap_or_default();
             match rest.trim_start_matches('/').split_once('/') {
                 Some((_, shorter)) if found.is_empty() && name.starts_with('/') => rest = shorter,
                 _ => return found,
@@ -280,19 +303,23 @@ impl Reader<'_> {
                     out.push(line);
                 }
                 "include" | "includeoptional" => {
+                    if first.text.is_empty() || line.words.len() != 2 {
+                        let fix = Fix::Do("Name one file or folder on each line, for example Include sites/*.conf".to_owned());
+                        return Err(Problem::new(line.at(), "this line needs one path", fix));
+                    }
                     let found = self.find(&first.text);
-                    if found.is_empty() && line.name() == "include" && !first.text.contains(['*', '?', '[']) {
+                    if found.is_empty() && line.name() == "include" {
+                        if first.text.contains(['*', '?', '[']) {
+                            let text = format!("no file or folder matches {}", first.text);
+                            let path = first.text.replace('\\', "\\\\").replace('"', "\\\"");
+                            let fix = format!(r#"Correct the path, or write IncludeOptional "{path}" if the files may be absent."#);
+                            return Err(Problem::new(first.at, text, Fix::Do(fix)));
+                        }
                         let base = self.bases[0].clone();
                         return Err(crate::load::no_file(&base, &first));
                     }
                     for path in &found {
-                        let Some(engine) = rules_in(path) else {
-                            self.file(path, first.at, depth + 1, out)?;
-                            continue;
-                        };
-                        let word = |text: String| Word { text, ..first.clone() };
-                        let words = vec![word(RULES.to_owned()), word(path.to_string_lossy().into_owned()), word(engine)];
-                        out.push(Line { words, block: None, remarks: Vec::new() });
+                        self.file(path, &first, depth + 1, out)?;
                     }
                 }
                 "ifmodule" | "ifdefine" | "ifversion" if line.block.is_some() => {

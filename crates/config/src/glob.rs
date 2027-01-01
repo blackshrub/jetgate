@@ -6,6 +6,13 @@ use std::{
 
 /// All files whose names fit, in the order of their names. A star stands for any part of a name, a question mark for one letter.
 pub fn find(base: &Path, pattern: &str) -> Vec<PathBuf> {
+    let mut found = paths(base, pattern);
+    found.retain(|path| path.is_file());
+    found
+}
+
+/// Expand the wildcards before checking what each path points to. Apache accepts folders too.
+pub(super) fn paths(base: &Path, pattern: &str) -> Vec<PathBuf> {
     let mut found = vec![if pattern.starts_with('/') { PathBuf::from("/") } else { base.to_owned() }];
     for part in Path::new(pattern).components() {
         let part = match part {
@@ -26,7 +33,6 @@ pub fn find(base: &Path, pattern: &str) -> Vec<PathBuf> {
         }
         found = next;
     }
-    found.retain(|path| path.is_file());
     found
 }
 

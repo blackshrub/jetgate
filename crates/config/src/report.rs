@@ -112,11 +112,16 @@ pub(crate) fn first_file(path: &Path) -> PathBuf {
 }
 
 /// Apache has sections in angle brackets, and names that no other server has.
-fn is_apache(text: &str) -> bool {
-    let names = " serverroot servername serveralias documentroot rewriteengine loadmodule virtualhost directoryindex proxypass customlog ";
+fn is_apache(path: &Path, text: &str) -> bool {
+    // A main file that only listens and includes the sites need have no section of its own.
+    let main = apache::MAINS.iter().any(|name| path.ends_with(name))
+        && !text.lines().any(|line| line.split('#').next().unwrap_or("").trim_end().ends_with([';', '{']));
+    let names = " serverroot servername serveralias documentroot rewriteengine loadmodule virtualhost directoryindex proxypass customlog includeoptional ";
     text.lines().map(str::trim).filter(|line| !line.starts_with('#') && !line.ends_with([';', '{'])).any(|line| {
         let first = line.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-        line.starts_with('<') && line.ends_with('>') || !first.is_empty() && names.contains(&format!(" {first} "))
+        main && (first == "listen" || first == "include" && apache::has_one_path(line))
+            || line.starts_with('<') && line.ends_with('>')
+            || !first.is_empty() && names.contains(&format!(" {first} "))
     })
 }
 
@@ -192,7 +197,7 @@ pub(crate) fn check_without(path: &Path, given: &str, without: &[At]) -> Checked
         Kind::Haproxy
     } else if caddy::is_caddyfile(&files[0]) {
         Kind::Caddy
-    } else if is_apache(&text) {
+    } else if is_apache(&files[0], &text) {
         Kind::Apache
     } else if is_nginx(&text) {
         Kind::Nginx

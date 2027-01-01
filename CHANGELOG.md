@@ -516,6 +516,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   `limit 30/h per {form.email} for 401`. All spellings that applications take for the same account
   [count as one](docs/access.md#attempts-on-one-account-from-many-addresses). Next to `login`, `limit 30/h per {user} for 401` now counts the
   name that a client tries. Before, such a line did not count failed attempts.
+- [Apache imports](docs/switching.md#apache) recognise a main file with just `Listen` and `Include`, read included folders
+  recursively and report an unmatched pattern unless the line is `IncludeOptional`.
 - [Configuration checks](docs/running.md#fail-safe-configuration) keep a file named `check` when `-t` or `-T` follows the command.
   Before, the check could report success for a different file. The same fix keeps the topic in `jetgate help help --help`.
 - `jetgate check` no longer reports that [the country of a client](docs/access.md#countries) is always empty just because

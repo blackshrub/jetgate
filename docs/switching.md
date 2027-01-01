@@ -261,6 +261,10 @@ A value in a `map` keeps its spelling.
 jetgate reads virtual hosts, folders, access rules, logins, redirects, headers, expiry times, error pages and `.htaccess` files. The
 `.htaccess` files are read together with the configuration, so a change to one of them takes effect with `jetgate reload`.
 
+`Include sites` reads all files in that folder and its subfolders in name order. To read only files ending in `.conf` in that
+folder, use `Include sites/*.conf`. If the pattern matches nothing, the check stops at that line. Use `IncludeOptional sites/*.conf`
+if the folder can be empty. Keep a path that contains spaces in quotes, as in `IncludeOptional "Extra Sites/*.conf"`.
+
 `ProxyPass` is read with the lines that belong to it, in a site and in `<Location>`:
 
 ```apache
