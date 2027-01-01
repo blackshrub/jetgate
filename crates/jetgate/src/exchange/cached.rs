@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     http::{self, Body, Head, write_field},
-    known::{CONDITIONS, Known, bare, encode},
+    known::{CONDITIONS, Known, Reading, bare, encode},
     own::Own,
     part::{Part, Shared, Text},
     records,
@@ -115,7 +115,7 @@ pub fn store_for<'s>(plan: &Plan<'s>) -> Option<&'s (usize, Arc<Settings>)> {
         .ready(known.area)
         .cache
         .as_ref()
-        .filter(|_| is_meant && !lacks_claim(known) && !is_named(known) && !bound::is_personal(known))
+        .filter(|_| is_meant && !lacks_claim(known) && !is_named(known) && !bound::is_personal(known) && known.reading() != Reading::Other)
 }
 
 /// Whether the application learns who this visitor is, and the key does not say it. Others would get a page that was made for this one.
@@ -165,10 +165,15 @@ pub fn address(known: &Known) -> Text {
 /// nobody finds them any more.
 pub const NAMELESS: &[u8] = b"\nnobody";
 
-/// The key that the configuration gives to a page, up to the first of the lines that say for whom it was made.
-pub fn own_key(known: &Known, text: &Words) -> Text {
+/// The key that the configuration gives to a page, up to the first of the lines that say for whom it was made. With `is_whole` the first of
+/// them follows that belongs to the values themselves: it says how long each of them is, so that `/a` for `bc` is not the page `/ab` for `c`.
+pub fn own_key(known: &Known, text: &Words, is_whole: bool) -> Text {
     let mut key = Text::new();
-    known.fill(text, &mut key);
+    if is_whole {
+        known.fill_key(text, &mut key)
+    } else {
+        known.fill(text, &mut key)
+    }
     key
 }
 
@@ -203,7 +208,7 @@ fn is_secret(name: &str) -> bool {
 /// What the key of a page begins with: its address, and who answers there.
 fn start_of_key(known: &Known, app: &App) -> Text {
     let own = known.area.settings.cache.key.as_ref();
-    let mut key = own.map_or_else(|| address(known), |text| own_key(known, text));
+    let mut key = own.map_or_else(|| address(known), |text| own_key(known, text, true));
     if own.is_none() {
         key.push(b'\n');
         // Another application has another answer, and so has the same one for another path.
@@ -264,12 +269,18 @@ impl Told for Lines<'_, '_> {
 /// Looks for the answer in the store.
 pub fn look<'s>(plan: &mut Plan<'s>, app: &'s App) -> Way {
     (plan.fill, plan.old, plan.asks_page, plan.section, plan.known.cache) = (None, None, false, None, "");
-    let Some((number, settings)) = store_for(plan) else { return Way::Past };
+    let Some((number, settings)) = store_for(plan) else {
+        if plan.known.reading() == Reading::Other {
+            plan.known.cache = "BYPASS";
+        }
+        return Way::Past;
+    };
     plan.known.store = *number;
     let known = &plan.known;
     let setup = known.setup;
     let holds = |texts: &[Words]| texts.iter().any(|text| known.holds(text));
-    let (is_skipped, is_left_out) = (holds(&known.area.settings.cache.skip), holds(&setup.ready(known.area).left_out));
+    let is_skipped = holds(&known.area.settings.cache.skip);
+    let is_left_out = known.reading() == Reading::Empty || holds(&setup.ready(known.area).left_out);
     if is_skipped && is_left_out {
         plan.known.cache = "BYPASS";
         return Way::Past;

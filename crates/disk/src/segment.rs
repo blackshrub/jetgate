@@ -21,7 +21,7 @@ use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 /// The last sign is the number of the format. What has another one counts as lost.
-const MAGIC: &[u8; 4] = b"jgd2";
+const MAGIC: &[u8; 4] = b"jgd3";
 pub const RECORD: u32 = 1;
 pub const NOTE: u32 = 2;
 const TABLE: u32 = 3;

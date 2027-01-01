@@ -200,6 +200,14 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   client certificate, and if the application did not mark the page as `private`. jetgate now stores such a page only if the key of the cache
   contains the name, and `jetgate check` names each block to which this applies. Pages that an earlier version has stored there are no longer
   used. Visitors without access were never admitted. Reported by [Arrizki Sydiq](https://github.com/arizkis).
+- **Cache keys with several values:** the values of a `cache-key` stood side by side without a border. With
+  `cache-key {host}{uri}{ask.remote-user}`, user 5 received the stored page `/account` of user 15 at the address `/account1`. With
+  `{host}{uri}{cookie.theme}`, a client without an account could replace the page `/login` for everybody. The key now also contains
+  [the length of each value](docs/cache.md#which-requests-share-a-response).
+- **Cache and names that applications read differently:** a cookie such as `user.id`, which PHP reads as `user_id`, was not noticed by
+  `cache-private {cookie.user_id}` or by a key with this cookie. The page made for it was stored for clients without the cookie. The same
+  applied to a cookie that was sent twice or without a value, and to query parameters such as `l%61ng`. jetgate no longer stores
+  [these responses](docs/cache.md#which-requests-share-a-response) for others.
 - **Cache and conditions:** with `if {cookie.role} is admin { app-header X-Role admin }` and `cache 10m`, everybody could receive the page that
   the application had made for an administrator. The same applied to values from `map` and `set`, and to `Vary` with the name of a header that
   jetgate sets. What the configuration itself decides is now a part of every key, so these visitors receive

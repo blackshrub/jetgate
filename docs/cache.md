@@ -92,7 +92,16 @@ do not change the page. If the application responds differently to such a value,
 
 - The application sends `Vary` with the name of the header. The cache then stores one copy for each value of the header that the application
   has received, also if jetgate has set it. Different spellings of `Accept-Encoding` do not create additional copies.
-- The key contains the value: `cache-key {host}{uri}{cookie.theme}`.
+- The key contains the value: `cache-key {host}{uri}{cookie.theme}`. jetgate notes how long each value is, so the page `/` for the theme
+  `login` is never delivered as `/login`.
+
+If the application could read a cookie or a query parameter of `cache-key`, `cache-private`, `cache-skip`, `cache-leave-out` or a condition
+differently from jetgate, jetgate does not store the response for others:
+
+- **Different values or similar names:** the request bypasses the cache if the name occurs twice with different values, or if a similar name
+  occurs that some applications treat as the same. PHP, for example, reads the cookie `user.id` as `user_id`.
+- **Empty values:** a client with an empty value, as in `Cookie: user_id=`, receives the stored response for clients without this value. Its
+  own response is not stored. If the key contains the cookie or the parameter, jetgate stores a separate copy instead.
 
 ## Personalized content
 
@@ -100,6 +109,9 @@ do not change the page. If the application responds differently to such a value,
 `cache-private {cookie.session}`.** A response for a client with this cookie is never shared with other clients. A trailing `*`
 matches any suffix.
 For example, `{cookie.wordpress_logged_in_*}` matches the WordPress login cookie, whose name ends differently on each site.
+
+A cookie that others can guess does not protect a stored page. With `cache-key {host}{uri}{cookie.user_id}`, everybody who sends the number of
+a user receives the stored page of this user. Use `cache-private` for such pages.
 
 ## Cache purge
 
@@ -254,7 +266,8 @@ as the time and space limits allow.
 | `cache-store pictures 1GB idle 7d` | Above the sites: a separate store, used by `cache 7d in pictures`. A page that nobody requests leaves the memory after the time behind `idle`. | one store of 256 MB for all sites, `idle 1h` |
 | `cache-store pictures 1GB disk /var/cache/pictures 200GB` | The same store, with a folder for up to 200 GB of pages. | in memory only |
 
-A value is present if it is neither empty nor `0`.
+A value is present if it is neither empty nor `0`. Your application should therefore treat a cookie with the value `0` like a missing one.
+Otherwise, add the cookie to the key.
 
 ## Cache status
 
@@ -268,7 +281,7 @@ The value `{cache}` contains the cache status of a request. Use it in a response
 | `REVALIDATED` | The application server confirmed that the stored response is still valid. |
 | `STALE` | Stale content, delivered during a background update or because the application server failed. |
 | `UPDATING` | Stale content, delivered while another request fetches the new response. |
-| `BYPASS` | `cache-private` or `cache-skip` sent the request to the application server. |
+| `BYPASS` | `cache-private` or `cache-skip` sent the request to the application server, or the application could read [a cookie or a query parameter](#which-requests-share-a-response) differently from jetgate. |
 | empty | The cache is not used for this request. |
 
 ## Migrating from nginx

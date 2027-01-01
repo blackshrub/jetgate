@@ -17,7 +17,7 @@ use crate::{
     why::Why,
 };
 use config::{
-    model::{Answer, Area, Ask, ByMethod, CopyTo, Links, Net, Purge, Settings, Signed, Site, To, Token},
+    model::{Answer, Area, Ask, Asked, ByMethod, CopyTo, Links, Net, Purge, Settings, Signed, Site, To, Token},
     pattern::Pattern,
     spelling::is_about_slash,
     tree::At,
@@ -36,6 +36,8 @@ use std::{
 use tls::Identity;
 
 pub mod again;
+mod apart;
+pub use apart::{Reading, as_read, unescaped};
 
 /// The forms of a folder listing or a built-in error.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -143,6 +145,8 @@ struct Slot {
     is_told: bool,
     /// It comes from a step that asks who the visitor is.
     is_late: bool,
+    /// How long the values in it are, if it does not show that itself.
+    lengths: Vec<u8>,
 }
 
 /// The address of an application while it is filled in.
@@ -282,6 +286,8 @@ pub struct Known<'s> {
     named_methods: OnceCell<Vec<Vec<u8>>>,
     /// It is judged as if it had the first of them.
     is_named: bool,
+    /// How an application may read the cookies, for the block whose list lies there.
+    cookies_read: Cell<(*const Asked, Reading)>,
     /// The same, and nothing else may change it any more.
     pub is_final: bool,
     /// The method is GET, whatever the visitor has sent.
@@ -680,6 +686,7 @@ impl<'s> Known<'s> {
             is_goal: false,
             named_methods: OnceCell::new(),
             is_named: false,
+            cookies_read: Cell::new((std::ptr::null(), Reading::Same)),
             is_final: false,
             gets: false,
             turns: 0,
@@ -1050,7 +1057,8 @@ impl<'s> Known<'s> {
     /// The same with a text of the configuration.
     pub fn set_to(&mut self, slot: usize, text: &Text) {
         let (is_of_path, is_ours, led) = (self.is_path(text), self.is_ours(text), self.lead(text));
-        self.put(slot, Slot { text: led.address, is_of_path, is_ours, leads_away: led.is_away, ..Slot::default() });
+        let lengths = self.lengths_in(text);
+        self.put(slot, Slot { text: led.address, is_of_path, is_ours, leads_away: led.is_away, lengths, ..Slot::default() });
     }
 
     fn put(&mut self, slot: usize, new: Slot) {

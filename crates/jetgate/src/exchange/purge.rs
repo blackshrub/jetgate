@@ -23,7 +23,7 @@ pub fn purge<'s>(known: &mut Known<'s>, purge: &'s Purge, next: Next<'s>) -> Nex
         known.stands_for = Some(visitor);
         let key = match (&known.area.settings.cache.key, app) {
             (_, Some(app)) if !is_many && !has_forms => key(known, app),
-            (Some(text), _) => own_key(known, text),
+            (Some(text), _) => own_key(known, text, !is_many && !has_forms),
             (None, _) if is_many || has_forms => address(known),
             (None, _) => continue,
         };

@@ -147,7 +147,7 @@ fn the_cache_stays_through_a_restart() {
     assert!(server.say("stop").0);
     server.ended();
     let own = fs::read(&file).unwrap();
-    assert!(own.starts_with(b"jetgate pages 2\n"));
+    assert!(own.starts_with(b"jetgate pages 3\n"));
     fs::write(&file, [b"jetgate pages 1\n", &own[16..]].concat()).unwrap();
     server.again();
     assert_eq!(seen(&server, "/3").0, "MISS");

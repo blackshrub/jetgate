@@ -1660,6 +1660,16 @@ pub struct Retry {
     pub time: Duration,
 }
 
+/// A cookie or a field of the query that decides what a cache keeps and for whom.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asked {
+    pub value: Value,
+    /// Its name as the most generous application reads it.
+    pub like: String,
+    /// The key tells an empty value from a missing one.
+    pub is_apart: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cache {
     /// Nothing is kept without it.
@@ -1684,6 +1694,8 @@ pub struct Cache {
     /// What tells the application who the visitor is and is not in the key, each with what stands in the key for the same. Nothing is
     /// kept for a visitor who has one of these and none of those.
     pub named: Vec<(Value, Vec<Value>)>,
+    /// The cookies and the fields of the query that decide here what is kept and for whom.
+    pub asked: Vec<Asked>,
     /// What the configuration chooses to tell the application here, by the name of the line: it belongs to every key, so that nobody gets a
     /// page that was made for others.
     pub apart: Vec<(String, Text)>,
@@ -1784,6 +1796,7 @@ impl Default for Cache {
             named: Vec::new(),
             apart: Vec::new(),
             has_forms: false,
+            asked: Vec::new(),
             has_own_login: false,
         }
     }
