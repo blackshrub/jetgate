@@ -224,6 +224,11 @@ command from the root of the extracted archive. It works offline and leaves both
 cargo metadata --frozen --manifest-path bench/compare/Cargo.toml --format-version 1 >/dev/null
 ```
 
+The [source directory guide](../CONTRIBUTING.md#where-things-are) lists the crates that make up the server.
+In a Git checkout, `fuzz` also has its own lockfile. After changing the dependencies of a shared crate, run
+`cargo metadata --locked --manifest-path fuzz/Cargo.toml --format-version 1 >/dev/null` from the repository root to check that
+the lockfile still matches. If Cargo reports a mismatch, run the command without `--locked` and review the changes to `fuzz/Cargo.lock`.
+
 ### Check a package
 
 To test the questions in `jetgate setup`, run `packaging/try-setup.sh PROGRAM leave` with the path of the program on a Linux

@@ -2,6 +2,8 @@
 //!
 //! What is told stands in a file, so a restart repeats nothing. A message is marked there before it leaves: if the server ends in the
 //! middle of a try, nobody knows whether it has arrived. It is then not sent again, and a line for the log says so.
+#![forbid(unsafe_code)]
+
 mod mail;
 mod message;
 mod way;

@@ -64,24 +64,32 @@ target/quick/jetgate example.conf
 | `crates/firewall` | The firewall, which runs rules in the language of ModSecurity |
 | `crates/lookaround` | Regular expressions with look-around, which run with PCRE2 and a time limit |
 | `crates/http` | HTTP/2 and HTTP/3 |
+| `crates/quic` | The QUIC transport for HTTP/3 |
 | `crates/tls` | TLS |
+| `crates/handshake` | The TLS 1.3 handshake for TCP and QUIC |
 | `crates/certificates` | Ordering and renewing certificates |
 | `crates/cache` | The cache |
 | `crates/disk` | Disk cache storage |
+| `crates/cluster` | Sharing limits and cache purges between servers |
+| `crates/countries` | Country, city and network lookups in MMDB files |
 | `crates/includes` | Server-side includes, such as `<!--#include virtual="/menu.html" -->` |
 | `crates/compress` | Compression |
 | `crates/fastcgi` | FastCGI, SCGI and uwsgi |
+| `crates/dav` | WebDAV requests and XML responses |
+| `crates/grpcweb` | Translation between gRPC-Web and gRPC |
+| `crates/messages` | WebSocket messages, including compressed ones |
 | `crates/tokens`, `crates/passwords`, `crates/signin` | JSON Web Tokens, password files and OpenID Connect |
 | `crates/rules` | Updates of the OWASP Core Rule Set |
-| `learn` | How the statistical model of the firewall is taught: the programs that write the examples, and the interpreters that check them |
 | `crates/history` | Saved configurations and backups for `jetgate changes` and `jetgate back` |
 | `crates/events` | Records of rejected requests, errors and changes, indexed by event number |
+| `crates/alerts` | Notifications when a problem starts or ends |
 | `docs` | The documentation, which [jetgate.io](https://jetgate.io/docs/) shows as well |
 | `fuzz` | [Fuzz targets](docs/security-testing.md#fuzzing) for everything that reads what strangers send |
 | `packaging` | Packages for the Linux distributions |
 | `bench` | The benchmarks |
 
-Only `crates/jetgate` and `crates/lookaround` contain `unsafe` code. All other crates forbid it.
+Only `crates/jetgate` and `crates/lookaround` use `unsafe` in the server. The other libraries forbid it.
+Integration tests and examples compile separately.
 
 ## Pull requests
 

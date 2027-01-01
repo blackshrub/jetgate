@@ -339,6 +339,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 - The [profile training client](docs/install.md#build-from-source) builds with `--locked` again. Its lockfile now includes
   the local HTTP/3 and handshake dependencies, so Cargo can also prepare the source archive.
+- The [lockfile in `fuzz`](docs/install.md#build-from-source) now includes the shared `lookaround` crate.
+  Cargo can read all four workspaces with `--locked` again. The [source directory guide](CONTRIBUTING.md#where-things-are)
+  covers the server workspace. The alerts library now enforces the documented ban on `unsafe` code.
 - The [comparison client](docs/numbers.md#test-method) counts a repeated page once and keeps the full times in
   `times.tsv`. Two different times could previously look like a tie in that file. A query can follow the host directly,
   and the part after `#` stays with the client. Profile training checks which visits arrived even when the count is right.
