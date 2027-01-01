@@ -64,7 +64,8 @@ If several servers run on the machine, name the one you mean by its process ID o
 the server of another user only if there is no other, or if you name it. `jetgate setup`, `jetgate switch` and
 [`jetgate trust`](certificates.md#names-inside-your-network) never choose such a server themselves.
 
-If the server does not answer a command within 10 seconds, the command says so and names its process ID.
+If the server does not answer a command within 10 seconds, the command says so and names its process ID. The server of another user
+has 60 seconds to carry out a command. After that, the command ends with an error.
 
 ## Returning to an Earlier Configuration
 

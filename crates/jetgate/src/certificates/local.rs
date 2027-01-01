@@ -105,6 +105,14 @@ impl Local {
                 "jetgate now signs the certificates for local names such as shop.localhost itself. To stop the warnings of browsers, {how}"
             );
         }
+        if let Some(begins) = authority.begins {
+            say::warning!(
+                "The clock of this machine says {}, but its authority for local names begins on {}. jetgate keeps this authority, so that the devices that trust it go on trusting it. Set the clock if it is wrong. If it is right, the clock was wrong when the authority was made: delete the folder {}, run: jetgate reload, and then: sudo jetgate trust",
+                clock::date(now),
+                clock::date(begins),
+                folder.display()
+            );
+        }
         let mut good = (0, u64::MAX);
         for (site, names) in &self.sites {
             let leaf = authority.give(names, now)?;

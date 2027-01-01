@@ -9,7 +9,7 @@ use crate::{
 };
 use std::{
     fs, mem,
-    net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
@@ -45,9 +45,16 @@ const REMOVE: Duration = Duration::from_secs(30);
 /// How long the name servers may take to show the records.
 const SEEN: Duration = Duration::from_secs(120);
 const ANSWER: Duration = Duration::from_secs(2);
+/// So many of them are asked. Most domains have two to six, and one that names hundreds must not hold up all other certificates.
+const SERVERS: usize = 12;
 
+const A: u16 = 1;
 const NS: u16 = 2;
 pub(crate) const TXT: u16 = 16;
+const AAAA: u16 = 28;
+
+/// The kind of a record and what it says.
+type Found = Vec<(u16, String)>;
 
 /// Records that are in the DNS until this is dropped.
 pub struct Records<'a> {
@@ -122,10 +129,16 @@ impl<'a> Records<'a> {
     pub fn wait(&self) -> Result<(), String> {
         let until = Instant::now() + SEEN;
         for Record { name, value, .. } in &self.set {
-            let mut servers = self.dns.seen_at.map_or_else(|| servers_of(name), |server| vec![server]);
+            let mut servers = Vec::from_iter(self.dns.seen_at);
             let mut silent = 0;
             loop {
-                let answers: Vec<_> = servers.iter().filter_map(|server| Some((*server, texts(*server, name)?.contains(value)))).collect();
+                if servers.is_empty() {
+                    servers = servers_of(&resolvers(), name, &|| self.control.stopped() || Instant::now() >= until);
+                }
+                let questions: Vec<_> = servers.iter().map(|server| (*server, name.as_str(), TXT)).collect();
+                let shows = |found: Found| found.iter().any(|(kind, text)| *kind == TXT && text == value);
+                let answers: Vec<_> =
+                    servers.iter().zip(ask(&questions)).filter_map(|(server, found)| Some((*server, shows(found?)))).collect();
                 if !answers.is_empty() && answers.iter().all(|(_, shows)| *shows) {
                     break;
                 }
@@ -185,30 +198,46 @@ fn run(program: &Path, what: &str, name: &str, value: &str, limit: Duration, con
     }
 }
 
-/// The name servers of the zone that this name is in.
-fn servers_of(name: &str) -> Vec<SocketAddr> {
+/// The servers that this machine asks for names.
+fn resolvers() -> Vec<SocketAddr> {
     let known = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
     let known = known.lines().filter_map(|line| line.trim().strip_prefix("nameserver")?.trim().parse::<IpAddr>().ok());
-    let known: Vec<_> = known.map(|address| SocketAddr::new(address, 53)).collect();
+    known.map(|address| SocketAddr::new(address, 53)).collect()
+}
+
+/// The name servers of the zone that this name is in, each once. None if it `ends` before they are known.
+fn servers_of(known: &[SocketAddr], name: &str, ends: &dyn Fn() -> bool) -> Vec<SocketAddr> {
     let mut zone = name;
     while zone.contains('.') {
-        let records = known.iter().find_map(|server| ask(*server, zone, NS)).unwrap_or_default();
-        let hosts: Vec<_> = records.into_iter().filter(|(kind, _)| *kind == NS).map(|(_, host)| host).collect();
-        if !hosts.is_empty() {
-            return hosts.iter().filter_map(|host| (host.as_str(), 53).to_socket_addrs().ok()).flatten().collect();
+        let first = known.iter().take_while(|_| !ends()).find_map(|server| Some((*server, ask(&[(*server, zone, NS)]).pop()??)));
+        if let Some((server, records)) = first {
+            let hosts = records.iter().filter(|(kind, _)| *kind == NS).take(SERVERS);
+            let questions: Vec<_> = hosts.flat_map(|(_, host)| [A, AAAA].map(|kind| (server, host.as_str(), kind))).collect();
+            if !questions.is_empty() {
+                let addresses = ask(&questions).into_iter().flatten().flatten().filter_map(|(_, text)| text.parse::<IpAddr>().ok());
+                let mut servers = Vec::new();
+                for address in addresses.map(|address| SocketAddr::new(address, server.port())) {
+                    if servers.len() < SERVERS && !servers.contains(&address) {
+                        servers.push(address);
+                    }
+                }
+                return servers;
+            }
         }
         zone = zone.split_once('.').map_or("", |(_, above)| above);
     }
     Vec::new()
 }
 
-/// The texts that a server has for this name. `None` if it gives no answer.
-fn texts(server: SocketAddr, name: &str) -> Option<Vec<String>> {
-    Some(ask(server, name, TXT)?.into_iter().filter(|(kind, _)| *kind == TXT).map(|(_, text)| text).collect())
+/// Asks each of these servers one question over UDP, all at the same time: many that are silent take no longer than one.
+/// `None` stands for no answer.
+fn ask(questions: &[(SocketAddr, &str, u16)]) -> Vec<Option<Found>> {
+    let asked: Vec<_> = questions.iter().map(|(server, name, kind)| send(*server, name, *kind)).collect();
+    let until = Instant::now() + ANSWER;
+    asked.into_iter().map(|asked| asked.and_then(|(socket, id)| receive(&socket, id, until))).collect()
 }
 
-/// Asks one question over UDP.
-fn ask(server: SocketAddr, name: &str, kind: u16) -> Option<Vec<(u16, String)>> {
+fn send(server: SocketAddr, name: &str, kind: u16) -> Option<(UdpSocket, [u8; 2])> {
     let socket = UdpSocket::bind(if server.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).ok()?;
     socket.connect(server).ok()?;
     let mut id = [0; 2];
@@ -219,19 +248,27 @@ fn ask(server: SocketAddr, name: &str, kind: u16) -> Option<Vec<(u16, String)>> 
     question.extend(kind.to_be_bytes());
     question.extend([0, 1]);
     socket.send(&question).ok()?;
-    let (until, mut answer) = (Instant::now() + ANSWER, [0; 4096]);
+    Some((socket, id))
+}
+
+fn receive(socket: &UdpSocket, id: [u8; 2], until: Instant) -> Option<Found> {
+    let mut answer = [0; 4096];
     loop {
-        let left = until.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())?;
-        socket.set_read_timeout(Some(left)).ok()?;
+        let left = until.saturating_duration_since(Instant::now());
+        // What came during the wait for another server is here already, also when the time is over.
+        socket.set_read_timeout(Some(left.max(Duration::from_millis(1)))).ok()?;
         let length = socket.recv(&mut answer).ok()?;
         if answer[..length].starts_with(&id) {
             return read(&answer[..length]);
+        }
+        if left.is_zero() {
+            return None;
         }
     }
 }
 
 /// The records of an answer. `None` for one that is broken, cut off or a refusal. That there is no such name is an answer.
-fn read(answer: &[u8]) -> Option<Vec<(u16, String)>> {
+fn read(answer: &[u8]) -> Option<Found> {
     let number = |at: usize| Some(u16::from_be_bytes([*answer.get(at)?, *answer.get(at + 1)?]));
     let flags = number(2)?;
     if flags & 0x8200 != 0x8000 || !matches!(flags & 15, 0 | 3) {
@@ -248,6 +285,8 @@ fn read(answer: &[u8]) -> Option<Vec<(u16, String)>> {
         at = start + usize::from(number(at + 8)?);
         let mut data = answer.get(start..at)?;
         match kind {
+            A => records.push((kind, Ipv4Addr::from(<[u8; 4]>::try_from(data).ok()?).to_string())),
+            AAAA => records.push((kind, Ipv6Addr::from(<[u8; 16]>::try_from(data).ok()?).to_string())),
             NS => records.push((kind, name_at(answer, start)?.0)),
             TXT => {
                 let mut text = Vec::new();
@@ -323,6 +362,68 @@ mod tests {
             answer[at] = flags;
             assert_eq!(read(&answer), None);
         }
+    }
+
+    /// Answers what the closure knows, and is silent otherwise. It gets the name and the kind of record.
+    fn server_at(at: &str, known: impl Fn(&str, u16) -> Option<Vec<(u16, Vec<u8>)>> + Send + 'static) -> SocketAddr {
+        let socket = UdpSocket::bind(at).unwrap();
+        let address = socket.local_addr().unwrap();
+        thread::spawn(move || {
+            let mut question = [0; 512];
+            while let Ok((length, from)) = socket.recv_from(&mut question) {
+                let question = &question[..length];
+                let (name, end) = name_at(question, 12).unwrap();
+                let Some(records) = known(&name, u16::from_be_bytes([question[end], question[end + 1]])) else { continue };
+                let number = u16::try_from(records.len()).unwrap().to_be_bytes();
+                let mut answer = [&question[..2], &[0x81, 0x80, 0, 1], &number, &[0; 4], &question[12..end + 4]].concat();
+                for (kind, data) in records {
+                    let length = u16::try_from(data.len()).unwrap().to_be_bytes();
+                    answer.extend([&[0xc0, 12][..], &kind.to_be_bytes(), &[0, 1, 0, 0, 0, 60], &length, &data].concat());
+                }
+                let _ = socket.send_to(&answer, from);
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn name_servers_are_found_and_each_is_asked_once() {
+        let names = |name: &str, kind: u16| match (name, kind) {
+            ("example.com", NS) => Some(["a.example.net", "b.example.net"].map(|host| (NS, wire(host).unwrap())).to_vec()),
+            ("a.example.net", A) => Some(vec![(A, vec![127, 0, 1, 1]), (A, vec![127, 0, 1, 2])]),
+            ("b.example.net", A) => Some(vec![(A, vec![127, 0, 1, 2])]),
+            ("b.example.net", AAAA) => Some(vec![(AAAA, Ipv6Addr::LOCALHOST.octets().to_vec())]),
+            _ => Some(Vec::new()),
+        };
+        let resolver = server_at("127.0.0.1:0", names);
+        let servers = servers_of(&[resolver], "_acme-challenge.www.example.com", &|| false);
+        let at = |address: &str| SocketAddr::new(address.parse().unwrap(), resolver.port());
+        assert_eq!(servers, [at("127.0.1.1"), at("127.0.1.2"), at("::1")]);
+        assert_eq!(servers_of(&[resolver], "_acme-challenge.www.example.com", &|| true), []);
+
+        // One that is silent does not hide the answer of the next.
+        let silent = server_at("127.0.0.1:0", |_, _| None);
+        let answers = ask(&[(silent, "a.example.net", A), (resolver, "b.example.net", A)]);
+        assert_eq!(answers, [None, Some(vec![(A, "127.0.1.2".to_string())])]);
+    }
+
+    #[test]
+    fn many_silent_name_servers_hold_up_nothing() {
+        // It names 30 servers with 20 addresses each, and none of them answers.
+        let names = |_: &str, kind: u16| match kind {
+            NS => Some((0..30).map(|number| (NS, wire(&format!("ns{number}.example.net")).unwrap())).collect()),
+            A => Some((1..=20).map(|number| (A, vec![127, 0, 1, number])).collect()),
+            AAAA => Some(Vec::new()),
+            _ => None,
+        };
+        let resolver = server_at("0.0.0.0:0", names);
+        let resolver = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), resolver.port());
+        let servers = servers_of(&[resolver], "_acme-challenge.example.com", &|| false);
+        assert_eq!(servers.len(), SERVERS);
+        let questions: Vec<_> = servers.iter().map(|server| (*server, "_acme-challenge.example.com", TXT)).collect();
+        let start = Instant::now();
+        assert!(ask(&questions).iter().all(Option::is_none));
+        assert!(start.elapsed() < 2 * ANSWER, "{:?}", start.elapsed());
     }
 
     #[test]

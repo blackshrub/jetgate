@@ -143,9 +143,9 @@ example.com, *.example.com {
 }
 ```
 
-jetgate waits up to two minutes for the record to appear on the domain's name servers. Once verification ends, jetgate removes the
-record and leaves other records with the same name intact. It also does so if you stop the server during an order. If removal fails, the
-log identifies the record.
+jetgate waits up to two minutes for the record to appear on the domain's name servers. It asks at most twelve addresses, all at the same
+time. Once verification ends, jetgate removes the record and leaves other records with the same name intact. It also does so if you stop the
+server during an order. If removal fails, the log identifies the record.
 
 **Cloudflare.** Create an API token with the permissions Zone:Read and DNS:Edit, limited to this one zone.
 
@@ -294,6 +294,10 @@ In a terminal, `jetgate trust show` also prints the SHA-256 fingerprint, so you 
 
 The authority is valid for ten years and lies in `/var/lib/jetgate/authority`. **In a container, keep `/var/lib/jetgate` on a volume.**
 Otherwise a new container has a new authority, and every device has to trust that one again.
+
+A wrong clock does not replace the authority. If the clock stands before the day on which the authority begins, jetgate keeps the authority and
+writes a warning with both dates. If the clock stands after its end, jetgate makes a new one and returns to the one before as soon as the
+clock is right.
 
 ## Existing certificates
 

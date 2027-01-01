@@ -30,6 +30,9 @@ const MOMENT: Duration = Duration::from_secs(1);
 /// The longest line, which may name a page.
 const LONGEST: u64 = 100_000;
 
+/// How long a server of another user may take to do something, and how much it may say about that. Anything can be behind its name.
+const STRANGER: (Duration, u64) = (Duration::from_secs(60), 64 << 20);
+
 /// What a command says to find out which server this is.
 pub const WHO: &str = "who";
 
@@ -217,7 +220,7 @@ impl Server {
         asked.retain(|(_, stream)| say(stream, WHO).is_ok());
         let until = Instant::now() + time;
         let hear = |(server, stream)| {
-            let path = match hear(stream, Some(until)) {
+            let path = match hear(stream, Some((until, LONGEST))) {
                 Ok(answer) => answer.ok().filter(|path| !path.trim().is_empty()).ok_or("It belongs to somebody else."),
                 Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => Err(SILENT),
                 // It has ended meanwhile.
@@ -252,8 +255,12 @@ impl Server {
         Ok((stream, who.uid))
     }
 
-    /// Has it do something, and waits until it is done.
+    /// Has it do something, and waits until it is done. Only one that can be relied on has as much time as it needs.
     pub fn ask(&self, word: &str) -> io::Result<Result<String, String>> {
+        self.ask_within(word, (!self.is_reliable()).then_some(STRANGER))
+    }
+
+    fn ask_within(&self, word: &str, limits: Option<(Duration, u64)>) -> io::Result<Result<String, String>> {
         let until = Instant::now() + LONG_ENOUGH;
         let (stream, owner) = loop {
             match self.reach() {
@@ -266,7 +273,13 @@ impl Server {
             return Err(io::ErrorKind::ConnectionRefused.into());
         }
         say(&stream, word)?;
-        hear(stream, None)
+        hear(stream, limits.map(|(time, most)| (Instant::now() + time, most))).map_err(|e| match (limits, e.kind()) {
+            (Some((time, _)), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                let (owner, time) = (self.owner, time.as_secs());
+                io::Error::other(format!("It belongs to the user with the number {owner}, and has not finished within {time} seconds"))
+            }
+            _ => e,
+        })
     }
 }
 
@@ -284,14 +297,14 @@ fn say(mut stream: &UnixStream, word: &str) -> io::Result<()> {
     stream.write_all(format!("{word}\n").as_bytes())
 }
 
-/// What it answers until it closes the connection. With such a time, this is a short answer, and later only what is there already counts.
-fn hear(mut stream: UnixStream, until: Option<Instant>) -> io::Result<Result<String, String>> {
+/// What it answers until it closes the connection. The limits are a moment, after which only what is there already counts, and a length.
+fn hear(mut stream: UnixStream, limits: Option<(Instant, u64)>) -> io::Result<Result<String, String>> {
     let (mut answer, mut part) = (Vec::new(), [0; 4096]);
     loop {
-        if let Some(until) = until {
+        if let Some((until, most)) = limits {
             let left = until.saturating_duration_since(Instant::now());
             stream.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
-            if answer.len() as u64 > LONGEST {
+            if answer.len() as u64 > most {
                 return Err(io::ErrorKind::TimedOut.into());
             }
         }
@@ -404,6 +417,10 @@ mod tests {
         assert_eq!(here(false, 50), []);
         let kept = known(is_ours, |owner| owner == 65534, 50);
         assert_eq!(kept.iter().map(|server| (server.owner(), server.is_reliable())).collect::<Vec<_>>(), [(65534, false)]);
+        // It hears a word and says nothing, so the command ends.
+        let limits = Some((Duration::from_millis(50), LONGEST));
+        let why = kept[0].ask_within("status", limits).unwrap_err().to_string();
+        assert_eq!(why, "It belongs to the user with the number 65534, and has not finished within 0 seconds");
         drop(all);
         gone();
     }
