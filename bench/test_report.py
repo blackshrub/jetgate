@@ -30,9 +30,11 @@ class Upgrades(unittest.TestCase):
                 picture = upgrades(width, run)
                 self.assertIn("8 seconds under load", picture)
                 self.assertIn(f"{words} {'were' if lost > 1 else 'was'} lost.", picture)
-                self.assertIn("1 time and its configuration changed 1 time.", picture)
+                self.assertIn("during 1 reload and 1 takeover.", picture)
+                self.assertIn(">reload</text>", picture)
             sparse = run | dict(seconds=60, answered=1, tenths=[1] + [0] * 599)
             self.assertIn("One minute under load", upgrades(width, sparse))
+            self.assertIn("during 3 reloads and 1 takeover.", upgrades(width, run | dict(changes=[1, 1.5, 1.8])))
 
 
 class Field(unittest.TestCase):

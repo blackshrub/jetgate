@@ -40,6 +40,24 @@ class Upgrades(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "without reporting"):
                 changes.collect([Mock(exitcode=7)], results)
 
+    def test_every_fourth_change_is_a_restart(self):
+        with (
+            patch.object(sys, "argv", ["changes.py", "server", "3"]),
+            patch.object(changes, "is_ready", return_value=True),
+            patch.object(changes, "time") as clock,
+            patch.object(changes, "PROCESSES", 1),
+            patch.object(changes.multiprocessing, "Process"),
+            patch.object(changes.multiprocessing, "Queue"),
+            patch.object(changes, "collect", return_value=[[30, 0, 1, 0.01, [1] * 30]]),
+            patch.object(subprocess, "Popen"),
+            patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run,
+            patch("builtins.print") as output,
+        ):
+            clock.monotonic.side_effect = [0, 0, 0.5, 0.5, 1, 1, 1.5, 1.5, 2, 2]
+            changes.main()
+        self.assertEqual([call.args[0][1] for call in run.call_args_list], ["reload", "reload", "reload", "restart"])
+        self.assertEqual(output.call_args_list[0].args[0], "30 requests answered over 1 connection in 3 s, 3 reloads, 1 restart")
+
     def test_a_late_reload_invalidates_the_run(self):
         with (
             patch.object(sys, "argv", ["changes.py", "server", "2"]),

@@ -139,7 +139,7 @@ reports this.
 
 The new version has 60 seconds to start and take over. The ten seconds begin after that.
 
-In a [test of one minute](numbers.md#zero-loss-upgrades-under-load) with 17 takeovers and 51 changes of the configuration, jetgate answered
+In a [test of one minute](numbers.md#zero-loss-upgrades-under-load) with 17 takeovers and 51 configuration reloads, jetgate answered
 1,880,880 requests and lost none.
 
 A process supervisor sees one process at all times. systemd is told which process to monitor from now on. If that process is killed while

@@ -399,11 +399,12 @@ def upgrades(w, run):
     wide = w == WIDE
     left, right, top, bottom = (24, 976, 104, 292) if wide else (24, 456, 146, 322)
     seconds, answered, lost = run["seconds"], run["answered"], run["lost"]
-    changes, takeovers = len(run["changes"]), len(run["upgrades"])
+    reloads, takeovers = len(run["changes"]), len(run["upgrades"])
     duration = f"{seconds} {plural(seconds, 'second')}"
     heading = "One minute" if seconds == 60 else duration
     out = text(24, 42, f"{heading} under load", 21, "b")
-    for i, line in enumerate(("Each piece of the band is a process that took over from the one before it, each dot a new configuration",) if wide else ("Each piece of the band is a process that took", "over, each dot a new configuration")):
+    lines = ("Each dot marks a reload. A new process", "takes over at each change of color.")
+    for i, line in enumerate((" ".join(lines),) if wide else lines):
         out += text(24, 67 + i * 23, line, 16 if wide else 17, "q")
     # Three tenths of a second together, and on the phone six, as there is less room.
     near = 1 if wide else 3
@@ -422,7 +423,7 @@ def upgrades(w, run):
     out += f'{band}<path d="M{left} {bottom}H{right}" stroke="#f5f6f8" stroke-width="2"/><path d="M{left} {top - 16}V{bottom}" stroke="#f5f6f8" stroke-width="2" class="n"/>'
     figures = (
         (f"{answered:,}", plural(answered, "request") + " answered"),
-        (changes, plural(changes, "new configuration")),
+        (reloads, plural(reloads, "reload")),
         (takeovers, plural(takeovers, "takeover")),
         (f"{lost:,}", plural(lost, "request") + " lost"),
     )
@@ -432,8 +433,8 @@ def upgrades(w, run):
     style = f".n{{animation:n 14s linear infinite}}@keyframes n{{0%{{transform:none;opacity:0}}2%,98%{{opacity:.9}}100%{{transform:translateX({right - left}px);opacity:0}}}}"
     losses = "No request was lost." if not lost else "1 request was lost." if lost == 1 else f"{lost:,} requests were lost."
     title = (
-        f"In {duration} jetgate answered {answered:,} {plural(answered, 'request')}, while it was replaced "
-        f"{takeovers} {plural(takeovers, 'time')} and its configuration changed {changes} {plural(changes, 'time')}. {losses}"
+        f"In {duration} jetgate answered {answered:,} {plural(answered, 'request')} during "
+        f"{reloads} {plural(reloads, 'reload')} and {takeovers} {plural(takeovers, 'takeover')}. {losses}"
     )
     return card(w, bottom + (140 if wide else 226), title, out, style)
 

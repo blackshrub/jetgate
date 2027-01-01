@@ -211,7 +211,7 @@ The complete OWASP Core Rule Set 4.32.0 is part of jetgate and active without an
 <p>
 <picture>
   <source media="(max-width: 600px)" srcset="docs/pictures/upgrades-phone.svg">
-  <img src="docs/pictures/upgrades.svg" width="100%" alt="One minute under load: jetgate answered 1,880,880 requests, while it was replaced 17 times by a new process and its configuration changed 51 times. No request was lost.">
+  <img src="docs/pictures/upgrades.svg" width="100%" alt="In one minute jetgate answered 1,880,880 requests during 51 configuration reloads and 17 takeovers by a new process. No request was lost.">
 </picture>
 </p>
 

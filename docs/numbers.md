@@ -248,24 +248,28 @@ With the firewall off, the client repeated the same request.
 | Measured for 60 seconds on 28 December 2026 | |
 | --- | ---: |
 | Requests answered | 1,880,880 |
-| Changes of the configuration | 51 |
+| Configuration reloads | 51 |
 | Takeovers by a new process, as in an upgrade | 17 |
 | **Requests lost** | **0** |
 | Longest time for one response | 59 ms |
 | Fewest responses in a tenth of a second | 869 |
 
-[`bench/changes.py`](../bench/changes.py) changes the configuration of a running jetgate every half second, and every two seconds a new
-process of the program takes over from the running one. Meanwhile 64 clients request a page over HTTP/1.1: a third without a pause, a third
-with pauses of up to 50 ms, as in a browser, and a third over a new connection each time, 606,867 connections in all. A request counts as
+[`bench/changes.py`](../bench/changes.py) waits half a second before each change. It writes a new configuration and runs `reload`
+three times. On the fourth change it runs `restart`, so a new process takes over with the new configuration. The cycle then repeats.
+The chart marks reloads with dots and takeovers with a change of color.
+
+Meanwhile 64 clients request a page over HTTP/1.1. A third do so without a pause, a third with pauses of up to 50 ms, as in a browser,
+and a third over a new connection each time, 606,867 connections in all. A request counts as
 lost when its connection is refused or closed early, or when the response is not the complete page. The clients set the pace, so the number
-of requests is no measure of speed. A first run of the same length answered 2,100,503 requests with 57 changes and 18 takeovers, and lost
+of requests is no measure of speed. A first run of the same length answered 2,100,503 requests with 57 reloads and 18 takeovers, and lost
 none either. The result of the second run is in [`bench/results/changes.json`](../bench/results/changes.json).
+In this file, `changes` lists the times of the reloads and `upgrades` the times of the takeovers, in seconds from the start.
 When you rebuild the pictures, the upgrade chart takes the duration from this file. Both the chart and the first picture
 show how many requests were lost in that run.
 
 For a new run, give `bench/changes.py` a positive whole number of seconds. It counts the outcome of each request
-started during the run, even if the last answer arrives later. The chart counts only answers completed in each tenth
-of a second. If a client misses the run or stops early, or a change fails or finishes after the run, the script
+started during the run, even if the last answer arrives later. For a new connection the attempt starts when the
+client begins to connect. The chart counts only answers completed in each tenth of a second. If a client misses the run or stops early, or a change fails or finishes after the run, the script
 stops the test processes and writes no result.
 
 ## Rebuild the tables and charts

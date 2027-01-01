@@ -2,10 +2,11 @@
 """Counts the requests that get no answer while the server is changed and replaced.
 
 usage: bench/changes.py PROGRAM [SECONDS [FILE]]
-Starts PROGRAM on two processor cores and keeps 64 connections busy over HTTP/1.1: a third asks without a pause, a third waits up to
-50 ms between two requests, as browsers do, and a third opens a new connection each time. Meanwhile the configuration changes every half
-second, and every two seconds a new process of the program takes over from the running one. A request counts as lost if the connection
-was refused, was closed before the last byte of the answer, or if the answer is not the page of one of the two configurations.
+Starts PROGRAM with two workers. Of the 64 HTTP/1.1 clients, a third asks without a pause, a third waits up to
+50 ms between two requests, as browsers do, and a third opens a new connection each time. The script waits half a second before
+each change. It reloads the configuration three times, then starts a new process with the fourth change and repeats the cycle.
+A request counts as lost if the connection was refused, was closed before the last byte of the answer, or if the answer is not
+the page of one of the two configurations.
 FILE gets the answers of each tenth of a second and the moments of all changes, for the picture on the website.
 Run it in a network of its own: unshare --net bash -c 'ip link set lo up; bench/changes.py PROGRAM'
 """
@@ -104,6 +105,10 @@ def collect(crowd, results):
     return totals
 
 
+def counted(number, noun):
+    return f"{number:,} {noun}" + ("" if number == 1 else "s")
+
+
 def main():
     if not 2 <= len(sys.argv) <= 4:
         sys.exit("Run bench/changes.py PROGRAM [SECONDS [FILE]].")
@@ -170,9 +175,10 @@ def main():
                 server.wait()
                 raise
     answered, lost, opened = (sum(t[i] for t in totals) for i in range(3))
-    changes, upgrades = len(moments["reload"]), len(moments["restart"])
-    print(f"{answered:,} requests answered over {opened:,} connections in {seconds} s, {changes} changes of the configuration, {upgrades} upgrades")
-    print(f"{lost:,} requests lost, the longest answer took {1000 * max(t[3] for t in totals):.0f} ms")
+    reloads, restarts = len(moments["reload"]), len(moments["restart"])
+    print(f"{counted(answered, 'request')} answered over {counted(opened, 'connection')} in {seconds} s, "
+          f"{counted(reloads, 'reload')}, {counted(restarts, 'restart')}")
+    print(f"{counted(lost, 'request')} lost, the longest answer took {1000 * max(t[3] for t in totals):.0f} ms")
     if len(sys.argv) > 3:
         tenths = [sum(all) for all in zip(*(t[4] for t in totals))]
         run = {"seconds": seconds, "answered": answered, "lost": lost, "connections": opened, "changes": moments["reload"], "upgrades": moments["restart"], "tenths": tenths}
