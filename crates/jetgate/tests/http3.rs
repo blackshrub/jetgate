@@ -231,18 +231,23 @@ impl Client {
         while !bytes.is_empty() {
             match self.quic.send_stream(stream).write(bytes) {
                 Ok(count) => bytes = &bytes[count..],
-                Err(WriteError::Blocked) => self.step(),
+                Err(WriteError::Blocked) => {
+                    // A closed connection also returns Blocked, but it will never take another byte.
+                    assert!(!self.quic.is_closed(), "the connection ended with {} bytes left on {stream:?}: {:?}", bytes.len(), self.left);
+                    self.step();
+                }
                 // The server has heard enough.
                 Err(WriteError::Stopped(_)) => return,
                 Err(e) => panic!("{e}"),
             }
-            assert!(start.elapsed() < PATIENCE, "the server takes no more");
+            assert!(start.elapsed() < PATIENCE, "the server takes no more, {} bytes left on {stream:?}", bytes.len());
         }
         if is_last {
             self.quic.send_stream(stream).finish().unwrap();
         }
     }
 
+    #[track_caller]
     fn data(&mut self, stream: StreamId, content: &[u8], is_last: bool) {
         self.write(stream, &frame(DATA as u8, content), is_last);
     }
