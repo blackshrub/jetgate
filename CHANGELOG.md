@@ -11,6 +11,10 @@ These corrections are in the source code now and in the packages from version 1.
 the features named here, [build jetgate from source](docs/install.md#build-from-source) or apply what the
 [advisory](https://github.com/blackshrub/jetgate/security/advisories) for it recommends for version 1.0.0.
 
+- **Tokens in cookies and in the query:** with `token keys.json { from cookie session }`, a request with a second token under a name such as
+  `session ` with a space, or `access.token` beside `access_token`, reached the application with both, although many applications read
+  these names as the same. An application that left the signature to jetgate could believe a forged token. Such a request now
+  [receives status 400](docs/access.md#json-web-tokens).
 - **gRPC:** fields that a client sent after the body of a call went on to the application. Applications with the library for Go close the
   connection in that case, which ended up to 100 running calls of other clients. jetgate no longer passes these fields on, because
   [gRPC](docs/applications.md#grpc) does not define any for requests.

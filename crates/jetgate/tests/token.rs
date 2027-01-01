@@ -232,6 +232,60 @@ fn pages_are_kept_only_for_each_visitor() {
     has(&ask(&server, "/a", &format!("Cookie: session={good}; session={bad}\r\n")), &["HTTP/1.1 400 ", "more than one token"]);
 }
 
+/// Applications do not agree on where a name ends and which letters are the same.
+#[test]
+fn a_second_token_under_a_name_that_an_application_reads_as_the_same_is_refused() {
+    let app = Origin::new(|head, _, stream| reply(stream, 200, "", head.as_bytes()));
+    let app = app.address;
+    let site = format!(
+        "example.org {{\nlisten 127.0.0.1:0\nrules off\n/cookie token keys.json {{ from cookie access_token }}\n/query token keys.json {{ from {{query.access_token}} }}
+        app {app}\n}}\n"
+    );
+    let server = Server::with(&site, &[("keys.json", &keys(&SECRET))]);
+    let (good, other) = (token(&SECRET, CLAIMS), token(&OTHER, CLAIMS));
+    let encoded = other.replace('.', "%2E");
+    let cookie = |line: &str| ask(&server, "/cookie", &format!("Cookie: {line}\r\n"));
+    let query = |text: &str| ask(&server, &format!("/query?{text}"), "");
+    for name in [
+        "access_token ",
+        "access_token\t",
+        "access.token",
+        "access token",
+        "Access_Token",
+        "access_token[0]",
+        "access[token",
+        "%61ccess_token",
+    ] {
+        for value in [&other, &encoded] {
+            for line in [format!("{name}={value}; access_token={good}"), format!("a=b; access_token={good};{name}={value}")] {
+                has(&cookie(&line), &["HTTP/1.1 400 ", "more than one token"]);
+            }
+        }
+    }
+    has(&cookie(&format!("a=b,access_token={other}; access_token={good}")), &["HTTP/1.1 400 "]);
+    for name in
+        ["access.token", "access+token", "access%20token", "+access_token", "ACCESS_TOKEN", "access_token%5B%5D", "access_token%00a"]
+    {
+        for value in [&other, &encoded] {
+            for text in [format!("{name}={value}&access_token={good}"), format!("access_token={good}&{name}={value}")] {
+                has(&query(&text), &["HTTP/1.1 400 ", "more than one token"]);
+            }
+        }
+    }
+    has(&query(&format!("a=b;access_token={other}&access_token={good}")), &["HTTP/1.1 400 "]);
+    // The same one twice, a cookie that is no token and other names are as good as before. A blank does not hide the only one.
+    for line in [
+        format!("access.token={good}; access_token={good}"),
+        format!("Access_Token=dark.mode; access_token={good}"),
+        format!("access_token2={other}; my_access_token={other}; access_token={good}"),
+        format!("access_token ={good}"),
+    ] {
+        has(&cookie(&line), &["HTTP/1.1 200 "]);
+    }
+    has(&query(&format!("access={other}&token={other}&access_token={good}")), &["HTTP/1.1 200 "]);
+    has(&cookie(&format!("access.token={good}")), &["HTTP/1.1 401 "]);
+}
+
 /// What nginx's documentation shows, with keys from an issuer and from a file.
 #[test]
 fn the_lines_of_nginx_about_tokens_count() {
