@@ -1,9 +1,9 @@
 //! Talks to a real PHP-FPM: `PHP_FPM=/path/of/socket cargo test -p fastcgi`. It has to see the folder of the socket
 //! under the same path, where the test puts its script. Without `PHP_FPM` nothing is tested here.
-use fastcgi::{Error, Params, Part, Reader, body_end, head, log_line, stdin};
+use fastcgi::{Params, Part, Reader, body_end, head, log_line, stdin};
 use std::{
     env, fs,
-    io::{Read, Write},
+    io::{self, ErrorKind, Read, Write},
     os::unix::net::UnixStream,
     path::Path,
     time::Duration,
@@ -21,6 +21,7 @@ echo count($many), ' ', strlen(implode($many)), ' ', strlen($_SERVER['LONG'] ?? 
 echo file_get_contents('php://input');
 "#;
 
+#[derive(Debug)]
 struct Answer {
     status: u16,
     lines: Vec<String>,
@@ -28,7 +29,7 @@ struct Answer {
     content: Vec<u8>,
 }
 
-fn ask(connection: &mut UnixStream, number: u16, script: &str, body: &[u8], fill: impl Fn(&mut Params)) -> Result<Answer, String> {
+fn ask(connection: &mut UnixStream, number: u16, script: &str, body: &[u8], fill: impl Fn(&mut Params)) -> io::Result<Answer> {
     let mut out = vec![];
     let mut params = Params::fastcgi(number, Some(body.len() as u64), true, &mut out);
     for (name, value) in [("REQUEST_METHOD", "POST"), ("SCRIPT_FILENAME", script), ("SCRIPT_NAME", "/a.php"), ("REQUEST_URI", "/a")] {
@@ -42,17 +43,17 @@ fn ask(connection: &mut UnixStream, number: u16, script: &str, body: &[u8], fill
         [&head, piece, padding].iter().for_each(|part| out.extend_from_slice(part));
     }
     out.extend_from_slice(&body_end(number));
-    connection.write_all(&out).map_err(|e| e.to_string())?;
+    connection.write_all(&out)?;
 
     let (mut reader, mut buffer, mut content, mut log) = (Reader::new(number), vec![0; 10_000], vec![], vec![]);
     'read: loop {
-        let n = connection.read(&mut buffer).map_err(|e| e.to_string())?;
+        let n = connection.read(&mut buffer)?;
         if n == 0 {
-            return Err("cut off".into());
+            return Err(ErrorKind::UnexpectedEof.into());
         }
         let mut at = 0;
         loop {
-            match reader.next(&buffer[..n], &mut at).map_err(|e| e.to_string())? {
+            match reader.next(&buffer[..n], &mut at).map_err(io::Error::other)? {
                 Part::Content(part) => content.extend_from_slice(&buffer[part]),
                 Part::Log(part) => log.extend_from_slice(&buffer[part]),
                 Part::More => break,
@@ -63,7 +64,7 @@ fn ask(connection: &mut UnixStream, number: u16, script: &str, body: &[u8], fill
             }
         }
     }
-    let head = head(&content, 8000).map_err(|e: Error| e.to_string())?.ok_or("no head")?;
+    let head = head(&content, 8000).map_err(io::Error::other)?.ok_or_else(|| io::Error::other("no head"))?;
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     assert_eq!(head.reason, Some(&b"Not Found"[..]));
     let lines = head.lines().map(|(name, value)| text(name) + ": " + &text(value)).collect();
@@ -105,7 +106,10 @@ fn talks_to_php() {
     assert_eq!(second.content, b"0 0 0\n");
     assert!(second.lines.contains(&"X-Test: 192.0.2.1 no dot".into()));
 
-    // A pair that is longer than a record cannot be sent to PHP.
-    assert!(ask(&mut connect(), 1, path, b"", |params| params.add(b"LONG", &[b'v'; 70_000])).is_err());
+    // A pool with one worker cannot accept a new connection while this one stays open.
+    drop(connection);
+    // PHP closes the connection for a pair longer than a record. A timeout proves nothing.
+    let error = ask(&mut connect(), 1, path, b"", |params| params.add(b"LONG", &[b'v'; 70_000])).expect_err("PHP accepted the pair");
+    assert!(matches!(error.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe), "{error}");
     fs::remove_file(script).unwrap();
 }

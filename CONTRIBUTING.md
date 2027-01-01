@@ -42,6 +42,10 @@ gRPC connection. The UDP test needs its own network namespace and a limit of 100
 The [disk tests](crates/disk/tests/disk.rs) need a private 2 MiB filesystem for the full-disk case and more than
 4 GB of shared memory for the large store.
 
+For the [PHP test](crates/fastcgi/tests/php_fpm.rs), set `PHP_FPM` to the socket of a test pool and run
+`cargo test -p fastcgi --test php_fpm`. The test writes `jetgate-test.php` beside the socket. PHP must be able
+to read the script at that same path. A pool with one worker is enough.
+
 The [upstream rules test](crates/rules/tests/newest.rs) fetches the latest signed release. For an offline run, set
 `CRS_RELEASE` to a directory containing `version` (for example, `4.32.0`), the matching
 `coreruleset-4.32.0-minimal.tar.gz` and its `.asc` signature. Both paths use the project's public key.
