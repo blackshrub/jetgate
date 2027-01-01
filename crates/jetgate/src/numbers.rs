@@ -315,6 +315,7 @@ pub struct OfMember {
     failures: [u64; REASONS.len()],
     /// The same for copies of requests: no visitor has noticed what went wrong with these.
     copies: Vec<(u16, u64)>,
+    copy_times: Option<Box<Times>>,
     lost_copies: [u64; REASONS.len()],
     /// How it is at the moment, which is only written here when somebody asks.
     pub busy: u64,
@@ -326,8 +327,13 @@ pub struct OfMember {
 
 impl OfMember {
     pub fn answered(&mut self, status: u16, time: Duration, is_copy: bool) {
-        count(if is_copy { &mut self.copies } else { &mut self.answers }, status, 1);
-        self.times.add(time);
+        if is_copy {
+            count(&mut self.copies, status, 1);
+            self.copy_times.get_or_insert_default().add(time);
+        } else {
+            count(&mut self.answers, status, 1);
+            self.times.add(time);
+        }
     }
 
     pub fn failed(&mut self, reason: Reason, is_copy: bool) {
@@ -344,6 +350,9 @@ impl OfMember {
         self.times.join(&other.times);
         self.failures.iter_mut().zip(other.failures).for_each(|(own, more)| *own += more);
         join(&mut self.copies, &other.copies);
+        if let Some(times) = &other.copy_times {
+            self.copy_times.get_or_insert_default().join(times);
+        }
         self.lost_copies.iter_mut().zip(other.lost_copies).for_each(|(own, more)| *own += more);
         self.busy += other.busy;
         self.idle += other.idle;
@@ -702,7 +711,7 @@ const HISTOGRAM: &str = "histogram";
 type Number = (&'static str, &'static str, &'static str, fn(&mut Page, &Sum));
 
 /// All numbers, in the order in which they are written.
-const NUMBERS: [Number; 53] = [
+const NUMBERS: [Number; 54] = [
     ("jetgate_info", GAUGE, "Version of the server.", |page, _| page.line(&[("version", env!("CARGO_PKG_VERSION"))], 1)),
     ("jetgate_workers", GAUGE, "Worker threads that serve requests.", |page, sum| page.line(&[], sum.shared.loads.len())),
     (
@@ -913,6 +922,18 @@ const NUMBERS: [Number; 53] = [
         |page, sum| {
             let all = sum.members.iter();
             all.for_each(|((group, member), own)| page.times(&[("application", group), ("member", member)], &own.times));
+        },
+    ),
+    (
+        "jetgate_application_copy_answer_seconds",
+        HISTOGRAM,
+        "Time from the delivery of a copy to an application server until the header of its response.",
+        |page, sum| {
+            for ((group, member), own) in &sum.members {
+                if let Some(times) = &own.copy_times {
+                    page.times(&[("application", group), ("member", member)], times);
+                }
+            }
         },
     ),
     ("jetgate_application_busy", GAUGE, "Requests in progress on an application server, and connections forwarded to it.", |page, sum| {

@@ -601,6 +601,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   send. It could name a different encoding when the client accepted several.
 - The [compression exception for event streams](docs/compression.md#content-types) now matches the full media type.
   It no longer excludes other text types whose names start with `text/event-stream`.
+- [Copies of requests](docs/copy.md) have their own response times in `jetgate_application_copy_answer_seconds`. They no longer
+  affect `jetgate_application_answer_seconds`, even if both requests go to the same application.
 - Responses with a media type such as `text/event-stream-log` now appear in the [request duration histogram](docs/metrics.md#reference)
   and follow the usual [buffering settings](docs/applications.md#slow-clients). jetgate previously treated them as event streams.
 - jetgate now honors `Cache-Control: no-transform` in a request when it chooses whether to

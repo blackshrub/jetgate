@@ -133,6 +133,7 @@ For programs that use the `alerts` crate, a Telegram message can list up to five
 | `jetgate_application_copy_requests_total` | counter | `application`, `member`, `code` | Responses of the application servers to copies of requests, by status. |
 | `jetgate_application_copy_failures_total` | counter | `application`, `member`, `reason` | Copies of requests that an application server did not answer properly, by reason. |
 | `jetgate_application_answer_seconds` | histogram | `application`, `member` | Time from the delivery of a request to an application server until the header of its response. |
+| `jetgate_application_copy_answer_seconds` | histogram | `application`, `member` | Time from the delivery of a copy to an application server until the header of its response. |
 | `jetgate_application_busy` | gauge | `application`, `member` | Requests in progress on an application server, and connections forwarded to it. |
 | `jetgate_application_idle_connections` | gauge | `application`, `member` | Open connections to an application server that are waiting for a request. |
 | `jetgate_application_up` | gauge | `application`, `member` | 0 while an application server receives no requests because it has failed, otherwise 1. |

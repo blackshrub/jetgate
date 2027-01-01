@@ -297,7 +297,11 @@ fn an_application_that_fails_is_counted_by_the_reason() {
     // What goes wrong with a copy is no failure of a request.
     assert_eq!(server.get("/copied").0, 200);
     let of_copies = |address, more: &str| format!("jetgate_application_copy_{more}{{application=\"{address}\",member=\"{address}\"");
-    wait(&server, &format!("{},code=\"200\"}}", of_copies(origin.address, "requests_total")), 1.0);
+    let after = wait(&server, &format!("{},code=\"200\"}}", of_copies(origin.address, "requests_total")), 1.0);
+    let copies = format!("{}}}", of_copies(origin.address, "answer_seconds_count"));
+    let direct = copies.replace("_copy_", "_");
+    assert_eq!(after[&copies], 1.0);
+    assert_eq!(after[&direct], all[&direct] + 1.0);
     let lost = format!("{},reason=\"unreachable\"}}", of_copies(closed, "failures_total"));
     assert_eq!(wait(&server, &lost, 1.0)[&failures(closed, "unreachable")], 1.0);
     check(

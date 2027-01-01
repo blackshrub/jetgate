@@ -14,7 +14,8 @@ Clients receive the first application's response without waiting for the second.
 application is slow, returns an error or is unavailable, only its log and the jetgate log show the problem.
 
 Each log entry identifies the copy, for example `(a copy of GET example.com/cart)`. Copies have [separate
-metrics](metrics.md#reference) and never trigger alerts about failed client requests.
+metrics](metrics.md#reference) and never trigger alerts about failed client requests. Compare `jetgate_application_copy_answer_seconds`
+with `jetgate_application_answer_seconds` to see how long the second and first applications take to send their response headers.
 
 ## Use cases
 
