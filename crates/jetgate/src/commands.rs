@@ -1067,6 +1067,7 @@ const OPTIONS: &str = "The options of nginx work too:
   -p FOLDER      Where -c and the paths in the configuration start.
   -g \"LINES\"     Lines that count before the first one of the configuration.
   -s SIGNAL      The same as one of these commands: reload, quit, stop or reopen.
+  -h             The same as help.
   -v, -V         The version, and more about it and this machine.
 ";
 

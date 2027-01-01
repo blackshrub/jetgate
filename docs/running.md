@@ -521,6 +521,9 @@ jetgate completion zsh > /usr/local/share/zsh/site-functions/_jetgate
 jetgate completion fish > /etc/fish/completions/jetgate.fish
 ```
 
+For example, type `jetgate -t --j` and press Tab to complete `--json`. The options after `-t` and `-T` come from `check`.
+After `-h` or `--help`, Tab offers the command names.
+
 The completion is available in every new shell. bash needs the package `bash-completion` for it.
 
 ## Directive reference

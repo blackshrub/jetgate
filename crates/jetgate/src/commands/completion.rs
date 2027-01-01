@@ -137,6 +137,8 @@ _jetgate() {
     for ((at = 1; at < COMP_CWORD; at++)); do
         case ${COMP_WORDS[at]} in
         VALUED) ((++at)) ;;
+        -[tT]* | -q[tT]*) command=check && break ;;
+        -h | --help) command=help && break ;;
         -*) ;;
         *) command=${COMP_WORDS[at]} && break ;;
         esac
@@ -166,6 +168,8 @@ NAMES
     for ((at = 2; at < CURRENT; at++)); do
         case ${words[at]} in
         VALUED) ((++at)) ;;
+        -[tT]* | -q[tT]*) command=check && break ;;
+        -h | --help) command=help && break ;;
         -*) ;;
         *) command=${words[at]} && break ;;
         esac
@@ -203,6 +207,12 @@ function __jetgate_is --description 'Whether this command of jetgate stands on t
             set is_value no
         else if contains -- $word SPACED
             set is_value yes
+        else if string match -rq -- '^-q*[tT]' $word
+            set command check
+            break
+        else if contains -- $word -h --help
+            set command help
+            break
         else if not string match -q -- '-*' $word
             set command $word
             break

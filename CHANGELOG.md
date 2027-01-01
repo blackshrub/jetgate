@@ -466,6 +466,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   name that a client tries. Before, such a line did not count failed attempts.
 - [Configuration checks](docs/running.md#fail-safe-configuration) keep a file named `check` when `-t` or `-T` follows the command.
   Before, the check could report success for a different file. The same fix keeps the topic in `jetgate help help --help`.
+- [Shell completion](docs/running.md#manual-page-and-shell-completion) offers `-h`, command names after `-h` and `--help`, and
+  the options of `check` after `-t` and `-T`.
 - [Shell completion](docs/running.md#manual-page-and-shell-completion) offers files for `try` and `switch`, and suggests `back` after
   `switch` without repeating the command.
 - [Syntax highlighting](docs/configuration.md#how-a-line-is-written) recognises directives after quoted paths. Vim and Neovim also
