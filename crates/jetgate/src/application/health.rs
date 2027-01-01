@@ -2,6 +2,7 @@
 //! finds out holds for the others at once.
 use super::Queue;
 use crate::clock;
+use config::model::Check;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     mem,
@@ -32,8 +33,6 @@ pub struct Health {
     is_paused: AtomicBool,
     /// Whatever is under way there has to end.
     is_ended: AtomicBool,
-    /// It has been checked before.
-    is_known: AtomicBool,
     /// When a datagram came from it last.
     spoken: AtomicU64,
     /// When it came back, by the clock of the machine. Zero: it was never away.
@@ -49,12 +48,26 @@ pub struct Health {
     pub(super) queue: OnceLock<Arc<Queue>>,
 }
 
+/// A run of consecutive health checks belongs to the member, even if another worker takes over.
+struct Results {
+    check: Check,
+    passed: bool,
+    count: u32,
+}
+
 #[derive(Default)]
 struct About {
-    is_checked: bool,
+    results: Option<Box<Results>>,
+    is_known: bool,
     /// Seconds since 1970.
     since: u64,
     why: String,
+}
+
+/// A transition to report after releasing the lock.
+pub(super) enum Change {
+    Back(u64),
+    Left(String),
 }
 
 /// How an application is, for people.
@@ -167,20 +180,48 @@ impl Health {
     }
 
     /// Says whether checks decide from now on.
-    pub fn expect_checks(&self, is_checked: bool) {
+    pub fn expect_checks(&self, check: Option<&Check>) {
         let mut about = lock(&self.about);
-        about.is_checked = is_checked;
-        if is_checked && self.until.load(Relaxed) != 0 {
+        if about.results.as_ref().map(|r| &r.check) != check {
+            about.results = check.map(|check| Box::new(Results { check: check.clone(), passed: false, count: 0 }));
+        }
+        if check.is_some() && self.until.load(Relaxed) != 0 {
             // A check must also bring back a member left out before checks were enabled.
             self.until.store(OUT, Relaxed);
-        } else if !is_checked && self.is_out() {
+        } else if check.is_none() && self.is_out() {
             self.set(&mut about, 0, String::new);
         }
     }
 
-    /// Whether nobody has checked it before. Says so once.
-    pub fn is_new(&self) -> bool {
-        !self.is_known.swap(true, Relaxed)
+    /// Count a result and apply it before a reload can change the check.
+    pub(super) fn checked(&self, check: &Check, was_out: bool, result: Result<(), String>) -> Option<Change> {
+        let mut about = lock(&self.about);
+        let results = about.results.as_mut()?;
+        if results.check != *check {
+            return None;
+        }
+        let passed = result.is_ok();
+        results.count = if results.passed == passed { results.count.saturating_add(1) } else { 1 };
+        results.passed = passed;
+        let count = results.count;
+        let first = !mem::replace(&mut about.is_known, true);
+        match result {
+            Ok(()) if was_out && self.is_out() && count >= check.passes => {
+                let since = about.since;
+                self.set(&mut about, 0, String::new);
+                Some(Change::Back(about.since.saturating_sub(since)))
+            }
+            Err(why) if self.is_out() => {
+                about.why = why;
+                None
+            }
+            // Of one that nobody knows yet, nothing speaks for it.
+            Err(why) if first || count >= check.fails => {
+                self.set(&mut about, OUT, || why.clone());
+                Some(Change::Left(why))
+            }
+            _ => None,
+        }
     }
 
     pub fn is_paused(&self) -> bool {
@@ -234,7 +275,7 @@ impl Health {
         let mut about = lock(&self.about);
         self.failed.store(0, Relaxed);
         self.is_tried.store(false, Relaxed);
-        let until = if about.is_checked { OUT } else { clock::now() + pause.as_millis() as u64 };
+        let until = if about.results.is_some() { OUT } else { clock::now() + pause.as_millis() as u64 };
         if self.until.load(Relaxed) != 0 {
             self.until.store(until, Relaxed);
         } else {
@@ -260,38 +301,30 @@ impl Health {
         // Answers that were under way before it failed say nothing.
         if !matches!(self.until.load(Relaxed), 0 | OUT) && self.is_tried.load(Relaxed) {
             let mut about = lock(&self.about);
-            if !about.is_checked && self.is_tried.swap(false, Relaxed) {
+            if about.results.is_none() && self.is_tried.swap(false, Relaxed) {
                 self.set(&mut about, 0, String::new);
             }
         }
     }
 
-    /// Its checks have failed. Returns whether that is new.
-    pub fn leave_out(&self, why: &str) -> bool {
-        let mut about = lock(&self.about);
-        if !about.is_checked {
-            return false;
-        }
-        if self.is_out() {
-            why.clone_into(&mut about.why);
-            return false;
-        }
-        self.set(&mut about, OUT, || why.to_owned());
-        true
+    #[cfg(test)]
+    pub(super) fn leave_out(&self, why: &str) -> bool {
+        (0..CHECK.fails).any(|_| matches!(self.checked(&CHECK, self.is_out(), Err(why.to_owned())), Some(Change::Left(_))))
     }
 
-    /// Its checks pass again. Returns for how many seconds it was left out.
-    pub fn take_back(&self) -> Option<u64> {
-        let mut about = lock(&self.about);
-        if !about.is_checked || !self.is_out() {
-            return None;
-        }
-        let since = about.since;
-        self.set(&mut about, 0, String::new);
-        Some(about.since.saturating_sub(since))
+    #[cfg(test)]
+    pub(super) fn take_back(&self) -> Option<u64> {
+        (0..CHECK.passes).find_map(|_| match self.checked(&CHECK, self.is_out(), Ok(())) {
+            Some(Change::Back(time)) => Some(time),
+            _ => None,
+        })
     }
 
     fn set(&self, about: &mut About, until: u64, why: impl FnOnce() -> String) {
+        // A request can take a member out of service after any number of successful checks.
+        if let Some(results) = &mut about.results {
+            results.count = 0;
+        }
         about.since = clock::since_1970() / 1000;
         about.why = why();
         if until == 0 {
@@ -389,8 +422,49 @@ pub fn busy_in_groups() -> BTreeMap<String, u32> {
 }
 
 #[cfg(test)]
+pub(super) const CHECK: Check = Check {
+    path: None,
+    grpc: None,
+    every: Duration::from_secs(1),
+    within: Duration::from_secs(1),
+    statuses: Vec::new(),
+    host: None,
+    fails: 2,
+    passes: 2,
+};
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn returning_to_a_previous_check_starts_over() {
+        let health = Health::default();
+        let other = Check { path: Some("/other".into()), ..CHECK };
+        health.expect_checks(Some(&CHECK));
+        assert!(health.checked(&CHECK, false, Ok(())).is_none());
+        assert!(health.checked(&CHECK, false, Err("one".into())).is_none());
+        health.expect_checks(Some(&other));
+        health.expect_checks(Some(&CHECK));
+        assert!(health.checked(&other, false, Err("old".into())).is_none());
+        assert!(health.checked(&CHECK, false, Err("two".into())).is_none());
+        assert!(!health.is_out());
+        assert!(matches!(health.checked(&CHECK, false, Err("three".into())), Some(Change::Left(_))));
+    }
+
+    #[test]
+    fn an_old_answer_cannot_stand_in_for_the_first_check() {
+        let health = Health::default();
+        let other = Check { path: Some("/other".into()), ..CHECK };
+        health.expect_checks(Some(&CHECK));
+        health.expect_checks(Some(&other));
+        assert!(health.checked(&CHECK, false, Ok(())).is_none());
+        assert!(matches!(health.checked(&other, false, Err("failed".into())), Some(Change::Left(_))));
+        assert!(health.checked(&other, true, Ok(())).is_none());
+        assert!(health.checked(&CHECK, true, Ok(())).is_none());
+        assert!(health.is_out());
+        assert!(matches!(health.checked(&other, true, Ok(())), Some(Change::Back(_))));
+    }
 
     const PAUSE: Duration = Duration::from_secs(10);
 
@@ -440,7 +514,7 @@ mod tests {
     #[test]
     fn only_checks_bring_back_what_they_look_after() {
         let health = Health::default();
-        health.expect_checks(true);
+        health.expect_checks(Some(&CHECK));
         fail(&health, 1);
         assert!(health.is_out() && !health.takes(u64::MAX - 1, PAUSE));
         health.try_anyway();
@@ -452,7 +526,7 @@ mod tests {
         assert_eq!(health.state(), (State::Well, health.state().1, String::new()));
         assert!(health.leave_out("no"));
         // A configuration without checks would never bring it back.
-        health.expect_checks(false);
+        health.expect_checks(None);
         assert!(health.takes(clock::now(), PAUSE));
     }
 
@@ -460,7 +534,7 @@ mod tests {
     fn checks_take_over_a_failure_from_the_previous_configuration() {
         let health = Health::default();
         fail(&health, 1);
-        health.expect_checks(true);
+        health.expect_checks(Some(&CHECK));
         assert!(health.is_out(), "the checker must count successful checks towards recovery");
         assert_eq!(health.state().2, "nobody listens there");
         assert!(!health.takes(clock::now() + 20_000, PAUSE), "the old pause no longer decides");
@@ -471,8 +545,8 @@ mod tests {
     #[test]
     fn a_check_that_ends_after_checks_were_disabled_has_no_say() {
         let health = Health::default();
-        health.expect_checks(true);
-        health.expect_checks(false);
+        health.expect_checks(Some(&CHECK));
+        health.expect_checks(None);
         assert!(!health.leave_out("late failure"));
         assert!(health.takes(clock::now(), PAUSE));
         fail(&health, 1);

@@ -96,6 +96,9 @@ After a failed check, jetgate does not wait for the whole interval. It asks agai
 server is out of service. With `every 2s`, a failure is therefore certain after about 2.5 seconds, and a server that has recovered is back
 soon. A server that is new in the configuration receives no requests from its first failed check on.
 
+Reloading the configuration keeps the count for the same group, server and check. For example, if `fails 2` is set, one failure
+before a reload and one after it take the server out of service. Changing the check starts a new count.
+
 The log says why a server is out of service, and when it is back:
 
 ```text

@@ -440,7 +440,7 @@ impl Member {
         let name = written(&member.address);
         let health = Health::of(&group.name, &name);
         let count_together = member.limit > 0 || group.members.len() > 1 && matches!(group.pick, Pick::LeastBusy | Pick::Fastest);
-        health.expect_checks(group.check.is_some());
+        health.expect_checks(group.check.as_ref());
         if let Some(queue) = queue.filter(|_| member.limit > 0) {
             health.queue.get_or_init(|| queue.clone());
         }
@@ -1388,7 +1388,7 @@ mod tests {
     fn a_returning_server_shares_the_work_even_when_the_other_one_is_busy() {
         let group = group("back", Pick::LeastBusy, &[(1, 60_000), (1, 0)]);
         let health = &group.members[0].health;
-        health.expect_checks(true);
+        health.expect_checks(Some(&health::CHECK));
         health.leave_out("maintenance");
         let (chosen, _held) = group.choose(b"", &Tried::default(), None).unwrap();
         assert_eq!(chosen, 1);
@@ -1435,7 +1435,7 @@ mod tests {
         let group = group("slow", Pick::Turns, &[(1, 60_000), (1, 60_000), (2, 0)]);
         assert_eq!(shares(&group, 400), [100, 100, 200], "nobody was away");
         let first = &group.members[0];
-        first.health.expect_checks(true);
+        first.health.expect_checks(Some(&health::CHECK));
         first.health.leave_out("it is ill");
         assert_eq!(shares(&group, 300), [0, 100, 200]);
         assert!(first.health.take_back().is_some());
@@ -1514,7 +1514,7 @@ mod tests {
     fn a_probe_after_failures_goes_to_a_member_with_room() {
         let group = with_limit("probing", Pick::Turns, &[(1, 0), (1, 0)], 1);
         for member in &group.members {
-            member.health.expect_checks(true);
+            member.health.expect_checks(Some(&health::CHECK));
         }
         let _first = Busy::new(&group.members[0]).unwrap();
         group.members[1].health.leave_out("failed");

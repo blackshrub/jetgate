@@ -241,6 +241,44 @@ fn checks_say_who_gets_requests() {
 }
 
 #[test]
+fn reloading_keeps_consecutive_checks_of_the_same_member() {
+    use std::sync::mpsc;
+
+    // Hold each check until the last result is visible. A new configuration begins with a new request.
+    let (tx, rx) = mpsc::channel();
+    let origin = Origin::new(move |_, _, stream| {
+        let (send, answer) = mpsc::channel();
+        if tx.send(send).is_ok()
+            && let Ok(status) = answer.recv_timeout(PATIENCE)
+        {
+            reply(stream, status, "", b"");
+        }
+    });
+    let other = Backend::new();
+    let config = site(&format!("{}\n{}\ncheck /health every 100ms within 10s fails 2 passes 2", origin.address, other.address()));
+    let state = State::new();
+    let server = state.launch(&config, true);
+    let next = || rx.recv_timeout(PATIENCE).expect("a health check");
+    let out = || run(&server, &["apps"]).1.contains("left out");
+    let mut check = next();
+    check.send(204).unwrap();
+    check = next();
+    for (status, was_out) in [(503, false), (204, true)] {
+        check.send(status).unwrap();
+        let old = next();
+        assert_eq!(out(), was_out);
+        let (ok, said) = server.change(&config.replace("rules off", &format!("rules off\nheader X-Test {status}")));
+        assert!(ok, "{said}");
+        check = next();
+        drop(old);
+        check.send(status).unwrap();
+        check = next();
+        assert_eq!(out(), !was_out);
+    }
+    let _ = check.send(204);
+}
+
+#[test]
 fn a_check_without_a_path_only_opens_a_connection() {
     // At an address of its own, or another test gets the port as soon as it is free, and answers.
     let (listener, good) = (std::net::TcpListener::bind("127.0.0.3:0").unwrap(), Backend::new());

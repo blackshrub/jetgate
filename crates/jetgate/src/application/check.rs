@@ -1,5 +1,5 @@
 //! Asks applications again and again whether they are well, as the line "check" of their group says it.
-use super::{Connected, Contact, Group, Member};
+use super::{Connected, Contact, Group, Member, health::Change};
 use crate::{
     clock,
     exchange::fault::{Fault, said},
@@ -48,10 +48,10 @@ async fn look_after(setup: Weak<Setup>, group: Rc<Group>, member: Rc<Member>, na
     let health = &member.health;
     // As long as something is unsure, it is asked more often.
     let step = (check.every / 4).max(Duration::from_millis(25));
-    let (mut due, mut passed, mut failed) = (0, 0, 0);
+    let (mut due, mut failed) = (0, false);
     while is_current() {
         let (was_out, now) = (health.is_out(), clock::now());
-        let is_unsure = !health.is_paused() && (was_out || failed > 0);
+        let is_unsure = !health.is_paused() && (was_out || failed);
         // Once another server is there, that one asks.
         if is_unsure || now >= due && !server::is_leaving() {
             due = now + check.every.saturating_sub(step / 2).as_millis() as u64;
@@ -59,27 +59,19 @@ async fn look_after(setup: Weak<Setup>, group: Rc<Group>, member: Rc<Member>, na
             if !is_current() {
                 return;
             }
-            let is_new = health.is_new();
-            match result {
-                Ok(()) if was_out && passed + 1 < check.passes => passed += 1,
-                Ok(()) => {
-                    (passed, failed) = (0, 0);
-                    if was_out && let Some(time) = health.take_back() {
-                        say(&member, Level::Info, || format!("{} in the group {name} is back after {time}s", member.name));
-                    }
+            failed = result.is_err();
+            match health.checked(&check, was_out, result) {
+                Some(Change::Back(time)) => {
+                    say(&member, Level::Info, || format!("{} in the group {name} is back after {time}s", member.name));
                 }
-                Err(why) => {
-                    (passed, failed) = (0, failed + 1);
-                    // Of one that nobody knows yet, nothing speaks for it.
-                    if (was_out || is_new || failed >= check.fails) && health.leave_out(&why) {
-                        let is_alone =
-                            group.members.iter().all(|member| member.is_down || member.health.is_paused() || member.health.is_out());
-                        let more = if is_alone { ". Nobody else in the group is well, so it is still asked" } else { "" };
-                        say(&member, Level::Error, || {
-                            format!("{} in the group {name} gets no requests until its checks pass: {why}{more}", member.name)
-                        });
-                    }
+                Some(Change::Left(why)) => {
+                    let is_alone = group.members.iter().all(|member| member.is_down || member.health.is_paused() || member.health.is_out());
+                    let more = if is_alone { ". Nobody else in the group is well, so it is still asked" } else { "" };
+                    say(&member, Level::Error, || {
+                        format!("{} in the group {name} gets no requests until its checks pass: {why}{more}", member.name)
+                    });
                 }
+                None => {}
             }
         }
         sleep(step).await;

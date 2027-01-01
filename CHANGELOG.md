@@ -803,6 +803,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - The [cache](docs/cache.md#time-to-live) now counts fractions of a second when a response arrives.
   An entry could stay fresh for almost a second after its expiration time.
 - `respond` omits content for 204, 205 and 304. The configuration check rejects an interim status as a final response.
+- A reload keeps the number of consecutive [health checks](docs/applications.md#self-healing-load-balancing) that have passed or
+  failed for the same server when its check is unchanged.
 - Enabling health checks during a failure no longer keeps a recovered application out of service.
 - When a place opens after the [queue timeout](docs/applications.md#connection-limits-and-request-queue), a request that has
   already waited too long no longer takes it.
