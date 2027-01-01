@@ -143,13 +143,21 @@ fn whoever_takes_nothing_leaves_nothing_behind() {
 #[test]
 fn nobody_new_gets_in_while_nothing_is_left() {
     let (_origin, server) = start("memory 96M", "timeout send 10m");
+    // A small body has its place, whatever others hold.
+    let mut small = server.connect();
+    small.write_all(b"POST /little HTTP/1.1\r\nHost: example.org\r\nContent-Type: text/plain\r\nContent-Length: 1000\r\n\r\n").unwrap();
+    small.write_all(&[b'a'; 999]).unwrap();
     let mut uploads = fill(&server);
-    // Whoever is here already gets an answer.
-    let mut first = uploads.swap_remove(0);
-    first.write_all(b"a").unwrap();
-    let mut answer = [0; 12];
-    first.read_exact(&mut answer).unwrap();
-    assert_eq!(answer, *b"HTTP/1.1 200");
+    // Whoever is here already gets an answer. If less than nothing is left, a large body has to go.
+    let first = uploads.swap_remove(0);
+    let answers = [small, first].map(|mut stream| {
+        stream.write_all(b"a").unwrap();
+        let mut answer = [0; 12];
+        stream.read_exact(&mut answer).unwrap();
+        String::from_utf8_lossy(&answer).into_owned()
+    });
+    assert_eq!(answers[0], "HTTP/1.1 200");
+    assert!(["HTTP/1.1 200", "HTTP/1.1 503"].contains(&&*answers[1]), "{}", answers[1]);
     drop(uploads);
     until(|| has_answer(&server));
 }
