@@ -1783,7 +1783,7 @@ impl<'s> Known<'s> {
             Value::Seconds => return seconds(here().now().saturating_sub(self.began), out),
             Value::Time => return clock::local(false, out),
             Value::TimeIso => return clock::local(true, out),
-            Value::TimeUnix => return seconds(clock::since_1970(), out),
+            Value::TimeUnix => return seconds(here().time(), out),
             Value::Connection => return write(out, self.visitor.number),
             Value::ConnectionRequests => return write(out, self.visitor.requests.get()),
             Value::Cache => self.cache.as_bytes(),

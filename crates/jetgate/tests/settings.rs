@@ -1479,6 +1479,25 @@ fn an_access_log_can_hold_a_json_array() {
 }
 
 #[test]
+fn the_time_of_a_log_entry_is_the_same_in_each_field() {
+    let config = r#"events {}
+        http {
+            log_format stamps '$msec $time_iso8601 $uri $msec';
+            access_log timing.log stamps;
+            server { listen 127.0.0.1:0; server_name one.test;
+                location / { return 200 ok; } }
+        }"#;
+    let server = Server::with(config, &[]);
+    let answer = server.send("GET /item HTTP/1.1\r\nHost: one.test\r\nConnection: close\r\n\r\n");
+    assert!(answer.starts_with(b"HTTP/1.1 200"));
+    let line = server.written("timing.log", "/item ");
+    let fields: Vec<_> = line.split_ascii_whitespace().collect();
+    assert_eq!(fields.len(), 4);
+    assert!(fields[0].parse::<f64>().is_ok(), "{line}");
+    assert_eq!(fields[0], fields[3]);
+}
+
+#[test]
 fn logs_keep_empty_values_distinct_from_missing_ones() {
     let config = r#"events {}
         http {

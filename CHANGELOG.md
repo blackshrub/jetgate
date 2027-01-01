@@ -677,6 +677,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - [Folder listings](docs/access.md#folder-listings) show consecutive spaces in names. Two files could look like one.
 - [Access logs](docs/running.md#access-log) keep `escape=json` from nginx even for an array or string.
   An empty header with an underscore in its name stays empty when nginx accepts it.
+  All time fields in an entry now give the same moment. Two copies of `{time.unix}` could differ by a millisecond.
 
 ### On the command line
 
