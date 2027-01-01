@@ -188,6 +188,8 @@ pub struct Lines {
     pub reads_answers: bool,
     /// A Cache-Control line needs the visible headers before choosing a representation.
     pub policy_reads_answer: bool,
+    /// A condition on storing a response reads its status or one of its visible headers.
+    pub cache_reads_answer: bool,
     /// What is dropped from an answer if the visitor has it already.
     pub dropped_if_known: Dropped,
     /// The number of the store for the answers of the application, and how they are kept there.
@@ -447,6 +449,8 @@ impl Lines {
         ready.parts = keeping_parts(settings, &config.caches);
         ready.keeps_personal = settings.cache.key.iter().flat_map(Text::values).any(|value| !is_of_address(value, &config.maps, 4));
         let left_out = if ready.cache.is_some() { &settings.cache.leave_out[..] } else { &[] };
+        ready.cache_reads_answer =
+            left_out.iter().flat_map(Text::values).any(|value| matches!(value, Value::Status | Value::Answer(_) | Value::Map(_)));
         let later = later.into_iter().chain(left_out.iter().flat_map(Text::values));
         ready.wants_reply = later.into_iter().any(|value| matches!(value, Value::AppHeader(_) | Value::Map(_)));
         ready.left_out = left_out.iter().filter(|text| !text.values().any(comes_later)).cloned().collect();

@@ -298,6 +298,13 @@ as the time and space limits allow.
 A value is present if it is neither empty nor `0`. Your application should therefore treat a cookie with the value `0` like a missing one.
 Otherwise, add the cookie to the key.
 
+To let a response header decide, use `cache-leave-out {answer.x-once}`. An answer with `X-Once: 1` reaches the client
+without going into the cache. This also works when `header X-Once 1` sets the field on the site.
+If `hide X-Once` removes the header, use `cache-leave-out {app.header.x-once}` to read
+the value sent by the application anyway. The same test applies when the application confirms a stored page with
+`304 Not Modified`. The current visitor gets the page, and the next request checks with the application again if
+the page is still stale.
+
 ## Cache status
 
 The value `{cache}` contains the cache status of a request. Use it in a response header, as in the first example, or in the log:

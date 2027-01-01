@@ -648,14 +648,27 @@ pub fn read<'s>(plan: &mut Plan<'s>, app: &'s App, r: &http::Response, bytes: &[
     }
     let start = bytes.iter().position(|&c| c == b'\n').map_or(0, |end| end + 1);
     let lines = &bytes[start..r.head_len];
+    let known = &mut plan.known;
+    let reads_answer = known.setup.ready(known.area).cache_reads_answer;
+    let left_out = |known: &mut Known, status: u16, lines: &[u8]| {
+        if reads_answer {
+            super::visible_lines(known, status, http::lines(lines), |_, _| {});
+        }
+        let skip = known.area.settings.cache.leave_out.iter().any(|text| known.holds(text));
+        if reads_answer {
+            // The response can still gain fields such as a charset or Accept-Ranges before it leaves.
+            known.answer_lines.clear();
+        }
+        skip
+    };
     if r.status == 304 && plan.old.is_some() {
-        plan.known.cache = "REVALIDATED";
-        return fill.refresh(lines, now).map(|page| Read::Stop(Next::Stored(page, app, None), is_whole));
+        known.cache = "REVALIDATED";
+        let page = fill.refresh_if(lines, now, |status, renewed| !left_out(known, status, renewed))?;
+        return Some(Read::Stop(Next::Stored(page, app, None), is_whole));
     }
-    let known = &plan.known;
     if bound::offer(r).is_some() {
         fill.refuse();
-    } else if known.area.settings.cache.leave_out.iter().any(|text| known.holds(text)) {
+    } else if left_out(known, r.status, lines) {
         fill.leave_out();
     } else if !plan.asks_page && parts::may_come_in_parts(known, app, r) {
         fill.leave_to_next(&parts::but_length(lines), now);

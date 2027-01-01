@@ -840,6 +840,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   The timer now keeps counting from the last request.
 - The cache compares short lists in [`Accept-Encoding`](docs/cache.md#which-requests-share-a-response) without a separate
   allocation for the list. It still accounts for every entry in longer lists.
+- [`cache-leave-out`](docs/cache.md#directive-reference) now reads visible response headers before storing an answer.
+  For example, `cache-leave-out {answer.x-once}` keeps a response with `X-Once: 1` out of the cache.
+  The condition also applies when the application confirms a page with `304 Not Modified`.
 - The [disk cache](docs/cache.md#cache-on-disk) now observes limits below 1 MiB and makes room before writing a larger file after a reload.
 - Restarting jetgate keeps [cached pages on disk](docs/cache.md#cache-on-disk) that fit within the size limit.
   Previously, a restart could empty a 1 MiB cache even if it held just one small page.

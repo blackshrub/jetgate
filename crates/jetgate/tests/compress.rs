@@ -308,6 +308,26 @@ fn a_request_can_keep_an_application_response_in_its_original_form() {
 }
 
 #[test]
+fn a_cache_condition_does_not_hide_the_final_response_fields() {
+    let origin = Origin::new(move |_, _, stream| {
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 3\r\n\r\nabc");
+    });
+    let settings = format!(
+        "map {{policy}} from {{answer.content-type}}-{{answer.accept-ranges}} {{\n~*charset=utf-8-bytes no-transform\nelse public\n}}\n\
+         example.org {{\nlisten 127.0.0.1:0\nrules off\napp {}\ncache 1m\ncompress off\ncharset utf-8\n\
+         cache-leave-out {{answer.x-skip}}\nheader X-Cache {{cache}}\nheader Cache-Control {{policy}}\n}}",
+        origin.address
+    );
+    let server = Server::begin(&settings, &[], false);
+    for (answer, how) in [(get(&server, "/page", ""), "MISS"), (get(&server, "/page", ""), "HIT"), (head(&server, "/page", ""), "HIT")] {
+        assert_eq!(answer.field("x-cache"), how);
+        assert_eq!(answer.field("content-type"), "text/html; charset=utf-8");
+        assert_eq!(answer.field("accept-ranges"), "bytes");
+        assert_eq!(answer.field("cache-control"), "no-transform", "{}", answer.head);
+    }
+}
+
+#[test]
 fn head_describes_the_form_that_is_already_in_the_store() {
     let origin = application(page(150_000));
     let server = before(&origin, "cache 1m\nheader X-Cache {cache}", false);

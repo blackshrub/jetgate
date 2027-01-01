@@ -158,7 +158,12 @@ impl Fill {
 
     /// The application answered 304: the old page is still right, with these lines in place of its old ones.
     /// Gives the page to send. None: there was no old page.
-    pub fn refresh(mut self, lines: &[u8], now: u64) -> Option<Arc<Stored>> {
+    pub fn refresh(self, lines: &[u8], now: u64) -> Option<Arc<Stored>> {
+        self.refresh_if(lines, now, |_, _| true)
+    }
+
+    /// Like `refresh`, but the operator can leave the new answer out of the store after seeing its status and combined headers.
+    pub fn refresh_if(mut self, lines: &[u8], now: u64, may_keep: impl FnOnce(u16, &[u8]) -> bool) -> Option<Arc<Stored>> {
         let job = self.job.as_ref()?;
         let (old, errand) = (job.old.clone()?, &job.errand);
         let lines = old.front.renewed(lines);
@@ -167,11 +172,13 @@ impl Fill {
         let form = errand.store.numbered(front.form(&errand.head));
         let bytes = PAGE + front.bytes() + (errand.key.len() + form.text.len()) as u64;
         // A disk read can serve the current request even when its body did not fit in memory.
-        let room = if keep && old.body.room.is_some() { errand.store.make_room(bytes, now) } else { None };
+        let left_out = keep && !may_keep(old.status(), &lines);
+        let room = if keep && !left_out && old.body.room.is_some() { errand.store.make_room(bytes, now) } else { None };
         let keep = room.is_some();
         let stored = Arc::new(Stored::new(front, old.body.clone(), room, now));
         match self.job.take_if(|_| keep) {
             Some(job) => _ = job.keep(stored.clone(), form, now),
+            None if left_out => self.leave_out(),
             None => self.end(End::NotKept),
         }
         Some(stored)
