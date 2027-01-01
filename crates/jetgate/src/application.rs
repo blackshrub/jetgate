@@ -2,6 +2,7 @@
 pub mod check;
 pub mod health;
 pub mod queue;
+mod sought;
 pub mod sticky;
 mod translate;
 
@@ -21,6 +22,7 @@ use aws_lc_rs::hmac;
 use config::model::{self, Config, Pick, ProxyProtocol};
 use health::Health;
 use queue::{Front, Queue};
+use sought::Sought;
 use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::HashMap,
@@ -93,7 +95,7 @@ impl Names {
                 let Some(names) = names.upgrade() else { return };
                 let all: Vec<_> = {
                     let mut names = names.write().unwrap_or_else(PoisonError::into_inner);
-                    // Some are left of a configuration from before, or of an address that was only in one request.
+                    // Some are left of a configuration from before.
                     names.retain(|_, found| Arc::strong_count(found) > 1);
                     names.iter().map(|(key, found)| (key.clone(), found.clone())).collect()
                 };
@@ -127,6 +129,8 @@ fn look_up(name: &str, port: u16, found: &Found) {
 enum Place {
     Fixed(Address),
     Named(Found),
+    /// A name that came with a request.
+    Sought(Sought),
 }
 
 /// Several addresses that do the same work.
@@ -398,11 +402,14 @@ impl Drop for Member {
 }
 
 impl Member {
-    fn new(member: &model::Member, group: &model::Group, names: &Names, queue: Option<&Arc<Queue>>) -> Self {
+    fn new(member: &model::Member, group: &model::Group, names: Option<&Names>, queue: Option<&Arc<Queue>>) -> Self {
         let place = match &member.address {
             model::Address::Ip(ip, port) => Place::Fixed(SocketAddr::new(*ip, *port).into()),
             model::Address::Unix(path) => Address::unix(path).map_or_else(|| Place::Named(Found::default()), Place::Fixed),
-            model::Address::Name(name, port) => Place::Named(names.get(name, *port)),
+            model::Address::Name(name, port) => match names {
+                Some(names) => Place::Named(names.get(name, *port)),
+                None => Place::Sought(Sought::new(name, *port)),
+            },
         };
         let name = written(&member.address);
         let health = Health::of(&group.name, &name);
@@ -445,6 +452,11 @@ impl Member {
         numbers.is_up = self.is_wanted().then(|| self.health.is_open(clock::now()));
         numbers.is_paused = self.health.is_paused();
         numbers
+    }
+
+    /// Whether its name has led somewhere, if it came with a request.
+    fn is_found(&self) -> bool {
+        if let Place::Sought(name) = &self.place { name.is_found() } else { true }
     }
 
     /// Whether requests may go there at all.
@@ -607,6 +619,8 @@ impl Member {
         let found = match &self.place {
             Place::Fixed(address) => return (place == 0).then(|| net::link(address, from)),
             Place::Named(found) => found.read().unwrap_or_else(PoisonError::into_inner).get(place).copied(),
+            // No stream takes its address from a request.
+            Place::Sought(_) => None,
         };
         let nobody = || Err(io::Error::new(ErrorKind::NotFound, "its name has no address"));
         found.map(|address| net::link(&address.into(), from)).or_else(|| (place == 0).then(nobody))
@@ -629,8 +643,10 @@ impl Member {
         let found = match &self.place {
             Place::Fixed(address) => return Socket::connect(address, from).await,
             Place::Named(found) => found.read().unwrap_or_else(PoisonError::into_inner).clone(),
+            Place::Sought(name) => name.addresses().await?,
         };
-        let (mut last, mut tries) = (io::Error::from(io::ErrorKind::HostUnreachable), 0);
+        let nowhere = "its name has no address. Correct the name, or look whether the DNS of this server knows it";
+        let (mut last, mut tries) = (io::Error::new(ErrorKind::HostUnreachable, nowhere), 0);
         for address in self.addresses(&found) {
             match Socket::connect(&address.into(), from).await {
                 Ok(socket) => return Ok(socket),
@@ -764,8 +780,9 @@ impl Drop for Busy {
 
 impl Group {
     /// Members that were in the group before, just as they are now, go on with their connections and with what is known about them. Of
-    /// one that is different now, only what was counted stays. `key` is that of the cluster, for sticky sessions.
-    pub fn new(group: &model::Group, names: &Names, key: Option<&hmac::Key>, before: Option<&Self>) -> Self {
+    /// one that is different now, only what was counted stays. `key` is that of the cluster, for sticky sessions. Without `names`, the
+    /// address came with a request.
+    pub fn new(group: &model::Group, names: Option<&Names>, key: Option<&hmac::Key>, before: Option<&Self>) -> Self {
         let mut before = before.map_or_else(Vec::new, |before| before.members.clone());
         let queue = group.members.iter().any(|member| member.limit > 0).then(|| Queue::of(&group.name));
         let members = group.members.iter().map(|member| {
@@ -812,6 +829,11 @@ impl Group {
             }
             all.clear();
         }
+    }
+
+    /// Whether the names of its members have led somewhere, if they came with a request.
+    pub fn is_found(&self) -> bool {
+        self.members.iter().all(|member| member.is_found())
     }
 
     pub fn members(&self) -> &[Rc<Member>] {
@@ -1042,8 +1064,8 @@ pub fn with_port(address: String) -> String {
     if has_port || address.starts_with("unix:") { address } else { address + ":443" }
 }
 
-/// A group with one address.
-pub fn single(text: &str, names: &Names) -> Option<Group> {
+/// A group with one address, which came with a request.
+pub fn single(text: &str) -> Option<Group> {
     let address = text;
     let address = if let Some(path) = address.strip_prefix("unix:") {
         model::Address::Unix(path.into())
@@ -1065,7 +1087,7 @@ pub fn single(text: &str, names: &Names) -> Option<Group> {
     };
     let name = text.to_owned();
     let group = model::Group { name, members: vec![member], keep: 64, keep_time: Duration::from_secs(60), ..Default::default() };
-    Some(Group::new(&group, names, None, None))
+    Some(Group::new(&group, None, None, None))
 }
 
 #[cfg(test)]
@@ -1093,7 +1115,7 @@ mod tests {
             slow_start: Duration::from_millis(slow),
         };
         let members = members.iter().enumerate().map(member).collect();
-        Group::new(&model::Group { name: name.to_owned(), members, pick, ..model::Group::default() }, &Names::default(), None, None)
+        Group::new(&model::Group { name: name.to_owned(), members, pick, ..model::Group::default() }, None, None, None)
     }
 
     #[test]
@@ -1107,7 +1129,7 @@ mod tests {
         async fn replace() -> (usize, usize) {
             let before = task_count();
             for _ in 0..32 {
-                let group = single("127.0.0.1:8077", &Names::default()).unwrap();
+                let group = single("127.0.0.1:8077").unwrap();
                 let member = &group.members[0];
                 let (_peer, own) = UnixStream::pair().unwrap();
                 own.set_nonblocking(true).unwrap();
@@ -1152,7 +1174,7 @@ mod tests {
             peer
         }
         async fn use_again() -> [bool; 5] {
-            let group = single("127.0.0.1:8077", &Names::default()).unwrap();
+            let group = single("127.0.0.1:8077").unwrap();
             let member = &group.members[0];
             let is_there = || member.used(&Contact::default()).is_some();
             let _quiet = kept(member).await;

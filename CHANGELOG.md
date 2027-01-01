@@ -597,6 +597,8 @@ An examination before this version led to further changes:
   in the folder of the site are mistakes.
 - **Limits:** a connection that never takes its answers, a body that hardly moves and a client that ignores the end of its connection are
   ended. One address can hold an eighth of the places for HTTP/3. Bodies that wait for the firewall have a common limit in memory.
+- **Addresses from the request:** with `app {host}:8080` and similar lines, a name whose DNS answered slowly stopped all other requests of the
+  same worker for up to 10 seconds. Now only the requests for [this name](docs/applications.md#an-address-that-depends-on-the-request) wait.
 - **Configurations of nginx:** a `location /docs` with `root` also sends `/docs.html` and other files whose names begin like it.
 - **WebDAV:** of two uploads for the same version of a file, only one succeeds. A replaced file keeps its permissions, and a
   folder that is replaced stays in place until the new one is complete.

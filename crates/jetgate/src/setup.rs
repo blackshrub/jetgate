@@ -979,7 +979,7 @@ impl Setup {
         let key = live.mates.as_ref().map(|mates| &mates.sticky);
         let groups = live.config.groups.iter().map(|group| {
             let same = before.and_then(|before| before.groups.iter().zip(&before.config().groups).find(|(_, old)| old.name == group.name));
-            let group = Group::new(group, &live.lookup, key, same.map(|(group, _)| &**group));
+            let group = Group::new(group, Some(&live.lookup), key, same.map(|(group, _)| &**group));
             if same.is_none() {
                 group.start_at(worker);
             }
@@ -1122,9 +1122,13 @@ impl Setup {
             return Some(group.clone());
         }
         if others.len() > 1000 {
-            others.clear();
+            // Made-up names that lead nowhere must not push out those that visitors use.
+            others.retain(|_, group| group.is_found());
+            if others.len() > 1000 {
+                others.clear();
+            }
         }
-        let group = Rc::new(application::single(&address, &self.live.lookup)?);
+        let group = Rc::new(application::single(&address)?);
         others.insert(address, group.clone());
         Some(group)
     }

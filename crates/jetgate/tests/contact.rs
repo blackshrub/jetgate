@@ -3,8 +3,11 @@ mod common;
 
 use common::{authority::*, calls::*, *};
 use std::{
+    fs,
     io::{BufRead, BufReader, Write},
     net::{SocketAddr, TcpListener, TcpStream},
+    path::Path,
+    process::{self, Command, Stdio},
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -204,4 +207,30 @@ fn a_check_says_that_nobody_is_behind_it() {
         }
         assert!(door.seen.lock().unwrap().iter().all(|line| line.starts_with(&wanted)));
     }
+}
+
+/// In a network of its own, whose DNS never answers. Without the rights for that, nothing is tested.
+#[test]
+fn a_name_that_is_looked_up_for_one_visitor_holds_nobody_else_up() {
+    let has_rights = |flags: &&str| Command::new("unshare").args([flags, "true"]).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    let Some(flags) = ["-nm", "-rnm"].into_iter().find(has_rights) else { return };
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("names-{}", process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("resolv.conf"), "nameserver 10.9.9.9\n").unwrap();
+    let sites =
+        "http://*.example.com:8080 {\n rules off\n app {host}:9002\n}\nhttp://quick.test:8080 {\n rules off\n respond 200 \"at once\"\n}\n";
+    fs::write(folder.join("jetgate.conf"), format!("workers 1\n{sites}")).unwrap();
+    let script = "ip link set lo up && ip route add 10.9.9.9 dev lo && mount --bind \"$2/resolv.conf\" /etc/resolv.conf || exit 9
+        \"$1\" \"$2\" 2> \"$2/log\" & server=$!
+        ask() { curl -s -m \"$1\" -H \"Host: $2\" http://127.0.0.1:8080/; }
+        for n in $(seq 600); do ask 1 quick.test > /dev/null && break; sleep 0.05; done
+        for n in 1 2 3; do ask 20 \"slow$n.example.com\" > /dev/null & done
+        sleep 0.5; ask 2 quick.test; echo \" $?\"
+        kill -9 $server";
+    let mut command = Command::new("unshare");
+    command.args([flags, "bash", "-c", script, "bash", env!("CARGO_BIN_EXE_jetgate")]).arg(&folder);
+    let output = command.env("JETGATE_STATE", folder.join("state")).output().unwrap();
+    let log = fs::read_to_string(folder.join("log")).unwrap_or_default();
+    fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "at once 0\n", "{} {log}", String::from_utf8_lossy(&output.stderr));
 }
