@@ -66,6 +66,7 @@ is $code 130
 has /said 'Nothing was changed'
 code=0; ask 'domain=>shop.example.com\r' 'show?=>\r' 'files=>\r' 'ahead=>\x1b[B\r' -- jetgate setup >/said || code=$?
 is $code 1
+has /said 'Nothing was changed.'
 untouched
 [ ! -e /var/www/shop.example.com ] || fail 'the folder is there'
 is "$(systemctl is-active jetgate)" inactive

@@ -736,6 +736,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   also offer `-q` after `jetgate check`.
 - [`jetgate setup` and `jetgate switch`](docs/install.md) check that the configuration loads every new site file.
   If it leaves one out, the command undoes its changes and shows how to include the file.
+- The [setup test](docs/install.md#check-a-package) checks the message after a final 'No'. Its terminal now sends UTF-8
+  text as typed, leaves the last line as it was and stops a command that exceeds the two-minute limit.
 - [Package builds and checks](docs/install.md#check-a-package) reject unknown targets and images before starting work.
   Upgrade checks use fresh packages when the programs are available and report missing packages.
   The container image lists both licenses. The manual and package description name the default firewall.

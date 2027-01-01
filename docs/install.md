@@ -222,6 +222,11 @@ cargo metadata --frozen --manifest-path bench/compare/Cargo.toml --format-versio
 
 ### Check a package
 
+To test the questions in `jetgate setup`, run `packaging/try-setup.sh PROGRAM leave` with the path of the program on a Linux
+machine with Docker. This checks that an interruption or a final 'No' leaves the configuration untouched. The test terminal
+accepts UTF-8 input and keeps the final line as printed. If the program has not finished after 120 seconds, the terminal
+shows the output so far and exits with status 124.
+
 For example, `packaging/build.sh programs x86_64-gnu` builds the program for Linux on x86-64 with glibc.
 After [building the packages](../packaging/build.sh), run `packaging/try.sh debian:12` to check installation, an upgrade
 under load and removal in a fresh Docker container. To check installation from a package repository, use
