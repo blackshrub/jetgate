@@ -431,6 +431,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Reliability and HTTP
 
+- [Folder listings](docs/access.md#folder-listings) and [built-in errors](docs/errors.md#default-responses) now respect the weights in
+  `Accept`. A client that prefers JSON to HTML receives JSON even when it lists HTML first.
 - A [cluster server](docs/cluster.md#failures) now remembers a purge that arrives before the first count from its sender.
   A change in the order of the messages could cause the server to clear all its caches.
 
@@ -479,6 +481,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   The gRPC test also verifies that the expected server returns to service.
 - Conditional requests use entity tags before dates. A client that already has the file can receive a 304 even if its copy is newer than
   the file on the server. Range requests with a different validator return the entire file.
+- [`charset utf-8`](docs/headers.md#character-encoding) no longer adds a second encoding to the `Content-Type` of a file when its type
+  already specifies one with a capital letter, as in `Charset=koi8-r`.
 - The [cache](docs/cache.md#time-to-live) accounts for time already spent in other caches and respects the revalidation required by
   `s-maxage`. A successful revalidation starts a new age calculation.
 - `respond` omits content for 204, 205 and 304. The configuration check rejects an interim status as a final response.
@@ -503,6 +507,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   remaining headers use the configured response timeout.
 - A cache purge counts each stored variant once, even when it is present both in memory and on disk.
 - WebDAV reports all active shared locks. A shallow copy of a folder preserves its properties without copying its children.
+- [WebDAV](docs/drive.md#compatibility) now accepts requests that explicitly declare the standard namespace for the `xml` prefix.
 - **WebDAV:** a file with 128 or more properties lost all of them, although the program that stored them received status 200. Now only their size
   counts, [60,000 bytes per file](docs/drive.md#limits). Properties that version 1.0.0 no longer showed appear again if no program has changed
   the properties of the file since.

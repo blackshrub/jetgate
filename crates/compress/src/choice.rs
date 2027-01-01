@@ -67,7 +67,7 @@ pub fn wanted<'a>(accept: impl Iterator<Item = &'a [u8]>, offered: Codings) -> C
 }
 
 /// Reads `q=0.8` in thousandths. What cannot be read is not wanted.
-fn quality(part: &[u8]) -> Option<u16> {
+pub fn quality(part: &[u8]) -> Option<u16> {
     let [b'q' | b'Q', rest @ ..] = part else { return None };
     let value = rest.trim_ascii_start().strip_prefix(b"=")?.trim_ascii_start();
     let digit = |at: usize| value.get(at).map_or(Some(0), |c| c.is_ascii_digit().then(|| u16::from(c - b'0')));

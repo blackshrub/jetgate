@@ -302,6 +302,23 @@ pub fn values<'a>(lines: &'a [u8], name: &'a [u8]) -> impl Iterator<Item = &'a [
     lines.split(|&c| c == b'\n').filter_map(move |line| value(line, name))
 }
 
+/// Commas and semicolons inside a quoted parameter belong to its value.
+pub fn separate(value: &[u8], delimiter: u8) -> impl Iterator<Item = &[u8]> {
+    let (mut quoted, mut escaped) = (false, false);
+    value.split(move |&c| {
+        if escaped {
+            escaped = false;
+        } else if c == b'"' {
+            quoted = !quoted;
+        } else if quoted {
+            escaped = c == b'\\';
+        } else {
+            return c == delimiter;
+        }
+        false
+    })
+}
+
 /// The headers of an answer, wherever they are.
 pub trait Headers {
     /// All values of this one.

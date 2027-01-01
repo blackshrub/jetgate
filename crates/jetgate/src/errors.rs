@@ -1,6 +1,9 @@
 //! What people read who get an error instead of a page: what has happened, whether it is their fault, and what to do now. A site with
 //! pages of its own for errors never shows this one. Programs get it in their own form.
-use crate::{http, known::Known};
+use crate::{
+    http,
+    known::{Format, Known},
+};
 
 const PAGE: &str = include_str!("errors.html");
 
@@ -388,10 +391,11 @@ fn pick<'a>(lists: impl Iterator<Item = &'a [u8]>) -> Lang {
 pub fn text(known: &Known, status: u16, event: Option<u64>) -> (&'static str, String) {
     let reason = http::reason(status);
     // Behind a request that cannot be read there is mostly a browser, with cookies that have become too large.
-    if known.method().is_empty() || known.accepts(|kind| kind.eq_ignore_ascii_case(b"text/html")) {
+    let format = if known.method().is_empty() { Format::Html } else { known.preferred(Format::Plain) };
+    if format == Format::Html {
         return ("text/html; charset=utf-8", page(known, status, event));
     }
-    if known.accepts(|kind| kind.to_ascii_lowercase().ends_with(b"json")) {
+    if format == Format::Json {
         // RFC 9457.
         let event = event.map(|event| format!(",\"number\":\"{event}\"")).unwrap_or_default();
         return ("application/problem+json", format!("{{\"title\":\"{reason}\",\"status\":{status}{event}}}\n"));

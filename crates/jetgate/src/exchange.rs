@@ -62,7 +62,7 @@ mod ahead;
 mod beside;
 mod bound;
 mod cached;
-mod charset;
+pub mod charset;
 mod cookies;
 pub mod drive;
 pub mod fault;

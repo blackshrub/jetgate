@@ -28,6 +28,9 @@ jetgate chooses the response format from the request's `Accept` header.
 
 - **All other clients**, such as `curl`, receive one line of text: `404 Not Found`.
 
+When a client asks for several formats, jetgate uses the weights in `Accept`. For example,
+`Accept: application/json, text/html;q=0` requests a JSON error and rules out HTML.
+
 jetgate passes through error responses from the application unchanged.
 [When something is wrong](help.md) explains where to look for the cause of each status code.
 

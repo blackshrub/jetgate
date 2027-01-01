@@ -1,6 +1,7 @@
 //! Turns texts in another encoding into UTF-8.
 use super::fault;
 use crate::{
+    http,
     known::Known,
     part::{Part, Text},
     route,
@@ -39,10 +40,13 @@ pub fn decode(decoder: &mut Decoder, part: Part, is_last: bool) -> Part {
 
 /// Where a type says how its text is written.
 pub fn stated(kind: &[u8]) -> Option<Range<usize>> {
-    let name = kind.windows(8).position(|word| word.eq_ignore_ascii_case(b"charset="))? + 8;
-    let start = name + usize::from(kind.get(name) == Some(&b'"'));
-    let length = kind[start..].iter().take_while(|c| !matches!(c, b';' | b'"' | b' ' | b'\t')).count();
-    Some(start..start + length)
+    let value = http::separate(kind, b';').skip(1).find_map(|part| {
+        let at = part.iter().position(|&c| c == b'=')?;
+        part[..at].trim_ascii().eq_ignore_ascii_case(b"charset").then(|| part[at + 1..].trim_ascii())
+    })?;
+    let value = value.strip_prefix(b"\"").and_then(|quoted| quoted.strip_suffix(b"\"")).unwrap_or(value);
+    let start = value.as_ptr() as usize - kind.as_ptr() as usize;
+    Some(start..start + value.len())
 }
 
 #[cfg(test)]

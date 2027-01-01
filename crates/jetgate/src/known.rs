@@ -36,6 +36,14 @@ use tls::Identity;
 
 pub mod again;
 
+/// The forms of a folder listing or a built-in error.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Html,
+    Json,
+    Plain,
+}
+
 /// What is known about a connection.
 #[derive(Clone)]
 pub struct Visitor {
@@ -1239,9 +1247,42 @@ impl<'s> Known<'s> {
         from
     }
 
-    /// Whether the visitor accepts a type like this by its name.
-    pub fn accepts(&self, is_it: impl Fn(&[u8]) -> bool) -> bool {
-        self.header(b"accept").any(|list| list.split(|&c| c == b',').map(config::types::bare).any(&is_it))
+    /// A listing offers HTML and JSON. Errors also offer plain text, their default.
+    pub fn preferred(&self, default: Format) -> Format {
+        let (mut html, mut json, mut plain, mut related) = (None, None, None, None);
+        let (mut text, mut application, mut any) = (None, None, None);
+        let name: &[u8] = if default == Format::Plain { b"application/problem+json" } else { b"application/json" };
+        for item in self.header(b"accept").flat_map(|list| http::separate(list, b',')) {
+            let mut parts = http::separate(item, b';');
+            let kind = parts.next().unwrap_or_default().trim_ascii();
+            let weight = match kind {
+                b"*/*" => &mut any,
+                _ if kind.eq_ignore_ascii_case(b"text/*") => &mut text,
+                _ if kind.eq_ignore_ascii_case(b"application/*") => &mut application,
+                _ if kind.eq_ignore_ascii_case(b"text/html") => &mut html,
+                _ if kind.eq_ignore_ascii_case(b"text/plain") => &mut plain,
+                _ if kind.eq_ignore_ascii_case(name) => &mut json,
+                _ if kind.last_chunk::<4>().is_some_and(|end| end.eq_ignore_ascii_case(b"json")) => &mut related,
+                _ => continue,
+            };
+            let q = parts.find_map(|part| compress::quality(part.trim_ascii())).unwrap_or(1000);
+            *weight = (*weight).max(Some(q));
+        }
+        // A named type overrides a wildcard, even at zero. For equal weights prefer the more specific request.
+        let score = |exact: Option<u16>, group: Option<u16>| match (exact, group) {
+            (Some(q), _) => (q, 2),
+            (_, Some(q)) => (q, 1),
+            _ => (any.unwrap_or(0), 0),
+        };
+        let html = score(html, text);
+        let json = score(json.or(related), application);
+        if html.0 == 0 && json.0 == 0 || default == Format::Plain && score(plain, text) >= html.max(json) {
+            default
+        } else if json > html {
+            Format::Json
+        } else {
+            Format::Html
+        }
     }
 
     /// The file that belongs to a path. Nothing if the block has no folder.

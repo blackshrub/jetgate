@@ -1503,9 +1503,12 @@ pub fn kind_or<'s>(settings: &'s Settings, path: &[u8], other: &'s str) -> &'s s
 
 /// Writes the type of what is sent, with its alphabet if it is a text.
 pub fn write_kind(settings: &Settings, path: &[u8], other: &str, out: &mut Vec<u8>) {
-    let kind = kind_or(settings, path, other);
-    [b"content-type: ", kind.as_bytes()].iter().for_each(|part| out.extend_from_slice(part));
-    if let Some(charset) = settings.charset.as_ref().filter(|_| has_charset(kind.as_bytes()) && !kind.contains("charset=")) {
+    let kind = kind_or(settings, path, other).as_bytes();
+    [b"content-type: ", kind].iter().for_each(|part| out.extend_from_slice(part));
+    if let Some(charset) = &settings.charset
+        && has_charset(kind)
+        && exchange::charset::stated(kind).is_none()
+    {
         [b"; charset=", charset.as_bytes()].iter().for_each(|part| out.extend_from_slice(part));
     }
     out.extend_from_slice(b"\r\n");

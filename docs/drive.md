@@ -142,6 +142,9 @@ copy or move. Whole folders can then not be copied, moved, deleted or locked, an
 
 ## Compatibility
 
+When a program sets a property with `PROPPATCH`, jetgate keeps its language even if `xml:lang` appears on a parent element.
+The program may include `xmlns:xml="http://www.w3.org/XML/1998/namespace"` or leave it out.
+
 With the firewall enabled, jetgate passes all 104 tests in the public litmus suite. Tests also cover rclone and cadaver. Automated
 tests reproduce requests from Explorer, Finder and Microsoft Office. The three applications themselves remain untested.
 

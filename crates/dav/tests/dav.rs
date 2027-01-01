@@ -519,6 +519,21 @@ fn properties_come_back_as_they_were() {
     }
 }
 
+#[test]
+fn the_xml_prefix_declaration_is_optional() {
+    for declaration in ["", r#" xmlns:xml="http://www.w3.org/XML/1998/namespace""#] {
+        let body = format!(
+            r#"<D:propertyupdate xmlns:D="DAV:"{declaration} xml:lang="de">
+            <D:set><D:prop><title xmlns="urn:x">Reise</title></D:prop></D:set></D:propertyupdate>"#
+        );
+        let mut own = Properties::new();
+        own.change(proppatch(body.as_bytes()).unwrap());
+        let kept = own.write();
+        assert_eq!(kept, br#"<title xml:lang="de" xmlns="urn:x">Reise</title>"#);
+        assert_eq!(Properties::read(&kept), own);
+    }
+}
+
 /// A file may have more properties than one request can name. All of them come back, and quickly.
 #[test]
 fn a_file_keeps_many_properties() {

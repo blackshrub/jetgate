@@ -115,6 +115,17 @@ fn files_leave_as_utf_8() {
         has(&head, &["content-type: text/html; charset=utf-8\r\n"]);
         assert!(head.ends_with("\r\n\r\n") && !head.contains(&format!("content-length: {}\r\n", files[0].1.len())), "{head}");
     }
+    // Without conversion the file keeps the encoding in its type, however the parameter is capitalized.
+    let server = Server::with(
+        &format!(
+            "example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles {}\ntype \"text/html; Charset=koi8-r\" koi\ncharset utf-8\n}}\n",
+            folder.display()
+        ),
+        &[],
+    );
+    let (head, body) = get(&server, "/own.koi", "");
+    has(&head, &["content-type: text/html; charset=koi8-r\r\n"]);
+    assert_eq!(body, written("koi8-r", RUSSIAN));
     fs::remove_dir_all(&folder).unwrap();
 }
 

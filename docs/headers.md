@@ -61,6 +61,8 @@ days.
 `charset utf-8` adds the encoding to the content type of texts that do not state one. This applies to files and to the responses of an
 application. Without an encoding, a browser may guess and display `Ã©` instead of `é`.
 
+For example, with `type "text/html; Charset=koi8-r" koi`, a `.koi` file keeps its encoding. jetgate recognizes both `Charset` and `charset`.
+
 ### Texts in another encoding
 
 Older sites have files or applications in windows-1251, iso-8859-1, shift_jis or gbk. One line delivers these texts as UTF-8:

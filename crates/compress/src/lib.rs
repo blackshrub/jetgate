@@ -17,7 +17,7 @@ mod unzip;
 mod window;
 mod zstd;
 
-pub use choice::{Codings, wanted};
+pub use choice::{Codings, quality, wanted};
 pub use common::Common;
 pub use learn::learn;
 use std::sync::Arc;

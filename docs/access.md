@@ -878,6 +878,9 @@ example.com {
 | `list json` | Sends JSON to everybody. |
 | `list off` | Sends no listing. This is the default. |
 
+With `list on`, jetgate uses the weights in `Accept` to choose a format. For example,
+`Accept: text/html;q=0.2, application/json;q=0.8` selects JSON. If the client names both with equal weights, it gets HTML.
+
 The JSON is an array with one object for each entry: `name`, `type` (`directory` or `file`), `mtime` and, for a file, `size` in bytes.
 
 The rules for the files of a folder also apply to its listing. If the files require authentication, so does the listing. It leaves out:

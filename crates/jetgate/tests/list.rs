@@ -93,8 +93,22 @@ fn programs_get_json() {
         format!("[\n{{\"name\":\"b\",\"type\":\"directory\",{time}}},\n{{\"name\":\"1.txt\",\"type\":\"file\",{time},\"size\":3}}\n]\n");
     let answer = ask(&server, "/a/", JSON);
     assert!(answer.ends_with(&all), "{answer}");
-    // Whoever can show a page gets one, and so does somebody who does not say.
-    for accept in ["Accept: text/html, application/json;q=0.5\r\n", "Accept: */*\r\n", ""] {
+    for accept in [
+        "Accept: application/json, text/html;q=0\r\n",
+        "Accept: text/html;q=0.2\r\nAccept: Application/JSON;Q=0.8\r\n",
+        "Accept: */*, text/html;q=0\r\n",
+        "Accept: application/json;profile=\"a;q=0,b\", text/html;q=0.5\r\n",
+    ] {
+        assert!(ask(&server, "/a/", accept).ends_with(&all), "{accept}");
+    }
+    for accept in [
+        "Accept: text/html, application/json;q=0.5\r\n",
+        "Accept: application/json;q=0\r\n",
+        "Accept: application/*, application/json;q=0, text/html;q=0.1\r\n",
+        "Accept: text/html, application/json\r\n",
+        "Accept: */*\r\n",
+        "",
+    ] {
         has(&ask(&server, "/a/", accept), &["\r\ncontent-type: text/html; charset=utf-8\r\n"]);
     }
     has(&ask(&server, "/json/", PAGE), &["\r\ncontent-type: application/json\r\n", "{\"name\":\"1.txt\""]);

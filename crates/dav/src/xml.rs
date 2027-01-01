@@ -11,6 +11,7 @@ const LEVELS: usize = 32;
 const NAMES: usize = 256;
 /// A namespace is written back with each unknown property of each file, so a long one would make an answer huge.
 const LONGEST_SPACE: usize = 256;
+const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
 const BLANK: [char; 3] = [' ', '\t', '\n'];
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -163,6 +164,10 @@ impl<'a> Reader<'a> {
     }
 
     fn declare(&mut self, prefix: &'a str, space: String) -> Result<(), Wrong> {
+        // A document may repeat the built-in declaration of xml.
+        if prefix == "xml" && space == XML_NAMESPACE {
+            return Ok(());
+        }
         // A prefix cannot stand for no namespace, and the two of XML itself are fixed.
         if matches!(prefix, "xml" | "xmlns") || (space.is_empty() && !prefix.is_empty()) || space.len() > LONGEST_SPACE {
             return Err(Wrong::Request);
@@ -175,7 +180,7 @@ impl<'a> Reader<'a> {
         match self.spaces.iter().rev().find(|(own, ..)| *own == prefix) {
             Some((_, space, _)) => Ok(space),
             None if prefix.is_empty() => Ok(""),
-            None if prefix == "xml" => Ok("http://www.w3.org/XML/1998/namespace"),
+            None if prefix == "xml" => Ok(XML_NAMESPACE),
             None => Err(Wrong::Request),
         }
     }

@@ -2,7 +2,7 @@
 use crate::{
     careless, clock,
     exchange::fault,
-    known::Known,
+    known::{Format, Known},
     later::Later,
     links::{self, Rule},
     route,
@@ -130,10 +130,7 @@ pub async fn of(known: &Known<'_>, path: Vec<u8>, place: Vec<u8>) -> Result<Made
         return Err(405);
     }
     let settings = &known.area.settings;
-    let wants_json = || {
-        !known.accepts(|kind| kind.eq_ignore_ascii_case(b"text/html")) && known.accepts(|kind| kind.to_ascii_lowercase().ends_with(b"json"))
-    };
-    let is_json = settings.list == List::Json || wants_json();
+    let is_json = settings.list == List::Json || known.preferred(Format::Html) == Format::Json;
     let (links, from) = (settings.links, known.links_from(known.area));
     let reach = Reach::of(known).ok_or(500_u16)?;
     let shown = String::from_utf8_lossy(&place).into_owned();

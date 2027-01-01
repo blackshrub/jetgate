@@ -140,6 +140,15 @@ fn an_error_page_speaks_the_language_the_browser_asks_for() {
     has(&page("de;q=0.2, en;q=0.9"), &["<html lang=\"en\" dir=\"ltr\">", "There is no page at this address", "Go to the home page"]);
     has(&page("fr, es;q=0.9"), &["<html lang=\"en\" dir=\"ltr\">", "There is no page at this address"]);
     has(&page("de;q=0, en;q=0.5"), &["<html lang=\"en\"", "There is no page at this address"]);
+    for (accept, kind) in [
+        ("text/html;q=0, application/json", "application/problem+json"),
+        ("text/html;q=0.4, application/problem+json;q=0.6", "application/problem+json"),
+        ("text/plain, application/json;q=0.3", "text/plain"),
+        ("application/json;q=0", "text/plain"),
+        ("application/json, application/problem+json;q=0, text/html;q=0.5", "text/html"),
+    ] {
+        has(&ask(&server, "/as/404", &format!("Accept: {accept}\r\n")), &[&format!("content-type: {kind}")]);
+    }
     // Programs get the same answer in every language.
     has(
         &ask(&server, "/as/404", "Accept: application/json\r\nAccept-Language: de\r\n"),
