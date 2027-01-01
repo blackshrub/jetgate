@@ -15,7 +15,7 @@ use crate::{
     smaller::Whole,
     socket::{Either, first_of},
 };
-use config::nginx::value_for_page;
+use config::{nginx::value_for_page, pattern};
 use firewall::pattern::Small;
 use includes::{Limits, Page, Step, Values, Variables};
 use std::{
@@ -417,7 +417,7 @@ async fn fetch(
     plan.next = begin(&mut plan.known, &head, carried, within, &target);
     let mut aside = Aside::for_page(LONGEST_PART);
     let unwanted = std::future::poll_fn(|_| if errand.is_unwanted.get() { Poll::Ready(()) } else { Poll::Pending });
-    let answered = match first_of(pin!(answer(&mut Client::Aside(&mut aside), &mut plan)), pin!(unwanted)).await {
+    let answered = match first_of(pin!(pattern::alone(pin!(answer(&mut Client::Aside(&mut aside), &mut plan)))), pin!(unwanted)).await {
         Either::First(answered) => answered,
         Either::Second(()) => return,
     };

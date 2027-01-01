@@ -732,6 +732,10 @@ http://10.0.0.1:2375 {
 | `file {file} exists` | this file exists; `folder` and `program` look for a folder and for an executable file, `exists {file}` for any of them |
 | `{cookie.session}` | the value is neither empty nor `0`; `{cookie.wp_*}` stands for any cookie whose name begins so |
 
+An expression with look-around or a backreference, such as `^/(?!api/)`, has 5 ms for each value. Ordinary values need a fraction of that. If a
+visitor sends one that takes longer, the response is 500 and the log says so: otherwise a `deny` in this block would be skipped. All other
+expressions read a value only once and have no such limit.
+
 `not` reverses a condition, for example `{method} is not POST` or `not file {file} exists`. `and` joins conditions that all have to be met.
 Paths are compared after their escapes and parts such as `..` have been resolved, so `/containers/json/../create` does not pass this filter.
 

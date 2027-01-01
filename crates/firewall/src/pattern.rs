@@ -2,7 +2,7 @@
 //! pattern can match it.
 use crate::{bits::Mix, bytes::ByteSet};
 use regex_automata::{
-    Input,
+    Anchored, Input,
     hybrid::dfa::DFA,
     meta::{Cache, Config, Regex},
     nfa::thompson::{NFA, State},
@@ -13,14 +13,16 @@ use regex_syntax::{
     hir::{Class, Hir, HirKind, Look},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     hash::BuildHasherDefault,
     ops::Range,
+    rc::Rc,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU32, Ordering::Relaxed},
     },
+    time::{Duration, Instant},
 };
 
 /// A pattern that is compiled when a value needs it first: most values never get past the filter, and hundreds of
@@ -33,7 +35,7 @@ struct Inner {
     text: String,
     number: u32,
     regex: OnceLock<Regex>,
-    extended: Option<pcre2::bytes::Regex>,
+    extended: Option<lookaround::Regex>,
 }
 
 /// The automata that the searches of a thread build as they go, by the number of the pattern.
@@ -151,7 +153,7 @@ impl Pattern {
 
     pub fn is_match(&self, text: &[u8]) -> bool {
         if let Some(rx) = &self.0.extended {
-            return rx.is_match(text).unwrap_or(false);
+            return timed(text.len(), |left| rx.is_match(text, left)).unwrap_or(false);
         }
         let input = Input::new(text).earliest(true);
         self.search(|cache| self.regex().search_half_with(cache, &input)).is_some()
@@ -213,11 +215,49 @@ pub(crate) struct Limits {
 }
 
 /// Only for expressions from the configuration. A request cannot supply a backtracking pattern.
-pub(crate) fn bounded(pattern: &str, limits: Limits) -> Result<pcre2::bytes::Regex, String> {
+pub(crate) fn bounded(pattern: &str, limits: Limits) -> Result<lookaround::Regex, String> {
     let steps = limits.steps.unwrap_or(10_000).min(100_000);
     let depth = limits.depth.unwrap_or(256).min(512);
-    let pattern = format!("(*LIMIT_MATCH={steps})(*LIMIT_DEPTH={depth})(*LIMIT_HEAP=1024){pattern}");
-    pcre2::bytes::RegexBuilder::new().dotall(true).build(&pattern).map_err(|e| e.to_string())
+    lookaround::Regex::new(pattern, false, lookaround::Limits { steps, depth, heap: 1024 })
+}
+
+/// So long the patterns that are not read in one go may take for one request, all together.
+pub(crate) const TIME: Duration = Duration::from_millis(250);
+
+thread_local! {
+    /// What is left of it for the request that this thread reads. Without a request nobody waits for anything.
+    static LEFT: Cell<Duration> = const { Cell::new(Duration::MAX) };
+}
+
+/// Does something for a request whose patterns may still take so long, and says how much is left then.
+pub(crate) fn within<T>(left: &mut Duration, job: impl FnOnce() -> T) -> T {
+    let before = LEFT.replace(*left);
+    let result = job();
+    *left = LEFT.replace(before);
+    result
+}
+
+/// Whether the patterns have taken all the time there is. Then none of them matches any more.
+pub(crate) fn is_over() -> bool {
+    LEFT.get().is_zero()
+}
+
+/// A search in a text of this length. It learns how much time is left. What an ordinary search takes does not count.
+pub(crate) fn timed<T>(length: usize, search: impl FnOnce(Duration) -> Result<T, lookaround::Stop>) -> Result<T, bool> {
+    let left = LEFT.get();
+    if left.is_zero() {
+        return Err(true);
+    }
+    let begin = Instant::now();
+    let result = search(left);
+    let took = begin.elapsed();
+    if matches!(result, Err(lookaround::Stop::Time)) {
+        // The rule would count as one that does not match. So the request ends here, or a long value would get past it.
+        LEFT.set(Duration::ZERO);
+    } else if took > Duration::from_nanos(20_000 + 10 * length as u64) {
+        LEFT.set(left.saturating_sub(took));
+    }
+    result.map_err(|stop| stop != lookaround::Stop::Unfit)
 }
 
 /// The pattern that matches exactly this text.
@@ -244,24 +284,68 @@ impl Small {
         Regex::builder().configure(config).syntax(syntax()).build(&translate(pattern)).ok().map(Self)
     }
 
-    pub(crate) fn matches(&self, value: &[u8], global: bool, mut capture: Option<&mut crate::operator::Capture>) -> bool {
-        let mut found = false;
-        let mut n = 0;
-        for groups in self.0.captures_iter(value) {
-            found = true;
-            let Some(capture) = &mut capture else { break };
+    /// The same for a pattern that comes with a request. One request often asks for it again and again.
+    pub(crate) fn kept(pattern: &[u8]) -> Option<Rc<Self>> {
+        /// Each of them may take half a megabyte.
+        const MOST: usize = 8;
+        type Kept = Vec<(Vec<u8>, Option<Rc<Small>>)>;
+        thread_local!(static KEPT: RefCell<Kept> = const { RefCell::new(Vec::new()) });
+        KEPT.with_borrow_mut(|kept| {
+            if let Some((_, known)) = kept.iter().find(|(text, _)| text == pattern) {
+                return known.clone();
+            }
+            if kept.len() == MOST {
+                kept.remove(0);
+            }
+            let new = Self::new(pattern).map(Rc::new);
+            // Nobody keeps a long text only to know that it is none.
+            if pattern.len() <= 4096 {
+                kept.push((pattern.to_vec(), new.clone()));
+            }
+            new
+        })
+    }
+
+    /// Whether it matches, if there is time enough to find out. Calls `capture` with what the groups have found.
+    pub(crate) fn matches(
+        &self,
+        value: &[u8],
+        global: bool,
+        left: Duration,
+        mut capture: Option<&mut crate::operator::Capture>,
+    ) -> Result<bool, lookaround::Stop> {
+        /// The groups are read once more, and that takes as long as both are large.
+        const GROUPS: usize = 2 << 30;
+        let (begin, mut end) = (Instant::now(), value.len().min(4096));
+        while !self.0.is_match(Input::new(value).range(..end)) {
+            if end == value.len() {
+                return Ok(false);
+            }
+            // The next part is twice as long. Nobody can end a search that has begun.
+            end = value.len().min(2 * end);
+            if begin.elapsed() * 4 > left {
+                return Err(lookaround::Stop::Limit);
+            }
+        }
+        let Some(capture) = &mut capture else { return Ok(true) };
+        let (size, mut groups, mut n) = (self.0.memory_usage(), self.0.create_captures(), 0);
+        for found in self.0.find_iter(value) {
+            if size.saturating_mul(found.len()) > GROUPS || begin.elapsed() * 2 > left {
+                return Err(lookaround::Stop::Limit);
+            }
+            self.0.search_captures(&Input::new(value).range(found.range()).anchored(Anchored::Yes), &mut groups);
             for span in groups.iter().flatten() {
                 capture(n, &value[span.range()]);
                 n += 1;
                 if n == Pattern::GROUPS {
-                    return true;
+                    return Ok(true);
                 }
             }
             if !global {
                 break;
             }
         }
-        found
+        Ok(true)
     }
 
     /// What the pattern and each of its groups have found, if it fits.

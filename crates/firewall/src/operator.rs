@@ -52,8 +52,9 @@ type Check = fn(&[u8]) -> bool;
 
 /// Expressions which use lookaround, UTF or an explicit limit are kept separate from the linear engine.
 pub struct Bounded {
-    first: pcre2::bytes::Regex,
-    retry: Option<pcre2::bytes::Regex>,
+    regex: lookaround::Regex,
+    /// Every match counts, not only the first one.
+    global: bool,
     check: Option<Check>,
     step: bool,
     utf: bool,
@@ -61,28 +62,26 @@ pub struct Bounded {
 
 impl Bounded {
     fn compile(pattern: &str, limits: pattern::Limits, check: Option<Check>, global: bool) -> Result<Operator, String> {
-        let first = pattern::bounded(pattern, limits)?;
-        let retry = global.then(|| pattern::bounded(&format!("(*NOTEMPTY_ATSTART){pattern}"), limits)).transpose()?;
+        let regex = pattern::bounded(pattern, limits)?;
         // These patterns can skip valid candidates, or reset the reported start.
         let step = check.is_some() && [r"\K", r"\G", "(*SKIP", "(*COMMIT", "(*PRUNE"].iter().any(|s| pattern.contains(s));
         let utf = pattern.starts_with("(*UTF");
-        Ok(Operator::Bounded(Box::new(Self { first, retry, check, step, utf })))
+        Ok(Operator::Bounded(Box::new(Self { regex, global, check, step, utf })))
     }
 
     fn matches(&self, value: &[u8], mut capture: Option<&mut Capture>) -> Result<bool, bool> {
         if value.len() > 1 << 20 {
             return Err(true);
         }
-        let mut loc = self.first.capture_locations();
+        let mut found = self.regex.room();
         let (mut at, mut n, mut retry) = (0, 0, false);
         for _ in 0..1024 {
             if self.utf && value.get(at).is_some_and(|b| b & 0xc0 == 0x80) {
                 at += 1;
                 continue;
             }
-            let rx = if retry { self.retry.as_ref().unwrap_or(&self.first) } else { &self.first };
-            let m = rx.captures_read_at(&mut loc, value, at).map_err(|e| matches!(e.code(), -47 | -53 | -63))?;
-            let Some(m) = m else {
+            pattern::timed(value.len(), |left| self.regex.find(&mut found, value, at, retry, left))?;
+            let Some(m) = found.get(0) else {
                 if self.step && at < value.len() {
                     at += 1;
                     continue;
@@ -90,40 +89,40 @@ impl Bounded {
                 return Ok(n > 0);
             };
             // Resetting the start inside a lookbehind can point before the requested offset.
-            if m.start() < at || m.end() < m.start() || m.end() > value.len() {
+            if m.start < at || m.end < m.start || m.end > value.len() {
                 return Err(false);
             }
-            let group = |i| loc.get(i).and_then(|(a, b)| value.get(a..b));
+            let group = |i| found.get(i).and_then(|place| value.get(place));
             if let Some(check) = self.check {
-                if let Some(found) = (0..loc.len()).rev().filter_map(group).find(|s| check(s)) {
+                if let Some(right) = (0..found.len()).rev().filter_map(group).find(|s| check(s)) {
                     if let Some(capture) = capture {
-                        capture(0, found);
+                        capture(0, right);
                     }
                     return Ok(true);
                 }
-                at = if self.step { at + 1 } else { m.start() + 1 };
+                at = if self.step { at + 1 } else { m.start + 1 };
                 if at > value.len() {
                     return Ok(false);
                 }
                 continue;
             }
             let Some(capture) = &mut capture else { return Ok(true) };
-            for bytes in (0..loc.len()).filter_map(group) {
+            for bytes in (0..found.len()).filter_map(group) {
                 capture(n, bytes);
                 n += 1;
                 if n == Pattern::GROUPS {
                     return Ok(true);
                 }
             }
-            if self.retry.is_none() || m.end() == value.len() {
+            if !self.global || m.end == value.len() {
                 return Ok(true);
             }
             // Retry a zero-width match at the same offset once, excluding that empty alternative.
-            if retry && m.end() == at {
+            if retry && m.end == at {
                 return Err(false);
             }
-            retry = m.start() == m.end();
-            at = m.end();
+            retry = m.start == m.end;
+            at = m.end;
         }
         Err(true)
     }
@@ -348,7 +347,8 @@ impl Operator {
             Self::Dynamic(template, global) => {
                 let mut text = Vec::new();
                 expand(template, &mut text);
-                Ok(pattern::Small::new(&text).ok_or(false)?.matches(value, *global, capture))
+                let small = pattern::timed(0, |_| Ok(pattern::Small::kept(&text)))?.ok_or(false)?;
+                pattern::timed(value.len(), |left| small.matches(value, *global, left, capture))
             }
             Self::Bounded(rx) => rx.matches(value, capture),
             _ => Ok(self.matches(value, expand, capture)),

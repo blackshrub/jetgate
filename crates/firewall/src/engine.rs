@@ -9,7 +9,7 @@ use crate::{
     memo::Memo,
     memory::{Facts, Kept, Memory, Opened},
     operator::Operator,
-    pattern::Pattern,
+    pattern::{self, Pattern},
     program::{Change, Control, Link, Mode, Name, Outcome, PHASES, Pick, Processor, Program, Remember, Rule, SetVar, Target},
     secret,
     template::{Names, Piece, Template, number},
@@ -307,6 +307,8 @@ pub struct Inspection {
     body_length: usize,
     uploads: Vec<Arc<tempfile::NamedTempFile>>,
     inspections: crate::inspect::Budget,
+    /// How long the patterns that take time may still take.
+    pattern_time: Duration,
     script_calls: u8,
     script_error: bool,
     regex_error: bool,
@@ -390,6 +392,7 @@ impl Default for Inspection {
             body_length: 0,
             uploads: Vec::new(),
             inspections: Default::default(),
+            pattern_time: pattern::TIME,
             script_calls: 0,
             script_error: false,
             regex_error: false,
@@ -472,6 +475,7 @@ pub struct Firewall {
     id: u64,
     about_kinds: Vec<usize>,
     about_files: Vec<usize>,
+    slow: [bool; PHASES + 1],
     /// What outlives a request, and the number under which these rules keep it there.
     memory: Option<(Arc<Memory>, u64)>,
 }
@@ -503,7 +507,11 @@ impl Firewall {
             program.rules.iter().enumerate().filter(is_one).map(|(at, _)| at).collect()
         });
         let id = COUNT.fetch_add(1, Relaxed);
-        let mut f = Self { short: full.clone(), full, program, fold, id, about_kinds, about_files, memory: None };
+        let has_slow = |phase: usize| {
+            phase > 0 && program.rules[program.starts[phase - 1]..program.starts[phase]].iter().any(|rule| rule.links.iter().any(is_slow))
+        };
+        let slow = std::array::from_fn(has_slow);
+        let mut f = Self { short: full.clone(), full, program, fold, id, about_kinds, about_files, slow, memory: None };
         if shortcuts {
             f.fold = Fold::new(&f);
             f.short = filters(&f.program, &f.fold);
@@ -512,6 +520,12 @@ impl Firewall {
         f.worker();
         Pattern::forget();
         f
+    }
+
+    /// Whether rules of this phase can take long for one value: they run a script or a program, look around themselves, or read a pattern that
+    /// comes with the request. Nobody else should wait for that.
+    pub fn is_slow(&self, phase: usize) -> bool {
+        self.slow[phase]
     }
 
     /// Lets rules know a visitor again who comes back. Without a memory, collections live as long as the request.
@@ -730,7 +744,9 @@ impl Firewall {
             t.answered = true;
             t.forget_scans();
         }
-        let verdict = self.rules(w, t, phase, start, end);
+        let mut left = t.pattern_time;
+        let verdict = pattern::within(&mut left, || self.rules(w, t, phase, start, end));
+        t.pattern_time = left;
         t.at = end;
         if t.arena.len() < FULL || t.mode != Mode::On || phase == 5 {
             return verdict;
@@ -752,6 +768,15 @@ impl Firewall {
                     403,
                     "too much of the request resembles an attack to read all of it. An address that has to take it needs \"rules off\"",
                 );
+                if t.mode == Mode::On {
+                    return verdict;
+                }
+                t.would_deny = true;
+            }
+            if pattern::is_over() && phase != 5 {
+                let why = "the patterns of your own rules take too long for this request. Patterns without look-around, and without a \
+                           part of the request in them, are always fast";
+                let verdict = t.refuse(403, why);
                 if t.mode == Mode::On {
                     return verdict;
                 }
@@ -1135,6 +1160,13 @@ fn lists(targets: &[Target], var: Var, name: &[u8]) -> bool {
     targets.iter().any(|t| t.var == var && picks(t, name))
 }
 
+fn is_slow(link: &Link) -> bool {
+    let is_extended = |t: &Target| matches!(&t.pick, Some(Pick::Pattern(r) | Pick::Slots(r, _)) if r.extended());
+    matches!(link.operator, Operator::Script(_) | Operator::Inspect(_) | Operator::Dynamic(..) | Operator::Bounded(_))
+        || !link.exec.is_empty()
+        || link.targets.iter().chain(&link.hidden).any(is_extended)
+}
+
 /// Whether the key of a target allows `name`.
 fn picks(target: &Target, name: &[u8]) -> bool {
     match &target.pick {
@@ -1191,6 +1223,7 @@ impl Inspection {
         self.body_length = 0;
         self.uploads.clear();
         self.inspections = Default::default();
+        self.pattern_time = pattern::TIME;
         self.script_calls = 0;
         self.script_error = false;
         self.regex_error = false;
@@ -2751,7 +2784,7 @@ fn origin_form<'a>(target: &'a [u8], method: &[u8]) -> Cow<'a, [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::program::load_text;
+    use crate::program::{load, load_text};
     use std::path::Path;
 
     fn head<'a>(headers: &'a [(&'a [u8], &'a [u8])]) -> Request<'a> {
@@ -3253,6 +3286,78 @@ mod tests {
         let rules = "SecRequestBodyNoFilesLimit 100000000\nSecRule REQUEST_BODY|ARGS nothing \"id:1,phase:2,pass\"\n";
         assert_eq!(send(rules, "/", &body, b"").0[1], Verdict::Deny(413));
         assert_eq!(send(&rules.replace("REQUEST_BODY|", ""), "/", &body, b"").0[1], Verdict::Pass);
+    }
+
+    /// PCRE2 itself would read each of these for seconds or minutes.
+    #[test]
+    fn patterns_of_the_administrator_end_in_time() {
+        let runs = [vec![b'a'; 4000], vec![b'!']].concat().repeat(60);
+        let bodies = [[b"a=".to_vec(), vec![b'a'; 900_000], b"!%3D".to_vec()].concat(), [b"a=", &runs[..], b"%3D"].concat()];
+        for (pattern, body) in [(r"(?!x)\w+=", &bodies[0]), (r"\w+(?!x)=", &bodies[1]), (r"(?:\w+ ?)+(?!x)=", &bodies[1])] {
+            let rules = format!("SecRule ARGS \"@rx {pattern}\" \"id:1,phase:2,deny,status:406\"");
+            let begin = Instant::now();
+            let (verdicts, _, t) = send(&rules, "/", body, b"");
+            let exceeds = t.regex_limit || t.refused().is_some_and(|why| why.contains("take too long"));
+            assert!(exceeds && verdicts[1] != Verdict::Deny(406), "{pattern}: {verdicts:?}");
+            assert!(begin.elapsed() < Duration::from_secs(5), "{pattern} took {:?}", begin.elapsed());
+            // Nothing that comes behind it gets through unread.
+            let more = format!("{rules}\nSecRule ARGS:a \"@rx ^(?!b)a\" \"id:2,phase:2,deny,status:407\"");
+            assert!(matches!(send(&more, "/", body, b"").0[1], Verdict::Deny(403 | 407)), "{pattern}");
+            let watched = format!("{more}\nSecRuleEngine DetectionOnly");
+            let (verdicts, _, t) = send(&watched, "/", body, b"");
+            assert!(verdicts[1] == Verdict::Pass && t.would_refuse(), "{pattern}: {verdicts:?}");
+        }
+        // A long value that is no work for the pattern does not get past it, and one that it cannot take up again is refused.
+        let padded = [b"a=".to_vec(), vec![b'a'; 9000], vec![b'.'; 50_000], b"evil%3D".to_vec()].concat();
+        for (pattern, status) in [(r"evil(?!x)=", 406), (r"(?:\\G.|evil(?!x))=", 403)] {
+            let rules = format!("SecRule ARGS \"@rx {pattern}\" \"id:1,phase:2,deny,status:406\"");
+            assert_eq!(send(&rules, "/", &padded, b"").0[1], Verdict::Deny(status), "{pattern}");
+        }
+        // The next request has all the time again, and a value that can be read is.
+        let rules = "SecRule ARGS \"@rx (?!x)\\w+=\" \"id:1,phase:2,deny,status:406\"";
+        assert_eq!(send(rules, "/", b"a=aaa!%3D", b"").0[1], Verdict::Pass);
+        assert_eq!(send(rules, "/", &[b"a=".to_vec(), vec![b'!'; 900_000], b"a%3D".to_vec()].concat(), b"").0[1], Verdict::Deny(406));
+    }
+
+    /// A request can bring a pattern and hundreds of values for it.
+    #[test]
+    fn a_pattern_that_comes_with_a_request_is_read_once() {
+        let many = |pattern: &str, value: &str| format!("find={pattern}{}", format!("&a={value}").repeat(900)).into_bytes();
+        let rule = |more: &str| format!("SecRule ARGS:a \"@rx %{{ARGS.find}}\" \"id:1,phase:2,deny,status:406{more}\"");
+        let begin = Instant::now();
+        assert_eq!(send(&rule(""), "/", &many(r"(\w{50}){40}", "b"), b"").0[1], Verdict::Pass);
+        assert!(begin.elapsed() < Duration::from_secs(5), "it took {:?}", begin.elapsed());
+        assert_eq!(send(&rule(""), "/", &many("^b$", "b"), b"").0[1], Verdict::Deny(406));
+        assert_eq!(send(&rule(""), "/", &many("(", "b"), b"").0[1], Verdict::Pass);
+        // A long value is read in parts, and a match can stand anywhere in it.
+        for at in [0, 4094, 4095, 4096, 4097, 20_000, 60_000] {
+            let body = [b"find=(x)(y$|z)&a=".to_vec(), vec![b'-'; at], b"xy".to_vec()].concat();
+            let (verdicts, _, t) = send(&rule(",capture,setvar:tx.found=%{tx.1}%{tx.2}"), "/", &body, b"");
+            assert_eq!(verdicts[1], Verdict::Deny(406), "at {at}");
+            drop(t);
+            let more = [&body[..], b"-"].concat();
+            assert_eq!(send(&rule(""), "/", &more, b"").0[1], Verdict::Pass, "at {at}");
+        }
+    }
+
+    #[test]
+    fn knows_the_phases_that_can_take_long() {
+        let slow = |rules: &str| {
+            let f = Firewall::new(program(rules));
+            (1..=PHASES).filter(|phase| f.is_slow(*phase)).collect::<Vec<_>>()
+        };
+        assert_eq!(slow("SecRule ARGS \"@rx ^a\" \"id:1,phase:2,deny\"\nSecRule ARGS:/^a/ b \"id:2,phase:1,deny\""), [0; 0]);
+        assert_eq!(slow("SecRule ARGS \"@rx (?!a)b\" \"id:1,phase:2,deny\""), [2]);
+        assert_eq!(
+            slow("SecRule ARGS \"@rx %{ARGS.a}\" \"id:1,phase:1,deny\"\nSecRule RESPONSE_BODY \"@rx (a)\\1\" \"id:2,phase:4,deny\""),
+            [1, 4]
+        );
+        assert_eq!(slow("SecRule ARGS:/^(?!a)/ b \"id:1,phase:2,deny\""), [2]);
+        assert_eq!(slow("SecRule ARGS a \"id:1,phase:2,deny,chain\"\nSecRule ARGS \"@inspectFile /bin/true\""), [2]);
+        // The OWASP rules run where the visitors are served, and have to stay fast there.
+        let f =
+            Firewall::new(load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/crs/jetgate.conf"))).unwrap_or_else(|e| panic!("{}", e[0])));
+        assert!((1..=PHASES).all(|phase| !f.is_slow(phase)));
     }
 
     #[test]

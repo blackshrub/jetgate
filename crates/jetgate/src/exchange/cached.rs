@@ -20,6 +20,7 @@ use cache::{Ask, Coming, Fill, Found, Head as Lead, KINDS, Look, More, Settings,
 use compress::{Coding, Codings, Then};
 use config::{
     model::{App, To},
+    pattern,
     value::{Text as Words, Value},
 };
 use std::{
@@ -27,6 +28,7 @@ use std::{
     fs::File,
     future::{Future, ready},
     io::{self, ErrorKind},
+    pin::pin,
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -694,6 +696,9 @@ pub fn renew(
             let Some(r) = http::request_again(&head, &mut fields) else { return };
             prepare_as(&setup, &visitor, &r, true)
         };
+        if let Some(refusal) = super::inspect_slowly(&mut plan).await {
+            plan.next = refusal;
+        }
         if let Next::Forward(app) = plan.next
             && store_for(&plan).is_some()
             && self::key(&plan.known, app)[..] == key[..]
@@ -701,7 +706,7 @@ pub fn renew(
             (plan.fill, plan.old, plan.asks_page) = (Some(fill), old, true);
             plan.section = section.or_else(|| parts::start(&plan.known, app));
             // If that fails, there is still the old page, and the next visitor who asks for it tries again.
-            let _ = forward(&mut Client::Nobody, &mut plan, app).await;
+            let _ = pattern::alone(pin!(forward(&mut Client::Nobody, &mut plan, app))).await;
         }
         if let Some((number, mut inspection)) = plan.inspection.take() {
             if plan.is_judged {

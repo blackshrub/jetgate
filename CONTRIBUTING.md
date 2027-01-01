@@ -62,6 +62,7 @@ target/quick/jetgate example.conf
 | `crates/jetgate` | The server: connections, routing, load balancing, limits, logs and commands |
 | `crates/config` | The configuration language, and the readers for the files of other servers |
 | `crates/firewall` | The firewall, which runs rules in the language of ModSecurity |
+| `crates/lookaround` | Regular expressions with look-around, which run with PCRE2 and a time limit |
 | `crates/http` | HTTP/2 and HTTP/3 |
 | `crates/tls` | TLS |
 | `crates/certificates` | Ordering and renewing certificates |
@@ -80,7 +81,7 @@ target/quick/jetgate example.conf
 | `packaging` | Packages for the Linux distributions |
 | `bench` | The benchmarks |
 
-Only `crates/jetgate` contains `unsafe` code. All other crates forbid it.
+Only `crates/jetgate` and `crates/lookaround` contain `unsafe` code. All other crates forbid it.
 
 ## Pull requests
 

@@ -252,7 +252,7 @@ name = "config"
 version = "1.0.0"
 dependencies = [
  "firewall",
- "pcre2",
+ "lookaround",
  "tokens",
 ]
 
@@ -392,9 +392,9 @@ version = "1.0.0"
 dependencies = [
  "aho-corasick",
  "countries",
+ "lookaround",
  "memchr",
  "mlua",
- "pcre2",
  "regex",
  "regex-automata",
  "regex-syntax",
@@ -637,10 +637,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "log"
-version = "0.4.35"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+name = "lookaround"
+version = "1.0.0"
+dependencies = [
+ "libc",
+ "pcre2-sys",
+]
 
 [[package]]
 name = "lru-slab"
@@ -829,17 +831,6 @@ version = "1.0.0"
 dependencies = [
  "aws-lc-rs",
  "firewall",
-]
-
-[[package]]
-name = "pcre2"
-version = "0.2.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e970b0fcce0c7ee6ef662744ff711f21ccd6f11b7cf03cd187a80e89797fc67"
-dependencies = [
- "libc",
- "log",
- "pcre2-sys",
 ]
 
 [[package]]

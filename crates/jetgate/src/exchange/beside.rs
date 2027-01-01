@@ -12,12 +12,15 @@ use crate::{
 };
 use config::{
     model::{Answer, App, Area, Ask, Beside, CopyTo, To},
+    pattern,
     value::Value,
 };
 use std::{
     cell::Cell,
     io::{self, ErrorKind, Write},
-    mem, ptr,
+    mem,
+    pin::pin,
+    ptr,
     rc::Rc,
     sync::Arc,
 };
@@ -377,7 +380,7 @@ async fn send(
         Whom::App(area) => application(&mut plan.known, area),
     };
     // What goes wrong with the second application is in the log already, and nobody else is told.
-    let _ = answer(&mut Client::Nobody, &mut plan).await;
+    let _ = pattern::alone(pin!(answer(&mut Client::Nobody, &mut plan))).await;
     plan.conclude();
     mem::drop(plan);
 }

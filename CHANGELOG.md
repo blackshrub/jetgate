@@ -30,6 +30,17 @@ These corrections are in the source code now and in the packages from version 2.
 the features named here, [build jetgate from source](docs/install.md#build-from-source) or apply what the
 [advisory](https://github.com/blackshrub/jetgate/security/advisories) for it recommends for version 1.0.0.
 
+- **Rules of your own that take long:** this concerns rule files with `@inspectFile`, Lua, a regular expression with look-around or a
+  backreference, or one that contains a value of the request (`@rx %{ARGS.find}`). A single small request could keep all other visitors of a
+  worker waiting for the time of the script, and for seconds or minutes with such an expression. Now these rules
+  [run on separate threads](docs/firewall.md#custom-rule-limits), and expressions have 250 ms per request. The OWASP rules and the engine
+  contain none of them.
+- **Look-around in the configuration:** an expression such as `^/(?!api/)` in a path or an `if` line could take 30 to 160 ms for one long
+  address or cookie, and other visitors waited. Now it has [5 ms for each value](docs/access.md#conditions), and a request that needs more
+  is refused.
+- **Secrets in the records of the firewall:** `rules log` and `SecAuditLog` showed the values of session ids, signatures, private keys and
+  names such as `otpCode` or `userPin`, and passwords inside an address or inside JSON in a form field. They now
+  [appear as `***`](docs/firewall.md#audit-log).
 - **Temporary files:** with `buffer requests` or `buffer answers` above 1 MB, with files of nginx, and for uploads to PHP, each temporary
   file looked only at its own size before it took more of the disk. Some hundred slow visitors at once could fill the last tenth, so
   databases and other programs on the same disk could not write any more. Now all files count together, and

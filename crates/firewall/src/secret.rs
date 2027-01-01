@@ -1,15 +1,19 @@
 //! What nobody should read in a log: passwords, tokens and session cookies.
 use crate::{pattern::Pattern, transform::percent_decode, vars::Var};
-use std::{borrow::Cow, cmp::Reverse, sync::LazyLock};
+use std::{borrow::Cow, cmp::Reverse, ops::Range, sync::LazyLock};
 
 /// Stands in the place of such a value.
 pub(crate) const STARS: &[u8] = b"***";
 
 /// What arguments and headers with a secret in them are usually called.
 static USUAL: LazyLock<Pattern> = LazyLock::new(|| {
-    let parts = "pass|pwd|secret|token|api[-_]?key|credential|card[-_]?n";
-    let words = "pin|otp|cvv|cvc|auth|jwt";
-    Pattern::new(&format!("(?i)(?:{parts}|(?:^|[^a-z0-9])(?:{words})(?:[^a-z0-9]|$))")).expect("the pattern is fixed")
+    let parts = "pass|pwd|secret|token|(?:api|access|private)[-_]?key|credential|card[-_]?n|sess(?:ion)?[-_]?id|signature|[cx]srf|\
+                 authorization|katasandi|kennwort|contrase|senha";
+    let words = "pin|otp|cvv|cvc|auth|jwt|sid|ssn|sig|cc[-_]?num(?:ber)?|sandi|clave|mdp";
+    // In `otpCode` and `userPin` a capital begins the next word.
+    let (small, large) = ("pin|otp|cvv|cvc|auth|jwt|ssn", "Pin|Otp|Cvv|Cvc|Auth|Jwt|Ssn");
+    let inside = format!("(?:^|[^A-Za-z0-9])(?:{small})[A-Z]|[a-z0-9](?:{large})(?:[^a-z]|$)");
+    Pattern::new(&format!("(?i:{parts}|(?:^|[^a-z0-9])(?:{words})(?:[^a-z0-9]|$))|{inside}")).expect("the pattern is fixed")
 });
 
 /// The names of the values that are a secret, in small letters.
@@ -41,6 +45,15 @@ fn changed<'a>(text: &'a [u8], separator: u8, change: impl Fn(usize, &'a [u8]) -
     Cow::Owned(parts.join(&separator))
 }
 
+/// Where the password stands in an address such as `https://user:password@example.org/`.
+fn password(text: &[u8]) -> Option<Range<usize>> {
+    let start = text.windows(3).position(|some| some == b"://")? + 3;
+    let host = text[start..].split(|b| b"/?# \t\"'<>".contains(b)).next()?;
+    let end = host.iter().rposition(|b| *b == b'@')?;
+    let colon = host[..end].iter().position(|b| *b == b':')?;
+    (colon + 1 < end).then_some(start + colon + 1..start + end)
+}
+
 impl Secrets {
     /// What is usually a secret by its name, is one: `password`, `access_token`, the lines `Authorization` and `Cookie`.
     pub fn add_usual(&mut self) {
@@ -64,7 +77,7 @@ impl Secrets {
     }
 
     fn has_argument(&self, name: &[u8]) -> bool {
-        self.usual && USUAL.is_match(name) || is_one_of(&self.arguments, name)
+        self.usual && (USUAL.is_match(name) || name.eq_ignore_ascii_case(b"key")) || is_one_of(&self.arguments, name)
     }
 
     fn has_header(&self, name: &[u8]) -> bool {
@@ -84,26 +97,59 @@ impl Secrets {
             let (written, value) = pair(part)?;
             let mut name = Vec::new();
             percent_decode(written, &mut name);
-            (!value.is_empty() && self.has_argument(&name)).then(|| [written, STARS].join(&b'='))
+            let has_inside = || {
+                let mut text = Vec::new();
+                percent_decode(value, &mut text);
+                matches!(self.inside(&text, separator), Cow::Owned(_))
+            };
+            (!value.is_empty() && (self.has_argument(&name) || has_inside())).then(|| [written, STARS].join(&b'='))
         })
     }
 
-    /// An address with a query.
+    /// A value whose name says nothing, without the secrets in it: an address, or JSON that names one.
+    fn inside<'a>(&self, value: &'a [u8], separator: u8) -> Cow<'a, [u8]> {
+        if !self.usual {
+            return Cow::Borrowed(value);
+        }
+        if matches!(value.trim_ascii_start().first(), Some(b'{' | b'[')) && USUAL.is_match(value) {
+            return Cow::Owned(STARS.to_vec());
+        }
+        let Some(at) = value.windows(3).position(|some| some == b"://") else { return Cow::Borrowed(value) };
+        let hide = |part: &'a [u8]| {
+            let (name, value) = pair(part)?;
+            (!value.is_empty() && self.has_argument(name)).then(|| [name, STARS].join(&b'='))
+        };
+        let begin = value[at..].iter().position(|b| b"?#".contains(b)).map_or(value.len(), |place| at + place + 1);
+        let (address, query) = value.split_at(begin);
+        let query = changed(query, separator, |_, part| hide(part));
+        match (password(address), query) {
+            (None, Cow::Borrowed(_)) => Cow::Borrowed(value),
+            (None, Cow::Owned(query)) => Cow::Owned([address, &query].concat()),
+            (Some(place), query) => Cow::Owned([&address[..place.start], STARS, &address[place.end..], &query].concat()),
+        }
+    }
+
+    /// An address with a query. What stands behind a `#` is a list too in many applications.
     pub(crate) fn target<'a>(&self, text: &'a [u8], separator: u8) -> Cow<'a, [u8]> {
-        let Some(at) = text.iter().position(|b| *b == b'?') else { return Cow::Borrowed(text) };
-        match self.list(&text[at + 1..], separator) {
-            Cow::Borrowed(_) => Cow::Borrowed(text),
-            Cow::Owned(list) => Cow::Owned([&text[..=at], &list].concat()),
+        let begin = text.iter().position(|b| b"?#".contains(b)).map_or(text.len(), |at| at + 1);
+        let (address, query) = text.split_at(begin);
+        let list = |_, part| match self.list(part, separator) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(list) => Some(list),
+        };
+        match (password(address).filter(|_| self.usual), changed(query, b'#', list)) {
+            (None, Cow::Borrowed(_)) => Cow::Borrowed(text),
+            (None, Cow::Owned(query)) => Cow::Owned([address, &query].concat()),
+            (Some(place), query) => Cow::Owned([&address[..place.start], STARS, &address[place.end..], &query].concat()),
         }
     }
 
     /// The value of a line of a request. Cookies keep their names.
     pub(crate) fn header<'a>(&self, name: &[u8], value: &'a [u8], separator: u8) -> Cow<'a, [u8]> {
-        if name.eq_ignore_ascii_case(b"referer") {
-            return self.target(value, separator);
-        }
         if value.is_empty() || !self.has_header(name) {
-            return Cow::Borrowed(value);
+            // A proxy tells the address of a request in a line such as `X-Original-URL`.
+            let is_address = value.starts_with(b"/") || value.windows(3).any(|some| some == b"://");
+            return if is_address { self.target(value, separator) } else { Cow::Borrowed(value) };
         }
         if !name.eq_ignore_ascii_case(b"cookie") {
             return Cow::Owned(STARS.to_vec());
@@ -171,7 +217,11 @@ impl Secrets {
             }
             _ => self.has(var, name),
         };
-        if is_secret { Cow::Owned(STARS.to_vec()) } else { Cow::Borrowed(value) }
+        match var {
+            _ if is_secret => Cow::Owned(STARS.to_vec()),
+            Var::Args | Var::ArgsGet | Var::ArgsPost | Var::MatchedVars => self.inside(value, separator),
+            _ => Cow::Borrowed(value),
+        }
     }
 }
 
@@ -217,6 +267,15 @@ mod tests {
         {
             assert!(secrets.has_argument(name.as_bytes()), "{name}");
         }
+        let more = "JSESSIONID PHPSESSID session_id sid csrf X-XSRF-Token X-Hub-Signature sig private_key X-Access-Key key ccnumber cc_num ssn otpCode \
+                    userOtp userPin pinCode cvvCode authCode X-Forwarded-Authorization kata_sandi kennwort senha contrasena clave mdp";
+        for name in more.split_whitespace() {
+            assert!(secrets.has_argument(name.as_bytes()), "{name}");
+        }
+        let others = "side design signal assign keyboard monkey authorName pinterest spinner capOtpions outsider essay accNum code cc";
+        for name in others.split_whitespace() {
+            assert!(!secrets.has_argument(name.as_bytes()), "{name}");
+        }
         for name in ["", "q", "keyword", "opinion", "shipping", "author", "message", "discard", "options"] {
             assert!(!secrets.has_argument(name.as_bytes()), "{name}");
         }
@@ -234,6 +293,14 @@ mod tests {
         assert_eq!(header("AUTHORIZATION", "Bearer abc"), "***");
         assert_eq!(header("Referer", "https://a.example/?token=abc"), "https://a.example/?token=***");
         assert_eq!(header("User-Agent", "curl"), "curl");
+        assert_eq!(header("Referer", "https://a.example/?a=b#access_token=abc&c=d"), "https://a.example/?a=b#access_token=***&c=d");
+        assert_eq!(header("X-Original-URL", "/reset?token=abc"), "/reset?token=***");
+        assert_eq!(target("/?data=%7B%22password%22:%22abc%22%7D&q=1"), "/?data=***&q=1");
+        assert_eq!(target("/?u=ftp://me:abc@a.example/&v=http://a.example:80/@me"), "/?u=***&v=http://a.example:80/@me");
+        let value = |value: &str| shown(secrets.shown(Var::Args, b"q", value.as_bytes(), false, b'&'));
+        assert_eq!(value("http://me:a:b@a.example/?key=1&q=' or 1=1"), "http://me:***@a.example/?key=***&q=' or 1=1");
+        assert_eq!(value("see http://a.example/ or me@a.example"), "see http://a.example/ or me@a.example");
+        assert_eq!((value("[{\"Pin\": 1}]"), value("{\"q\": \"' or 1=1\"}")), ("***".to_owned(), "{\"q\": \"' or 1=1\"}".to_owned()));
         let answer = |name: &str, value: &str| shown(secrets.answer_header(name.as_bytes(), value.as_bytes(), b'&'));
         assert_eq!(answer("set-cookie", "sid=abc; Path=/; HttpOnly"), "sid=***; Path=/; HttpOnly");
         let body = |text: &str, is_form| shown(secrets.body(text.as_bytes(), is_form, b'&'));

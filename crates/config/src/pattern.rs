@@ -1,8 +1,13 @@
 //! Patterns for paths, names and values, as nginx and its users write them.
-use pcre2::bytes::RegexBuilder;
+use lookaround::{Limits, Regex};
 use std::{
-    fmt, mem,
+    cell::Cell,
+    fmt,
+    future::{Future, poll_fn},
+    mem,
+    pin::Pin,
     sync::{Arc, OnceLock},
+    time::Duration,
 };
 
 /// A regular expression. The names of its groups are kept, because what they match gets that name.
@@ -22,18 +27,57 @@ struct Inner {
 enum Engine {
     Fast(firewall::pattern::Pattern),
     /// Looks around itself or repeats what it found, which costs more.
-    Full(pcre2::bytes::Regex),
+    Full(Regex),
 }
 
-/// How far a pattern that looks around itself may go for one value: so many steps, and so many KB of memory. Then it matches nothing.
-const LIMITS: &str = "(*LIMIT_MATCH=1000000)(*LIMIT_HEAP=4096)";
+/// How far a pattern that looks around itself may go from one place of a value.
+const LIMITS: Limits = Limits { steps: 200_000, depth: 200_000, heap: 4096 };
+/// How long it may take for a value. An ordinary one takes a thousandth of that, and all visitors of the worker wait.
+const TIME: Duration = Duration::from_millis(5);
+
+thread_local! {
+    static GAVE_UP: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether a pattern has given up since this was asked the last time. It matched nothing then, and nobody knows whether it would have. A
+/// request that depends on it must not go on.
+pub fn has_given_up() -> bool {
+    GAVE_UP.take()
+}
+
+/// Works for one request among others that take turns with it in this thread. `has_given_up` is only about its own patterns then.
+pub fn alone<T>(mut work: Pin<&mut impl Future<Output = T>>) -> impl Future<Output = T> {
+    let mut own = false;
+    poll_fn(move |context| {
+        let others = GAVE_UP.replace(own);
+        let state = work.as_mut().poll(context);
+        own = GAVE_UP.replace(others);
+        state
+    })
+}
+
+/// Looks for a match of a pattern that looks around itself.
+fn search(regex: &Regex, value: &[u8]) -> Option<lookaround::Found> {
+    // One that has to be refused anyway costs nothing more.
+    if GAVE_UP.get() {
+        return None;
+    }
+    let mut found = regex.room();
+    match regex.find(&mut found, value, 0, false, TIME) {
+        Ok(is_match) => is_match.then_some(found),
+        Err(stop) => {
+            GAVE_UP.set(stop != lookaround::Stop::Unfit);
+            None
+        }
+    }
+}
 
 impl Pattern {
     pub fn new(text: &str, any_case: bool) -> Result<Self, String> {
         let whole = if any_case { format!("(?i){text}") } else { text.to_owned() };
         let engine = match firewall::pattern::Pattern::new(&whole) {
             Ok(fast) => Engine::Fast(fast),
-            Err(why) => match RegexBuilder::new().caseless(any_case).dotall(true).build(&format!("{LIMITS}{text}")) {
+            Err(why) => match Regex::new(text, any_case, LIMITS) {
                 Ok(full) => Engine::Full(full),
                 Err(_) => return Err(why),
             },
@@ -64,7 +108,7 @@ impl Pattern {
     pub fn is_match(&self, value: &[u8]) -> bool {
         match &self.0.engine {
             Engine::Fast(fast) => fast.is_match(value),
-            Engine::Full(full) => full.is_match(value).unwrap_or(false),
+            Engine::Full(full) => search(full, value).is_some(),
         }
     }
 
@@ -79,10 +123,10 @@ impl Pattern {
                 is_match
             }
             Engine::Full(full) => {
-                let Ok(Some(found)) = full.captures(value) else { return false };
+                let Some(found) = search(full, value) else { return false };
                 for number in 0..found.len() {
-                    if let Some(group) = found.get(number) {
-                        each(number, group.as_bytes());
+                    if let Some(group) = found.get(number).and_then(|place| value.get(place)) {
+                        each(number, group);
                     }
                 }
                 true
@@ -173,7 +217,11 @@ mod tests {
         assert_eq!(groups("(*UTF8)^/(?=.)(.)", "/ä"), Some(vec![own(0, "/ä"), own(1, "ä")]));
         assert!(!Pattern::new("(*UTF8)^/(?=.)(.)", false).unwrap().is_match(b"/\xff"));
         // One that would take forever gives up.
+        assert!(!has_given_up());
         assert!(!Pattern::new("^(?=a)(a+)+$", false).unwrap().is_match(&[&[b'a'; 60][..], b"!"].concat()));
+        // Nobody knows that it does not match, and whoever asks is told so once.
+        assert!(!Pattern::new("(?=b)b", false).unwrap().is_match(b"b") && has_given_up() && !has_given_up());
+        assert!(Pattern::new("(?=b)b", false).unwrap().is_match(b"b") && !has_given_up());
         assert!(Pattern::new("\\.PNG$", true).unwrap().is_match(b"/a.png"));
         assert!(Pattern::new("(", false).is_err());
         assert_eq!(names("^(www\\.)?(?P<host>[(a]+)\\((?<b>.)(?:x)(?=y)"), (vec![(2, "host".to_owned()), (3, "b".to_owned())], 3));

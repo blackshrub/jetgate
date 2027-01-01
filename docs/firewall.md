@@ -526,8 +526,11 @@ rule that matched, in the format of ModSecurity 3. Programs that read its audit 
 
 Secrets are not written, neither to this file nor to the journal:
 
-- Values of cookies, of `Authorization` and of every parameter, form field and header whose name points to a password, a token, a key or a
-  card number appear as `***`. The names remain.
+- Values of cookies, of `Authorization` and of every parameter, form field and header whose name points to a password, a token, a session, a
+  signature, a key or a card number appear as `***`. The names remain. Words for a password in Dutch, French, German, Indonesian, Portuguese
+  and Spanish count too. A parameter that is called only `code` stays readable: hide it with `sanitiseArg:code` if it is a secret at your site.
+- The password in an address such as `https://user:password@example.org/` appears as `***`, and so does a field that contains JSON with a
+  password in it.
 - A rule file can hide further values with `sanitiseArg`, `sanitiseRequestHeader` and `sanitiseResponseHeader`.
 - The body of a request is not recorded. A rule file that adds it with `SecAuditLogParts` receives a form without its secrets. Any other body
   that contains the name of a secret is left out.
@@ -599,7 +602,8 @@ These options apply to a rule file that you supply. Review its contents, scripts
 
 | Function | Behaviour |
 | --- | --- |
-| Regular expressions | Ordinary expressions use the linear engine. Fixed expressions that need look-around, backreferences or UTF matching use PCRE2 with limits. `SecPcreMatchLimit` and `SecPcreMatchLimitRecursion` can lower its ceilings of 100,000 steps and 512 levels per match. Check `MSC_PCRE_ERROR` and `MSC_PCRE_LIMITS_EXCEEDED` in your rules. Expressions built from request values use only the linear engine. |
+| Regular expressions | Ordinary expressions use the linear engine. Fixed expressions that need look-around, backreferences or UTF matching use PCRE2 with limits. `SecPcreMatchLimit` and `SecPcreMatchLimitRecursion` can lower its ceilings of 100,000 steps and 512 levels per match. Check `MSC_PCRE_ERROR` and `MSC_PCRE_LIMITS_EXCEEDED` in your rules. Expressions built from request values use only the linear engine. All searches of both kinds together have 250 ms of processor time per request. A request that needs more receives the status 403, because nobody knows whether the remaining rules would match. The same applies to a value of more than 16 KB for an expression with `\G`, `(*SKIP)`, `(*COMMIT)` or `(*FAIL)`. |
+| Rules that take long | Phases 1, 2 and 4 run on separate threads if one of their rules starts a script or a program, needs PCRE2, or contains an expression built from request values. Other visitors do not wait for them. Phases 3 and 5 and the messages of a WebSocket always run where the other visitors are served, so keep such rules out of them. |
 | Variables and identifiers | `RULE` exposes rule metadata. `setenv` and `ENV` share values within one request. Rules have no access to the service environment. `@verifyCC`, `@verifyCPF`, `@verifySSN` and `@verifySVNR` check candidate numbers and support captures. |
 | XML | `SecParseXmlIntoArgs` accepts `On`, `Off` or `OnlyArgs`. Paths support child and descendant elements, namespaces, text tests and equality tests for attributes and local names. `@validateDTD` and `@validateSchema` read local definitions and support a subset of element sequences, attributes and scalar types. An unsupported definition produces a warning and validation fails. External entities stay disabled. |
 | Uploads | `SecUploadFileLimit` limits the files collected. Use `SecTmpSaveUploadedFiles On` and `FILES_TMPNAMES` for temporary files, or `SecUploadKeepFiles On` to retain them. Choose a private `SecUploadDir` outside the document root. Files default to mode 0600. Arrange deletion of retained files. |
