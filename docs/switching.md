@@ -209,7 +209,8 @@ $ sudo jetgate switch
 `sudo jetgate switch back` starts the container again, with all its sites and settings.
 
 Any other nginx in a container with ports of this machine moves in the same way, if its files and applications can be reached from outside
-the container. With Podman, jetgate uses the socket `/run/podman/podman.sock`.
+the container. jetgate reads the published TCP and UDP ports separately and skips other protocols such as SCTP.
+With Podman, jetgate uses the socket `/run/podman/podman.sock`.
 
 ## Switch the firewall on
 

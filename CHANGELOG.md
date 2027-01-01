@@ -657,6 +657,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Nginx Proxy Manager
 
+- [Ports on a container](docs/switching.md#nginx-proxy-manager) published for SCTP no longer appear as TCP ports.
 - [`jetgate try` and `jetgate switch`](docs/switching.md#nginx-proxy-manager) read the sites of Nginx Proxy Manager from its container, compare
   them, and move them with their certificates and passwords. `jetgate switch back` starts the container again. A plain nginx in a container
   moves in the same way.

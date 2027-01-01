@@ -378,11 +378,16 @@ fn published(ports: &Value) -> Vec<Published> {
     let mut found = Vec::new();
     for (inside, outside) in all {
         let Some((number, kind)) = inside.split_once('/') else { continue };
+        let is_udp = match kind {
+            "tcp" => false,
+            "udp" => true,
+            _ => continue,
+        };
         for one in outside.list() {
             let port = |text: &str| text.parse::<u16>().ok();
             let (Some(inside), Some(outside)) = (port(number), one.get("HostPort").text().and_then(port)) else { continue };
             let address = one.get("HostIp").text().and_then(|text| text.parse::<IpAddr>().ok()).filter(|address| !address.is_unspecified());
-            let new = Published { inside, is_udp: kind == "udp", address, outside };
+            let new = Published { inside, is_udp, address, outside };
             if !found.contains(&new) {
                 found.push(new);
             }
@@ -1053,6 +1058,17 @@ mod tests {
 "#;
         let (new, ..) = rewritten(&container(ABOUT), text);
         assert!(new.contains("proxy_pass $forward_scheme://$server:$port$request_uri;") && new.contains("set $port 80;"), "{new}");
+    }
+
+    #[test]
+    fn published_ports_keep_their_protocol() {
+        for kind in ["tcp", "udp", "sctp"] {
+            let ports = format!("\"9001/{kind}\":[{{\"HostIp\":\"0.0.0.0\",\"HostPort\":\"9001\"}}]");
+            let one = container(&ABOUT.replace("\"9000/tcp\":null", &ports));
+            let tcp = one.ports().unwrap();
+            assert_eq!(tcp.contains(&9001), kind == "tcp");
+            assert_eq!(one.ports.iter().any(|port| port.outside == 9001 && port.is_udp), kind == "udp");
+        }
     }
 
     #[test]
