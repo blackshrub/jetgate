@@ -1668,6 +1668,16 @@ pub mod tests {
         async fn hear() -> [bool; 9] {
             let pause = || sleep(Duration::from_millis(5));
             let say = async |to: &Socket, what: &'static [u8]| to.send(Text::from(what.to_vec()).into(), false).await.unwrap();
+            // The kernel takes its time when the machine is busy.
+            let is_disturbed = async |own: &Socket| {
+                for _ in 0..2000 {
+                    if own.is_disturbed() {
+                        return true;
+                    }
+                    pause().await;
+                }
+                false
+            };
             // The end comes together with the last bytes.
             let (other, own) = Socket::pair().unwrap();
             own.receive_later();
@@ -1676,8 +1686,7 @@ pub mod tests {
             pause().await;
             let is_first = *own.receive().await.unwrap() == *b"One";
             own.receive_later();
-            pause().await;
-            let ends = [own.is_disturbed(), own.receive().await.unwrap().is_empty()];
+            let ends = [is_disturbed(&own).await, own.receive().await.unwrap().is_empty()];
             // Something comes while nobody waits for it.
             let (other, own) = Socket::pair().unwrap();
             say(&other, b"One").await;
@@ -1685,8 +1694,7 @@ pub mod tests {
             say(&other, b"Two").await;
             pause().await;
             own.receive_later();
-            pause().await;
-            let is_heard = own.is_disturbed() && *own.receive().await.unwrap() == *b"Two";
+            let is_heard = is_disturbed(&own).await && *own.receive().await.unwrap() == *b"Two";
             // More than one turn takes, and then nothing any more, not even the end.
             let (mut other, own) = pair();
             let mut first = pin!(own.receive());

@@ -612,6 +612,23 @@ fn rules_and_limits_hold() {
     }
 }
 
+/// Some clients do so after a few packets, and do not wait until they have heard from the server.
+#[test]
+fn a_client_may_change_its_keys_at_once() {
+    for (has_ring, has_sent) in [(true, false), (true, true), (false, false), (false, true)] {
+        let site = "site.test {\nlisten 127.0.0.1:0 tls\ncertificate a.pem a.key\nrespond 200 here\n}\n";
+        let server = Server::begin(&format!("workers 1\n{site}"), &certificates(), has_ring);
+        let mut client = Client::new(&server);
+        if has_sent {
+            client.send();
+        }
+        client.quic.force_key_update();
+        for _ in 0..2 {
+            assert_eq!(client.text("/"), "here", "{has_ring} {has_sent}");
+        }
+    }
+}
+
 /// An application that answers before it reads the body, as many do, and keeps the connection. Returns the first line of whatever it takes for a
 /// request.
 fn hasty() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {

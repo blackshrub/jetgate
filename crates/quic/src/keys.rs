@@ -237,6 +237,8 @@ pub struct Changing {
     our_first: Option<u64>,
     /// The client has one of these packets, so it knows the present keys.
     is_known: bool,
+    /// Nobody has changed the keys yet.
+    are_first: bool,
     /// Packets that no key has opened.
     failed: u64,
 }
@@ -263,6 +265,7 @@ impl Changing {
             sealed: 0,
             our_first: None,
             is_known: false,
+            are_first: true,
             failed: 0,
         }
     }
@@ -289,7 +292,8 @@ impl Changing {
         let Some((number, text)) = uncover(&mut self.their_head, datagram, start, packet, expected)? else { return Ok(None) };
         let is_other = packet::key_phase(datagram[start]) != self.phase;
         let (head, body) = datagram[start..packet.end].split_at_mut(text - start);
-        let is_change = is_other && number > self.first;
+        // If nothing has come with the first keys, it was lost or is still on its way: there are none before them.
+        let is_change = is_other && (number > self.first || self.are_first && self.first == u64::MAX);
         let key = match (is_other, is_change) {
             (false, _) => Some(&self.theirs),
             (_, true) => Some(&self.next),
@@ -304,7 +308,8 @@ impl Changing {
         }
         if is_change {
             // The client may only go on once it has heard from us with the present keys. Otherwise each packet could cost us new ones.
-            if self.our_first.is_none() {
+            // The first change may come earlier: some clients change their keys after ten packets, and we may not have sent one by then.
+            if self.our_first.is_none() && !self.are_first {
                 return Err(Error::KeyUpdate);
             }
             self.change();
@@ -346,7 +351,7 @@ impl Changing {
         self.before = Some(std::mem::replace(&mut self.theirs, next));
         (*ours, *after) = (following(ours), following(after));
         self.phase = !self.phase;
-        (self.first, self.sealed, self.our_first, self.is_known) = (u64::MAX, 0, None, false);
+        (self.first, self.sealed, self.our_first, self.is_known, self.are_first) = (u64::MAX, 0, None, false, false);
     }
 }
 
@@ -490,6 +495,28 @@ mod tests {
         let answer = write(&mut server, 2..3);
         assert_eq!(open(&mut client, &answer[0], 2), Ok(Some(2)));
         assert!(!client.phase());
+    }
+
+    /// Some clients do so after ten packets, and all of these can come before we have sent one.
+    #[test]
+    fn a_client_changes_its_keys_before_it_hears_from_us() {
+        let [mut client, mut server] = pair(Suite::Aes128);
+        let first = write(&mut client, 0..10);
+        client.update();
+        let new = write(&mut client, 10..12);
+        for (number, datagram) in first.iter().chain(&new).enumerate() {
+            assert_eq!(open(&mut server, datagram, number as u64), Ok(Some(number as u64)));
+        }
+        client.update();
+        assert_eq!(open(&mut server, &write(&mut client, 12..13)[0], 12), Err(Error::KeyUpdate));
+        // The same if all packets with the first keys are lost.
+        let [_, mut server] = pair(Suite::Aes128);
+        assert_eq!(open(&mut server, &new[1], 0), Ok(Some(11)));
+        assert_eq!(open(&mut server, &first[9], 12), Ok(Some(9)));
+        let answer = write(&mut server, 0..1);
+        let [mut client, _] = pair(Suite::Aes128);
+        client.update();
+        assert_eq!(open(&mut client, &answer[0], 0), Ok(Some(0)));
     }
 
     #[test]
