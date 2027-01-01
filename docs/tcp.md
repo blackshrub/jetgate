@@ -103,7 +103,7 @@ responds again. A path behind `check` would send an HTTP request, so it is a mis
 | `listen 10.0.0.1:3306 proxy` | A server in front names the client with the [PROXY protocol](behind.md#proxy-protocol). | the client connects directly |
 | `trust 10.0.0.0/8 from proxy` | Names the servers in front whose information is accepted. | everyone who reaches the port |
 | `timeout connect 5s` | Time for a server to accept a connection before the next one receives it. | 5 seconds |
-| `idle 1h` | Closes a connection without traffic after this time. | 1 hour |
+| `idle 1h` | Closes a connection without traffic after this time. For a fraction of a second, use milliseconds, as in `idle 500ms`. `jetgate explain` shows the full interval. | 1 hour |
 | `log /var/log/jetgate/db.log` | Writes one line for each connection. | no log |
 
 `allow`, `deny`, `trust ... from proxy` and `timeout connect` above the sites also apply here. A `log` above the sites applies to websites only, so these sites need

@@ -258,6 +258,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Moving from another web server
 
+- [Caddy](docs/switching.md#caddy) paths such as `.//books` stay relative to the file that names them. A repeated slash could make
+  jetgate look in `/books` instead.
 - [`jetgate try`](docs/switching.md#try-it-first) shows before the move how jetgate would answer. It starts beside the current server, on
   ports that only this machine reaches, and compares status, headers and content for each site. It changes nothing.
   A missing or empty configuration now gives exit status 1, and `--json` shows which file could not be compared.
@@ -392,6 +394,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Changes of the configuration
 
+- In a [quoted argument](docs/configuration.md#how-a-line-is-written), `jetgate check` marks and corrects the value at its original
+  position, including after escaped quotes, backslashes and line breaks.
+- `jetgate explain` preserves milliseconds in the [idle timeout](docs/tcp.md#directives). It used to show `500ms` as `0s`.
 - [Configuration checks](docs/running.md#fail-safe-configuration) keep a file named `check` when `-t` or `-T` follows the command.
   Before, the check could report success for a different file. The same fix keeps the topic in `jetgate help help --help`.
 - [Shell completion](docs/running.md#manual-page-and-shell-completion) offers files for `try` and `switch`, and suggests `back` after

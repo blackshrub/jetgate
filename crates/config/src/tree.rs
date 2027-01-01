@@ -31,6 +31,37 @@ pub struct Word {
     pub comma: bool,
 }
 
+impl Word {
+    /// A value's offset is in the decoded word. The column for a correction is in the file.
+    pub(crate) fn part(&self, sources: Option<&Sources>, offset: usize, length: usize) -> At {
+        let mut at = At { length: length as u32, ..self.at };
+        at.column += u32::from(self.quoted);
+        if self.quoted
+            && let Some(sources) = sources
+            && (self.at.length as usize > self.text.len() + 2 || self.text.contains('\n'))
+        {
+            let rest = sources.text(at.file).splitn(at.line as usize, '\n').last().unwrap_or_default();
+            let mut raw = rest.bytes().skip(self.at.column as usize).peekable();
+            let quote = raw.next();
+            for byte in self.text.bytes().take(offset) {
+                if raw.next() == Some(b'\\') && raw.peek().is_some_and(|&next| Some(next) == quote || next == b'\\') {
+                    raw.next();
+                    at.column += 1;
+                }
+                if byte == b'\n' {
+                    at.line += 1;
+                    at.column = 0;
+                } else {
+                    at.column += 1;
+                }
+            }
+        } else {
+            at.column += offset as u32;
+        }
+        at
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Line {
     pub words: Vec<Word>,

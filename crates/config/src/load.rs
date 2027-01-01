@@ -4,7 +4,7 @@ use crate::{
     model::*,
     pattern::Pattern,
     quick::Quick,
-    tree::{At, Fix, Line, Problem, Word, is_alone, nearest, sorted},
+    tree::{At, Fix, Line, Problem, Sources, Word, is_alone, nearest, sorted},
     value::{Piece, Text, Value},
     words::{self, ELSEWHERE, Place, examples, most},
 };
@@ -253,7 +253,8 @@ impl Head {
 }
 
 #[derive(Default)]
-struct Loader {
+struct Loader<'s> {
+    sources: Option<&'s Sources>,
     config: Config,
     /// The folder of the configuration.
     base: PathBuf,
@@ -311,7 +312,11 @@ fn number_of<T: PartialEq>(all: &mut Vec<T>, wanted: T) -> usize {
 
 /// Turns lines into a configuration, or says everything that is wrong with them. The second part is worth knowing.
 pub fn load(lines: &[Line], base: &Path) -> Result<(Config, Vec<Problem>), Vec<Problem>> {
-    Loader { base: base.to_owned(), ..Loader::default() }.load(lines)
+    load_from(lines, base, None)
+}
+
+pub(crate) fn load_from(lines: &[Line], base: &Path, sources: Option<&Sources>) -> Result<(Config, Vec<Problem>), Vec<Problem>> {
+    Loader { base: base.to_owned(), sources, ..Loader::default() }.load(lines)
 }
 
 /// The same for lines out of the file of another server, where a word alone may be a file.
@@ -399,7 +404,7 @@ fn near_or(near: Option<&str>, otherwise: Fix) -> Fix {
     near.map_or(otherwise, |near| Fix::Here(near.to_owned()))
 }
 
-impl Loader {
+impl Loader<'_> {
     fn load(mut self, lines: &[Line]) -> Result<(Config, Vec<Problem>), Vec<Problem>> {
         let loader = &mut self;
         let lines = &lines.iter().map(whole).collect::<Vec<_>>()[..];
@@ -486,7 +491,7 @@ fn items(words: &[Word]) -> impl Iterator<Item = &[Word]> {
     words.split_inclusive(|word| word.comma)
 }
 
-impl Loader {
+impl Loader<'_> {
     fn wrong(&mut self, at: At, text: impl Into<String>, fix: Fix) {
         self.problems.push(Problem::new(at, text, fix));
     }
@@ -817,8 +822,8 @@ impl Loader {
                         Value::Login(name) if !self.config.login_claims.contains(name) => self.config.login_claims.push(name.clone()),
                         value if value.is_place() && !self.config.places.iter().any(|(_, known)| known == value) => {
                             let name = value.to_string();
-                            let column = word.at.column + word.text.find(&name).unwrap_or(0) as u32 + u32::from(word.quoted);
-                            self.config.places.push((At { column, length: name.len() as u32, ..word.at }, value.clone()));
+                            let at = word.part(self.sources, word.text.find(&name).unwrap_or(0), name.len());
+                            self.config.places.push((at, value.clone()));
                         }
                         _ => {}
                     }
@@ -826,8 +831,7 @@ impl Loader {
                 text
             }
             Err((offset, name)) => {
-                let shift = offset as u32 + u32::from(word.quoted);
-                let at = At { column: word.at.column + shift, length: name.len() as u32, ..word.at };
+                let at = word.part(self.sources, offset, name.len());
                 let known = crate::value::all().map(|(name, _)| name).chain(sorted(&self.known));
                 // Two values that are equally near: the one that is used more often stands first in the table.
                 let all =
@@ -1534,7 +1538,7 @@ struct Host {
     tls: Option<bool>,
 }
 
-impl Loader {
+impl Loader<'_> {
     // Sites.
 
     fn host(&mut self, word: &Word) -> Option<Host> {
@@ -3116,7 +3120,7 @@ fn version(text: &str) -> Option<Version> {
     }
 }
 
-impl Loader {
+impl Loader<'_> {
     // Lines.
 
     /// What is there, as a text or as a pattern behind `~` or `~*`, and what comes instead.

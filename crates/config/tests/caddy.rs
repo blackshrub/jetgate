@@ -67,6 +67,19 @@ fn words_are_split_as_caddy_does_it() {
 }
 
 #[test]
+fn a_relative_root_starts_at_the_file_that_names_it() {
+    let files = [
+        ("Caddyfile", "import sites/one\n"),
+        ("sites/one", "example.org {\n\troot * .//books\n\tfile_server\n}\n"),
+        ("sites/books/index.html", "Hello"),
+    ];
+    let (folder, checked) = folder("books", &files);
+    let all = write(&checked.lines);
+    assert!(checked.is_fine(), "{:?}", checked.problems);
+    assert!(all.contains(&format!("files {}/sites/books\n", folder.display())), "{all}");
+}
+
+#[test]
 fn imports_bring_files_and_snippets() {
     let main = "import snippets/*.caddy\nimport sites/one\nexample.org {\n\timport answer Bye 410\n}\n";
     let files = [

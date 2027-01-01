@@ -326,6 +326,9 @@ visitor with one server. [Migrating from HAProxy](applications.md#migrating-from
 jetgate reads the `Caddyfile`, including snippets, imports and global options. Caddy applies directives in a predefined order.
 jetgate uses the longest matching path. The conversion preserves the response that Caddy gives for each path.
 
+A relative path starts in the folder of the file that names it. For example, in a file imported from `sites/shop`,
+`root * ./books` and `root * .//books` both refer to `sites/books`.
+
 | Caddyfile | jetgate |
 | --- | --- |
 | `root * /var/www` with `file_server` | `files /var/www` |

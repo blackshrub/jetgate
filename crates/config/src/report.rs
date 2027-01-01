@@ -399,8 +399,12 @@ impl Checked {
         }
         // In our own language a note with a cure is a mistake. One without a cure is only good to know.
         let is_mistake = |note: &Problem| !matches!(note.fix, crate::tree::Fix::Nothing);
-        let load = if self.kind == Kind::Own { load::load } else { load::load_translated };
-        match load(&self.lines, &base) {
+        let loaded = if self.kind == Kind::Own {
+            load::load_from(&self.lines, &base, Some(&self.sources))
+        } else {
+            load::load_translated(&self.lines, &base)
+        };
+        match loaded {
             // nginx starts with a site that never answers, and only warns.
             Ok((config, notes)) if self.kind != Kind::Own || !notes.iter().any(is_mistake) => {
                 self.config = Some(config);
@@ -784,7 +788,9 @@ fn explain_stream(checked: &Checked, config: &Config, stream: &crate::model::Str
         let version = if version == crate::model::ProxyProtocol::V1 { 1 } else { 2 };
         line("visitor", format!("the application is told who it is, with version {version} of the PROXY protocol"));
     }
-    line("idle", format!("ends when nothing has moved for {}s", stream.idle.as_secs()));
+    let idle = stream.idle;
+    let time = if idle.subsec_millis() == 0 { format!("{}s", idle.as_secs()) } else { format!("{}ms", idle.as_millis()) };
+    line("idle", format!("ends when nothing has moved for {time}"));
     if !stream.access.is_empty() {
         line("access", format!("{} for addresses", count(stream.access.len(), "rule")));
     }

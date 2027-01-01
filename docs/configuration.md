@@ -58,6 +58,9 @@ Start a line with the directive name. Separate its arguments with spaces. These 
 | `\` | Continues the line in the next row, if it stands at the end |
 | `{path}` | A name in braces is a [value](#values). `\{` is an ordinary brace |
 
+In a quoted argument, `jetgate check` marks an unknown value in the line as written. For example, in
+`log-format common "{\"stamp\":\"{time.isa}\"}"` the suggested correction changes only `time.isa` to `time.iso`.
+
 Some directives accept either a keyword or a file name, as in `log off` and `log access.log`. jetgate reserves unquoted
 bare words for current and future keywords. For a file named `access`, write `log ./access`.
 

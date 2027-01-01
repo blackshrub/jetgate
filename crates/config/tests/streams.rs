@@ -194,6 +194,15 @@ tcp://:3306 app 10.0.0.5:3306, 10.0.0.6:3306",
 }
 
 #[test]
+fn explain_keeps_the_milliseconds_of_an_idle_timeout() {
+    for (setting, time) in [("500ms", "500ms"), ("1s250ms", "1250ms"), ("2000ms", "2s")] {
+        let checked = read(&format!("tcp://:9444 {{ app 127.0.0.1:9445; idle {setting} }}"));
+        let shown = explain(&checked, "tcp://localhost:9444").unwrap();
+        assert!(shown.contains(&format!("nothing has moved for {time}\n")), "{shown}");
+    }
+}
+
+#[test]
 fn datagrams_have_ports_of_their_own() {
     let text = "tcp://:53, udp://:53, udp://127.0.0.1:5353, udp://[::1]:5353 {
             app 10.0.0.1:53, 10.0.0.2:53 weight 2

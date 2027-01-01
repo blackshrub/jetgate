@@ -313,7 +313,8 @@ impl<'a> Sites<'a> {
         self.note(path.at, "a path without / at its start is seen from the folder of this file");
         let folder = self.sources.path(path.at.file).parent().unwrap_or(Path::new(""));
         let folder = std::path::absolute(folder).unwrap_or_else(|_| folder.to_owned());
-        word(path, folder.join(path.text.trim_start_matches("./")).to_string_lossy())
+        let relative = Path::new(&path.text);
+        word(path, folder.join(relative.strip_prefix(".").unwrap_or(relative)).to_string_lossy())
     }
 
     fn placeholder(&mut self, word: &Word) {
