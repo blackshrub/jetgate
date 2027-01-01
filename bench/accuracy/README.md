@@ -81,15 +81,27 @@ publishes. We did not measure them.
 - The application accepts everything. The test does not show whether an attack would have worked against a real application.
 - All requests come from one address. Protection that judges the behaviour of a visitor over time is not measured.
 
-## Two more tests
+## More tests
 
-The collection above has attacks that would do nothing in a real application, and every body is written in the usual way. Two more tests run through
+The collection above has attacks that would do nothing in a real application, and every body is written in the usual way. These tests run through
 the same firewalls:
 
 - [`attackers/`](attackers/README.md): 110,267 attacks of seven public tools and two public lists that worked against a real database, shell,
   browser or parser.
 - [`shapes/`](shapes/README.md): 6,801 forms, JSON and XML bodies of unusual shape, with attacks and ordinary texts, that at least one of five
   frameworks reads completely.
+- `padding.py`: attacks behind 8 KB to 8 MB of ordinary words, in a form, in JSON and in a form with parts, and the same requests without the
+  attack. The table shows for each size how many of both reached the application. The right numbers are none of the attacks and all of the
+  ordinary requests. Some firewalls answer every request over their limit with 400 or 413. That stops the attacks, and also everybody who
+  sends a long text.
+- `gotestwaf.py`: [GoTestWAF](https://github.com/wallarm/gotestwaf) by Wallarm, unchanged and in one fixed version, with the attacks and
+  ordinary requests that it brings. Half of its score comes from 14 attacks on interfaces of programs, a quarter from 661 other attacks and a
+  quarter from 141 ordinary requests. The program therefore prints the shares of attacks and ordinary requests beside the score.
+
+```sh
+bench/accuracy/padding.py jetgate nginx-modsecurity
+bench/accuracy/gotestwaf.py jetgate nginx-modsecurity
+```
 
 To add a firewall, write a service with the labels `accuracy.name` and `accuracy.url` into `compose.yaml`. It has to answer an ordinary
 request with 200 and `<script>alert(1)</script>` in the query with 403 before the test begins.
