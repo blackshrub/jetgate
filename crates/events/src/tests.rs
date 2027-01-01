@@ -68,6 +68,14 @@ fn note(store: &Store, texts: std::ops::Range<u64>) {
     }
 }
 
+/// Waits until all events are in files. `find` itself gives the disk no more than a second, and 16 MB may take longer on a busy machine.
+fn written(store: &Store) {
+    let state = lock(&store.shared.state);
+    let next = state.next;
+    let (state, _) = store.shared.written.wait_timeout_while(state, Duration::from_secs(60), |state| state.written < next).unwrap();
+    assert!(state.written >= next, "{} of {next}", state.written);
+}
+
 fn is_there(store: &Store, number: u64) -> bool {
     let found = store.find(number);
     if let Some(event) = &found {
@@ -271,6 +279,7 @@ fn a_full_queue_counts_and_never_waits() {
     assert!((QUEUE / LONGEST - 1..2 * QUEUE / LONGEST).contains(&(given as usize)), "{given}");
     assert_eq!(store.dropped(), 1);
     drop(held);
+    written(&store);
     assert!((1..given + 1).all(|number| store.find(number).is_some()));
     assert_eq!(store.note(0, b"room again"), Some(given + 1));
     assert_eq!((store.note(0, &[0; LONGEST + 1]), store.dropped()), (None, 2));
