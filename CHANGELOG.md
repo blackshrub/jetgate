@@ -41,6 +41,15 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Log of the firewall over HTTP/2 and HTTP/3:** a client could keep its requests out of the file of `rules log` with a `Content-Length` of more
   than 18 digits, most of them zeros. The firewall refused an attack all the same, and the journal named it. Such a request is now refused,
   as over HTTP/1.1, and a rule that finds something [leaves its record](docs/firewall.md#audit-log).
+- **Parts of a page with `replace` or `includes`:** a client that asked an application for a part of a page with the header `Range` received
+  the text as the application had written it. It contained what `replace` takes away and what a condition in the page hides. jetgate now asks
+  the application for [the whole page](docs/applications.md#response-rewriting) and changes it. Files that jetgate serves itself were not affected.
+  Responses with some rows of a list, which PostgREST sends with status 206, still arrive, and `replace` now works in them.
+- **Early Hints without end:** an application that kept sending 103 responses could fill the memory of the server if a browser did not read
+  them. jetgate now forwards [about 16 KB of hints](docs/order.md#predictive-loading) for each request.
+- **Line breaks in messages:** if a page with `includes` had a part that could not be included, the message showed the address of the page with
+  its line breaks. A client could write lines of its own into the log, also ones that look like a message of the firewall. Now
+  [each message stays on one line](docs/running.md#messages-as-json).
 - **Tokens in cookies and in the query:** with `token keys.json { from cookie session }`, a request with a second token under a name such as
   `session ` with a space, or `access.token` beside `access_token`, reached the application with both, although many applications read
   these names as the same. An application that left the signature to jetgate could believe a forged token. Such a request now

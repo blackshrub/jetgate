@@ -48,6 +48,7 @@ fn application() -> Origin {
             }
             "/app/again" => reply(stream, 200, HTML, br#"x<!--#include virtual="/app/again" -->"#),
             "/app/kept" => reply(stream, 200, &format!("{HTML}Cache-Control: max-age=60\r\n"), br#"<!--#echo var="cookie_name" -->"#),
+            _ if path.starts_with("/app/%") => reply(stream, 200, HTML, br#"<!--#include virtual="/none" -->"#),
             _ => reply(stream, 200, HTML, format!("[{target}]").as_bytes()),
         }
     })
@@ -216,6 +217,9 @@ fn a_mistake_costs_one_part_and_the_log_says_why() {
     assert!(text.bytes().all(|byte| byte == b'y') && (400..=501).contains(&text.len()), "{}", text.len());
     assert!(server.logged("more than 500 parts"));
     assert_eq!(page(&server, "/stub.html", ""), "instead MENU,instead MENU,instead MENU,[/app/x]");
+    // An address can begin a line of its own in the log as little as it can clear the terminal of the reader.
+    page(&server, "/app/%0Afirewall:%20client%1B[2J", "");
+    assert!(server.logged(r"The page /app/\u000afirewall: client\u001b[2J: /none is not included: the answer is 404 (GET "));
 }
 
 #[test]

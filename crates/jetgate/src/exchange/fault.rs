@@ -3,6 +3,7 @@ use crate::{
     application::Group,
     clock,
     known::Known,
+    log::one_line,
     numbers::Reason,
     rights,
     say::{self, Level},
@@ -195,6 +196,7 @@ pub fn say_of_copy(line: String, known: &Known) {
 
 fn say_about(line: String, known: &Known, is_copy: bool) {
     static SAID: LazyLock<Mutex<Said>> = LazyLock::new(Mutex::default);
+    let line = one_line(line);
     let now = clock::now();
     let more = {
         let mut all = SAID.lock().unwrap_or_else(PoisonError::into_inner);

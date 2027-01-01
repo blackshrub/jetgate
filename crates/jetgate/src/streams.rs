@@ -336,7 +336,12 @@ pub struct Client {
     pub pace: Cell<Option<Box<Pace>>>,
     /// The bytes of the answer, and those of its head.
     pub sent: Cell<(u64, u64)>,
+    /// The bytes of what was said before the answer.
+    hinted: Cell<usize>,
 }
+
+/// After so many bytes, nothing more is said before the answer. They wait for a client that does not read, and an application could go on for ever.
+const MOST_HINTED: usize = 16 * 1024;
 
 /// More requests than one connection can have open, and some that go on although nobody waits for them. One that has given up so many gets no
 /// more work done for nobody.
@@ -418,6 +423,7 @@ impl Client {
             patience: Cell::default(),
             pace: Cell::default(),
             sent: Cell::default(),
+            hinted: Cell::default(),
         }
     }
 
@@ -458,7 +464,10 @@ impl Client {
 
     /// Says something about the answer before it comes.
     pub fn hint(&self, lines: &[u8]) {
-        self.carrier.begin(self.number, 103, lines, false);
+        let hinted = self.hinted.get();
+        if hinted < MOST_HINTED {
+            self.hinted.set(hinted + self.carrier.begin(self.number, 103, lines, false));
+        }
     }
 
     fn begin(&self, status: u16, head: &[u8], is_last: bool) -> io::Result<()> {

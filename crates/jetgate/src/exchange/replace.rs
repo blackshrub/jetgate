@@ -1,7 +1,7 @@
 //! Texts in answers that others take the place of.
 use super::{charset, fault};
 use crate::{
-    http::Headers,
+    http::{Body, Headers},
     known::Known,
     part::{Part, Text},
 };
@@ -29,6 +29,18 @@ struct Pair {
     from: Vec<u8>,
     to: Vec<u8>,
     is_once: bool,
+}
+
+/// Several parts in one answer.
+fn is_envelope(kind: &[u8]) -> bool {
+    types::bare(kind).eq_ignore_ascii_case(b"multipart/byteranges")
+}
+
+/// Whether an answer with status 206 is a part of the bytes of a text. Interfaces of databases also send 206 for some rows of a list, with a line such
+/// as `Content-Range: 0-24/573`. That is a whole text.
+pub fn is_in_bytes(head: &(impl Headers + ?Sized)) -> bool {
+    let is_named = |range: &[u8]| range.get(..5).is_some_and(|unit| unit.eq_ignore_ascii_case(b"bytes"));
+    head.first(b"content-range").is_some_and(is_named) || head.first(b"content-type").is_some_and(is_envelope)
 }
 
 impl Changes {
@@ -61,6 +73,25 @@ impl Changes {
         !settings.replace.is_empty()
             || settings.recode.is_some()
             || settings.includes.as_ref().is_some_and(|includes| includes.of_apps || !is_of_app)
+    }
+
+    /// Whether an answer with status 206 is a part of a text that changes. Several parts together do not say of what type they are, and one may come
+    /// without its type.
+    pub fn are_in_part(known: &Known, head: &(impl Headers + ?Sized), is_asked_for_bytes: bool) -> bool {
+        Self::are_wanted(known, true)
+            && (is_asked_for_bytes || is_in_bytes(head))
+            && (head.first(b"content-type").is_none_or(is_envelope) || Self::new(known, 206, head).is_some())
+    }
+
+    /// Whether the visitor asks for bytes. Other units name rows of a list, and the application needs to know which ones.
+    pub fn asks_for_bytes(known: &Known) -> bool {
+        known.header(b"range").any(|range| range.to_ascii_lowercase().windows(4).any(|word| word == b"byte"))
+    }
+
+    /// Whether an application can be asked for all of a page after it has sent a part. Other requests go without "Range" where texts change: it
+    /// only means something for GET (RFC 9110, 14.2).
+    pub fn can_ask_again(known: &Known, body: Body) -> bool {
+        known.gets || known.method() == b"GET" && body == Body::NONE
     }
 
     /// What changes in a text of this type that a file or an application has. jetgate writes its own ones in UTF-8.

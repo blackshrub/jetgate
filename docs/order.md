@@ -30,7 +30,7 @@ While an application generates a page, jetgate uses earlier responses to decide 
 
 jetgate sends the hints to browsers that open a page over HTTP/2 or HTTP/3. It sends none where
 [`replace`](applications.md#response-rewriting) or [`includes`](applications.md#includes) changes the page. If the application sends a 103
-response of its own, jetgate forwards its `Link` headers to the browser as well.
+response of its own, jetgate forwards its `Link` headers to the browser as well, up to about 16 KB for each request.
 
 ## Paint-First Delivery
 

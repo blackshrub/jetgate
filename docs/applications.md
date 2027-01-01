@@ -397,6 +397,8 @@ example.com {
 - Rewriting also applies to files and works with compression: jetgate requests an uncompressed response from the application server and
   compresses the result.
 - A response that may be changed has no `ETag` and no `Last-Modified` header, and range requests are not available for it.
+  If the application sends only a part of such a page although jetgate asked for all of it, the client receives status 502.
+  Some rows of a list, such as a response of PostgREST with `Content-Range: 0-24/573`, are a whole text and are changed like one.
 
 ## Includes
 
@@ -450,6 +452,7 @@ encode `<` in the text of their users, because a comment in such a text would be
   a response in a variable. Using both in one `include` gives an error.
 - Without `in`, only the type `text/html` is searched. `includes on in text/html text/xml` selects other types, `in *` all of them.
 - A page with commands has no `ETag` and no `Last-Modified` header, and range requests are not available for it. Compression works.
+  If the application sends only a part of a page although jetgate asked for all of it, the client receives status 502.
 - Pages include each other up to 10 deep, with at most 500 parts for one request. A part has up to 8 MB. A page of more than
   1 MB is sent as it is.
 - The conditions of a page and of all pages in it compare up to 16 MB together. Patterns compare up to 1 MB of that, counted anew

@@ -1211,6 +1211,25 @@ fn a_browser_hears_early_what_a_page_needs() {
     assert_eq!(client.answer(stream).interim, [""; 0]);
 }
 
+/// What is said before the answer waits for a client that does not read, so an application cannot say as much as it likes.
+#[test]
+fn an_application_that_hints_for_ever_is_not_passed_on_for_ever() {
+    let origin = Origin::new(|_, _, stream| {
+        // Each one is new, because HTTP/2 writes a line that it has just sent in a few bytes.
+        let hint = |n| format!("HTTP/1.1 103 Early Hints\r\nLink: </{n}{}.css>; rel=preload; as=style\r\n\r\n", "a".repeat(1000));
+        let _ = stream.write_all((0..2000).map(hint).collect::<String>().as_bytes());
+        let _ = stream.write_all(b"HTTP/1.1 200 Fine\r\nContent-Type: text/html\r\nContent-Length: 5\r\n\r\nhello");
+    });
+    let server = Server::answering(&format!("app {}", origin.address), None);
+    let mut client = Client::new(&server);
+    for _ in 0..2 {
+        let stream = client.ask("GET", "/", &OPENS, true);
+        let answer = client.answer(stream);
+        assert_eq!((answer.status(), &answer.body[..]), ("200", &b"hello"[..]));
+        assert!((10..=40).contains(&answer.interim.len()), "{} hints", answer.interim.len());
+    }
+}
+
 /// Visitors who wait for a page that somebody else has asked for hear it too, and a page out of the store says it itself.
 #[test]
 fn hints_come_before_a_page_that_is_made_for_many() {

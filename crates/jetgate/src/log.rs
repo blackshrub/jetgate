@@ -251,6 +251,15 @@ pub fn escape(value: &[u8], is_json: bool, out: &mut Vec<u8>) {
     }
 }
 
+/// A message in which a visitor may have a say. It stays one line, and no sign in it is a command for a terminal or turns the text around.
+pub fn one_line(text: String) -> String {
+    let is_hidden = |c: char| c.is_control() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    if !text.contains(is_hidden) {
+        return text;
+    }
+    text.chars().map(|c| if is_hidden(c) { format!("\\u{:04x}", c as u32) } else { c.to_string() }).collect()
+}
+
 /// Writes one word of a line for people. What a visitor has sent can neither end the word or the line, nor fill the journal.
 pub fn word(value: &[u8], out: &mut Vec<u8>) {
     const LONGEST: usize = 200;
@@ -269,6 +278,12 @@ pub fn word(value: &[u8], out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_stays_one_line() {
+        let text = "The page /a\nlistening\u{1b}[2J\u{202e}\u{9b}: caf\u{e9}".to_owned();
+        assert_eq!(one_line(text), "The page /a\\u000alistening\\u001b[2J\\u202e\\u009b: caf\u{e9}");
+    }
 
     #[test]
     fn a_word_ends_neither_itself_nor_its_line() {

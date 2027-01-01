@@ -935,8 +935,13 @@ fn request_for(known: &Known, r: &http::Request, app: &App, asks_page: bool) -> 
     let is_without = known.gets && r.body != Body::NONE;
     let tags = if asks_page { Vec::new() } else { tags::given(known, replaced) };
     let cookies = sticky::cookies_for(known, app, replaced);
-    if is_without || !tags.is_empty() || cookies.is_some() {
+    let is_whole =
+        !asks_page && !Changes::can_ask_again(known, r.body) && Changes::are_wanted(known, true) && Changes::asks_for_bytes(known);
+    if is_without || is_whole || !tags.is_empty() || cookies.is_some() {
         let mut without = replaced.clone();
+        if is_whole {
+            without.add("range");
+        }
         if is_without {
             // It goes without its body, so it must not announce one.
             without.add("content-length");
@@ -2204,9 +2209,15 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], retry_since:
     if let Some(read) = cached::read(plan, app, &r, own_head, is_whole, start_of.is_some()) {
         return read;
     }
-    if r.status == 206 && !plan.asks_page && plan.known.gets && Changes::new(&plan.known, 206, &r).is_some() {
-        // Nobody can say which part of a changed page this is.
-        return Read::Again(true);
+    let can_ask_again = !plan.asks_page && Changes::can_ask_again(&plan.known, plan.body);
+    if r.status == 206 && Changes::are_in_part(&plan.known, &r, can_ask_again && Changes::asks_for_bytes(&plan.known)) {
+        // Nobody can say which part of a changed page this is, and it may show what the change hides.
+        if can_ask_again {
+            return Read::Again(true);
+        }
+        let why = "it sends a part of a page that was asked for as a whole, and the lines \"replace\", \"includes\" and \"charset\" need all of it";
+        Fault::new(502, why, Reason::Invalid).log(&plan.known);
+        return Read::Stop(plan.failed(app, 502), false);
     }
     let (mut is_watched, mut packing) = (false, None);
     if let Some((number, t)) = plan.inspection.as_mut().filter(|_| !plan.is_judged) {
@@ -2341,7 +2352,7 @@ impl Shape {
         let has_parts =
             self.is_kept && length < u64::MAX && r.header(b"accept-ranges").is_none_or(|how| !how.eq_ignore_ascii_case(b"none"));
         let (mut status, mut range) = (r.status, 0..length);
-        let changes = Changes::new(known, status, r).filter(|_| status != 206);
+        let changes = Changes::new(known, status, r).filter(|_| status != 206 || !replace::is_in_bytes(r));
         // Nobody can have a changed answer already, because it has no name.
         if self.is_page && status == 200 && known.page_status.is_none() && !known.is_plain() && changes.is_none() {
             let changed = r.header(b"last-modified").and_then(|text| Some((text, clock::read_date(text)?)));

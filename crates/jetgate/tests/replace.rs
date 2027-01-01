@@ -142,6 +142,103 @@ fn answers_of_applications_change_on_their_way() {
     }
 }
 
+/// An application that has a page in parts, and says what a visitor must not see in it.
+fn in_parts() -> Origin {
+    Origin::new(|head, _, stream| {
+        let text = b"<p>see http://10.0.0.7:3000/</p><!--#if expr=\"$remote_user = boss\" -->10.0.0.7 for the boss<!--#endif -->";
+        let kind = if target(head) == "/data" { "application/json" } else { "text/html" };
+        let asked = head.to_ascii_lowercase();
+        let parts = match target(head) {
+            "/always" => Some(format!("Content-Type: {kind}\r\n")),
+            _ if !asked.contains("\r\nrange: ") => None,
+            // Only who asks for several parts gets an envelope, and only who has the page already is not told its type again.
+            "/several" if asked.contains(",") => Some("Content-Type: multipart/byteranges; boundary=x\r\n".to_owned()),
+            "/untold" if asked.contains("\r\nif-range: ") => Some(String::new()),
+            _ => Some(format!("Content-Type: {kind}\r\n")),
+        };
+        match parts {
+            Some(kind) => reply(stream, 206, &format!("{kind}Content-Range: bytes 0-{}/{}\r\n", text.len() - 1, text.len()), text),
+            None => reply(stream, 200, &format!("Content-Type: {kind}\r\nCache-Control: no-store\r\n"), text),
+        }
+    })
+}
+
+#[test]
+fn a_part_of_a_page_shows_nothing_that_the_whole_one_hides() {
+    let origin = in_parts();
+    for kept in ["", "cache 1m\n", "cache 1m\ncache-parts on\n"] {
+        for (line, wanted) in [
+            ("replace http://10.0.0.7:3000 https://example.org\nreplace 10.0.0.7 nobody", "<p>see https://example.org/</p><!--#if"),
+            ("includes responses on", "<p>see http://10.0.0.7:3000/</p>"),
+        ] {
+            let lines = format!("app {}\n{kept}{line}", origin.address);
+            let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}\n"), &[]);
+            for path in ["/one", "/several", "/untold"] {
+                for range in ["", "Range: bytes=0-\r\n", "Range: bytes=0-3,9-\r\nIf-Range: \"a\"\r\n"] {
+                    for (method, length) in [("GET", ""), ("GET", "Content-Length: 2\r\n"), ("POST", "Content-Length: 2\r\n")] {
+                        let asked = format!("{method} {path} HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n{range}{length}\r\n");
+                        let (head, body) = read(&server.send(&if length.is_empty() { asked } else { asked + "hi" }));
+                        let hides = !body.contains("boss<") || line.starts_with("replace") && !body.contains("10.0.0.7");
+                        assert!(
+                            head.starts_with("http/1.1 200 ") && body.starts_with(wanted) && hides,
+                            "{kept}{line}: {method} {path} {range}\n{head}{body}"
+                        );
+                    }
+                }
+            }
+            // A part that nobody has asked for cannot be made whole. With "cache-parts", jetgate has asked for it, and puts the page together.
+            let (head, body) = read(&server.send(&request("/always", "Connection: close\r\n")));
+            if kept.contains("parts") {
+                assert!(head.starts_with("http/1.1 200 ") && body.starts_with(wanted), "{kept}{line}\n{head}{body}");
+            } else {
+                assert!(head.starts_with("http/1.1 502 ") && !body.contains("10.0.0.7"), "{kept}{line}\n{head}{body}");
+                assert!(server.logged("it sends a part of a page that was asked for as a whole"));
+            }
+            // Other types come in parts as before.
+            let (head, body) = read(&server.send(&request("/data", "Range: bytes=0-\r\nConnection: close\r\n")));
+            assert!(head.starts_with("http/1.1 206 ") && body.contains("10.0.0.7:3000"), "{line}\n{head}{body}");
+        }
+    }
+}
+
+/// Interfaces of databases such as PostgREST send 206 for some rows of a list, also if nobody has asked for a part. That is no part of a text.
+#[test]
+fn some_rows_of_a_list_are_a_whole_text() {
+    let origin = Origin::new(|head, _, stream| {
+        let asked = head.to_ascii_lowercase();
+        let counted = if target(head) == "/rows" { "Content-Range: 0-1/9\r\n" } else { "" };
+        let range = asked.split("\r\nrange: ").nth(1).map_or("none", |rest| rest.split("\r\n").next().unwrap());
+        // The last one has parts of its bytes, and does not say which ones.
+        let status = if target(head) == "/unsaid" && range == "none" { 200 } else { 206 };
+        let text = format!("[{{\"at\": \"http://10.0.0.7:3000/\", \"range\": \"{range}\"}}]");
+        reply(stream, status, &format!("Content-Type: application/json\r\n{counted}"), text.as_bytes());
+    });
+    for kept in ["", "cache 1m\n"] {
+        let lines = format!("app {}\n{kept}replace http://10.0.0.7:3000 https://example.org in application/json", origin.address);
+        let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}\n"), &[]);
+        let ask = |method: &str, path: &str, range: &str| {
+            let body = if method == "POST" { "Content-Length: 2\r\n\r\nhi" } else { "\r\n" };
+            let (head, body) =
+                read(&server.send(&format!("{method} {path} HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n{range}{body}")));
+            assert!(body.starts_with("[{\"at\": \"https://example.org/\""), "{kept}{method} {path} {range}\n{head}{body}");
+            (head, body)
+        };
+        for method in ["GET", "POST"] {
+            for (range, name) in [("", "none"), ("Range-Unit: items\r\nRange: 0-1\r\n", "0-1"), ("Range: items=0-1\r\n", "items=0-1")] {
+                for path in ["/rows", "/plain"] {
+                    let (head, body) = ask(method, path, range);
+                    assert!(head.starts_with("http/1.1 206 "), "{kept}{method} {path} {range}\n{head}");
+                    assert_eq!(head.contains("\r\ncontent-range: 0-1/9\r\n"), path == "/rows", "{head}");
+                    // A page for everybody is asked for without what this visitor wants.
+                    assert!(body.contains(&format!("\"{name}\"")) || !kept.is_empty() && method == "GET", "{kept}{method} {range}\n{body}");
+                }
+            }
+            let (head, body) = ask(method, "/unsaid", "Range: bytes=0-\r\n");
+            assert!(head.starts_with("http/1.1 200 ") && body.contains("none"), "{kept}{method}\n{head}{body}");
+        }
+    }
+}
+
 #[test]
 fn a_kept_page_changes_for_each_visitor_anew() {
     let origin = application();

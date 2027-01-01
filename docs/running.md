@@ -408,6 +408,9 @@ Loki and Elasticsearch can read these messages without a custom pattern.
 - `copy` is present with the value `yes` in a message about [a copy of a request](copy.md). It concerns no visitor.
 - `firewall` is present in a message of the firewall, with the value `refused` or `noticed`.
 
+With and without this line, a line break or another control character in the address of a request appears as a code such as `\u000a`, so each
+message stays on one line.
+
 The access log has [formats of its own](#access-log).
 
 ## User and permissions
