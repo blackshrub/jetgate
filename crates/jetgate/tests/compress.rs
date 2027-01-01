@@ -325,6 +325,27 @@ fn head_describes_the_form_that_is_already_in_the_store() {
 }
 
 #[test]
+fn a_cached_page_keeps_its_tag_when_checked_by_date_or_wildcard() {
+    let date = "Fri, 15 Jan 2027 08:00:00 GMT";
+    let text = page(5000);
+    let origin = Origin::new(move |_, _, stream| {
+        let lines = format!("{HTML}ETag: \"one\"\r\nLast-Modified: {date}\r\n");
+        reply(stream, 200, &lines, text.as_bytes());
+    });
+    for ring in [false, true] {
+        let server = before(&origin, "cache 1m\nheader X-Cache {cache}", ring);
+        for offer in [ALL, ""] {
+            let full = get(&server, "/page", offer);
+            for line in [format!("If-Modified-Since: {date}"), "If-None-Match: *".to_owned()] {
+                let same = get(&server, "/page", &format!("{offer}{line}\r\n"));
+                assert_eq!((same.status, same.field("x-cache")), (304, "HIT"));
+                assert_eq!((same.field("etag"), same.field("vary")), (full.field("etag"), "accept-encoding"), "{line}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_page_is_made_smaller_once_for_all() {
     for has_ring in [true, false] {
         let text = page(150_000);
@@ -658,6 +679,13 @@ fn files_get_smaller_too() {
         assert_eq!((&*plain.coding, plain.field("accept-ranges"), plain.text.len()), ("", "bytes", 5000));
         let own = plain.field("etag");
         assert_eq!(tag, format!("W/{}~jet\"", &own[..own.len() - 1]));
+        let date = plain.field("last-modified");
+        for (offer, expected) in [(ALL, &*tag), ("", own)] {
+            for condition in [format!("If-Modified-Since: {date}"), "If-None-Match: *".to_owned()] {
+                let same = get(&server, "/", &format!("{offer}{condition}\r\n"));
+                assert_eq!((same.status, same.field("etag"), same.field("vary")), (304, expected, "accept-encoding"), "{condition}");
+            }
+        }
         let seen = get(&server, "/", &format!("{ALL}If-None-Match: {own}\r\n"));
         assert_eq!((seen.status, seen.field("etag")), (304, own));
         let seen = get(&server, "/", &format!("{ALL}Range: bytes=5-9\r\nIf-Range: {own}\r\n"));

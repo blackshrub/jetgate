@@ -31,9 +31,17 @@ pub fn unmarked(list: &[u8]) -> Cow<'_, [u8]> {
 }
 
 /// What a visitor who has a content already is told about it: the name that the visitor knows.
-pub fn held<'t>(known: &Known, tag: &'t [u8]) -> Cow<'t, [u8]> {
-    let marked = marked(tag).filter(|marked| known.header(b"if-none-match").any(|list| find(list, marked).is_some()));
-    marked.unwrap_or(Cow::Borrowed(tag))
+/// A date or wildcard names no particular form, so use the one a full response would send.
+pub fn held<'t>(known: &Known, tag: &'t [u8], compressed: bool) -> Cow<'t, [u8]> {
+    let Some(marked) = marked(tag) else { return tag.into() };
+    let mut named = false;
+    for list in known.header(b"if-none-match") {
+        if find(list, &marked).is_some() {
+            return marked;
+        }
+        named |= list.trim_ascii() != b"*";
+    }
+    if compressed && !named { marked } else { tag.into() }
 }
 
 /// The header lines that an application must get in another way than they came.

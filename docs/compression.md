@@ -32,6 +32,8 @@ example.com {
 - **Conditional requests:** a compressed response needs an `ETag` of its own. If a server marks the value as weak for this purpose, the
   application must reject it in `If-Match` ([RFC 9110](https://www.rfc-editor.org/rfc/rfc9110#name-if-match)), and a user who saves a change
   receives "412 Precondition Failed". jetgate returns the original value to the application, so saving works.
+  When a browser checks a file or cached page with `If-Modified-Since` or `If-None-Match: *`, a `304` carries the same `ETag` as a `200`
+  for the compression method the browser requested.
 - **Protection against BREACH:** the length of an encrypted response can reveal a secret in it if the response is compressed. The first
   recommendation against this attack was [to disable compression](https://www.djangoproject.com/weblog/2013/aug/06/breach-and-django/).
   jetgate keeps it, with two protections that are always active:

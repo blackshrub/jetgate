@@ -551,7 +551,7 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
         }
         if is_free(b"etag") {
             let etag = file.etag.as_bytes();
-            let marked = if status == 304 { Some(tags::held(known, etag)) } else { own.and_then(|_| tags::marked(etag)) };
+            let marked = if status == 304 { Some(tags::held(known, etag, own.is_some())) } else { own.and_then(|_| tags::marked(etag)) };
             write_field(b"etag", marked.as_deref().unwrap_or(etag), head);
         }
         if own.is_none() {

@@ -2410,7 +2410,9 @@ impl Shape {
             tell_forms(ready, is_good(shown), is_smaller && changes.is_none(), r, &mut head);
         }
         if status == 304
-            && let Some(Cow::Owned(etag)) = r.header(b"etag").filter(|_| !ready.dropped.has(b"etag")).map(|etag| tags::held(known, etag))
+            && !ready.dropped.has(b"etag")
+            && let Some(tag) = r.header(b"etag")
+            && let Cow::Owned(etag) = tags::held(known, tag, is_known && forms.is_some_and(|forms| !forms.is_empty()))
         {
             // The visitor has a compressed copy. The application only knows the length of its original.
             without(&mut head, b"content-length");

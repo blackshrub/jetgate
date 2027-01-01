@@ -701,6 +701,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   Previously, a restart could empty a 1 MiB cache even if it held just one small page.
 - [`HEAD` on a cached page](docs/cache.md#default-functions) reports the encoding of the stored version that `GET` would
   send. It could name a different encoding when the client accepted several.
+- A `304 Not Modified` response to a date or a wildcard now carries the [ETag of the compressed file or cached page](docs/compression.md#default-functions)
+  when the browser asks for compression. It used to carry the tag of the original response.
 - The [compression exception for event streams](docs/compression.md#content-types) now matches the full media type.
   It no longer excludes other text types whose names start with `text/event-stream`.
 - [Copies of requests](docs/copy.md) have their own response times in `jetgate_application_copy_answer_seconds`. They no longer
