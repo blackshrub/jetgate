@@ -647,9 +647,14 @@ These lines are valid above the sites.
 - **Container images:** in an image that starts nginx, install jetgate as `/usr/sbin/nginx`. Under the name nginx, angie or openresty it
   moves to the background as soon as it is ready, as the start scripts in such an image expect. It remains in the foreground with
   `daemon off;` in the configuration or after `-g`, as the first process of a container, and in a systemd service with `Type=notify`.
-- **Messages:** in the background, jetgate writes its messages to the first file that `error_log` names, and `jetgate reopen` opens this
-  file again too. Without this line, they go to the standard error of the command that started the server. You can add the file with
-  `jetgate reload`. Remove it and reload to return to the original file or terminal. If a script captured the output through a pipe
+- **Messages:** in the background, jetgate writes its messages to the first file that `error_log` names outside any block.
+  It skips `stderr`, `syslog:` and `memory:` when looking for a file. A path given with `-g` at startup comes first.
+  Both `jetgate reload` and `jetgate restart` keep those arguments. To change that path, use `jetgate quit`, then run
+  the original start command with the new path.
+  `jetgate reopen` opens the file again. Without a file, messages go to the standard error of the command that started the server.
+  When the configuration sets the path, edit `error_log` and run `jetgate reload`. Remove the line and reload to return
+  to the original file or terminal.
+  If a script captured the output through a pipe
   that has since closed, messages stay in the current log. Even after a restart, `jetgate reopen` opens that file again
   after rotation. Name another file in `error_log` to move them.
 

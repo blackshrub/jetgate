@@ -923,13 +923,22 @@ pub fn translate(lines: &[Line]) -> Translated {
         keep_last_tables(lines);
         behind::nginx_flags(lines);
     }
-    let http = &http[..];
     let mut out = Vec::new();
-    if !is_piece {
+    if is_piece {
+        // Even a single site file can name the log or ask the process to stay in front.
+        http.retain(|line| {
+            if matches!(line.name(), "daemon" | "error_log") {
+                translator.main(line, &mut out);
+                return false;
+            }
+            true
+        });
+    } else {
         for line in lines.iter().filter(|line| !matches!(line.name(), "http" | "stream")) {
             translator.main(line, &mut out);
         }
     }
+    let http = &http[..];
     let mut translator = Translator { problems: translator.problems, notes: translator.notes, ..Translator::default() };
     translator.learn(http);
     // What a single file does not say may stand in the one around it.
@@ -1176,7 +1185,23 @@ impl<'a> Translator<'a> {
             ("worker_processes", _) => {}
             ("pid", Some(_)) => out.push(make(line, "pid-file", line.words[1..].to_vec())),
             ("worker_shutdown_timeout", Some(_)) => out.push(make(line, "finish-within", line.words[1..].to_vec())),
-            ("daemon", Some(word)) if word.text.eq_ignore_ascii_case("on") => self.note(line.at(), STAYS),
+            ("daemon", Some(word)) if line.words.len() == 2 && word.text.eq_ignore_ascii_case("on") => self.note(line.at(), STAYS),
+            ("daemon", Some(word)) if line.words.len() == 2 && word.text.eq_ignore_ascii_case("off") => {}
+            ("daemon", _) => {
+                let text = "\"daemon\" takes one value, on or off. With off the server stays in the foreground";
+                self.wrong(line.at(), text, Fix::Line("daemon off;".to_owned()));
+            }
+            ("error_log", Some(target)) if !target.text.is_empty() => {
+                let text = "in the background, jetgate writes messages to the first file named by \"error_log\" outside any block. \
+                            A path given with -g at startup takes precedence. To change it, start the server with the new path. \
+                            For a path set in the configuration, edit the line and reload";
+                self.note(line.at(), text);
+            }
+            ("error_log", _) => {
+                let text =
+                    "\"error_log\" needs a destination. To keep messages on standard error, use stderr and leave out any other log files";
+                self.wrong(line.at(), text, Fix::Line("error_log stderr;".to_owned()));
+            }
             _ => self.other(line),
         }
     }

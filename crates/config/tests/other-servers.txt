@@ -474,6 +474,7 @@ nginx others: acme, acme_client, acme_client_path, acme_dns_port, acme_hook, acm
 = apache mod_mime AddCharset: AddCharset us-ascii .ascii .us-ascii
 = apache mod_mime AddHandler: AddHandler application/x-httpd-php .php
 = caddy directives tls: tls /etc/ssl/a.pem /etc/ssl/a.key
+= nginx core error_log: error_log logs/error.log notice;
 = nginx http_ssi ssi: ssi on;
 = nginx http_log access_log: access_log /var/log/a.log;
 = nginx http_sub sub_filter_last_modified: sub_filter a b; sub_filter_last_modified on;

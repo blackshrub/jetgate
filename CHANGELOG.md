@@ -396,6 +396,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - An [Apache site](docs/switching.md#apache) can turn Early Hints back on when the main file turns them off.
   An [HAProxy backend](docs/switching.md#haproxy) keeps its retry count even without a separate `retry-on` line.
   jetgate no longer describes either setting as unused.
+- When you [run jetgate under the name nginx](docs/running.md#migrating-from-nginx), `jetgate check` recognises
+  `daemon off` and explains which `error_log` receives messages in the background. It points out a missing destination
+  or a mistake in the value of `daemon`.
 - [The language of rule files](docs/rules.md) lists everything that a rule file of your own can contain: variables, operators, transformations,
   actions, directives with their defaults, and the functions for Lua scripts.
 - The other pages now also describe what works without a line in the configuration: how [files are delivered](docs/configuration.md#how-files-are-delivered),

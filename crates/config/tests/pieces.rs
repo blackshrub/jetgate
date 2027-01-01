@@ -164,6 +164,42 @@ fn a_site_of_caddy_that_cannot_move_is_left_out() {
 
 /// The files that Debian brings, with one site.
 #[test]
+fn the_background_settings_of_nginx_count_outside_the_site() {
+    let folder = folder("background", &[("nginx.conf", "")]);
+    let path = folder.join("nginx.conf");
+    let site = "server { listen 8000; return 204; }";
+    let whole = format!("events {{}}\nhttp {{ {site} }}");
+    for body in [site, &whole] {
+        let main = "daemon OFF;\nerror_log stderr;\nerror_log first.log notice;\nerror_log other.log;";
+        fs::write(&path, format!("{main}\n{body}")).unwrap();
+        for (given, log) in [("", "first.log"), ("error_log command.log;", "command.log")] {
+            let read = config::report::check_with(&path, given);
+            assert!(read.is_fine(), "{}", read.report(&path, true));
+            assert!(read.is_in_front);
+            assert_eq!(read.messages, Some(PathBuf::from(log)));
+            assert!(read.notes.iter().any(|note| {
+                note.text.contains("first file named by \"error_log\"") && note.text.contains("-g at startup takes precedence")
+            }));
+            assert!(!read.notes.iter().any(|note| matches!(&*note.text, "\"daemon\" is not needed" | "\"error_log\" is not needed")));
+        }
+    }
+    let read = |line: &str| {
+        fs::write(&path, format!("{line}\n{whole}")).unwrap();
+        config::report::check(&path)
+    };
+    for (bad, good) in
+        [("daemon;", "daemon off;"), ("daemon of;", "daemon off;"), ("daemon on off;", "daemon off;"), ("error_log;", "error_log stderr;")]
+    {
+        let checked = read(bad);
+        let [problem] = &checked.problems[..] else { panic!("{bad}: {:?}", checked.problems) };
+        let (_, right) = checked.sources.advice(problem);
+        assert_eq!(right, good);
+        assert!(read(&right).is_fine());
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn the_usual_files_of_debian_come_apart() {
     let text = "user www-data;\nworker_processes auto;\npid /run/nginx.pid;\nerror_log /var/log/nginx/error.log;\nevents { worker_connections 768; }\nhttp {\n\
                 sendfile on;\ntcp_nopush on;\ntypes_hash_max_size 2048;\nserver_tokens build;\ntypes { text/html html htm; image/x-own own; }\ndefault_type application/octet-stream;\n\
