@@ -594,7 +594,7 @@ to remove its records there.
 | `JETGATE_STATE=/another/folder` | Keeps certificates, the history and other data of the server there and not in `/var/lib/jetgate`. |
 | `JETGATE_WITHOUT_IO_URING=1` | Uses epoll and not io_uring for the connections. jetgate also does so by itself where io_uring is not available, as in most containers. |
 | `SSL_CERT_FILE=/etc/ssl/own-root.pem` | Trusts the certificate authorities in this file, for example [the one of your own network](certificates.md#certificate-authorities). |
-| `NO_COLOR=1` | Writes the guided commands without colours. |
+| `NO_COLOR=1` | Any nonempty value turns off colours in the guided commands. An empty value leaves colours on if the terminal supports them. |
 
 With systemd, `systemctl edit jetgate` and the lines `[Service]` and `Environment=JETGATE_WITHOUT_IO_URING=1` set a variable.
 

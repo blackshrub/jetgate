@@ -921,6 +921,11 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Documentation
 
+- The [first site guide](docs/install.md#first-site-by-hand) and the packaged configuration now give the OpenRC command to reload
+  jetgate on Alpine. The [troubleshooting guide](docs/help.md) and the form for reporting a problem now show where the package
+  writes its messages on Alpine.
+- The manual and the [environment variables](docs/running.md#environment-variables) now explain that `NO_COLOR` needs a value.
+  For example, `NO_COLOR=1 jetgate setup` turns off colours.
 - The [start page](docs/install.md#first-site-by-hand) now fits the example configuration and reload command on narrow screens
   without horizontal scrolling.
 - The manual page shows [how to quote a header](docs/help.md#try-it-as-this-visitor) so `jetgate explain` reads its name and value
@@ -938,10 +943,6 @@ The first stable version: web server, load balancer, cache, firewall and certifi
 requires a change to your configuration, as [Versions and compatibility](docs/compatibility.md) describes.
 
 ### Installation
-
-- The [first site guide](docs/install.md#first-site-by-hand) and the packaged configuration now give the OpenRC command to reload
-  jetgate on Alpine. The [troubleshooting guide](docs/help.md) and the form for reporting a problem now show where the package
-  writes its messages on Alpine.
 
 `curl -fsSL https://jetgate.io/install.sh | sudo sh` leads from an empty server to a finished HTTPS site. It installs a package for Debian,
 Ubuntu, Red Hat, Rocky, Alma, Fedora, openSUSE, Alpine or Arch Linux, on x86_64 and aarch64, and opens the guided setup.
