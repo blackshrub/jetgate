@@ -287,6 +287,125 @@ fn the_name_of_a_file_stays_in_its_folder_and_is_no_program() {
     );
 }
 
+/// The OWASP rules refuse every apostrophe in the name of a file, so ours have taken the place of that rule.
+#[test]
+fn no_rules_take_code_as_the_name_of_a_file() {
+    let form =
+        |name: &str| format!("--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"{name}\"\r\n\r\nx\r\n--b--\r\n").into_bytes();
+    let parts = "multipart/form-data; boundary=b";
+    for (rules, is_owasp) in [(source::owasp(), true), (source::engine(), false)] {
+        let firewall = Firewall::new(load(&rules).unwrap_or_else(|errors| panic!("{}", errors[0])));
+        let found = |name: &str| found(&firewall, "POST /upload", parts, &form(name));
+        for name in ["Ann's photo; second.png", "a (1) {final}.pdf", "R&D <3.png", "price $5.pdf", "100% {a}.txt"] {
+            assert_eq!(found(name), None, "{name}");
+        }
+        for name in ["<img src=x onerror=alert(1)>.png", "$(id).jpg", "{{7*7}}.jpg", "${jndi:ldap://a}.txt", "<?php system(1) ?>.gif"] {
+            let rules = found(name).unwrap_or_else(|| panic!("{name} {is_owasp}"));
+            assert!(!is_owasp || rules.contains(&200036), "{name}: {rules:?}");
+        }
+    }
+}
+
+#[test]
+fn a_file_is_what_its_name_says() {
+    let form = |name: &str, content: &[u8]| {
+        let head = format!("--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"{name}\"\r\nContent-Type: image/png\r\n\r\n");
+        [head.as_bytes(), content, b"\r\n--b--\r\n"].concat()
+    };
+    let parts = "multipart/form-data; boundary=b";
+    let zip =
+        |name: &str| [&b"PK\x03\x04"[..], &[0xff; 22], &[name.len() as u8, 0, 0, 0], name.as_bytes(), b"import a from '../a.js'"].concat();
+    let svg = |inside: &str| {
+        format!("<?xml version=\"1.0\"?>\n<!-- made by hand -->\n<svg xmlns=\"http://www.w3.org/2000/svg\"{inside}</svg>").into_bytes()
+    };
+    let right = [
+        form("index.php.pdf", b"%PDF-1.7"),
+        form("a.zip", &zip("src/a.js")),
+        form("a.svg", &svg("><title>on time=(7)</title><path d=\"M0 0\"/>")),
+        form("web.config.txt", b"x"),
+        form("a.djvu", b"AT&TFORM\0\0\0\0DJVMINFO (metadata (author \"Ann\"))"),
+    ];
+    let wrong = [
+        (form("shell.php.jpg", b"GIF89a<?php system($_GET['a']); ?>"), 202034),
+        (form("a.svg", &svg("><script>alert(1)</script>")), 202035),
+        (form("a.svg", &svg(" onload=\"alert(1)\">")), 202035),
+        (form("theme.zip", &zip("../../a.php")), 202036),
+        (form("theme.zip", &zip("theme/../../a.php")), 202036),
+        (form("a.jpg", b"AT&TFORM\0\0\0\0DJVMANTa(metadata (Copyright \"\\\n\" . qx{id} . \\\n\" b \") )"), 202037),
+        (form("web.config", b"<configuration/>"), 202010),
+    ];
+    check(
+        &right.each_ref().map(|body| ("POST /upload", parts, &body[..])),
+        &wrong.each_ref().map(|(body, rule)| ("POST /upload", parts, &body[..], *rule)),
+    );
+}
+
+#[test]
+fn known_holes_of_programs_are_closed() {
+    let context = b"<Envelope><Header><work:WorkContext xmlns:work=\"http://bea.com/2004/06/soap/workarea/\"><java><class>a</class></java></work:WorkContext></Header></Envelope>";
+    let command = b"\0\0\0\x06\0\0\x04help\0\0\0\x0e\0\0\x0c@/etc/passwd";
+    check(
+        &[
+            ("GET /actuator/health", "", b""),
+            ("GET /actuator/prometheus", "", b""),
+            ("GET /docs/actuator/environment", "", b""),
+            ("GET /autodiscover/autodiscover.json?Email=ann@example.com&Protocol=ActiveSync", "", b""),
+            ("GET /search?q=thinking+of+process", "", b""),
+            ("POST /cli?remoting=false", FILE, b"\0\0\0\x06\0\0\x04help"),
+        ],
+        &[
+            ("GET /actuator/env", "", b"", 202014),
+            ("GET /api/actuator/heapdump", "", b"", 202014),
+            ("GET /debug/pprof/heap", "", b"", 202014),
+            (
+                "GET /autodiscover/autodiscover.json?@evil.example/powershell/&Email=autodiscover/autodiscover.json%3f@evil.example",
+                "",
+                b"",
+                202015,
+            ),
+            ("GET /SetupWizard.aspx/x", "", b"", 202015),
+            ("GET /hax?jsp=/app/rest/server;.jsp", "", b"", 202015),
+            ("GET /gwtest/formssso?event=start&target=A", "", b"", 202015),
+            ("POST /user/register?ajax_form=1", FORM, b"mail[%23post_render][]=exec&mail[%23markup]=id", 202017),
+            ("GET /server-info.action?bootstrapStatusProvider.applicationConfig.setupComplete=false", "", b"", 202017),
+            ("GET /index.php?s=/Index/%5Cthink%5Capp/invokefunction&function=x", "", b"", 202018),
+            ("POST /_async/AsyncResponseService", "text/xml", context, 202019),
+            ("POST /cli?remoting=false", FILE, command, 202039),
+        ],
+    );
+}
+
+#[test]
+fn a_program_that_looks_for_holes_says_so() {
+    let firewall = Firewall::new(load(&source::engine()).unwrap_or_else(|errors| panic!("{}", errors[0])));
+    let told = |name: &str| -> Vec<u32> {
+        let (mut worker, mut inspection) = Default::default();
+        let head = Request {
+            method: b"GET",
+            target: b"/a",
+            protocol: b"HTTP/1.1",
+            headers: &[(b"Host", b"shop.example"), (b"User-Agent", name.as_bytes())],
+            client: "203.0.113.9:40000".parse().unwrap(),
+            server: "203.0.113.1:443".parse().unwrap(),
+            watch: false,
+            purpose: Purpose::Page,
+            is_counted: false,
+        };
+        firewall.request_head(&mut worker, &mut inspection, &head);
+        let rules = inspection.events().iter().map(|event| firewall.program.rules[event.rule].id).collect();
+        firewall.finish(&mut worker, &mut inspection);
+        rules
+    };
+    for name in
+        ["Fuzz Faster U Fool v2.0.0", "Microsoft WinRM Client OpenVASVT", "a_sql_injection.nasl'", "Mozilla/5.0 (Hydra)", "sqlmap/1.8"]
+    {
+        assert_eq!(told(name), [202011], "{name}");
+    }
+    for name in ["Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0", "Hydra Launcher 3.1", "fuzzy-search/2.0"] {
+        assert!(told(name).is_empty(), "{name}");
+    }
+}
+
 #[test]
 fn json_that_only_some_programs_read_is_read() {
     check(

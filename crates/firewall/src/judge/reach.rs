@@ -66,7 +66,7 @@ const ASKING: [&str; 26] = [
 ];
 
 /// Names under which clouds, containers and testers answer, with everything in front of them.
-const HIDDEN: [&str; 37] = [
+const HIDDEN: [&str; 19] = [
     "metadata.packet.net",
     "metadata.platformequinix.com",
     "metadata.google.internal",
@@ -86,6 +86,10 @@ const HIDDEN: [&str; 37] = [
     "vcap.me",
     "1u.ms",
     "rbndr.us",
+];
+
+/// Servers that tell a tester who has asked them.
+const TESTERS: [&str; 18] = [
     "burpcollaborator.net",
     "oastify.com",
     "oast.fun",
@@ -222,6 +226,8 @@ fn leads_somewhere(s: &[u8], with_programs: bool) -> bool {
     let last_blank = s.trim_ascii_end().iter().rposition(|c| *c == b' ');
     let mut files = Files { s: s.trim_ascii_end(), length: s.len(), end: None, point: None };
     is_bare(s)
+        || is_share(s)
+        || asks_tester(s)
         || effort::tries(memchr_iter(b':', s)).any(|at| {
             let scheme =
                 &s[at - s[..at].iter().rev().take(16).take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_')).count()..at];
@@ -241,13 +247,19 @@ fn leads_somewhere(s: &[u8], with_programs: bool) -> bool {
                 return rest[..end].windows(2).any(|two| two == b"!/");
             }
             if scheme.eq_ignore_ascii_case(b"file") {
-                return slashes > 0 && leads_to_system(address);
+                // The whole value is the first folder of a system or of a drive: file:///, file:///c:/
+                let is_root = || {
+                    let drive = address.strip_suffix(b"/").or_else(|| address.strip_suffix(b"\\")).unwrap_or(address);
+                    address.is_empty() || matches!(drive, [letter, b':'] if letter.is_ascii_alphabetic())
+                };
+                return slashes > 0 && leads_to_system(address) || slashes > 2 && at - scheme.len() == begin && is_root();
             }
             if slashes < 2 {
                 // http:127.0.0.1 and http:/127.0.0.1 are read as addresses too.
+                let server = authority(address).server;
                 let is_loose = ["http", "https", "ftp"].iter().any(|word| scheme.eq_ignore_ascii_case(word.as_bytes()))
-                    && address.first().is_some_and(|c| c.is_ascii_digit() || *c == b'[');
-                return is_loose && host(authority(address).server) != Host::Outside
+                    && server.first().is_some_and(|c| c.is_ascii_digit() || *c == b'[');
+                return is_loose && (host(server) != Host::Outside || is_disguised(server))
                     || scheme.eq_ignore_ascii_case(b"netdoc") && slashes == 1;
             }
             // The program that opens the text finds another one there: the whole text is the address.
@@ -258,6 +270,10 @@ fn leads_somewhere(s: &[u8], with_programs: bool) -> bool {
                 && is_whole()
                 && brings_program(address, &mut files)
             {
+                return true;
+            }
+            let is_page = || ["http", "https", "ftp"].iter().any(|word| scheme.eq_ignore_ascii_case(word.as_bytes()));
+            if is_page() && is_whole() && leads_to_neighbour(address) {
                 return true;
             }
             // Another page may look which services answer on the computer of the visitor, and browsers report it.
@@ -319,13 +335,61 @@ impl<'a> Files<'a> {
     }
 }
 
+/// Whether the whole value is an address of a machine in the network of the server, by its number: `http://192.168.1.1/`. Nobody means a page with it,
+/// as with `http://192.168.1.20/plan.html`. Or one that nobody reads as
+/// what it is: `http://0xd8.0x3a.0xd6.0xce/`, and a way out of the folder that does not even begin in one: `http://example.com/../a`
+fn leads_to_neighbour(address: &[u8]) -> bool {
+    let Address { server, port, path, .. } = authority(address);
+    let is_private = || {
+        number(server).is_some_and(|(address, _)| address.is_private() || address.is_link_local())
+            && port.is_none_or(|port| SERVICES.contains(&port))
+            && matches!(path, b"" | b"/")
+    };
+    server.first().is_some_and(|c| c.is_ascii_digit() || *c == b'[') && (is_private() || is_disguised(server))
+        || !server.is_empty() && (path.starts_with(b"/../") || path.starts_with(b"\\..\\"))
+}
+
+/// Whether the number of a server is written as no person and no program writes it: `0330.072.0326.0316`, `0xd83ad6ce`, `3627734734`,
+/// `[::ffff:216.58.214.206]`
+fn is_disguised(server: &[u8]) -> bool {
+    if let Some(six) = server.strip_prefix(b"[") {
+        let six = six.strip_suffix(b"]").unwrap_or(six);
+        return (six.starts_with(b"::ffff:") || six.starts_with(b"::")) && six.iter().filter(|c| **c == b'.').count() == 3;
+    }
+    number(server).is_some_and(|(_, is_plain)| !is_plain)
+}
+
+/// The folder that Windows shares with those who administer a machine: `\\server\c$\users`, also behind the slash of an address
+fn is_share(s: &[u8]) -> bool {
+    let s = s.trim_ascii_start();
+    let Some(rest) = s.strip_prefix(b"/").unwrap_or(s).strip_prefix(b"\\\\") else { return false };
+    let mut parts = rest.split(|c| matches!(c, b'\\' | b'/'));
+    parts.next().is_some_and(|server| !server.is_empty() && server.len() <= LONGEST)
+        && parts.next().and_then(|name| name.strip_suffix(b"$")).is_some_and(|name| {
+            matches!(name, [letter] if letter.is_ascii_alphabetic())
+                || ["admin", "ipc"].iter().any(|known| name.eq_ignore_ascii_case(known.as_bytes()))
+        })
+}
+
+/// Whether the name of a tester's server stands anywhere, with the long number in front of it that says whose test it was.
+fn asks_tester(s: &[u8]) -> bool {
+    memchr_iter(b'.', s).any(|at| {
+        let rest = &s[at + 1..];
+        TESTERS.iter().any(|name| begins(rest, name) && !rest.get(name.len()).is_some_and(u8::is_ascii_alphanumeric)) && {
+            let label = s[..at].iter().rev().take(40).take_while(|c| c.is_ascii_alphanumeric()).count();
+            label > 15 && s[at - label..at].iter().any(u8::is_ascii_digit)
+        }
+    })
+}
+
 /// The text begins with a server and has no scheme: `//127.1/`, `169.254.169.254/latest/`, `localhost:6379`
 fn is_bare(s: &[u8]) -> bool {
     let s = s.trim_ascii_start();
     if let Some(address) = s.strip_prefix(b"//") {
         return is_inside(address);
     }
-    let is_start = s.first().is_some_and(|c| c.is_ascii_digit() || *c == b'[') || INSIDE.iter().chain(&HIDDEN).any(|name| begins(s, name));
+    let is_start = s.first().is_some_and(|c| c.is_ascii_digit() || *c == b'[')
+        || INSIDE.iter().chain(&HIDDEN).chain(&TESTERS).any(|name| begins(s, name));
     let address = authority(s);
     let is_plain = || address.server.iter().filter(|c| **c == b'.').count() == 3 || !address.server.first().is_some_and(u8::is_ascii_digit);
     // A number alone is a number, and 127.0.0.1 the address of some visitor.
@@ -426,7 +490,7 @@ fn named(name: &[u8]) -> Host {
             && name[name.len() - known.len()..].eq_ignore_ascii_case(known.as_bytes())
             && (name.len() == known.len() || name[name.len() - known.len() - 1] == b'.')
     };
-    if HIDDEN.iter().any(|known| is_of(known)) {
+    if HIDDEN.iter().chain(&TESTERS).any(|known| is_of(known)) {
         Host::Hidden
     } else if INSIDE.iter().any(|known| is_of(known)) || is_of("svc.cluster.local") {
         Host::Inside
@@ -540,6 +604,18 @@ mod tests {
     #[test]
     fn finds_what_leads_inside() {
         let missed = [
+            "oast.fun/a",
+            "http://192.168.1.1/",
+            "http://10.0.0.7",
+            "http://evil.example:8001/../include",
+            "http://[::ffff:216.58.214.206]/",
+            "http://0xd8.0x3a.0xd6.0xce/",
+            "http:a@0xd8.0x3a.0xd6.0xce",
+            "file:///",
+            "file:///d:\\",
+            "\\\\::1\\c$\\users\\default\\ntuser.dat",
+            "/\\\\server\\ADMIN$\\a",
+            "Mozilla/5.0 root@w63gecoroprj5um8ypnd7r6in9t0hseg3.interact.sh",
             // The machine itself, written in many ways
             "http://127.1/",
             "http://2130706433/",
@@ -635,6 +711,16 @@ mod tests {
     #[test]
     fn knows_the_addresses_of_visitors() {
         let found = [
+            "http://192.168.1.10:8123/lovelace",
+            "See http://192.168.1.1/ for the router",
+            "http://8.8.8.8/",
+            "https://example.com/a/../b",
+            "http:1",
+            "file:///C:/Users/ann/a.html",
+            "\\\\server\\photos\\a.jpg",
+            "Write to ann@interact.sh",
+            "Look at interact.sh",
+            "http://[2001:db8::1]/",
             "",
             ":",
             "://",

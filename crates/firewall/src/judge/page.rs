@@ -848,6 +848,7 @@ mod tests {
     #[test]
     fn finds_what_a_browser_would_run() {
         let missed = [
+            "<custom\nonpointerenter=\"x='pr',y=top;x+='ompt';y[x]('a')\"style=\"position:absolute\">",
             "<script>alert(1)</script>",
             "<ScRipT 5-0*3 9/3=>alert(1)</ScRipT x=?",
             "<img src=x onerror=alert(1)>",
@@ -940,6 +941,8 @@ mod tests {
     #[test]
     fn knows_what_no_browser_would_run() {
         let found = [
+            "<a href=\"#\" onclick=\"tabs[i]('a')\">",
+            "<a href=\"#\" onclick=\"var top=5;show(top)\">",
             "",
             "html{scroll-behavior:smooth;background:url(a.png)}div{overscroll-behavior:none}",
             "javascript:void(0)",

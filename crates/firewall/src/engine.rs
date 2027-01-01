@@ -65,6 +65,9 @@ pub enum Purpose {
 }
 
 /// The rule of the OWASP project that compares the kind of content with a list,
+/// So many bytes of an uploaded file the rules see that read loosely.
+const BEGINNING: usize = 16 << 10;
+
 const ABOUT_KINDS: &[u32] = &[920420];
 /// and those that know no other methods, headers and names of files than those of pages.
 const ABOUT_FILES: &[u32] = &[
@@ -1535,6 +1538,10 @@ impl Inspection {
                 self.multipart = multipart::parse_with(&kind, whole, limit, s.upload_limit, &mut |var, name, value| {
                     if var == FilesTmpContent {
                         if !s.save_uploads && !s.keep_uploads {
+                            // What a file is stands at its beginning.
+                            if s.reads_loosely {
+                                self.add(p, var, name, &value[..value.len().min(BEGINNING)]);
+                            }
                             return Ok(());
                         }
                         if p.used.has(FilesTmpNames) || s.keep_uploads {

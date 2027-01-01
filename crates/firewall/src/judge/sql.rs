@@ -197,13 +197,84 @@ const VALUES: [&str; 9] = [
 
 /// Whether a database would do something else because of `s`.
 pub fn runs(s: &[u8]) -> bool {
-    runs_somehow(s, false)
+    tries_operators(s) || weighs_numbers(s) || !is_told(s) && runs_somehow(s, false)
 }
 
 /// Whether that is so without a doubt: it is a statement of its own, or has comments between its words, as no language for filters has them. This does
 /// not depend on what else stands in the text, so nobody can hide a statement between ordinary words.
 pub fn surely_runs(s: &[u8]) -> bool {
-    sets_columns(s) || may_be_sure(s) && runs_somehow(s, true)
+    sets_columns(s) || tries_operators(s) || weighs_numbers(s) || may_be_sure(s) && runs_somehow(s, true)
+}
+
+/// Whether a short text has nothing but quotes, numbers and operators, the first of them right behind the first quote: `'oR'2'LiKE'2`, `")^("`,
+/// `'^''-- 2`. In a query the quote ends the value of the program. Words in quotes, as in `"or"`, are words that somebody looks for.
+fn tries_operators(s: &[u8]) -> bool {
+    /// Nobody tries more at once.
+    const LONGEST: usize = 48;
+    let s = s.trim_ascii();
+    let (Some(quote @ (b'\'' | b'"')), 3..=LONGEST) = (s.first(), s.len()) else { return false };
+    let rest = s[1..].trim_ascii_start();
+    let rest = rest.strip_prefix(b")").unwrap_or(rest).trim_ascii_start();
+    let word = &rest[..rest.iter().take_while(|c| c.is_ascii_alphabetic()).count()];
+    let behind = rest[word.len()..].trim_ascii_start();
+    let is_joined =
+        among(word, &["OR", "AND", "XOR", "LIKE", "DIV", "MOD"]) && matches!(behind.first(), Some(b'\'' | b'"' | b'(' | b'0'..=b'9'));
+    let is_compared = word.is_empty()
+        && behind.iter().position(|c| !b"=^|&<>-".contains(c)).is_some_and(|signs| {
+            signs > 0 && behind[signs..].trim_ascii_start().starts_with(&[*quote]) || signs > 0 && behind[signs..].starts_with(b"(")
+        });
+    let is_known =
+        |word: &[u8]| word.is_empty() || among(word, &["OR", "AND", "XOR", "LIKE", "DIV", "MOD", "NOT", "TRUE", "FALSE", "NULL", "IS"]);
+    (is_joined && behind != [*quote] || is_compared)
+        && s.iter().all(|c| c.is_ascii_alphanumeric() || b"'\"()=^|&<>-#*/+ ".contains(c))
+        && s.split(|c| !c.is_ascii_alphabetic()).all(is_known)
+}
+
+/// Whether these are words of a person: "12 Union Select Road", a column without a table, and "if a < b and c > d then 1=1", which no query can go on
+/// with.
+fn is_told(s: &[u8]) -> bool {
+    let s = s.trim_ascii();
+    // Each letter, digit and sign that such words have, and O'Fallon
+    let is_letter = |at: usize| s.get(at).is_some_and(u8::is_ascii_alphabetic);
+    let is_word = |(at, c): (usize, &u8)| {
+        c.is_ascii_alphanumeric() || b" ,.<>=".contains(c) || *c == b'\'' && at > 0 && is_letter(at - 1) && is_letter(at + 1)
+    };
+    if !s.iter().enumerate().all(is_word) {
+        return false;
+    }
+    let mut words = s.split(|c| *c == b' ').filter(|word| !word.is_empty()).skip(1);
+    let is_condition =
+        s.get(..3).is_some_and(|start| start.eq_ignore_ascii_case(b"if ")) && words.clone().any(|word| among(word, &["THEN"]));
+    // "Select Password From Users" is no street.
+    let is_named = |word: &[u8]| {
+        !RESERVED.has(word)
+            && !CLAUSES.has(word)
+            && word.split(|c| *c == b'\'').all(|part| matches!(part, [first, ..] if first.is_ascii_uppercase()))
+    };
+    let is_street = words.next().is_some_and(|word| word == b"Union")
+        && words.next().is_some_and(|word| word == b"Select")
+        && words.clone().next().is_some_and(|word| !among(word, &["Null", "User", "Version", "Sysdate"]))
+        && words.all(is_named);
+    is_condition || is_street
+}
+
+/// Whether a database would choose between values by comparing two numbers that are written out: `ELT(2095=2095,5859)`, `(3755=2912)*2912`
+fn weighs_numbers(s: &[u8]) -> bool {
+    let s = s.trim_ascii();
+    let name = s.iter().take(9).take_while(|c| c.is_ascii_alphabetic() || **c == b'_').count();
+    let Some(rest) = s[name..].strip_prefix(b"(").filter(|_| name == 0 || among(&s[..name], &["ELT", "MAKE_SET", "IF", "IIF"])) else {
+        return false;
+    };
+    let digits = |s: &[u8]| s.iter().take_while(|c| c.is_ascii_digit()).count();
+    let first = digits(rest);
+    let Some(second) = rest[first..].strip_prefix(b"=").filter(|_| first > 1) else { return false };
+    let length = digits(second);
+    length > 1
+        && match &second[length..] {
+            [b',', ..] => name > 0,
+            [b')', b'*', rest @ ..] => name == 0 && digits(rest) > 1,
+            _ => false,
+        }
 }
 
 /// Whether the text ends a value of an UPDATE and writes more columns, the last of which ends with the quote of the program: `ann',role='admin`
@@ -1491,7 +1562,7 @@ fn is_dangerous(name: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::runs;
+    use super::{runs, surely_runs};
 
     #[test]
     fn a_word_may_be_longer_than_all_that_are_known() {
@@ -1503,6 +1574,21 @@ mod tests {
     #[test]
     fn finds_what_changes_a_statement() {
         let missed = [
+            "12 UNION SELECT road",
+            "12 Union Select Null",
+            "12 Union Select Password From Users",
+            "12 Union Select Road'-- ",
+            "if 1=1 then 1=1; drop table a",
+            "'oR'2",
+            "'oR'2'LiKE'2",
+            "\"^\"",
+            "'^''-- 2",
+            "\")^(\"",
+            "'or'1=1",
+            "' or ''^'",
+            "ELT(2095=2095,5859)",
+            "(3755=2912)*2912",
+            "MAKE_SET(1913=1913,5836)",
             "ann',password='x",
             "ann', age = '5' /* a */ , `role`='admin",
             "select session_user;",
@@ -1566,8 +1652,20 @@ mod tests {
     }
 
     #[test]
+    fn knows_words_and_numbers_in_quotes() {
+        for text in ["\"or\"", "'LIKE'", "\"-5\"", "\"and more\"", "(20=20)", "if(20=20)", "ELT(a=b,5)", "'12-13'", "\"1 or 2\"", "\"=5\""]
+        {
+            assert!(!surely_runs(text.as_bytes()), "{text}");
+        }
+    }
+
+    #[test]
     fn knows_what_no_database_would_run() {
         let found = [
+            "12 Union Select Road",
+            "12 Union Select RoadO'Fallon",
+            "7 Union Select Park Street",
+            "if a < b and c > d then 1=1",
             "",
             "5",
             "-5",

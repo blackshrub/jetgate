@@ -335,8 +335,18 @@ pub(super) fn opens_page(s: &[u8]) -> bool {
             .all(|part| among(part, &["window", "document", "self", "this", "top", "parent", "location", "href", "replace", "assign"]))
 }
 
-/// Whether the page itself is a value here: a={x:document}
+/// Whether the page itself is a value here: a={x:document}, or y=top;y[x]()
 fn names_page(s: &[u8]) -> bool {
+    let calls_part = memmem::find(s, b"](").is_some();
+    let is_renamed = |word: &str| {
+        memmem::find_iter(s, word).any(|at| {
+            let value = s[..at].trim_ascii_end().strip_suffix(b"=").and_then(|front| front.trim_ascii_end().last());
+            value.is_some_and(|c| is_name(*c)) && matches!(after_blanks(&s[at + word.len()..]).first(), Some(b',' | b';' | b')'))
+        })
+    };
+    if calls_part && ["top", "self", "window", "parent", "globalThis", "frames", "document"].into_iter().any(is_renamed) {
+        return true;
+    }
     [&b"document"[..], b"window"]
         .iter()
         .any(|word| memmem::find_iter(s, word).any(|at| after_blanks(&s[at + word.len()..]).first() == Some(&b'}')))

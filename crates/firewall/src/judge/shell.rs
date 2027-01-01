@@ -510,7 +510,7 @@ const VERBS: [&str; 34] = [
     "where",
     "write",
 ];
-const NOUNS: [&str; 62] = [
+const NOUNS: [&str; 63] = [
     "acl",
     "adcomputer",
     "addomain",
@@ -561,6 +561,7 @@ const NOUNS: [&str; 62] = [
     "scheduledtask",
     "securestring",
     "service",
+    "sleep",
     "smbshare",
     "string",
     "tcpconnection",
@@ -1008,6 +1009,8 @@ impl Reader<'_> {
             let is_random = !is_sure && rest.is_empty() && name.text.len() < 3;
             self.found |= !is_random && self.is_command(name, rest, is_behind)
                 || is_next()
+                // $({printf,a}): a list in braces is a command with what it gets.
+                || self.within && name.several && (self.names)(&name.text) == Some(Use::Always)
                 || !self.is_strict && (name.itself && name.text.is_empty() && (is_fed || has_option()) || is_within());
         }
         // In the background or in a pipe it has values of its own: a=typekit&b=5|$a
@@ -1271,7 +1274,11 @@ impl Reader<'_> {
                             self.again = self.again.checked_sub(self.at.saturating_sub(start) + 1).ok_or(Stop::Unclear)?;
                             self.at = start;
                         }
-                        other => return other.map(|()| false),
+                        // The result is a number: sleep $((5*(a==0)))
+                        other => {
+                            w.push(b'0');
+                            return other.map(|()| false);
+                        }
                     }
                 }
                 self.at += 1;
@@ -1280,6 +1287,7 @@ impl Reader<'_> {
             Some(b'[') => {
                 self.at += 1;
                 self.arithmetic(b"]")?;
+                w.push(b'0');
             }
             Some(b'{') => return self.parameter(w).map(|splits| splits && !is_quoted),
             Some(b'\'') if !is_quoted => {
@@ -1595,6 +1603,9 @@ mod tests {
     #[test]
     fn finds_what_a_shell_would_run() {
         let missed = [
+            "FRY;[ 14 -eq 14 ];ZGRM=$?;sleep $((5*(ZGRM==0)));",
+            ";sleep $[5*1]",
+            "NAS;JQIP=$({printf,UOESVM});{[,${#JQIP},-eq,6,]};",
             ";id",
             "|id",
             "a);id|",
@@ -1715,6 +1726,7 @@ mod tests {
     #[test]
     fn knows_what_no_shell_would_run() {
         let found = [
+            "The sum is $((1+1)) in a shell",
             "",
             "Tips & tricks",
             "Rock & Roll; find a hotel",
@@ -1778,6 +1790,7 @@ mod tests {
     #[test]
     fn finds_orders_for_windows() {
         let texts = [
+            "1;start-sleep -s 15.0",
             "& ipconfig /all",
             "a|whoami",
             "dir C:\\Users",

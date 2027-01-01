@@ -150,7 +150,10 @@ pub fn of_base64(s: &[u8]) -> (Vec<Vec<u8>>, bool) {
     let token = token.filter(|token| memchr_iter(b'.', token).count() >= 2 && memchr(b' ', token).is_none());
     let s = token.unwrap_or(s);
     let is_token = memchr(b'.', s).is_some();
-    let decoded = s.split(|c| *c == b'.').filter(|part| part.len() >= SHORTEST).map(|part| {
+    // /a/PHNjcmlwdD4: each folder of a path may be a text. As a whole it could begin with a slash, too.
+    let folders = s.strip_prefix(b"/").map(|path| path.split(|c| *c == b'/')).into_iter().flatten();
+    let parts = s.split(|c| *c == b'.').chain(folders.filter(|folder| !folder.contains(&b'.')));
+    let decoded = parts.filter(|part| part.len() >= SHORTEST).map(|part| {
         let mut text = Vec::with_capacity(part.len() / 4 * 3 + 3);
         base64_decode(part, true, &mut text);
         text

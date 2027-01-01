@@ -303,7 +303,11 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Comments about programs:** a comment with harmless code between backquotes, such as `npm install`, `git push origin main` or `<b>`,
   [passes the engine](docs/firewall.md#what-is-checked) without a profile.
 - **Names of uploaded files:** the engine refuses a file whose [name leads out of its folder](docs/firewall.md#what-is-checked), such as
-  `../../a.txt`, and a program behind a name such as `a.asp;.jpg`.
+  `../../a.txt`, a program behind a name such as `a.asp;.jpg`, and a command as a name, such as `$(id).jpg`.
+- **Content of uploaded files:** the engine refuses [a drawing with a script, hidden PHP code and a ZIP archive](docs/firewall.md#what-is-checked)
+  whose first file leads out of its folder.
+- **Pages for administrators:** the engine refuses [`/actuator/env`, `/actuator/heapdump`, `/debug/pprof/heap`](docs/firewall.md#what-is-checked)
+  and similar pages, which show the settings or the memory of an application.
 - **Fewer requests with an error:** the engine accepts [a `Content-Type` that is sent twice](docs/firewall.md#what-is-checked) for JSON, plain text and
   plain forms, an empty one, and bytes that are called gzip but that no program can unpack. Before, these requests received status 400.
 - **Limit of work:** the engine spends a [limited number of steps](docs/firewall.md#how-the-engine-decides) on each value and each request.

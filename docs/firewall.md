@@ -108,7 +108,15 @@ and the values of a JSON or XML document.
   the value. A few such bytes in a text do not make it a file.
 - **Programs for the server:** a `PUT` that would store a program where the server runs it, such as `/shell.jsp`, receives status 403. So does
   an object of Java or .NET in a body, which runs when an application opens it. The engine also refuses an upload if the name of the file is that
-  of a program, such as `shell.php`, or leads out of its folder, such as `../../a.txt`.
+  of a program, such as `shell.php`, is `web.config`, or leads out of its folder, such as `../../a.txt`. A tag, a command or a template in the name
+  of an uploaded file, such as `$(id).jpg`, is refused.
+- **Uploaded files:** the engine reads the first 16 KB of each one. It refuses a drawing (SVG) with a script, PHP code behind a name such as
+  `shell.php.jpg`, a ZIP archive whose first file leads out of its folder, and a DjVu picture with a command. All other files pass, also HTML
+  pages. Do not store uploads in a folder where the server runs programs.
+- **Pages for administrators:** with the engine, `/actuator/env`, `/actuator/heapdump` and `/debug/pprof/heap` receive status 403, and so do the
+  pages beside them that show the settings or the memory of an application. `/actuator/health` and `/actuator/prometheus` pass. If you open the
+  others from outside, protect them with a [login](access.md) and write `SecRuleRemoveById 202014` into a
+  [rule file](#custom-rules-and-exceptions).
 - **Files left behind:** addresses under which people look for dumps, databases, logs, settings and keys receive status 403, for example
   `/backup/shop.sql`, `/storage/logs/app.log`, `/nginx.conf` and `/ssl/server.key`. Downloads such as `/install.sh`, and the files of a
   repository such as `/raw/main/db/schema.sql`, pass.

@@ -4,7 +4,7 @@ use memchr::{memchr, memmem};
 
 /// Whether such a question would be another one because of the text.
 pub fn runs(s: &[u8]) -> bool {
-    adds_filter(s) || walks_document(s) || runs_in_database(s)
+    adds_filter(s) || names_rule(s) || walks_document(s) || runs_in_database(s)
 }
 
 fn is_name(c: &u8) -> bool {
@@ -31,6 +31,17 @@ fn adds_filter(s: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// `userPassword:2.5.13.18:=a`: a comparison by the number of a rule, which only a directory knows.
+fn names_rule(s: &[u8]) -> bool {
+    memmem::find_iter(s, b":=").any(|at| {
+        let number = s[..at].iter().rev().take(64).take_while(|c| c.is_ascii_digit() || **c == b'.').count();
+        let front = &s[..at - number];
+        number > 4
+            && s[at - number..at].iter().filter(|c| **c == b'.').count() > 1
+            && front.strip_suffix(b":").is_some_and(|front| front.last().is_some_and(u8::is_ascii_alphanumeric))
+    })
 }
 
 /// What stands behind the first bracket of a filter: `&(`, `|(`, `!(`, `&)` or `name=`. In a long text a name of one letter is chance.
@@ -207,6 +218,8 @@ fn runs_in_database(s: &[u8]) -> bool {
                 || [&b"true"[..], b"false", b"this", b"db", b"Date", b"new"].iter().any(|word| behind.starts_with(word))
         }
         b"while" | b"sleep" | b"for" => behind.starts_with(b"(") && memchr(b')', behind).is_some(),
+        // ;var date = new Date(); do { … } while (…): the database waits.
+        b"var" | b"let" | b"do" => find(behind, b"while") && find(behind, b"Date("),
         b"db" => behind.starts_with(b".") && find(behind, b"("),
         b"throw" => behind.starts_with(b"new "),
         _ => false,
@@ -220,6 +233,8 @@ mod tests {
     #[test]
     fn finds_a_question_of_its_own() {
         let missed = [
+            "userPassword:2.5.13.18:=123",
+            ";var date = new Date(); do{curDate = new Date();}while(curDate-date<10000)",
             // LDAP
             "*)(uid=*))(|(uid=*",
             "admin)(&)",
@@ -261,6 +276,9 @@ mod tests {
     #[test]
     fn knows_whole_questions_and_sentences() {
         let found = [
+            "version:1.2:=3",
+            "a:=5",
+            "; do you have a date for me while I wait?",
             "",
             ")",
             "(",

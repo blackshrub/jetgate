@@ -89,7 +89,7 @@ fn is_letter(c: Option<&u8>) -> bool {
 /// Whether something in the text would get hold of the program around it.
 pub fn surely_takes_hold(s: &[u8]) -> bool {
     // The name alone is what people talk about: "ProcessBuilder tutorial"
-    s.iter().any(|c| b"({[<=:;\n".contains(c)) && takes_hold(s)
+    s.iter().any(|c| b"({[<=:;\n".contains(c)) && takes_hold(s) || is_pickled(s)
 }
 
 pub fn takes_hold(s: &[u8]) -> bool {
@@ -170,7 +170,7 @@ fn has_object(s: &[u8]) -> bool {
         return has_object_of_php(&plain(s));
     }
     // What pickle writes, for one letter as the kind of each order: cos\nsystem\n(S'id'\ntR.
-    let is_pickled = || {
+    let calls_system = || {
         effort::tries(memchr::memchr_iter(b'\n', s)).any(|at| {
             let module = &s[at.saturating_sub(16)..at];
             let module =
@@ -180,7 +180,52 @@ fn has_object(s: &[u8]) -> bool {
                 && s[at + 1..].iter().take(32).take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count() > 1
         })
     };
-    has_object_of_php(s) || s.starts_with(b"gASV") || s.starts_with(b"\x80\x04\x95") || is_pickled()
+    has_object_of_php(s) || s.starts_with(b"gASV") || s.starts_with(b"\x80\x04\x95") || calls_system() || is_pickled(s)
+}
+
+/// Whether a text of letters alone may be an object in base64.
+pub fn begins_packed(s: &[u8]) -> bool {
+    matches!(s, [b'g', b'A', b'I'..=b'X', ..] | [b'T', b'z', b'o', ..] | [b'Y', b'T', b'o', ..]) && s.len() > 15
+}
+
+/// Whether Python has written this down for itself, as it is or in base64, and it calls something of the system: `gASV…`
+fn is_pickled(s: &[u8]) -> bool {
+    let whole = match s {
+        [0x80, 2..=5, ..] => s.to_vec(),
+        [b'g', b'A', b'I'..=b'X', ..] => plain(s),
+        _ => return false,
+    };
+    // The name of the module comes after the letter c, or after its length.
+    let calls = |module: &[u8]| {
+        memchr::memmem::find_iter(&whole, module).any(|at| {
+            let behind = whole.get(at + module.len());
+            match whole[..at].last() {
+                Some(b'c') => behind == Some(&b'\n'),
+                Some(length) => usize::from(*length) == module.len() && at > 1 && whole[at - 2] == 0x8c,
+                None => false,
+            }
+        })
+    };
+    [
+        &b"posix"[..],
+        b"nt",
+        b"os",
+        b"subprocess",
+        b"pty",
+        b"commands",
+        b"runpy",
+        b"importlib",
+        b"builtins\neval",
+        b"builtins\nexec",
+        b"__builtin__\neval",
+        b"__builtin__\nexec",
+    ]
+    .into_iter()
+    .any(calls)
+        || calls(b"builtins")
+            && [&b"\x04eval"[..], b"\x04exec", b"\x07getattr", b"\x0a__import__"]
+                .iter()
+                .any(|name| memchr::memmem::find(&whole, name).is_some())
 }
 
 fn has_object_of_php(s: &[u8]) -> bool {
@@ -342,6 +387,12 @@ mod tests {
     #[test]
     fn finds_what_takes_hold_of_a_program() {
         let missed = [
+            "gAJjcG9zaXgKc3lzdGVtCnEAWAIAAABpZHEBhXECUnEDLg==",
+            "gANjcG9zaXgKc3lzdGVtCnEAWAIAAABpZHEBhXECUnEDLg==",
+            "gASVHQAAAAAAAACMBXBvc2l4lIwGc3lzdGVtlJOUjAJpZJSFlFKULg==",
+            "gAWVHQAAAAAAAACMBXBvc2l4lIwGc3lzdGVtlJOUjAJpZJSFlFKULg==",
+            "gAJjX19idWlsdGluX18KZXZhbApxAFgBAAAAMXEBhXECUnEDLg==",
+            "gASVHQAAAAAAAACMCGJ1aWx0aW5zlIwEZXZhbJSTlIwBMZSFlFKULg==",
             // Java
             "java.lang.Runtime.getRuntime().exec('id')",
             "T(java.lang.Runtime)",
@@ -410,6 +461,8 @@ mod tests {
     #[test]
     fn knows_what_programs_say_about_themselves() {
         let found = [
+            "gAJ9cQAoWAQAAAB1c2VycQFLB1gCAAAAb3NxAlgCAAAAbnRxA3Uu",
+            "gAN9cQAoWAQAAAB1c2VycQFLB1gCAAAAb3NxAlgCAAAAbnRxA3Uu",
             "",
             "java.lang.RuntimeException: a",
             "java.lang.NullPointerException\n\tat java.lang.reflect.Method.invoke(Native Method)\n\tat com.example.Main.run(Main.java:12)",

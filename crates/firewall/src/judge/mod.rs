@@ -151,7 +151,9 @@ impl Kinds {
     fn of_file(self, text: &[u8]) -> Self {
         let first = text.trim_ascii_start().split(|c| !c.is_ascii_alphabetic()).next().unwrap_or_default();
         let is_script = STATEMENTS.iter().any(|word| first.eq_ignore_ascii_case(word.as_bytes()));
-        let counting = [Kind::File, Kind::Sql, Kind::Condition].into_iter().filter(|kind| !is_script || *kind == Kind::File);
+        let counting = [Kind::File, Kind::Sql, Kind::Condition, Kind::Question, Kind::Header]
+            .into_iter()
+            .filter(|kind| !is_script || *kind == Kind::File);
         Self(self.0 & counting.fold(Self::default(), Self::with).0)
     }
 
@@ -425,7 +427,7 @@ fn as_it_is(model: &Model, text: &[u8]) -> (i32, Kinds) {
     let score = model.read(text);
     let is_likely = score >= model.doubtful / 5 * 7;
     let is_doubtful = score >= model.doubtful;
-    let present = if has_sign(text) { ByteSet::present(text) } else { ByteSet::EMPTY };
+    let present = if has_sign(text) || object::begins_packed(text) { ByteSet::present(text) } else { ByteSet::EMPTY };
     let asked = READERS.iter().filter(|reader| reader.needs.meets(&present));
     let is_in_doubt = |reader: &Reader| is_likely || is_doubtful && !reader.is_late;
     let mut found = ask(asked.map(|reader| (reader.finds, if is_in_doubt(reader) { reader.runs } else { reader.surely_runs })), text);
@@ -958,8 +960,15 @@ mod tests {
         let token = format!("{token}.e30.c2lnbmF0dXJl");
         // echo "…" | base64
         let line = packed(&format!("{attack}\n"));
-        let more = [format!("{{\"a\":\"{once}\"}}"), format!("Bearer {token}"), token, line, once.replace('=', "%3D")];
-        for text in all.into_iter().chain(more) {
+        let folder = format!("/api/{}/a", once.trim_end_matches('='));
+        let more = [folder, format!("{{\"a\":\"{once}\"}}"), format!("Bearer {token}"), token, line, once.replace('=', "%3D")];
+        // Objects of Python and PHP, which have no other sign than letters here.
+        let objects = [
+            "gASVJQAAAAAAAACMCnN1YnByb2Nlc3OUjAlnZXRvdXRwdXSUk5SMAmlklIWUUpQu".to_owned(),
+            packed("O:8:\"Gadget_A\":1:{s:1:\"a\";i:1;}").trim_end_matches('=').to_owned(),
+        ];
+        assert!(!objects.iter().any(|text| super::has_sign(text.as_bytes())));
+        for text in all.into_iter().chain(more).chain(objects) {
             assert!(is_attack(&sure, text.as_bytes()), "{text}");
         }
         let harmless = [
@@ -997,7 +1006,12 @@ mod tests {
             // Nobody sends one in an address, a cookie or a field of a form.
             assert!(is_attack(&sure, &packed(text)), "{text}");
         }
-        for text in ["User:1' UNION SELECT username,password FROM users-- -\n", "../../../../etc/passwd"] {
+        for text in [
+            "User:1' UNION SELECT username,password FROM users-- -\n",
+            "../../../../etc/passwd",
+            "a:2.5.13.18:=1",
+            "\r\nV100 CAPABILITY\r\n",
+        ] {
             assert!(!search(&sure, &packed(text), true).0.is_empty(), "{text}");
         }
         assert!(!search(&sure, b"data:image/png;base64,PD9waHAgc3lzdGVtKCRfR0VUWydhJ10pOyA/Pg==", true).0.is_empty());

@@ -13,6 +13,16 @@ pub fn surely_names_system(s: &[u8]) -> bool {
 }
 
 pub fn names_system(s: &[u8]) -> bool {
+    // A shell drops the quotes in /et'c/pa'sswd.
+    let is_split = super::has_pair(s, |a, b| ((a == b'\'') | (a == b'"')) & (b.is_ascii_alphanumeric() | (b == b'/')))
+        && s.contains(&b'/')
+        && s.windows(3)
+            .any(|w| matches!(w[1], b'\'' | b'"') && w[0].is_ascii_alphanumeric() && (w[2].is_ascii_alphanumeric() || w[2] == b'/'));
+    names_system_as_it_is(s)
+        || is_split && names_system_as_it_is(&s.iter().filter(|c| !matches!(c, b'\'' | b'"')).copied().collect::<Vec<_>>())
+}
+
+fn names_system_as_it_is(s: &[u8]) -> bool {
     // One slash for \ and for several.
     let is_plain = !super::has_pair(s, |a, b| (a == b'\\') | (b == b'\\') | (a == b'/') & ((b == b'/') | (b == b'.')));
     let mut path: Vec<u8> = if is_plain && s.len() > 1 { s.to_ascii_lowercase() } else { Vec::with_capacity(s.len()) };
@@ -67,7 +77,7 @@ pub fn names_system(s: &[u8]) -> bool {
         || climbs_to_server(&path)
         || path == b"web-inf/web.xml"
         || in_folder(b"/etc/", &ETC)
-        || in_folder(b"/proc/", &["self", "version", "cpuinfo", "meminfo", "mounts", "cmdline", "net", "sys", "sched_debug", "1"])
+        || in_folder(b"/proc/", &PROC)
         || in_folder(b"/run/secrets", &[""])
         || in_folder(b"/system32/", &["drivers", "config", "cmd.exe", "inetsrv", "license.rtf", "eula.txt"])
         || in_folder(
@@ -75,6 +85,30 @@ pub fn names_system(s: &[u8]) -> bool {
             &["win.ini", "boot.ini", "system.ini", ".ssh", ".aws", ".bash_history", ".git/config", "web-inf/web.xml", "wp-config.php"],
         )
 }
+
+/// What the kernel tells about the machine and its programs.
+const PROC: [&str; 20] = [
+    "self",
+    "version",
+    "cpuinfo",
+    "meminfo",
+    "mounts",
+    "cmdline",
+    "net",
+    "sys",
+    "sched_debug",
+    "1",
+    "loadavg",
+    "modules",
+    "partitions",
+    "stat",
+    "uptime",
+    "filesystems",
+    "devices",
+    "kallsyms",
+    "kcore",
+    "vmstat",
+];
 
 const PROGRAM_FILES: &[u8] = b"program files";
 
@@ -89,7 +123,13 @@ pub fn is_way_out(s: &[u8]) -> bool {
         s.iter().all(is_part)
             || s.iter().all(|c| is_part(c) || b" ()".contains(c)) && memmem::find(&s.to_ascii_lowercase(), PROGRAM_FILES).is_some()
     };
-    s.len() > 6 && s.len() <= 512 && (begins() || climbs()) && is_path() && names_system(s)
+    // ../../../../ alone
+    let only_climbs = || {
+        s.len() > 8
+            && s.iter().all(|c| matches!(c, b'.' | b'/' | b'\\'))
+            && s.windows(3).filter(|w| matches!(*w, b"../" | b"..\\")).count() > 2
+    };
+    s.len() > 6 && s.len() <= 512 && (begins() || climbs()) && (is_path() && names_system(s) || only_climbs())
 }
 
 /// Commands that show a file, or make another one of it.
@@ -333,6 +373,16 @@ pub fn adds_line(s: &[u8]) -> bool {
         }
         at += length;
         let rest = &s[at..];
+        if orders_mail(rest, first.is_empty()) {
+            return true;
+        }
+        // A blank in front of it joins the line to the one before, and some programs drop it.
+        let folded = &rest[rest.iter().take(8).take_while(|c| matches!(c, b' ' | b'\t')).count()..];
+        let rest = if folded.len() < rest.len() && folded.get(..11).is_some_and(|name| name.eq_ignore_ascii_case(b"set-cookie:")) {
+            folded
+        } else {
+            rest
+        };
         let name = &rest[..rest.iter().take(40).take_while(|c| c.is_ascii_alphanumeric() || **c == b'-').count()];
         let value = rest[name.len()..].strip_prefix(b":").map(<[u8]>::trim_ascii_start);
         let among = |names: &[&str]| names.iter().any(|known| name.eq_ignore_ascii_case(known.as_bytes()));
@@ -369,6 +419,46 @@ pub fn adds_line(s: &[u8]) -> bool {
     false
 }
 
+/// Whether a line is an order for a server of mail: `RCPT TO: <a@example.com>`, `V100 CAPABILITY`. `is_first`: nothing stands before it.
+fn orders_mail(line: &[u8], is_first: bool) -> bool {
+    /// What a program says to a mailbox, behind a number of its own.
+    const ORDERS: [&str; 20] = [
+        "CAPABILITY",
+        "FETCH",
+        "LOGIN",
+        "LOGOUT",
+        "SELECT",
+        "EXAMINE",
+        "CREATE",
+        "DELETE",
+        "RENAME",
+        "SUBSCRIBE",
+        "LIST",
+        "LSUB",
+        "STATUS",
+        "APPEND",
+        "EXPUNGE",
+        "SEARCH",
+        "STORE",
+        "COPY",
+        "UID",
+        "AUTHENTICATE",
+    ];
+    let line = &line[..line.iter().take(256).position(|c| matches!(c, b'\r' | b'\n')).unwrap_or(line.len().min(256))];
+    let begins = |word: &str| line.get(..word.len()).is_some_and(|start| start.eq_ignore_ascii_case(word.as_bytes()));
+    if (begins("RCPT TO:") || begins("MAIL FROM:")) && line.contains(&b'@') {
+        return true;
+    }
+    let (tag, order) = line.split_at(line.iter().position(|c| *c == b' ').unwrap_or(line.len()));
+    let order = order.trim_ascii();
+    // A1 LIST "" "*", and not "A1 LIST of things"
+    let is_order = !order.iter().any(u8::is_ascii_lowercase) || order.contains(&b'"');
+    let order = &order[..order.iter().position(|c| *c == b' ').unwrap_or(order.len())];
+    let is_tag = tag.len() > 1 && tag.len() < 9 && tag[0].is_ascii_uppercase() && tag[1..].iter().all(u8::is_ascii_digit);
+    is_tag && is_order && ORDERS.iter().any(|known| order == known.as_bytes())
+        || is_first && ["QUIT", "RSET", "STARTTLS"].iter().any(|known| line.trim_ascii_end() == known.as_bytes())
+}
+
 /// The first line of an answer: `HTTP/1.1 200 OK`
 fn is_status(s: &[u8]) -> bool {
     let code = s.strip_prefix(b"HTTP/").and_then(|rest| {
@@ -390,7 +480,7 @@ fn is_request(s: &[u8]) -> bool {
 }
 
 /// Files in /etc that others than its programs ask for.
-const ETC: [&str; 47] = [
+const ETC: [&str; 71] = [
     "passwd",
     "shadow",
     "group",
@@ -438,6 +528,30 @@ const ETC: [&str; 47] = [
     "redhat-release",
     "debian_version",
     "kubernetes",
+    "init.d",
+    "rc.local",
+    "rc.d",
+    "login.defs",
+    "pam.d",
+    "rmt",
+    "securetty",
+    "shells",
+    "networks",
+    "environment",
+    "aliases",
+    "sysconfig",
+    "systemd",
+    "default",
+    "cron.allow",
+    "cron.deny",
+    "cron.daily",
+    "cron.hourly",
+    "cron.weekly",
+    "cron.monthly",
+    "anacrontab",
+    "docker",
+    "letsencrypt",
+    "krb5.keytab",
 ];
 
 #[cfg(test)]
@@ -447,6 +561,10 @@ mod tests {
     #[test]
     fn knows_the_files_of_a_system() {
         for path in [
+            "/etc/init.d",
+            "/proc/loadavg",
+            "; cat /et'c/pa'ss'wd",
+            "/e\"tc\"/passwd",
             "/etc/passwd",
             "file:///etc/passwd",
             "x\\..\\etc\\shadow",
@@ -560,6 +678,7 @@ mod tests {
     #[test]
     fn knows_a_path_that_climbs_to_the_server() {
         for path in [
+            "../../../../../",
             "/etc/hosts",
             "file:///etc/hosts",
             "C:/Windows/win.ini",
@@ -589,6 +708,10 @@ mod tests {
     #[test]
     fn knows_a_line_of_its_own() {
         for text in [
+            "1\r\n Set-Cookie:a=b",
+            "\r\nV100 CAPABILITY\r\nV101 FETCH 4791",
+            "\r\nQUIT\r\n",
+            "\nRCPT TO: test@evil.example\n",
             "a\r\nSet-Cookie: b=c",
             "en\nLocation: http://example.com/",
             "/home\r\nLocation: //example.com/a",
@@ -607,6 +730,10 @@ mod tests {
             assert!(adds_line(text.as_bytes()), "{text:?}");
         }
         for text in [
+            "Hi\nquit\n",
+            "a\nA1 LIST of things",
+            "Who quit?\nQUIT smoking now",
+            "a\n Set-Cookie is a header",
             "",
             "\n",
             "a\nb: c",
