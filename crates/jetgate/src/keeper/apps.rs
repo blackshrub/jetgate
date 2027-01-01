@@ -95,14 +95,28 @@ const PAUSED: &str = "paused";
 
 /// Where a server with this configuration keeps something of this kind.
 pub(super) fn file(kind: &str, config: &Path) -> PathBuf {
+    let mut path = config.as_os_str().as_bytes();
+    while path.len() > 1 && path.ends_with(b"/") {
+        path = &path[..path.len() - 1];
+    }
     let mut name = String::new();
-    for &byte in config.as_os_str().as_bytes() {
+    for &byte in path {
         match byte {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'-' | b'_' => name.push(char::from(byte)),
             _ => _ = write!(name, "%{byte:02x}"),
         }
     }
-    certificates::state().join(kind).join(name)
+    let folder = certificates::state().join(kind);
+    let file = folder.join(&name);
+    // Older versions included the final slash in the name. Keep using their file if it is the only one.
+    if path != b"/" && matches!(file.try_exists(), Ok(false)) && config.is_dir() {
+        name.push_str("%2f");
+        let previous = folder.join(name);
+        if previous.exists() {
+            return previous;
+        }
+    }
+    file
 }
 
 /// Goes on without the applications that were paused when the server ran last.

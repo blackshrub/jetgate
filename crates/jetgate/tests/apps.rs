@@ -586,6 +586,32 @@ fn a_pause_outlives_the_server() {
 }
 
 #[test]
+fn a_folder_with_or_without_its_last_slash_keeps_a_pause() {
+    let (first, second) = (Backend::new(), Backend::new());
+    let state = State::new();
+    let mut server = state.launch(&site(&format!("{}\n{}", first.address(), second.address())), true);
+    assert_eq!(run(&server, &["pause", &first.address()]).0, 0);
+    assert!(server.say("stop").0);
+    assert_eq!(server.ended().0, Some(0));
+    server.folder.as_mut_os_string().push("/");
+    server.again();
+    assert_eq!(who(&server, 6), [second.port()]);
+    assert!(server.say("stop").0);
+    assert_eq!(server.ended().0, Some(0));
+
+    // An older server that was started with the slash kept the pause here.
+    let file = fs::read_dir(state.0.join("paused")).unwrap().next().unwrap().unwrap().path();
+    let mut old = file.as_os_str().to_owned();
+    old.push("%2f");
+    fs::rename(&file, &old).unwrap();
+    server.folder = server.folder.components().collect();
+    server.again();
+    assert_eq!(who(&server, 6), [second.port()]);
+    assert_eq!(run(&server, &["resume", &first.address()]).0, 0);
+    assert_eq!(fs::read_dir(state.0.join("paused")).unwrap().count(), 0);
+}
+
+#[test]
 fn a_new_start_knows_who_was_paused() {
     let (first, second) = (Backend::new(), Backend::new());
     let state = State::new();

@@ -72,6 +72,8 @@ and `jetgate back` with the number of the previous running configuration when av
 so they select the same server when several are running. For example, `jetgate back 11 4200` restores change 11 on process 4200.
 After a restart, use the new process ID or the configuration path in its place. For a server started with `jetgate /etc/jetgate`,
 `jetgate changes /etc/jetgate` and `jetgate changes /etc/jetgate/` list the same history.
+The final slash also makes no difference when you stop the server and start it again. For example, an application you
+paused before the stop stays paused.
 
 jetgate always keeps the five newest changes. Older entries expire after 90 days or when the history exceeds 200 changes or
 100 MB of distinct file contents.

@@ -74,6 +74,19 @@ fn a_change_is_listed_and_taken_back() {
 }
 
 #[test]
+fn a_final_slash_keeps_the_same_history_after_a_stop() {
+    let mut server = start();
+    assert!(server.change(&site("two")).0);
+    let before = changes(&server);
+    assert_eq!(before.len(), 2);
+    assert!(server.say("stop").0);
+    assert_eq!(server.ended().0, Some(0));
+    server.folder.as_mut_os_string().push("/");
+    server.again();
+    assert_eq!(changes(&server), before);
+}
+
+#[test]
 fn a_missing_change_points_to_the_same_servers_history() {
     let mut server = start();
     let other = start();

@@ -521,7 +521,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   Upgrade checks use fresh packages when the programs are available and report missing packages.
   The container image lists both licenses. The manual and package description name the default firewall.
 - Commands such as [`jetgate changes`](docs/running.md#returning-to-an-earlier-configuration) now find the running server with or
-  without a final slash on the configuration folder.
+  without a final slash on the configuration folder. A stop and a new start with a different spelling of the final slash
+  also keep the same history and [paused applications](docs/applications.md#draining-a-server).
 - [A manual page, and commands and options with the Tab key](docs/running.md#manual-page-and-shell-completion) in bash, zsh and fish.
 - [Colors for the configuration](editors/README.md) in VS Code, Vim and Neovim.
 - `jetgate status` no longer reports 0 visitors for the previous process in the first moment after a restart.
