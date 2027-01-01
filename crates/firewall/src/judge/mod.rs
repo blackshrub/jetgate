@@ -579,7 +579,7 @@ fn is_sign(b: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Found, Kind, Kinds, Last, each_text, effort, kinds, place, search};
+    use super::{Found, Kind, Kinds, Last, each_text, effort, kinds, place, search, work_of_all};
     use crate::model::{ENTRIES, Model};
 
     fn is_attack(model: &Model, text: &[u8]) -> bool {
@@ -857,8 +857,8 @@ mod tests {
         ];
         for shape in shapes {
             let text = shape.repeat((64 << 10) / shape.len());
-            let (kinds, work) = search(&doubtful, text.as_bytes(), false);
-            assert!(kinds.is_empty() && work < effort::limit(text.len()) / 2, "{kinds:?} {work} of {}: {shape}", effort::limit(text.len()));
+            let (kinds, work) = (search(&doubtful, text.as_bytes(), false).0, work_of_all(text.as_bytes()));
+            assert!(kinds.is_empty() && work < 0.5, "{kinds:?} {work} of what it may cause: {shape}");
         }
     }
 

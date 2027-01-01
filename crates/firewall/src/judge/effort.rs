@@ -6,14 +6,15 @@
 use memchr::memmem;
 use std::cell::Cell;
 
-/// So many signs may be gone over for each sign of a text. Ordinary texts stay far below that.
-const EACH: usize = 64;
+/// So many signs may be gone over for each sign of a text. Of half a million ordinary requests five need more than 64, and none needs as many as
+/// this: they tell how somebody moved the mouse over a page.
+const EACH: usize = 96;
 /// So many more for every text, because a short one is read in as many ways as a long one.
 const ANY: usize = 4096;
 /// So many at the most, for one text and for all texts of a request.
 pub const MOST: usize = 32 << 20;
-/// What it takes to ask all readers about a text, however short it is.
-pub const ASKING: usize = 256;
+/// What it takes to ask all readers about a text, however short it is: about 10 microseconds.
+pub const ASKING: usize = 2048;
 
 thread_local! {
     static LEFT: Cell<usize> = const { Cell::new(usize::MAX) };

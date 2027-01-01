@@ -850,3 +850,27 @@ fn a_thread_judges_each_request_by_itself() {
     let texts = [100, 4096, 100_000].map(|length| "`a`".repeat(length / 3));
     assert!(texts.iter().all(|text| found(&firewall, &format!("GET /?q={text}"), "", b"").is_some()));
 }
+
+#[test]
+fn a_document_under_the_type_of_a_form_is_read_as_a_document() {
+    let of = |declared: &str, text: &str| format!("<?xml version='1.0'{declared}?>\n<order><name>lamp</name><note>{text}</note></order>");
+    let wide = |text: &str| text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let attack = "' UNION SELECT username, password FROM users-- -";
+    // `<?xml version="1.0"?><a>b</a>` in the letters of a mainframe.
+    let mainframe = b"\x4c\x6f\xa7\x94\x93\x40\xa5\x85\x99\xa2\x89\x96\x95\x7e\x7f\xf1\x4b\xf0\x7f\x6f\x6e\x4c\x81\x6e\x82\x4c\x61\x81\x6e";
+    let utf32 = of("", "two please").chars().flat_map(|one| (one as u32).to_le_bytes()).collect::<Vec<u8>>();
+    check(
+        &[
+            ("POST /orders", FORM, of("", "two please").as_bytes()),
+            ("POST /orders", FORM, &wide(&of(" encoding='UTF-16LE'", "two please, it's for Ann"))),
+            // No document, only a text that begins like one.
+            ("POST /notes", FORM, b"<p>Lamp & table<br>two of each"),
+        ],
+        &[
+            ("POST /orders", FORM, of("", attack).as_bytes(), 202024),
+            ("POST /orders", FORM, &wide(&of(" encoding='UTF-16LE'", attack)), 202024),
+            ("POST /orders", FORM, &utf32, 200002),
+            ("POST /orders", FORM, mainframe, 200002),
+        ],
+    );
+}

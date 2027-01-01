@@ -1598,9 +1598,29 @@ impl Inspection {
         self.add(p, Var::RequestBody, b"", body);
         self.read_arguments(p, body, Source::BODY);
         // Some send JSON and forget to say so, and some applications read it all the same.
-        if let Guess::Json(text) = guess::guess(body, true) {
-            self.read_loose_json(p, &text, false);
+        match guess::guess(body, true) {
+            Guess::Json(text) => self.read_loose_json(p, &text, false),
+            // The same with XML. In UTF-16 and the like it is noise for whoever looks for a form, so there every mistake counts.
+            _ if p.settings.reads_loosely && xml::begins(body) => match self.read_document(p, body) {
+                Err(_) if xml::opens_files(body) => self.complain(xml::OPENS_FILES),
+                Err(why) if !xml::is_in_ascii(body) => self.complain(why),
+                _ => {}
+            },
+            _ => {}
         }
+    }
+
+    /// Reads XML that nobody has announced.
+    fn read_document(&mut self, p: &Program, body: &[u8]) -> body::Result {
+        let body = &*if p.settings.reads_loosely { xml::in_version_1_0(body) } else { body.into() };
+        let mut text = Vec::new();
+        xml::parse(body, 512, &mut text, &mut |name, value| {
+            self.add(p, Var::XmlAttributes, name, value);
+            Ok(())
+        })?;
+        self.add(p, Var::Xml, b"", &guess::in_utf8(body));
+        self.add(p, Var::XmlText, b"", &text);
+        Ok(())
     }
 
     /// Reads the bytes of a packed body as an application does that never asks whether it is packed. For most of them these are noise. But
@@ -1620,7 +1640,6 @@ impl Inspection {
     /// Reads what an application could find in a body of this type, for which no rule has named a way to read it. A body that is not what it
     /// looks like is no mistake here: a picture stays a picture.
     fn read_unnamed(&mut self, p: &Program, kind: &[u8], body: &[u8], is_outside: bool) {
-        use Var::*;
         let is = |start: &[u8]| kind.get(..start.len()).is_some_and(|c| c.eq_ignore_ascii_case(start));
         if is(b"multipart/") {
             // The parts of a request for several things at once, or a file with what is to be known about it.
@@ -1667,23 +1686,13 @@ impl Inspection {
             }
             Guess::Json(text) => self.read_loose_json(p, &text, is_outside),
             Guess::Xml if body.len() > limit => self.complain(body::TOO_BIG),
-            Guess::Xml => {
-                let body = &*if p.settings.reads_loosely { xml::in_version_1_0(body) } else { body.into() };
-                let mut text = Vec::new();
-                match xml::parse(body, 512, &mut text, &mut |name, value| {
-                    self.add(p, XmlAttributes, name, value);
-                    Ok(())
-                }) {
-                    Ok(()) => {
-                        self.add(p, Xml, b"", &guess::in_utf8(body));
-                        self.add(p, XmlText, b"", &text);
-                    }
-                    // An application that opens such an entity reads a file of the machine. A drawing may declare names of its own.
-                    Err(_) if xml::opens_files(body) => self.complain(xml::OPENS_FILES),
-                    Err(_) if is_outside => self.read_text(p, body),
-                    Err(_) => {}
-                }
-            }
+            Guess::Xml => match self.read_document(p, body) {
+                Ok(()) => {}
+                // An application that opens such an entity reads a file of the machine. A drawing may declare names of its own.
+                Err(_) if xml::opens_files(body) => self.complain(xml::OPENS_FILES),
+                Err(_) if is_outside => self.read_text(p, body),
+                Err(_) => {}
+            },
             Guess::Form if body.len() > limit => self.complain(body::TOO_BIG),
             Guess::Form => self.read_arguments(p, body, Source::BODY),
             Guess::Nothing if is_outside => self.read_text(p, body),

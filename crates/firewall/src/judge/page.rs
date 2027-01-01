@@ -717,7 +717,6 @@ fn is_page(rest: &[u8], depth: u8) -> bool {
     if contains(kind, "base64") {
         let mut text = Vec::new();
         let (mut bits, mut count) = (0u32, 0);
-        effort::spend(content.len());
         for c in content {
             let value = match c {
                 b'A'..=b'Z' => c - b'A',
@@ -734,7 +733,8 @@ fn is_page(rest: &[u8], depth: u8) -> bool {
                 text.push((bits >> count) as u8);
             }
         }
-        effort::spend(text.len());
+        // Four signs are three bytes, and a picture ends long before a page does.
+        effort::spend(3 * text.len());
         return does(&text);
     }
     does(content)

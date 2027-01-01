@@ -101,7 +101,8 @@ and the values of a JSON or XML document.
   `TRACK`, `CONNECT` and `DEBUG` are refused. A rule file can leave less for a site that only shows pages:
   `SecRule REQUEST_METHOD "!@within GET HEAD POST" "id:1,phase:1,deny,status:403"`.
 - **Types of content:** a body of any type passes. If it could be read as JSON, XML or a form, the rules read it that way, whatever its
-  `Content-Type` says. If a JSON document that no `Content-Type` announces contains a mistake, the rest of it, beginning with the name or
+  `Content-Type` says. This includes XML in UTF-16. The engine refuses XML in UTF-32 or in EBCDIC, the letters of mainframes, also under the type
+  of a simple form. If a JSON document that no `Content-Type` announces contains a mistake, the rest of it, beginning with the name or
   value that has the mistake, is one value with the name `json`. Any other text, such as CSV or YAML, is one value with the name
   `request_body`. A `PUT` or `PATCH` to the name of a file, such as `/files/build.sh`, stores a file and passes.
 - **Binary bodies:** a body with many bytes that no text has, such as a picture or a binary message, is a file. The rules do not search it,

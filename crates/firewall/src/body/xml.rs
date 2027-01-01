@@ -120,6 +120,19 @@ const INVALID: &str = "XML: invalid character";
 
 pub const OPENS_FILES: &str = "XML: an entity from outside is not allowed.";
 
+/// `<?xml` in EBCDIC, the letters of mainframes. libxml2 opens it, and with it PHP.
+const ON_MAINFRAMES: &[u8] = b"\x4c\x6f\xa7\x94\x93";
+
+/// Whether a document could begin like this, in whatever letters.
+pub fn begins(s: &[u8]) -> bool {
+    s.starts_with(ON_MAINFRAMES) || super::guess::in_utf8(&s[..s.len().min(4096)]).trim_ascii_start().starts_with(b"<")
+}
+
+/// Whether the signs of ASCII stand in this document as one byte each, so that whoever takes it for something else reads them too.
+pub fn is_in_ascii(s: &[u8]) -> bool {
+    !s.starts_with(ON_MAINFRAMES) && matches!(super::guess::in_utf8(&s[..s.len().min(16)]), Cow::Borrowed(_))
+}
+
 /// A document of version 1.1 as one of version 1.0, when both mean the same. Programs in Java write 1.1, such as Jenkins. Only there two more signs
 /// end a line, so one that has them stays as it is, and is refused.
 pub fn in_version_1_0(s: &[u8]) -> Cow<'_, [u8]> {

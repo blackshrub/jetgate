@@ -136,14 +136,8 @@ fn request(f: &Firewall, w: &mut Worker, t: &mut Inspection, target: &[u8], head
 }
 
 /// The fastest of a few runs, in milliseconds.
-fn time(mut run: impl FnMut()) -> f64 {
-    (0..3)
-        .map(|_| {
-            let start = Instant::now();
-            run();
-            start.elapsed().as_secs_f64() * 1e3
-        })
-        .fold(f64::MAX, f64::min)
+fn fastest(mut run: impl FnMut() -> f64) -> f64 {
+    (0..3).map(|_| run()).fold(f64::MAX, f64::min)
 }
 
 fn encode(text: &[u8]) -> Vec<u8> {
@@ -156,7 +150,7 @@ fn main() {
     let size = args.get(1).map_or(128, |k| k.parse::<usize>().unwrap()) << 10;
     let program = load(Path::new(rules)).unwrap_or_else(|e| panic!("{}", e.iter().map(|e| format!("{e}\n")).collect::<String>()));
     let f = Firewall::new(program);
-    let (mut w, mut t) = (Worker::default(), Inspection::default());
+    let mut t = Inspection::default();
     let fill = |text: &[u8], size: usize| -> Vec<u8> { text.iter().copied().cycle().take(size).collect() };
     let mut lines = Vec::new();
     let mut measure = |name: String, make: &dyn Fn(usize) -> [Vec<u8>; 4]| {
@@ -165,7 +159,15 @@ fn main() {
         }
         let mut run = |size| {
             let [target, header, kind, body] = make(size);
-            time(|| request(&f, &mut w, &mut t, &target, &header, &kind, &body))
+            // The engine knows a text that it has read before, so each run begins with a worker that has seen nothing but a small form.
+            let run = || {
+                let mut w = Worker::default();
+                request(&f, &mut w, &mut t, b"/", b"", b"application/x-www-form-urlencoded", b"a=1");
+                let start = Instant::now();
+                request(&f, &mut w, &mut t, &target, &header, &kind, &body);
+                start.elapsed().as_secs_f64() * 1e3
+            };
+            fastest(run)
         };
         lines.push((run(size), run(size / 4), name));
     };
@@ -280,5 +282,7 @@ fn main() {
     lines.sort_by(|a, b| b.0.total_cmp(&a.0));
     println!("{:>10} {:>10}  {} KB of", "all", "a quarter", size >> 10);
     lines.iter().take(45).for_each(|(all, quarter, name)| println!("{all:10.2} {quarter:10.2}  {name}"));
-    println!("median of {} kinds: {:.2} ms", lines.len(), lines[lines.len() / 2].0);
+    if let Some((all, ..)) = lines.get(lines.len() / 2) {
+        println!("median of {} kinds: {all:.2} ms", lines.len());
+    }
 }
