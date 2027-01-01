@@ -44,6 +44,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Client certificates:** a client that resumed an earlier TLS session kept its access after its certificate had expired. The session now
   [ends with the certificate](docs/certificates.md#client-certificates), and a connection that is open at this time is closed after the
   next response.
+- **Names in files with passwords:** if the hashes of a file differ in cost, the time of a rejected login could reveal which names exist. After
+  a restart or a change of the file, many unknown names took another time than before, while the time of a real name stayed the same. Unknown
+  names now [keep their time](docs/access.md#names-and-passwords) as well.
 - **gRPC:** fields that a client sent after the body of a call went on to the application. Applications with the library for Go close the
   connection in that case, which ended up to 100 running calls of other clients. jetgate no longer passes these fields on, because
   [gRPC](docs/applications.md#grpc) does not define any for requests.

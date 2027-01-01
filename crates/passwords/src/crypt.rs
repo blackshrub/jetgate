@@ -18,7 +18,7 @@ pub enum Kind {
 pub struct Crypt {
     kind: Kind,
     rounds: u32,
-    salt: Vec<u8>,
+    pub salt: Vec<u8>,
     pub sum: Vec<u8>,
 }
 
@@ -55,6 +55,16 @@ impl Kind {
 }
 
 impl Crypt {
+    /// See `Hash::work`.
+    pub fn work(&self) -> (u8, u32) {
+        let kind = match self.kind {
+            Kind::Md5(_) => 1,
+            Kind::Sha256 => 2,
+            Kind::Sha512 => 3,
+        };
+        (kind, self.rounds)
+    }
+
     /// Reads what follows the kind: the number of rounds if it is not the usual one, the salt and the sum, with `$` between them.
     pub fn read(kind: Kind, mut text: &[u8]) -> Result<Self, &'static str> {
         let (mut rounds, longest, length) = match kind {

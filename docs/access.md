@@ -253,7 +253,9 @@ htpasswd -B /etc/jetgate/users bob
   command for a new hash.
 - **Changes:** a new, changed or removed password takes effect within a second, without a reload.
 - **Responses:** a missing or wrong password is answered with status 401. If the file cannot be read, the status is 403 and the log states
-  the reason. An unknown name is rejected after the same time as a wrong password, so the time does not reveal which names exist.
+  the reason. An unknown name is rejected after the same time as a wrong password, so the time does not reveal which names exist. If the
+  hashes of a file differ in cost, each unknown name takes the time of one of them. This time stays the same after a restart and on every
+  server with the same file.
 - **Load:** the check of a bcrypt hash with cost 10 takes about 100 milliseconds, and each step more doubles the time. Separate threads do
   this work, on at most half of the cores, and requests of other clients do not wait for it. A correct password is not checked again for
   five minutes. During this time, jetgate stores a keyed hash of it in memory, and never the password. If more than 256 checks are waiting,
