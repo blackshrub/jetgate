@@ -359,7 +359,7 @@ impl Checked {
 
     /// Where a rule stands, and what it says there: 120 signs at most, and nothing of a block that it opens or of its neighbours in one.
     pub fn quote(&self, at: At) -> (String, String) {
-        let line = self.sources.text(at.file).lines().nth((at.line as usize).wrapping_sub(1)).unwrap_or("");
+        let line = self.sources.line(at);
         (self.sources.place(at), self.setting(line, at.column))
     }
 
@@ -792,7 +792,7 @@ fn conditions(step: &Step) -> Vec<At> {
 
 /// A condition as somebody has written it: its first word, and the rest with its place.
 fn condition(sources: &Sources, at: At) -> (&'static str, String) {
-    let line = sources.text(at.file).lines().nth((at.line as usize).saturating_sub(1)).unwrap_or_default();
+    let line = sources.line(at);
     let line = line.trim().trim_start_matches(['}', ' ']).trim_end_matches(['{', ' ']);
     let (word, rest) = ["if", "else"].iter().find_map(|word| Some((*word, line.strip_prefix(word)?))).unwrap_or(("if", line));
     let text: String = secret::hide(rest.trim()).chars().take(100).collect();

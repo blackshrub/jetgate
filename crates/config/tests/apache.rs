@@ -8,7 +8,11 @@ use config::{
     report::{Checked, Kind, check, check_with},
     tree::{Line, Sources, write},
 };
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 /// Writes files into a folder of their own, and reads the first one.
 fn folder(name: &str, files: &[(&str, &str)]) -> (PathBuf, Checked) {
@@ -22,6 +26,25 @@ fn folder(name: &str, files: &[(&str, &str)]) -> (PathBuf, Checked) {
     there_and_back(&checked, &folder);
     fs::remove_dir_all(&folder).unwrap();
     (folder, checked)
+}
+
+/// A file of somebody else, such as `.htaccess`, can have many lines, and a mistake in each of them.
+#[test]
+fn the_time_grows_with_the_number_of_lines_only() {
+    let start = Instant::now();
+    for line in
+        ["}", "Unknown x", "SetEnv a b", "UnsetEnv a", "AddOutputFilter INCLUDES .shtml", "AddOutputFilterByType INCLUDES text/html"]
+    {
+        let mut sources = Sources::default();
+        let text = format!("DocumentRoot /srv\nServerName a.org\n{}", format!("{line}\n").repeat(20_000));
+        let file = sources.add("httpd.conf".as_ref(), text);
+        // Each of these mistakes looks up its line to be shown.
+        if let Ok(lines) = apache::parse(&sources, file) {
+            let said = apache::translate(&sources, &lines);
+            assert!(said.problems.iter().all(|problem| sources.show(problem).to_string().contains("httpd.conf:")), "{line}");
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{line}: {:?}", start.elapsed());
+    }
 }
 
 fn names(text: &str) -> Vec<String> {

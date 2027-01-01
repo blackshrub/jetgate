@@ -122,6 +122,10 @@ pub struct Sites<'a> {
     pub said: Translated,
     sources: &'a Sources,
     main: &'a [Line],
+    /// What stands anywhere in the file. Each of its lines can ask, so the answers are found once.
+    has: parts::Anywhere,
+    /// The variables that a line goes by.
+    read: HashSet<String>,
     /// Names that got their answer, which is given once.
     told: HashSet<String>,
     by_itself: Vec<At>,
@@ -178,10 +182,14 @@ fn name(from: &Word) -> Word {
 
 impl<'a> Sites<'a> {
     pub fn new(sources: &'a Sources, main: &'a [Line]) -> Self {
+        let mut read = HashSet::new();
+        marks::read(main, &mut read);
         Self {
             said: Translated::default(),
             sources,
             main,
+            has: parts::Anywhere::new(main),
+            read,
             told: HashSet::new(),
             by_itself: Vec::new(),
             for_tls: Vec::new(),
@@ -197,7 +205,7 @@ impl<'a> Sites<'a> {
 
     /// A name as the user wrote it. The lines only have it in small letters.
     fn spelled(&self, at: At) -> String {
-        let line = self.sources.text(at.file).lines().nth((at.line as usize).saturating_sub(1)).unwrap_or_default();
+        let line = self.sources.line(at);
         line.chars().skip(at.column as usize).take(at.length as usize).collect()
     }
 

@@ -1,9 +1,5 @@
 //! What Apache makes smaller before it goes out.
-use super::{
-    Line, Sites, all, make, marks,
-    parts::{self, is_anywhere},
-    word,
-};
+use super::{Line, Sites, all, make, marks, parts::is_anywhere, word};
 use crate::types;
 
 /// What holds in one place: nothing gets smaller, or these types do beside the texts.
@@ -64,7 +60,7 @@ fn type_of(ending: &str, places: &[&[Line]]) -> Option<String> {
     said.map(|line| line.words[1].text.clone()).or_else(|| types::known(&ending).map(str::to_owned))
 }
 
-fn is_none(line: &Line) -> bool {
+pub(super) fn is_none(line: &Line) -> bool {
     line.name() == "setoutputfilter" && line.words.get(1).is_some_and(|word| word.text.eq_ignore_ascii_case("none"))
 }
 
@@ -113,7 +109,7 @@ impl<'a> Sites<'a> {
         let (is_off, is_section) = (own.off || own.marked, around.len() > 1);
         let has_filter = lines.iter().any(|line| is_none(line) || makes_smaller(line));
         // A section around this one may say "off", and `around` only has the lines outside of all sections.
-        let differs = own != outer || is_section && has_filter && is_anywhere(self.main, &is_none);
+        let differs = own != outer || is_section && has_filter && self.has.none;
         let is_back = differs || all(lines, "unsetenv").any(is_marked);
         if is_section && !is_off && is_back && around.iter().any(|place| has_marked_section(place)) {
             let text = format!(
@@ -173,7 +169,7 @@ impl<'a> Sites<'a> {
                 "DEFLATE" | "BROTLI_COMPRESS" => continue,
                 "NONE" if is_all => continue,
                 // Red Hat has this for .shtml in every file, and nobody allows it.
-                "INCLUDES" if !is_anywhere(self.main, &parts::is_allowed) => {
+                "INCLUDES" if !self.has.allowed => {
                     self.once(line.at(), format!("{shown} does nothing, because no line allows it with \"Options Includes\""), None);
                     continue;
                 }

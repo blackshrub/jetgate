@@ -357,6 +357,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Moving from another web server
 
+- [`jetgate convert`](docs/switching.md) writes texts such as the `"{}"` in `return 200 "{}"`, and entries of a `map` such as `"#a" 1`. It
+  stopped there with "cannot write this configuration".
+- An Apache configuration or a [`.htaccess` file](docs/switching.md#apache) with many lines is read faster. A `.htaccess` of 64 KB with a mistake
+  in every line kept `jetgate check` busy for up to 9 seconds.
 - [Switches in nginx files](docs/switching.md#directives-of-nginx) keep their meaning with capital letters.
   For example, `proxy_buffering OFF` now sends the answer on as it arrives, just like `proxy_buffering off`.
   `add_header_inherit` also accepts `ON`, `OFF` and `MERGE`.

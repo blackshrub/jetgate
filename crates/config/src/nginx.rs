@@ -1559,7 +1559,7 @@ fn names_that_are_set(lines: &[Line], by_patterns: bool) -> Vec<&str> {
 
 /// The next line has begun already, so the one with this word should have ended.
 fn no_semicolon(sources: &Sources, last: &Word) -> Problem {
-    let line = sources.text(last.at.file).lines().nth(last.at.line as usize - 1).unwrap_or("");
+    let line = sources.line(last.at);
     let own = line.get(last.at.column as usize..).and_then(|rest| rest.get(..last.at.length as usize)).unwrap_or(&last.text);
     Problem::new(last.at, "a semicolon is missing at the end of this line", Fix::Here(format!("{own};")))
 }

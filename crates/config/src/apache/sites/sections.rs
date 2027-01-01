@@ -599,10 +599,8 @@ impl<'a> Sites<'a> {
         (site, within): (&'a [Line], Option<&Section<'a>>),
         all: &mut Vec<Section<'a>>,
     ) -> Option<bool> {
-        if !parts::is_anywhere(self.main, &parts::is_allowed) {
-            return None;
-        }
-        let endings = match parts::about(line)? {
+        let about = parts::about(line).filter(|_| self.has.allowed)?;
+        let endings = match about {
             About::All(fills) => return Some(fills),
             About::Endings(endings) => endings,
         };
@@ -1312,7 +1310,7 @@ impl<'a> Sites<'a> {
         }
         let (fills, before) = (state.may_fill && state.fills, outer.may_fill && outer.fills);
         // The names around this block may have parts, and here they may not.
-        let ends = outer.may_fill && !state.may_fill && parts::is_anywhere(self.main, &parts::fills);
+        let ends = outer.may_fill && !state.may_fill && self.has.filled;
         if fills != before || ends {
             // Names are about files. All other places may also belong to an application.
             let words = match () {

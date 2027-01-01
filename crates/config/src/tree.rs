@@ -5,7 +5,7 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     fmt::{self, Write},
-    fs,
+    fs, iter,
     path::{Path, PathBuf},
 };
 
@@ -95,6 +95,8 @@ impl Line {
 #[derive(Clone, Default)]
 pub struct Sources {
     files: Vec<(PathBuf, String)>,
+    /// Where the lines of each file begin, once somebody has asked.
+    starts: RefCell<HashMap<u32, Vec<usize>>>,
     /// What somebody does without, although it decided who gets in.
     left_out: RefCell<Vec<Problem>>,
 }
@@ -159,6 +161,21 @@ impl Sources {
         self.files.get(file as usize).map_or("", |(_, text)| text)
     }
 
+    /// The line of this place without its end. Each message shows one, and a long file can have a message for each of its lines.
+    pub fn line(&self, at: At) -> &str {
+        self.find_line(at).unwrap_or("")
+    }
+
+    fn find_line(&self, at: At) -> Option<&str> {
+        let (text, mut starts) = (self.text(at.file), self.starts.borrow_mut());
+        let starts = starts.entry(at.file).or_insert_with(|| {
+            let ends = text.bytes().enumerate().filter(|(_, byte)| *byte == b'\n');
+            iter::once(0).chain(ends.map(|(end, _)| end + 1)).collect()
+        });
+        let start = *starts.get((at.line as usize).checked_sub(1)?)?;
+        text[start..].lines().next()
+    }
+
     pub fn path(&self, file: u32) -> &Path {
         self.files.get(file as usize).map_or(Path::new(""), |(path, _)| path)
     }
@@ -187,10 +204,6 @@ impl Sources {
     /// `file:line`
     pub fn place(&self, at: At) -> String {
         format!("{}:{}", self.path(at.file).display(), at.line)
-    }
-
-    fn line(&self, at: At) -> &str {
-        self.text(at.file).lines().nth((at.line as usize).wrapping_sub(1)).unwrap_or("")
     }
 
     /// A text about the line at this place, without the passwords and keys that stand there.
@@ -240,7 +253,7 @@ impl Sources {
             out.push_str(&problem.text);
         } else {
             let _ = write!(out, "{}:{}: {}", self.place(at), at.column + 1, self.hide(at, &problem.text));
-            if let Some(line) = self.text(at.file).lines().nth(at.line as usize - 1) {
+            if let Some(line) = self.find_line(at) {
                 let start = (at.column as usize).min(line.len());
                 let end = (start + at.length.max(1) as usize).min(line.len().max(start + 1));
                 let (line, start, end) = secret::mark(line, start, end);
@@ -586,16 +599,26 @@ fn write_word(word: &Word, is_first: bool, out: &mut String) {
         out.push(' ');
         return write_quoted(&text[sign.len()..], out);
     }
-    let special = text.is_empty()
-        || text.contains([' ', '\t', '\n', '\r', '"'])
-        || text.starts_with(['#', '\'', ','])
-        || text.ends_with([',', ';', '\\'])
-        || matches!(&**text, "{" | "}")
-        || text.ends_with('}') && !holds_open_brace(&text.as_bytes()[..text.len() - 1]);
-    if !special || is_first && !text.contains(' ') && !text.is_empty() {
-        return out.push_str(text);
-    }
-    write_quoted(text, out);
+    // In the middle of a line every word with a quotation mark gets quotes, because that is easier to read.
+    if is_one_word(text) && (is_first || !text.contains('"')) { out.push_str(text) } else { write_quoted(text, out) }
+}
+
+/// Whether the reader takes this text without quotes as one word, and as nothing else. This is the other side of [`Reader::next`].
+fn is_one_word(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let (Some(first), Some(last)) = (bytes.first(), bytes.last()) else { return false };
+    let is_sign = match first {
+        b'#' | b'"' | b'\'' | b',' | b';' => true,
+        b'{' => matches!(bytes.get(1), None | Some(b';' | b'}')),
+        b'}' => matches!(bytes.get(1), None | Some(b';')),
+        _ => false,
+    };
+    let ends_early = match last {
+        b',' | b';' | b'\\' => true,
+        b'}' => !holds_open_brace(&bytes[..bytes.len() - 1]),
+        _ => false,
+    };
+    !is_sign && !ends_early && !text.contains([' ', '\t', '\n', '\r'])
 }
 
 fn write_quoted(text: &str, out: &mut String) {
@@ -658,7 +681,7 @@ impl Ends {
     pub fn close(&mut self, sources: &Sources, head: At, end: At) {
         self.last = Some((head, end));
         let left = |at: At| {
-            let line = sources.text(at.file).lines().nth(at.line as usize - 1).unwrap_or("");
+            let line = sources.line(at);
             line.len() - line.trim_start().len()
         };
         if head.line != end.line && left(end) < left(head) && self.odd.is_none() {
@@ -680,7 +703,7 @@ impl Ends {
             Some((head, end)) => (head, format!("before line {}", end.line)),
             None => (head, "after its last line".to_owned()),
         };
-        let line = sources.text(head.file).lines().nth(head.line as usize - 1).unwrap_or("");
+        let line = sources.line(head);
         let whole = At { column: (line.len() - line.trim_start().len()) as u32, length: line.trim().len() as u32, ..head };
         Problem::new(whole, "this block has no end", Fix::Add(place, "}".to_owned()))
     }
@@ -732,6 +755,25 @@ mod tests {
             "server_name auth.test",
         ] {
             assert!(!is_one(text), "{text}");
+        }
+    }
+
+    /// Whatever a word holds, and wherever it stands, the reader gets it back. A file of another server can have any text in quotes.
+    #[test]
+    fn every_word_is_read_as_it_was_written() {
+        let signs = ["a", "{", "}", "#", ";", ",", "\"", "'", "\\", " ", "\t", "\n", "\r", "~", "é"];
+        let word = |text: String| Word { text, at: At::default(), quoted: true, comma: false };
+        for number in 0..signs.len().pow(4) {
+            let text: String = (0..4).map(|place| signs[number / signs.len().pow(place) % signs.len()]).collect();
+            for text in [&text[..], text.trim_start_matches('a')] {
+                let line = |words| Line { words, block: None, remarks: Vec::new() };
+                let lines =
+                    [line(vec![word(text.to_owned()), word("1".to_owned())]), line(vec![word("set".to_owned()), word(text.to_owned())])];
+                let written = write(&lines);
+                let found = read(&written).unwrap_or_else(|problem| panic!("{text:?} was written as\n{written}{problem}"));
+                let found: Vec<Vec<_>> = found.iter().map(|line| line.words.iter().map(|word| &*word.text).collect()).collect();
+                assert_eq!(found, [[text, "1"], ["set", text]], "{written}");
+            }
         }
     }
 

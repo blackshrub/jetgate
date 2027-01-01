@@ -1,5 +1,5 @@
 //! Pages that Apache puts together of parts, like `<!--#include virtual="/menu.html" -->`.
-use super::{Line, Word, word};
+use super::{Line, Word, smaller::is_none, word};
 
 /// Which pages a line is about.
 pub(super) enum About<'a> {
@@ -30,6 +30,24 @@ pub(super) fn fills(line: &Line) -> bool {
 /// Whether a line like this stands anywhere in the file.
 pub(super) fn is_anywhere(lines: &[Line], is: &dyn Fn(&Line) -> bool) -> bool {
     lines.iter().any(|line| is(line) || line.block.as_deref().is_some_and(|inner| is_anywhere(inner, is)))
+}
+
+/// Lines that stand anywhere in the file.
+#[derive(Default)]
+pub(super) struct Anywhere {
+    /// One lets pages be put together of parts.
+    pub allowed: bool,
+    /// One says which pages are.
+    pub filled: bool,
+    /// One takes all filters away.
+    pub none: bool,
+}
+
+impl Anywhere {
+    pub fn new(main: &[Line]) -> Self {
+        let has = |is: &dyn Fn(&Line) -> bool| is_anywhere(main, is);
+        Self { allowed: has(&is_allowed), filled: has(&fills), none: has(&is_none) }
+    }
 }
 
 /// Lets pages be put together of parts. This is off unless a line says so.

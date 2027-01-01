@@ -7,6 +7,7 @@ use crate::{
     value::{plain, value},
 };
 use firewall::pattern::{fits_tidy, names_untidy};
+use std::collections::HashSet;
 
 const NAMES: &str = " setenvif setenvifnocase browsermatch browsermatchnocase setenv unsetenv passenv ";
 
@@ -124,21 +125,29 @@ pub(super) fn is_set(lines: &[Line], name: &str) -> bool {
         .any(|line| variables(line).iter().any(|(_, one, _)| one == name) || line.block.as_deref().is_some_and(|inner| is_set(inner, name)))
 }
 
-/// Whether a line goes by this variable. A format alone does not: it counts only where a log has it.
-fn is_read(lines: &[Line], name: &str) -> bool {
-    let codes = [format!("{{{name}}}e"), format!("env:{name}}}"), format!("env('{name}')")];
-    lines.iter().filter(|line| !is_in(" ifmodule logformat ", line.name())).any(|line| {
-        let is_it = |word: &Word| word.text.eq_ignore_ascii_case(name);
-        let has_it = |word: &Word| {
-            let text = word.text.to_ascii_lowercase();
-            goes_by(word).is_some_and(|(_, one)| one == name) || codes.iter().any(|code| text.contains(&**code))
-        };
+/// The variables that lines go by, in small letters. A format alone does not count: it does so only where a log has it.
+pub(super) fn read(lines: &[Line], out: &mut HashSet<String>) {
+    for line in lines.iter().filter(|line| !is_in(" ifmodule logformat ", line.name())) {
         let words = &line.words[1..];
-        words.iter().any(has_it)
-            || line.name() == "require" && words.iter().any(|word| word.text.eq_ignore_ascii_case("env")) && words.iter().any(is_it)
-            || test(line).is_some_and(|(seen, _)| seen.eq_ignore_ascii_case(name)) && variables(line).iter().all(|(_, one, _)| one != name)
-            || line.block.as_deref().is_some_and(|inner| is_read(inner, name))
-    })
+        let is_env = line.name() == "require" && words.iter().any(|word| word.text.eq_ignore_ascii_case("env"));
+        for word in words {
+            out.extend(goes_by(word).map(|(_, name)| name));
+            let text = word.text.to_ascii_lowercase();
+            for (start, end) in [("{", "}e"), ("env:", "}"), ("env('", "')")] {
+                out.extend(text.split(start).skip(1).filter_map(|rest| Some(rest.split_once(end)?.0.to_owned())));
+            }
+            if is_env {
+                out.insert(text);
+            }
+        }
+        if let Some((seen, _)) = test(line) {
+            let seen = seen.to_ascii_lowercase();
+            if variables(line).iter().all(|(_, name, _)| *name != seen) {
+                out.insert(seen);
+            }
+        }
+        read(line.block.as_deref().unwrap_or_default(), out);
+    }
 }
 
 /// The lines in sections, each with its section. Those of other sites are not among them.
@@ -218,7 +227,7 @@ impl<'a> Sites<'a> {
                     // This stands in `smaller.rs`.
                 } else if name == "dont-vary" {
                     self.once(word.at, "jetgate says by itself what an answer depends on, so dont-vary has no use here".to_owned(), None);
-                } else if is_read(self.main, name) && !OWN.contains(&&**name) {
+                } else if self.read.contains(name) && !OWN.contains(&&**name) {
                     // The line that goes by it says what there is to say.
                 } else if line.name() == "unsetenv" || name.eq_ignore_ascii_case("http_authorization") {
                     // PHP gets every header of a request anyway.
