@@ -36,7 +36,7 @@ use std::{
     rc::{Rc, Weak},
     sync::{
         Arc, Condvar, LazyLock, Mutex, PoisonError, RwLock,
-        atomic::{AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
     },
     task::Poll,
     time::Duration,
@@ -44,7 +44,35 @@ use std::{
 use sticky::Sticky;
 
 /// The addresses that a name has at the moment.
-pub type Found = Arc<RwLock<Vec<SocketAddr>>>;
+pub type Found = Arc<Addresses>;
+
+#[derive(Default)]
+pub struct Addresses {
+    current: RwLock<Answer>,
+    /// Check a kept connection without taking the lock on each request.
+    revision: AtomicU64,
+}
+
+#[derive(Default)]
+struct Answer {
+    addresses: Vec<SocketAddr>,
+    from_containers: bool,
+}
+
+impl Addresses {
+    fn replace(&self, addresses: Vec<SocketAddr>, from_containers: bool) {
+        let mut old = self.current.write().unwrap_or_else(PoisonError::into_inner);
+        // A DNS lookup may just have timed out. A container that has lost its name is gone for certain.
+        if addresses.is_empty() && !old.from_containers {
+            return;
+        }
+        old.from_containers = from_containers;
+        if old.addresses != addresses {
+            old.addresses = addresses;
+            self.revision.fetch_add(1, Relaxed);
+        }
+    }
+}
 
 /// Names of applications. They are looked up again and again, so an application may move.
 #[derive(Clone, Default)]
@@ -114,16 +142,13 @@ pub fn look_again() {
 
 fn look_up(name: &str, port: u16, found: &Found) {
     let mut addresses: Vec<SocketAddr> = containers::addresses(name).into_iter().map(|address| (address, port).into()).collect();
-    if addresses.is_empty() {
-        // While nobody answers, the old addresses are the best guess.
-        let Ok(found) = (name, port).to_socket_addrs() else { return };
-        addresses = found.collect();
+    let from_containers = !addresses.is_empty();
+    if !from_containers && let Ok(found) = (name, port).to_socket_addrs() {
+        addresses.extend(found);
     }
     addresses.sort();
     addresses.dedup();
-    if !addresses.is_empty() && *found.read().unwrap_or_else(PoisonError::into_inner) != addresses {
-        *found.write().unwrap_or_else(PoisonError::into_inner) = addresses;
-    }
+    found.replace(addresses, from_containers);
 }
 
 enum Place {
@@ -291,6 +316,7 @@ impl Contact {
 /// A connection to an application. It remembers how it was made, because not every request may use it.
 pub struct Connected {
     socket: Socket,
+    revision: u64,
     from: Option<IpAddr>,
     /// The application knows it as the connection of one visitor.
     is_for_one: Cell<bool>,
@@ -564,8 +590,20 @@ impl Member {
         None
     }
 
+    /// Which addresses a new connection would use.
+    pub fn revision(&self) -> u64 {
+        match &self.place {
+            Place::Named(found) => found.revision.load(Relaxed),
+            Place::Sought(name) => name.revision(),
+            Place::Fixed(_) => 0,
+        }
+    }
+
     /// Whether the connection was made in the way that is needed now.
     fn fits(&self, link: &Connected, contact: &Contact) -> bool {
+        if link.revision != self.revision() {
+            return false;
+        }
         if contact.is_translated || link.translated.is_some() {
             return contact.is_translated && link.translated.as_ref().is_some_and(|own| own.is_same(contact));
         }
@@ -592,6 +630,7 @@ impl Member {
         let is_http2 = secured.is_some_and(|secured| secured.by.is_for_http2());
         let secured = secured.map(|secured| secured.by.connect(secured.name(self))).transpose();
         let secured = secured.map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
+        let revision = self.revision();
         let mut socket = self.reach(contact.from).await?;
         let mut came = Part::EMPTY;
         if let Some((version, told)) = &contact.told {
@@ -610,7 +649,7 @@ impl Member {
             }
         }
         let is_for_one = Cell::new(contact.told.is_some());
-        let link = Connected { socket, from: contact.from, is_for_one, seat: RefCell::default(), translated: None };
+        let link = Connected { socket, revision, from: contact.from, is_for_one, seat: RefCell::default(), translated: None };
         Ok((Box::new(link), came))
     }
 
@@ -618,7 +657,7 @@ impl Member {
     pub fn link(&self, place: usize, from: Option<IpAddr>) -> Option<io::Result<OwnedFd>> {
         let found = match &self.place {
             Place::Fixed(address) => return (place == 0).then(|| net::link(address, from)),
-            Place::Named(found) => found.read().unwrap_or_else(PoisonError::into_inner).get(place).copied(),
+            Place::Named(found) => found.current.read().unwrap_or_else(PoisonError::into_inner).addresses.get(place).copied(),
             // No stream takes its address from a request.
             Place::Sought(_) => None,
         };
@@ -642,7 +681,7 @@ impl Member {
     async fn reach(&self, from: Option<IpAddr>) -> io::Result<Socket> {
         let found = match &self.place {
             Place::Fixed(address) => return Socket::connect(address, from).await,
-            Place::Named(found) => found.read().unwrap_or_else(PoisonError::into_inner).clone(),
+            Place::Named(found) => found.current.read().unwrap_or_else(PoisonError::into_inner).addresses.clone(),
             Place::Sought(name) => name.addresses().await?,
         };
         let nowhere = "its name has no address. Correct the name, or look whether the DNS of this server knows it";
@@ -712,9 +751,10 @@ impl Member {
     fn sweep(&self) {
         let mut idle = self.idle.borrow_mut();
         let (now, mut surplus) = (clock::now(), idle.len().saturating_sub(self.keep));
+        let revision = self.revision();
         idle.retain(|(link, since)| {
             let time = if surplus > 0 { self.keep_time.min(MOMENT) } else { self.keep_time };
-            let stays = !link.is_disturbed() && now < since + time;
+            let stays = link.revision == revision && !link.is_disturbed() && now < since + time;
             surplus -= usize::from(surplus > 0 && !stays);
             stays
         });
@@ -1135,6 +1175,7 @@ mod tests {
                 own.set_nonblocking(true).unwrap();
                 let link = Box::new(Connected {
                     socket: Socket::accepted(own.into_raw_fd()),
+                    revision: member.revision(),
                     from: None,
                     is_for_one: Cell::default(),
                     seat: RefCell::default(),
@@ -1154,6 +1195,57 @@ mod tests {
     }
 
     #[test]
+    fn only_an_address_from_the_dns_survives_a_failed_lookup() {
+        let found = Found::default();
+        let address = "127.0.0.1:8077".parse().unwrap();
+        found.replace(vec![address], true);
+        found.replace(vec![address], false);
+        found.replace(Vec::new(), false);
+        assert_eq!(found.current.read().unwrap().addresses, [address]);
+        found.replace(vec![address], true);
+        found.replace(Vec::new(), false);
+        assert!(found.current.read().unwrap().addresses.is_empty());
+    }
+
+    #[test]
+    fn a_new_address_takes_the_next_request_on_both_protocols() {
+        use crate::runtime::{give_way, tests::in_both};
+        use std::{os::fd::IntoRawFd, os::unix::net::UnixStream};
+
+        async fn moved() -> (bool, bool, bool) {
+            let found = Found::default();
+            let address = "127.0.0.1:0".parse().unwrap();
+            found.replace(vec![address], true);
+            let mut group = single("shop-web-1:0").unwrap();
+            Rc::get_mut(&mut group.members[0]).unwrap().place = Place::Named(found.clone());
+            let member = &group.members[0];
+            let (_peer, own) = UnixStream::pair().unwrap();
+            own.set_nonblocking(true).unwrap();
+            let link = Connected {
+                socket: Socket::accepted(own.into_raw_fd()),
+                revision: member.revision(),
+                from: None,
+                is_for_one: Cell::default(),
+                seat: RefCell::default(),
+                translated: None,
+            };
+            member.keep(Box::new(link));
+            give_way().await;
+            let contact = Rc::new(Contact::default());
+            let fields = crate::grpc::fields_of(b"GET / HTTP/1.1\r\nHost: shop.test\r\n", false, false);
+            let call = || crate::grpc::call(member, Duration::from_secs(1), &contact, &fields, true).unwrap();
+            let first = call();
+            found.replace(vec![address], true);
+            let kept = member.used(&contact).unwrap();
+            member.keep(kept);
+            let second = call();
+            found.replace(vec!["127.0.0.2:0".parse().unwrap()], true);
+            (first.is_first() && !second.is_first(), member.used(&contact).is_none(), call().is_first())
+        }
+        assert_eq!(in_both(moved), [(true, true, true); 2]);
+    }
+
+    #[test]
     fn a_connection_with_something_in_it_is_not_used_again() {
         use crate::runtime::{all_heard, give_way, tests::in_both};
         use std::{io::Write, os::fd::IntoRawFd, os::unix::net::UnixStream};
@@ -1164,6 +1256,7 @@ mod tests {
             own.set_nonblocking(true).unwrap();
             let link = Connected {
                 socket: Socket::accepted(own.into_raw_fd()),
+                revision: member.revision(),
                 from: None,
                 is_for_one: Cell::default(),
                 seat: RefCell::default(),

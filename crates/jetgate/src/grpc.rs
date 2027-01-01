@@ -104,6 +104,7 @@ struct Line {
 
 /// One connection to an application.
 pub struct Link {
+    revision: u64,
     client: RefCell<Client>,
     /// In the order of their streams.
     lines: RefCell<Vec<Rc<Line>>>,
@@ -175,6 +176,7 @@ impl Link {
         let limits =
             Limits { streams: CALLS, stream_window: WINDOW, connection_window: CALLS * WINDOW, fields: 64 << 10, extended_connect: false };
         let link = Rc::new(Self {
+            revision: member.revision(),
             client: RefCell::new(Client::new(limits)),
             lines: RefCell::default(),
             contact,
@@ -326,7 +328,8 @@ pub struct Call {
 /// The connection for the next call at a member of a group. It may still have to be made.
 fn link_for(member: &Rc<Member>, time: Duration, contact: &Rc<Contact>) -> Rc<Link> {
     let mut links = member.links.borrow_mut();
-    links.retain(|link| !link.is_over.get() && !link.client.borrow().is_leaving());
+    let revision = member.revision();
+    links.retain(|link| link.revision == revision && !link.is_over.get() && !link.client.borrow().is_leaving());
     let found = links.iter().find(|link| link.takes(contact)).cloned();
     found.unwrap_or_else(|| {
         let link = Link::start(member, time, contact.clone());
@@ -337,7 +340,8 @@ fn link_for(member: &Rc<Member>, time: Duration, contact: &Rc<Contact>) -> Rc<Li
 
 /// Whether a call can start at this member at once.
 pub fn has_room(member: &Member, contact: &Contact) -> bool {
-    member.links.borrow().iter().any(|link| link.takes(contact) && link.client.borrow().is_greeted())
+    let revision = member.revision();
+    member.links.borrow().iter().any(|link| link.revision == revision && link.takes(contact) && link.client.borrow().is_greeted())
 }
 
 /// Waits until there is a connection to this member, and the application has said how many calls it takes there.

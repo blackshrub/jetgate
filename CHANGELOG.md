@@ -448,6 +448,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **`app shop:3000`** also finds a [container by its name](docs/running.md#containers-as-applications), without a label and without a published
   port, and follows it to its new address. A command started with `docker compose run` no longer receives requests for the
   service.
+- When Docker renames a container, jetgate looks up the old name again. After a change of address, new requests no longer use a
+  connection to the old address.
 
 ### Nginx Proxy Manager
 

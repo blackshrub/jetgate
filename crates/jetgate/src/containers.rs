@@ -13,7 +13,10 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{IpAddr, TcpStream, ToSocketAddrs},
     os::{fd::OwnedFd, unix::net::UnixStream},
-    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -38,12 +41,18 @@ const LIST: &str = "/containers/json?filters=";
 const EVENTS: &str = "/events?filters=";
 const ALL: &str = "{}";
 const CHANGES: &str =
-    r#"{"type":["container","network"],"event":["start","die","pause","unpause","health_status","connect","disconnect"]}"#;
+    r#"{"type":["container","network"],"event":["start","die","rename","pause","unpause","health_status","connect","disconnect"]}"#;
 
 /// The sites that the server is to take over. Whoever puts them in sends it the signal for news.
 static NEW: Mutex<Option<String>> = Mutex::new(None);
 /// The addresses of the containers, by the names that applications have in a configuration.
 static KNOWN: RwLock<BTreeMap<String, Vec<IpAddr>>> = RwLock::new(BTreeMap::new());
+static REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Names that come with a request need another look only after a change.
+pub fn revision() -> u64 {
+    REVISION.load(Ordering::Acquire)
+}
 
 fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
     what.lock().unwrap_or_else(PoisonError::into_inner)
@@ -73,6 +82,7 @@ fn know(names: BTreeMap<String, Vec<IpAddr>>) {
     let mut known = KNOWN.write().unwrap_or_else(PoisonError::into_inner);
     if *known != names {
         *known = names;
+        REVISION.fetch_add(1, Ordering::Release);
         drop(known);
         application::look_again();
     }
@@ -761,6 +771,31 @@ pub fn difference(before: &Config, now: &Config) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_request_name_that_moves_needs_a_new_connection() {
+        let group = application::single("shop-floor:8077").unwrap();
+        let member = &group.members()[0];
+        let current = || member.revision();
+        let old = current();
+        let here = "127.0.0.1".parse().unwrap();
+        let there = "127.0.0.2".parse().unwrap();
+        let mut names = BTreeMap::from([("shop-floor".into(), vec![here])]);
+        know(names.clone());
+        let first = current();
+        assert_ne!(first, old);
+        assert!(group.is_found());
+        names.insert("warehouse".into(), vec![there]);
+        know(names.clone());
+        assert_eq!(current(), first);
+        names.insert("shop-floor".into(), vec![there]);
+        know(names);
+        let second = current();
+        assert_ne!(second, first);
+        know(BTreeMap::new());
+        assert_ne!(current(), second);
+        assert!(!group.is_found());
+    }
 
     #[test]
     fn a_replacement_can_change_the_scheme_without_waiting_for_the_old_address() {

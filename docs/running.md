@@ -247,8 +247,9 @@ shop.example.com {
 ```
 
 jetgate looks for a container with this name first, then for a service of Docker Compose, and last for a computer in the network. Requests
-go to the new address as soon as the container has been replaced. If two Compose projects have a service with the same name, write the full
-name of the container, as in `web-shop-1`.
+go to the new address as soon as jetgate learns of a replacement. This also works when a `map` selects the name for each request. A request already under way can finish at the old address. When
+Docker renames a container, jetgate looks up the old name again. If nothing else has that name, a request for it gets `502 Bad Gateway`.
+If two Compose projects have a service with the same name, write the full name of the container, as in `web-shop-1`.
 
 A command started with `docker compose run` has its own container. For example, while `docker compose run shop migrate`
 updates the database, requests for `shop:3000` still go only to the service. You can address the temporary container by its

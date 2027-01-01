@@ -52,6 +52,7 @@ impl Docker {
                 assert!(first.ends_with(" HTTP/1.0\r\n"), "{first}");
                 let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n");
                 if first.starts_with("GET /events?") {
+                    assert!(first.contains("%22rename%22"), "{first}");
                     listeners.lock().unwrap().push(stream);
                 } else if first.starts_with("GET /containers/1/json ") {
                     let _ = write!(stream, r#"{{"Id":"1","Config":{{"ExposedPorts":{{{}}}}}}}"#, ports.lock().unwrap());
@@ -65,8 +66,13 @@ impl Docker {
 
     /// From now on these containers run.
     fn runs(&self, containers: &[String]) {
+        self.changed(containers, "start");
+    }
+
+    fn changed(&self, containers: &[String], action: &str) {
         *self.list.lock().unwrap() = format!("[{}]", containers.join(","));
-        self.listeners.lock().unwrap().retain_mut(|stream| stream.write_all(b"{\"Action\":\"start\"}\n").is_ok());
+        let event = format!("{{\"Action\":\"{action}\"}}\n");
+        self.listeners.lock().unwrap().retain_mut(|stream| stream.write_all(event.as_bytes()).is_ok());
     }
 }
 
@@ -127,13 +133,21 @@ fn an_application_is_found_by_the_name_of_its_container() {
     );
     let _server = Server::with(&config, &[]);
     assert!(!is_there("own.example.com"));
+    let container = shop(1, &application, r#""a":"b""#);
+    let refused = || visit("own.example.com", "/bytes/3").is_some_and(|answer| answer.starts_with("HTTP/1.1 502"));
     // Nothing listens at the first address.
-    docker.runs(&[shop(1, &application, r#""a":"b""#).replace("\"127.0.0.1\"", "\"127.0.0.9\"")]);
-    until("a refusal", || visit("own.example.com", "/").is_some_and(|answer| answer.starts_with("HTTP/1.1 502")));
-    docker.runs(&[shop(1, &application, r#""a":"b""#)]);
+    docker.runs(&[container.replace("\"127.0.0.1\"", "\"127.0.0.9\"")]);
+    until("a refusal", refused);
+    docker.runs(std::slice::from_ref(&container));
     let start = Instant::now();
     until("the new address", || is_there("own.example.com"));
     assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
+
+    // Only the name changes. The same application still answers at the same address.
+    docker.changed(&[container.replace("shop-web-1", "shop-web-2")], "rename");
+    until("the old name to stop working", refused);
+    docker.changed(&[container], "rename");
+    until("the original name to work again", || is_there("own.example.com"));
 }
 
 /// Podman lists only the ports that are published.

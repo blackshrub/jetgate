@@ -4,6 +4,7 @@
 //! on that worker would wait too.
 use crate::{containers, net, runtime, server};
 use std::{
+    cell::{Ref, RefCell},
     io::{self, ErrorKind},
     mem,
     net::{SocketAddr, ToSocketAddrs},
@@ -29,6 +30,15 @@ pub struct Sought {
     name: String,
     port: u16,
     known: Arc<Mutex<Known>>,
+    inside: RefCell<Inside>,
+}
+
+/// A busy name need not take the lock of the container list for every request.
+#[derive(Default)]
+struct Inside {
+    checked: u64,
+    changed: u64,
+    addresses: Vec<SocketAddr>,
 }
 
 #[derive(Default)]
@@ -67,19 +77,40 @@ impl Known {
 
 impl Sought {
     pub fn new(name: &str, port: u16) -> Self {
-        Self { name: name.to_owned(), port, known: Arc::default() }
+        Self { name: name.to_owned(), port, known: Arc::default(), inside: RefCell::default() }
+    }
+
+    fn inside(&self) -> Ref<'_, Inside> {
+        let now = containers::revision();
+        if self.inside.borrow().checked != now {
+            let mut inside = self.inside.borrow_mut();
+            let addresses: Vec<SocketAddr> = containers::addresses(&self.name).into_iter().map(|ip| (ip, self.port).into()).collect();
+            if addresses != inside.addresses {
+                inside.addresses = addresses;
+                inside.changed = now;
+            }
+            inside.checked = now;
+        }
+        self.inside.borrow()
+    }
+
+    /// When the containers of this name last changed.
+    pub fn revision(&self) -> u64 {
+        self.inside().changed
     }
 
     /// Whether it has led somewhere.
     pub fn is_found(&self) -> bool {
-        !lock(&self.known).addresses.is_empty()
+        !self.inside().addresses.is_empty() || !lock(&self.known).addresses.is_empty()
     }
 
     /// The addresses of the name, within the time that the task may wait.
     pub async fn addresses(&self) -> io::Result<Vec<SocketAddr>> {
-        let inside = containers::addresses(&self.name);
-        if !inside.is_empty() {
-            return Ok(inside.into_iter().map(|address| (address, self.port).into()).collect());
+        {
+            let inside = self.inside();
+            if !inside.addresses.is_empty() {
+                return Ok(inside.addresses.clone());
+            }
         }
         let call = {
             let mut known = lock(&self.known);
