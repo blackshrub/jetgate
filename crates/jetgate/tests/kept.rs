@@ -476,6 +476,26 @@ fn the_disk_has_more_pages_than_the_memory_and_outlives_a_crash() {
 }
 
 #[test]
+fn the_disk_count_excludes_pages_displaced_by_a_purge_note() {
+    for (size, left) in [("1MB", 0), ("100MB", 1)] {
+        let origin = application(1000);
+        let mut server = Server::with(&on_disk(&origin, &format!("cache-store large 8MB disk pages {size}")), &[]);
+        for path in ["/a", "/b"] {
+            assert_eq!(seen(&server, path), miss("0"));
+        }
+        until_there(&server, 2);
+        // The next write needs a new segment. Only the larger cache has room to keep the first one.
+        crash(&mut server);
+        until_there(&server, 2);
+        let (done, said) = server.say("purge example.org/a");
+        assert!(done && !said.contains("The disk has not noted it"), "{said}");
+        assert_eq!(number(&server, "jetgate_cache_disk_pages"), left, "{size}");
+        crash(&mut server);
+        assert_eq!(seen(&server, "/b"), if left == 0 { miss("1") } else { hit("0") });
+    }
+}
+
+#[test]
 fn what_was_taken_out_does_not_come_back_from_the_disk() {
     let origin = application(1000);
     let mut server = Server::with(&on_disk(&origin, DISK), &[]);

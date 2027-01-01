@@ -505,7 +505,6 @@ impl Writer {
         // Nothing is taken out until the index is in its place.
         let now = lock(&inner.now);
         self.catch_up(&mut found.index, &mut gone);
-        let pages = found.index.pages();
         *inner.index_mut() = found.index;
         let disk = inner.disk.get_or_init(|| disk);
         drop(now);
@@ -514,6 +513,7 @@ impl Writer {
         drop(done);
         while disk.oldest() < found.from && disk.drop_oldest().unwrap_or(false) {}
         self.look_after(disk);
+        let pages = inner.index().pages();
         if pages > 0 {
             say::info!("the cache-store \"{}\" has {} on the disk ({})", inner.name, count(pages, "page"), short(disk.size()));
         }
@@ -658,6 +658,8 @@ impl Writer {
             *self.inner.index_mut() = Index::default();
             say::warning!("the cache-store \"{name}\" cannot note in {folder} what was taken out, so it has deleted all pages there: {e}");
         }
+        // A purge note can take the place of an entire file of pages.
+        self.look_after(disk);
         self.retry.clear();
         self.inner.unrecorded.store(false, Release);
     }

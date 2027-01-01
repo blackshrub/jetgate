@@ -218,6 +218,8 @@ contacting the application. After a crash, power failure or restart, jetgate rec
   folder, delete the old files before restarting the server. You can also delete the unused folder to reclaim space.
 
 The metrics `jetgate_cache_disk_bytes`, `jetgate_cache_disk_pages` and `jetgate_cache_disk_hits_total` show the use of the disk.
+A purge writes a record to disk. If jetgate removes a file to make room for that record, the page count drops by all the
+pages lost with the file. The count at startup also reflects removals that arrived while the cache was opening.
 
 ## Large files
 

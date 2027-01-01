@@ -759,6 +759,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - The [disk cache](docs/cache.md#cache-on-disk) now observes limits below 1 MiB and makes room before writing a larger file after a reload.
 - Restarting jetgate keeps [cached pages on disk](docs/cache.md#cache-on-disk) that fit within the size limit.
   Previously, a restart could empty a 1 MiB cache even if it held just one small page.
+- After a purge, [`jetgate_cache_disk_pages`](docs/cache.md#cache-on-disk) now excludes pages removed to make room
+  for the purge record. The startup message now counts the pages left after a purge during startup.
 - [`HEAD` on a cached page](docs/cache.md#default-functions) reports the encoding of the stored version that `GET` would
   send. It could name a different encoding when the client accepted several.
 - A `304 Not Modified` response to a date or a wildcard now carries the [ETag of the compressed file or cached page](docs/compression.md#default-functions)
