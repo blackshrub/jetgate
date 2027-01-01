@@ -21,6 +21,9 @@ Issuing the first certificate takes a few seconds. In the meantime, the site is 
   thirds of the way through its lifetime. Existing connections stay open.
 - **Failed renewals:** the current certificate stays in use. Further attempts follow after 1 minute, 5 minutes, 30 minutes, 2 hours and 6
   hours, and then once a day. For a certificate with a lifetime of 90 days, this leaves more than 30 attempts.
+- **Checks of each order:** jetgate stores a new certificate only if it belongs to the key of the order and contains all ordered names. It
+  gives a proof only for a name that it has ordered. An order that is not complete after 15 minutes counts as failed, so that it does not
+  delay the certificates of other sites. The time that a new DNS record needs is not included.
 - **Several names:** if `www.example.com` no longer resolves to this server, the certificate for both names stays in use. Shortly before it
   expires, `example.com` receives a certificate of its own.
 - **Restart:** jetgate saves the certificates and the time of the next attempt, so restarting the server does not trigger new orders.
@@ -86,6 +89,15 @@ A `location` for `/.well-known/acme-challenge/` is kept if it leads to another p
 comes from a folder that jetgate does not recognize. The other program then obtains the certificate and receives the requests of the
 certificate authority. jetgate answers only for certificates that it has ordered itself.
 
+## Sites behind a CDN
+
+When a CDN such as Cloudflare answers for your host name, the certificate authority reaches the CDN and not this server. jetgate can still
+renew the certificate if the CDN passes on all requests for `/.well-known/acme-challenge/`. It may send them over `http://` or `https://`, or
+redirect them to another host name that leads to this server. Exclude this path from the cache and from pages that check the visitor.
+
+The first certificate needs a CDN that connects to port 80, because this server cannot answer over `https://` yet. If yours only
+uses `https://`, or if you do not want to depend on its settings, use [DNS](#certificates-through-dns).
+
 ## Certificates through DNS
 
 Use a DNS TXT record to prove control of your domain when you need a wildcard certificate or when neither port 80 nor port 443 is
@@ -109,8 +121,9 @@ example.com, *.example.com {
 }
 ```
 
-jetgate waits up to two minutes for the record to appear on the domain's name servers. Once verification ends, jetgate removes the
-record and leaves other records with the same name intact. If removal fails, the log identifies the record.
+jetgate waits up to two minutes for the record to appear on the domain's name servers. It asks at most twelve addresses, all at the same
+time. Once verification ends, jetgate removes the record and leaves other records with the same name intact. It also does so if you stop the
+server during an order. If removal fails, the log identifies the record.
 
 **Cloudflare.** Create an API token with the permissions Zone:Read and DNS:Edit, limited to this one zone.
 
@@ -224,6 +237,10 @@ sudo jetgate trust
 **What you trust:** the authority can only sign certificates for the names and addresses above. Browsers reject one that it signs for any
 other name, so it cannot be used to imitate a site on the internet. Its key never leaves the server, where only root can read it.
 
+**Which server counts:** `jetgate trust` asks a server that runs as root or as the user who owns `/var/lib/jetgate`. Every user of the machine
+can start a server, so the command refuses the one of anybody else and names this user. If you know that server, add its process ID:
+`sudo jetgate trust 4200`.
+
 ### Phones and other computers
 
 Every device that opens the site needs the certificate of the authority once. Write it into a file:
@@ -249,6 +266,10 @@ In a terminal, `jetgate trust show` also prints the SHA-256 fingerprint, so you 
 
 The authority is valid for ten years and lies in `/var/lib/jetgate/authority`. **In a container, keep `/var/lib/jetgate` on a volume.**
 Otherwise a new container has a new authority, and every device has to trust that one again.
+
+A wrong clock does not replace the authority. If the clock stands before the day on which the authority begins, jetgate keeps the authority and
+writes a warning with both dates. If the clock stands after its end, jetgate makes a new one and returns to the one before as soon as the
+clock is right.
 
 ## Existing certificates
 
@@ -281,6 +302,20 @@ jetgate creates itself have no password. They are in a folder that only its own 
 the new files first. If the key does not belong to the certificate, the certificate has expired, or it lacks a name that the current one
 contains, the current certificate stays in use. The log and `jetgate certificates` state the reason.
 
+### If a file is missing or damaged
+
+One site does not prevent the others from starting. This applies to the files in `certificate`, `client-certificates`, `app-certificate` and
+`app-client-certificate`. Each of them must be a regular file of at most 4 MB. A list of revoked certificates can have up to 256 MB.
+
+- **At the start:** jetgate starts without this file, names it and states the reason. A site without a certificate then accepts no connection
+  over HTTPS, and neither does a site whose file for `client-certificates` cannot be read. An application whose certificate cannot be
+  checked is not contacted, and its clients receive status 502. If every site is affected, jetgate does not start.
+- **After the repair:** the site opens within one minute, without a reload.
+- **With `jetgate reload` and `jetgate restart`:** the command reports the mistake, and the running server continues with the certificate
+  that it has. Nothing of the change is taken over then, also not for other sites.
+
+`jetgate check` reports such a file as an error.
+
 ## Client certificates
 
 You can restrict access to employees by issuing client certificates and requiring one for each connection. If someone loses a device,
@@ -303,6 +338,9 @@ the previous list stays in use and the log states the reason.
 
 After a list expires, jetgate rejects all certificates from that authority until a new list arrives because it cannot check for later
 revocations. The log warns you up to seven days before expiration, or during the last tenth of the validity period for a shorter list.
+
+**An expired client certificate is rejected**, also if the client resumes an earlier TLS session. A connection that is open when the
+certificate expires is closed after the next response. A WebSocket connection stays open until one of the two sides closes it.
 
 With [`cache`](cache.md), a page for a client that the application is told about is stored only if the key contains the certificate as well:
 `cache-key {host}{uri}{tls.client.print}`.
@@ -363,6 +401,10 @@ account. For a certificate authority in your own network, start jetgate with `SS
 
 Certificates are stored in `/var/lib/jetgate/certificates`, readable only by root. `JETGATE_STATE=/another/folder` sets a folder other than
 `/var/lib/jetgate`.
+
+The folder must belong to root or to the user who starts jetgate, because its owner can replace the keys. jetgate reports a folder of another
+user when it starts and in `jetgate check`. Files and folders that the server creates there cannot be changed by other users, even if it was
+started with `umask 0`.
 
 **In a container, keep this folder on a volume.** Otherwise each new container orders new certificates, and Let's Encrypt issues only five
 certificates a week for the same names.

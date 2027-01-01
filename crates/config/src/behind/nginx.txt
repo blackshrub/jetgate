@@ -9,6 +9,7 @@ acme_max_response_size 1
 add_after_body 1
 add_before_body 1
 add_header 3 2 always
+add_header_inherit 1 0 merge off on
 add_trailer 3 2 always
 add_trailer_inherit 1 0 merge off on
 alias 1
@@ -202,6 +203,7 @@ mirror 1
 mirror_request_body 1 0 off on
 modern_browser 2
 modern_browser_value 1
+modsecurity 1 0 off on
 mqtt_preread 1 0 off on
 open_file_cache_events 1 0 off on
 override_charset 1 0 off on

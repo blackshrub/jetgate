@@ -13,6 +13,8 @@ example.com {
 For most applications, this is all you need. jetgate sends the client's address and the requested host name to the application server.
 It also supports WebSocket connections and uploads, and compresses responses.
 
+Over HTTP/2 and HTTP/3, a request that opens a WebSocket has no body. jetgate refuses one with a `Content-Length`.
+
 ## Server groups
 
 A group lists several application servers for the same site:
@@ -261,8 +263,11 @@ shop.example.com {
 }
 ```
 
-jetgate looks up such a name when the first request needs it, and again when a request comes more than 10 seconds later. Only the
-requests for this name wait for the DNS, and no longer than `timeout connect`. Up to 64 new names are looked up at the same time. A request
+jetgate looks up such a name when the first request needs it. After 10 seconds the next request starts another lookup, even when a
+connection is already open. When the addresses change, new requests go to the new addresses. Requests in progress can finish on the
+old connection. If the lookup fails, jetgate keeps the last answer.
+
+Only requests for this name wait for the DNS, and no longer than `timeout connect`. Up to 64 new names are looked up at the same time. A request
 for one more name receives status 502, while names that had an address before keep working.
 
 If a value contains `/` or another character that would change the host, the port or the folder, the client receives status 502 and the log
@@ -298,8 +303,8 @@ example.com {
 
 - The temporary files have no name in the file system, so no other user can open them. They are removed when the client disconnects and when
   jetgate ends, also after a crash.
-- Buffers in memory are limited to about 64 MB for each worker, and temporary files leave the last 10 percent of the disk free. When this
-  space is used up, the application server waits for the client, as it would without jetgate.
+- Buffers in memory are limited to about 64 MB for each worker. Temporary files leave the last 10 percent of the disk free, no matter how many
+  clients are slow at the same time. When this space is used up, the application server waits for the client, as it would without jetgate.
 - If jetgate has no write access to the folder, it reports this at startup and in `jetgate -t`, together with the command that corrects it.
 - Event streams (`text/event-stream`) are always forwarded immediately. An application can request the same for any response with the header
   `X-Accel-Buffering: no`.
@@ -320,7 +325,10 @@ example.com {
 - The first 10 MB are sent at full speed, and the rest at 1 MB per second. Without `after`, the limit applies from the first byte.
 - Each response has its own limit. Other responses on the same HTTP/2 or HTTP/3 connection are not slowed down.
 - An application can set the limit for a single response with the header `X-Accel-Limit-Rate`, in bytes per second. `0` removes the limit.
-- A limited response is not buffered in advance. The application server remains occupied until the response has been sent.
+  With `cache-parts`, the header on the first part of a new file version sets the rate for that download.
+  Headers on later parts do not change it. Subsequent cache hits use the configured speed.
+- When a response streams straight from the application, a speed limit keeps jetgate from reading ahead. The connection to the application
+  can stay busy until the last byte. With `cache-parts`, jetgate can fetch the next part while sending the current one.
 
 ## Client disconnects
 
@@ -363,6 +371,8 @@ example.com {
 - Rewriting also applies to files and works with compression: jetgate requests an uncompressed response from the application server and
   compresses the result.
 - A response that may be changed has no `ETag` and no `Last-Modified` header, and range requests are not available for it.
+  If the application sends only a part of such a page although jetgate asked for all of it, the client receives status 502.
+  Some rows of a list, such as a response of PostgREST with `Content-Range: 0-24/573`, are a whole text and are changed like one.
 
 ## Includes
 
@@ -406,8 +416,12 @@ encode `<` in the text of their users, because a comment in such a text would be
 - A part that is not available leaves a gap, and the log names the page, the part and the reason.
 - Without `in`, only the type `text/html` is searched. `includes on in text/html text/xml` selects other types, `in *` all of them.
 - A page with commands has no `ETag` and no `Last-Modified` header, and range requests are not available for it. Compression works.
+  If the application sends only a part of a page although jetgate asked for all of it, the client receives status 502.
 - Pages include each other up to 10 deep, with at most 500 parts for one request. A part has up to 8 MB. A page of more than
   1 MB is sent as it is.
+- The conditions of a page and of all pages in it compare up to 16 MB together. Patterns compare up to 1 MB of that, counted anew
+  for each part that an application sends. A pattern has up to 1,024 bytes.
+  Of a condition beyond these limits, or with a wrong pattern, no part is sent, not even the one behind `else`. The log names the reason.
 - A page cannot start programs: `exec` is refused.
 
 ## Redirects and cookies
@@ -439,6 +453,10 @@ example.com {
 - `~` before the first text makes it a pattern, and `~*` a pattern that ignores case: `app-cookie path ~ ^/v[0-9]+(/.*) {1}`. The new text
   then replaces the whole value. This also works in `app-redirect`.
 - The lines of a path block replace those of the site. `app-cookie off` disables them.
+- A redirect stays on the site unless the configuration names another host. If an application redirects to `http://10.0.0.5:8080//example.net/`,
+  the browser receives `/.//example.net/`, which is the same path on the same host. Without `/.`, it would open `example.net`. The same
+  applies to `redirect /{query.to}`. An address that the configuration itself begins with `//`, such as `redirect //cdn.example.com/x`,
+  leads to the other host.
 
 ## Applications behind HTTPS
 

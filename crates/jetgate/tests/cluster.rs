@@ -15,7 +15,10 @@ use std::{
 };
 
 use cluster::{Cluster, Message};
-use common::Server;
+use common::{
+    Server, ask,
+    provider::{House, anna, sign_out},
+};
 
 /// More than enough for what one has counted to arrive at the others.
 const TOLD: Duration = Duration::from_secs(1);
@@ -266,6 +269,29 @@ fn who_was_away_hears_who_is_blocked() {
     thread::sleep(TOLD * 3 / 2);
     assert!(!is_let_in(&two, "/1/"), "it was not there when this visitor used up the limit");
     assert_eq!(use_up(&two, "/2/"), most, "and nobody has used up this one");
+}
+
+#[test]
+fn who_signs_out_at_one_server_is_signed_out_at_all() {
+    let (meeting, house) = (Meeting::new(), House::new("cluster"));
+    let lines = house.lines(&house.address(), &house.with_key(""));
+    let start = |number| Server::with(&meeting.site(number, "127.0.0.1 127.0.0.2", "key", &format!("{lines}\n")), &[]);
+    let (one, two) = (start(1), start(2));
+    let all: Vec<_> = (0..40).map(|number| house.cookie(&anna(99_999_999_999 - number))).collect();
+    let come_in = |server: &Server| all.iter().filter(|own| ask(server, "/", own).starts_with("HTTP/1.1 200 ")).count();
+    assert_eq!((come_in(&one), come_in(&two)), (40, 40));
+    thread::sleep(TOLD);
+    let leave = |number: usize| assert!(sign_out(&one, "GET", &all[number]).starts_with("HTTP/1.1 200 "));
+    leave(0);
+    thread::sleep(TOLD);
+    assert_eq!((come_in(&one), come_in(&two)), (39, 39));
+    // One that was away asks for them, and they are too many for one message.
+    drop(two);
+    (1..39).for_each(leave);
+    thread::sleep(TOLD);
+    let two = start(2);
+    thread::sleep(TOLD * 3 / 2);
+    assert_eq!((come_in(&one), come_in(&two)), (1, 1));
 }
 
 /// The server 127.0.0.3, which the test plays itself.

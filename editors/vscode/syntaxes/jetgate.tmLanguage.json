@@ -78,7 +78,7 @@
       ]
     },
     "option-line": {
-      "begin": "(?:as|audience|backup|burst|by|check|client|every|failures|fails|flags|for|from|in|issuer|keep|key|limit|of|over|param|parents|pass|passes|password|pause|per|pick|port|queue|renew|root|scope|secret|share|slow-start|split|sticky|tries|until|weight|with|within|without)(?=[,;}]?(?:\\s|$))",
+      "begin": "(?:as|audience|backup|burst|by|check|client|every|except|failures|fails|flags|for|from|in|issuer|keep|key|limit|of|over|param|parents|pass|passes|password|pause|per|pick|port|queue|renew|root|scope|secret|share|slow-start|split|sticky|tries|until|weight|with|within|without)(?=[,;}]?(?:\\s|$))",
       "beginCaptures": { "0": { "name": "variable.parameter.option.jetgate" } },
       "end": "(?=;(?:\\s|$)|\\}(?:[\\s;]|$)|\\{(?:[\\s;}]|$))|$",
       "patterns": [
@@ -200,7 +200,7 @@
         },
         {
           "name": "variable.language.named-value.jetgate",
-          "match": "\\{(?:header|cookie|query|answer|app\\.header|login|token|token-header|ask|defined)\\.[^\\s{}]+\\}"
+          "match": "\\{(?:header|cookie|query|answer|app\\.header|login|token|header-lines|token-header|ask|defined)\\.[^\\s{}]+\\}"
         },
         {
           "name": "variable.language.group.jetgate",
@@ -238,7 +238,7 @@
     },
     "option": {
       "name": "variable.parameter.option.jetgate",
-      "match": "(?<!\\S)(?:as|audience|backup|burst|by|check|client|every|failures|fails|flags|for|from|in|issuer|keep|key|limit|of|over|param|parents|pass|passes|password|pause|per|pick|port|queue|renew|root|scope|secret|share|slow-start|split|sticky|tries|until|weight|with|within|without)(?=[,;}]?(?:\\s|$))"
+      "match": "(?<!\\S)(?:as|audience|backup|burst|by|check|client|every|except|failures|fails|flags|for|from|in|issuer|keep|key|limit|of|over|param|parents|pass|passes|password|pause|per|pick|port|queue|renew|root|scope|secret|share|slow-start|split|sticky|tries|until|weight|with|within|without)(?=[,;}]?(?:\\s|$))"
     },
     "test": {
       "name": "keyword.operator.word.jetgate",

@@ -142,6 +142,8 @@ shop.example.com/files/*    920440
 ```
 
 - `ARGS:NAME` is a field of a form, of the address or of JSON, `REQUEST_COOKIES:NAME` a cookie, and `REQUEST_HEADERS:NAME` a header.
+- A space, a quotation mark or another character with a meaning in this file is written as in an address: `%20` is a space, `%2A` a real `*`
+  and `%25` a percent sign.
 - If a line contains an error, `jetgate check` identifies it. The running server keeps its current configuration.
 - For conditions of any kind, [write a rule file](firewall.md#custom-rules-and-exceptions).
 

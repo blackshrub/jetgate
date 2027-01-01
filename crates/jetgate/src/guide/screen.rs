@@ -115,8 +115,8 @@ impl Drop for Whole {
     }
 }
 
-/// Writes all of it at once, so that nobody sees half a picture.
-fn put(text: &str) {
+/// Writes all of it at once, so that nobody sees half a picture. A terminal that is gone does not end this program, as `println` would.
+pub fn put(text: &str) {
     let mut out = io::stdout().lock();
     let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
 }
@@ -174,24 +174,24 @@ impl Screen {
 
     /// Something that is settled.
     pub fn done(&self, what: &str, how: impl Display) {
-        println!("  {} {what:<NAMES$}{how}", self.paint("32", self.signs.done));
+        put(&format!("  {} {what:<NAMES$}{how}\n", self.paint("32", self.signs.done)));
     }
 
     /// Something that is as it should be, in one piece.
     pub fn good(&self, text: impl Display) {
-        println!("  {} {text}", self.paint("32", self.signs.done));
+        put(&format!("  {} {text}\n", self.paint("32", self.signs.done)));
     }
 
     /// Something to know about the line before.
     pub fn note(&self, text: impl Display) {
-        text.to_string().lines().for_each(|line| println!("    {:<NAMES$}{}", "", self.quiet(line)));
+        text.to_string().lines().for_each(|line| put(&format!("    {:<NAMES$}{}\n", "", self.quiet(line))));
     }
 
     /// Something that somebody has to look at.
     pub fn warn(&self, text: impl Display) {
         for (number, line) in text.to_string().lines().enumerate() {
             let sign = if number == 0 { self.paint("1;33", self.signs.warn) } else { " ".to_owned() };
-            println!("  {sign} {line}");
+            put(&format!("  {sign} {line}\n"));
         }
     }
 

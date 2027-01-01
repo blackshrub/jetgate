@@ -13,7 +13,10 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{IpAddr, TcpStream, ToSocketAddrs},
     os::{fd::OwnedFd, unix::net::UnixStream},
-    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -38,12 +41,18 @@ const LIST: &str = "/containers/json?filters=";
 const EVENTS: &str = "/events?filters=";
 const ALL: &str = "{}";
 const CHANGES: &str =
-    r#"{"type":["container","network"],"event":["start","die","pause","unpause","health_status","connect","disconnect"]}"#;
+    r#"{"type":["container","network"],"event":["start","die","rename","pause","unpause","health_status","connect","disconnect"]}"#;
 
 /// The sites that the server is to take over. Whoever puts them in sends it the signal for news.
 static NEW: Mutex<Option<String>> = Mutex::new(None);
 /// The addresses of the containers, by the names that applications have in a configuration.
 static KNOWN: RwLock<BTreeMap<String, Vec<IpAddr>>> = RwLock::new(BTreeMap::new());
+static REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Names that come with a request need another look only after a change.
+pub fn revision() -> u64 {
+    REVISION.load(Ordering::Acquire)
+}
 
 fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
     what.lock().unwrap_or_else(PoisonError::into_inner)
@@ -73,6 +82,7 @@ fn know(names: BTreeMap<String, Vec<IpAddr>>) {
     let mut known = KNOWN.write().unwrap_or_else(PoisonError::into_inner);
     if *known != names {
         *known = names;
+        REVISION.fetch_add(1, Ordering::Release);
         drop(known);
         application::look_again();
     }
@@ -479,6 +489,11 @@ impl Networks {
     }
 }
 
+/// "docker compose run" gives a container for one command the labels of its service.
+fn is_one_off(labels: &Value) -> bool {
+    labels.get("com.docker.compose.oneoff").text().is_some_and(|text| text.trim().eq_ignore_ascii_case("true"))
+}
+
 /// The addresses of all containers by name. The name of a service in a file of Compose counts too, unless two projects have it.
 fn names(list: &Value, own: Option<&Networks>) -> BTreeMap<String, Vec<IpAddr>> {
     let mut names = BTreeMap::new();
@@ -489,7 +504,11 @@ fn names(list: &Value, own: Option<&Networks>) -> BTreeMap<String, Vec<IpAddr>> 
         for name in container.get("Names").list().iter().filter_map(Value::text) {
             names.insert(name.trim_start_matches('/').to_owned(), vec![address]);
         }
-        let label = |name: &str| container.get("Labels").get(name).text();
+        let labels = container.get("Labels");
+        if is_one_off(labels) {
+            continue;
+        }
+        let label = |name: &str| labels.get(name).text();
         if let (Some(service), Some(project)) = (label("com.docker.compose.service"), label("com.docker.compose.project")) {
             let (first, addresses, is_clear) = services.entry(service).or_insert((project, Vec::new(), true));
             *is_clear &= *first == project;
@@ -590,8 +609,7 @@ fn wish<'a>(
 ) -> Result<Option<Wish<'a>>, String> {
     let labels = container.get("Labels");
     let label = |name: &str| labels.get(name).text().map(str::trim).filter(|text| !text.is_empty());
-    // "docker compose run" gives a container for one command the labels of its service.
-    if label("com.docker.compose.oneoff").is_some_and(|text| text.eq_ignore_ascii_case("true")) {
+    if is_one_off(labels) {
         return Ok(None);
     }
     if let Value::Object(all) = labels {
@@ -712,6 +730,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_request_name_that_moves_needs_a_new_connection() {
+        let group = application::single("shop-floor:8077").unwrap();
+        let member = &group.members()[0];
+        let current = || member.revision();
+        let old = current();
+        let here = "127.0.0.1".parse().unwrap();
+        let there = "127.0.0.2".parse().unwrap();
+        let mut names = BTreeMap::from([("shop-floor".into(), vec![here])]);
+        know(names.clone());
+        let first = current();
+        assert_ne!(first, old);
+        assert!(group.is_found());
+        names.insert("warehouse".into(), vec![there]);
+        know(names.clone());
+        assert_eq!(current(), first);
+        names.insert("shop-floor".into(), vec![there]);
+        know(names);
+        let second = current();
+        assert_ne!(second, first);
+        know(BTreeMap::new());
+        assert_ne!(current(), second);
+        assert!(!group.is_found());
+    }
+
+    #[test]
     fn a_replacement_can_change_the_scheme_without_waiting_for_the_old_address() {
         let mut listener = Listener {
             place: DockerPlace::default(),
@@ -817,6 +860,11 @@ mod tests {
         assert_eq!(app(&[one("b", "172.18.0.4", "Up 1 second (health: starting)")]), "172.18.0.4:3000");
         // One command in a container of its own is no part of the service.
         let once = container("run", &format!(r#"{service},"com.docker.compose.oneoff":"True""#), "");
+        let regular = one("a", "172.18.0.9", "Up 2 hours (healthy)");
+        let list = Value::read(format!("[{regular},{once}]").as_bytes()).unwrap();
+        let known = names(&list, None);
+        assert_eq!(known["web"], ["172.18.0.9".parse::<IpAddr>().unwrap()]);
+        assert_eq!(known["run"], ["172.18.0.3".parse::<IpAddr>().unwrap()]);
         assert_eq!(read(&[once]), (String::new(), Vec::new()));
     }
 

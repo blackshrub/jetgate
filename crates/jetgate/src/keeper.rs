@@ -7,7 +7,7 @@ mod pages;
 use crate::{
     CONNECTIONS,
     application::health,
-    certificates, clock,
+    careless, certificates, clock,
     commands::{Found, Place, Start},
     containers,
     control::{self, Call, Control},
@@ -197,6 +197,7 @@ struct Keeper {
 /// Starts the server, and comes back never. With a line, it takes the place of the server at the other end.
 pub fn run(start: Start, line: Option<Line>) -> ! {
     crate::rights::give_up_the_rest();
+    crate::rights::close_new_files();
     faults::serve();
     let Start { place, files: read, own, base, mut live, shown, program, messages, caller, .. } = start;
     say::as_json(live.config.messages_json);
@@ -205,9 +206,13 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     let cores = net::cores();
     let workers = live.config.workers.unwrap_or_else(net::usual_workers).clamp(1, MOST_WORKERS);
     live.notes().for_each(|note| say::warning!("{note}"));
+    careless::state(&certificates::state()).into_iter().for_each(|note| say::warning!("{note}"));
     mates::find(&live).unwrap_or_else(|why| fail(why));
     // A folder that somebody only wants to see is often one that nobody else may read.
     let rights = if shown.is_some() { None } else { Rights::find(&live.config).unwrap_or_else(|why| fail(why)) };
+    if rights.is_some() {
+        firewall::inspect::prepare_with(crate::rights::prepare);
+    }
     complain(rights.as_ref(), &live, &base).iter().for_each(|text| say::warning!("{text}"));
     net::expect_connections((workers * CONNECTIONS).clamp(4 * CONNECTIONS, 64 * CONNECTIONS));
     let mut gift = line.as_ref().map(|line| Gift::receive(line).unwrap_or_else(|why| fail(why)));
@@ -549,10 +554,13 @@ impl Keeper {
     /// Leaves nothing of the processes that have ended. As the first process of a container, or the first of several servers, this one gets
     /// those that nobody else has. How the next server has ended is asked for when its line ends.
     fn bury(&self) {
-        let heir = self.heir.as_ref().map(|heir| heir.number as i32);
+        Self::bury_children(self.heir.as_ref().map(|heir| heir.number as i32));
+    }
+
+    fn bury_children(heir: Option<i32>) {
         for child in handover::children().into_iter().filter(|child| Some(*child) != heir) {
-            // SAFETY: nobody wants to know how it has ended.
-            unsafe { libc::waitpid(child, ptr::null_mut(), libc::WNOHANG) };
+            // SAFETY: discard only results left to this thread. A worker still needs the result of its own program.
+            unsafe { libc::waitpid(child, ptr::null_mut(), libc::WNOHANG | libc::__WNOTHREAD) };
         }
     }
 
@@ -675,6 +683,7 @@ impl Keeper {
         let files = Files::of(&found, &live.config.secrets);
         let mut said = String::new();
         let (old, is_heard) = self.take_over(live, found.base, &mut said)?;
+        found.checked.sources.closed().iter().for_each(|text| _ = writeln!(said, "{text}"));
         if let (Some(_), Some(path)) = (&self.messages, found.checked.messages.take()) {
             self.messages = Some(self.base.join(path));
             if let Err(why) = self.write_messages() {
@@ -756,7 +765,15 @@ impl Keeper {
     /// Has visitors and applications get what is new in the files with certificates.
     fn look_at_files(&mut self) {
         let Some(new) = self.files.look(&self.live) else { return };
-        match self.take_again() {
+        let named = |files: &[PathBuf]| files.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(" and ");
+        let result = self.take_again();
+        let (bad, new): (Vec<_>, Vec<_>) = new.into_iter().partition(|path| self.live.ports.lacks_file(path));
+        if !bad.is_empty() && matches!(result, Some(Ok(_))) {
+            say::error!("What is new in {} cannot be used either. The reason is shown by: jetgate check", named(&bad));
+        }
+        let new = named(&new);
+        match result {
+            _ if new.is_empty() => {}
             Some(Ok(true)) => say::info!("What is new in {new} is in use."),
             Some(Ok(false)) => say::warning!("Some workers have not confirmed the change to {new}. Check the server with: jetgate status"),
             Some(Err(why)) => self.files.failed(&new, why),
@@ -868,11 +885,10 @@ impl Keeper {
             if !handles.insert(log.file().as_raw_fd()) {
                 return None;
             }
-            log.reopen().err().map(|e| log::trouble(log.path(), &e))
+            log.reopen().err()
         });
-        let wrong = wrong
-            .chain(self.write_messages().err())
-            .fold(String::new(), |all, one| format!("{all}{one}. Until then, it goes on in the old file.\n"));
+        let messages = self.write_messages().err().map(|why| format!("{why}. Until then, it goes on in the old file"));
+        let wrong = wrong.chain(messages).fold(String::new(), |all, one| format!("{all}{one}.\n"));
         if !wrong.is_empty() {
             say::error!("{wrong}");
             return Err(wrong);
@@ -1065,7 +1081,7 @@ const NEWER: &str = "The program was changed since then. Have the new one take o
 
 /// Writes the number of this process into a file. Whatever else has this name stays as it is.
 fn write_number(path: &Path) -> io::Result<()> {
-    let mut file = links::open_to_write(path, File::options().write(true).create(true).mode(0o644), libc::O_NONBLOCK)?;
+    let mut file = links::open_to_write(path, libc::O_WRONLY | libc::O_CREAT, 0o644)?;
     let about = file.metadata()?;
     if !about.is_file() || about.nlink() > 1 {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "it is not a file of its own"));
@@ -1079,4 +1095,17 @@ pub fn trouble(path: &std::path::Path, error: &io::Error) -> String {
     // Only a refusal of the system comes with a number.
     let cure = if error.raw_os_error().is_some() { "Start jetgate as root" } else { "Remove what is there" };
     format!("the number of the process cannot be written to {}: {error}. {cure}, or write another path behind \"pid-file\"", path.display())
+}
+
+#[test]
+fn a_worker_keeps_the_result_of_the_program_it_started() {
+    let mut helper = std::process::Command::new("/bin/true").spawn().unwrap();
+    let id = helper.id();
+    let mut info = std::mem::MaybeUninit::uninit();
+    // SAFETY: waitid fills the record. Leave the child ready for either thread to collect.
+    let result = unsafe { libc::waitid(libc::P_PID, id, info.as_mut_ptr(), libc::WEXITED | libc::WNOWAIT) };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    assert!(handover::children().contains(&(id as i32)));
+    std::thread::spawn(|| Keeper::bury_children(None)).join().unwrap();
+    assert!(helper.wait().unwrap().success());
 }

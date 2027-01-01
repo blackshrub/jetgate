@@ -11,9 +11,11 @@ use std::{
         unix::{
             fs::{lchown, symlink},
             net::{SocketAddr as Local, UnixDatagram},
+            process::CommandExt,
         },
     },
-    process::Command,
+    path::Path,
+    process::{Command, Stdio},
     ptr,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     thread,
@@ -302,6 +304,78 @@ fn logs_go_on_in_a_new_file() {
         fs::remove_file(server.folder.join("access.log")).unwrap();
         assert!(server.say("reopen").0);
     }
+}
+
+/// Whoever may write to the folder of one site can put anything in the place of its log and its passwords.
+#[test]
+fn the_files_of_one_site_never_stop_the_others() {
+    let config = "example.org {\nlisten 127.0.0.1:0\nrules off\nrespond 200 hello\n\
+                  /shop/* {\nlog shop/access.log\nrespond 200 shop\n}\n\
+                  /staff/* {\nlogin shop/users\nrespond 200 staff\n}\n/numbers {\nmetrics\n}\n}\n";
+    let (folders, login) = ([("shop/users", logins::USERS), ("shop/access.log/in", "")], logins::basic("bob:bobs"));
+    let mut server = Server::with(config, &folders);
+    let login = format!("Authorization: {login}\r\n");
+    let staff = |server: &Server| ask(server, "/staff/", &login).split(' ').nth(1).unwrap().to_owned();
+    let fine = |server: &Server| {
+        // Each worker gets some of these.
+        (0..8).for_each(|_| assert_eq!(server.get("/"), (200, b"hello".to_vec())));
+        assert_eq!(server.get("/shop/"), (200, b"shop".to_vec()));
+    };
+    let log = server.folder.join("shop/access.log");
+    let users = server.folder.join("shop/users");
+    let pipe = |path: &Path| assert!(Command::new("mkfifo").arg(path).status().unwrap().success());
+
+    // A folder is in the place of the log from the start.
+    fine(&server);
+    let closed = |cause: &str, cure: &str| {
+        format!("the log {} cannot be written: {cause}. {cure}. Then run: jetgate reload. Until then, its lines are lost", log.display())
+    };
+    let is_folder = closed("Is a directory (os error 21)", "Remove the folder with this name, or write another path");
+    assert!(server.logged(&is_folder), "{}", server.log.lock().unwrap());
+    wait_for_lost(&server, 1);
+    fs::remove_dir_all(&log).unwrap();
+
+    // Then it is a pipe that nobody reads.
+    pipe(&log);
+    let (is_done, said) = server.say("reload");
+    let is_pipe = closed("it is a pipe that nobody reads", "Start the program that reads it first, or remove the pipe");
+    assert!(is_done && said.contains(&is_pipe), "{said}");
+    fine(&server);
+    server.signal(libc::SIGKILL);
+    server.ended();
+    server.again();
+    fine(&server);
+    fs::remove_file(&log).unwrap();
+    let (is_done, said) = server.say("reload");
+    assert!(is_done && !said.contains("cannot be written"), "{said}");
+    fine(&server);
+    server.written("shop/access.log", "/shop/");
+
+    // What cannot be opened later leaves the log as it was.
+    fs::rename(&log, server.folder.join("shop/old")).unwrap();
+    pipe(&log);
+    let (is_done, said) = server.say("reopen");
+    assert!(!is_done && said.contains("Until then, it goes on in the old file.\n"), "{said}");
+    fine(&server);
+    server.written("shop/old", "/shop/");
+
+    // Nobody gets in with passwords that cannot be read, and nobody else waits for them.
+    assert_eq!(staff(&server), "200");
+    for other in ["pipe", "/dev/zero"] {
+        fs::remove_file(&users).unwrap();
+        if other == "pipe" {
+            pipe(&users)
+        } else {
+            symlink(other, &users).unwrap()
+        };
+        wait_until("the passwords are looked at again", || staff(&server) == "403");
+        (0..8).for_each(|_| assert_eq!(staff(&server), "403"));
+        fine(&server);
+        assert!(server.say("reload").0);
+    }
+    fs::remove_file(&users).unwrap();
+    fs::write(&users, logins::USERS).unwrap();
+    wait_until("the passwords count again", || staff(&server) == "200");
 }
 
 /// Waits until the metric says that this many lines are lost.
@@ -996,6 +1070,11 @@ fn it_keeps_only_the_rights_that_it_needs() {
                 others += 1;
             } else {
                 assert_eq!(own, 0, "{status}");
+                // Programs of that user, for example scripts of PHP, cannot end or stop the whole server with a signal to one of its threads.
+                let thread = task.file_name().unwrap().to_str().unwrap();
+                let mut kill = Command::new("sh");
+                kill.args(["-c", "kill -0 \"$1\"", "sh", thread]).uid(65534).gid(65534).stderr(Stdio::null());
+                assert!(!kill.status().unwrap().success(), "{status}");
                 workers += 1;
             }
         }

@@ -89,7 +89,7 @@ impl<'c> Forms<'c> {
             Slot(_) | Map(_) if inside.contains(value) => return vec![vec![Part::Ours]],
             Slot(number) => self.sets.get(number).into_iter().flatten().collect(),
             Map(number) => std::iter::once(&self.maps[*number].other).chain(&self.maps[*number].values).collect(),
-            Header(_) | Cookie(_) | Field(_) | Query | Group(_) | Request | Method | ForwardedFor | TlsName => {
+            Header(_) | HeaderLines(_) | Cookie(_) | Field(_) | Query | Group(_) | Request | Method | ForwardedFor | TlsName => {
                 return vec![vec![Part::Free]];
             }
             Host if self.takes_all => return vec![vec![Part::Free]],

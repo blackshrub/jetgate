@@ -374,21 +374,31 @@ impl Filter {
             })
         };
         let plans_of = Source::all().map(|source| {
-            let (mut any, mut named) = (empty.clone(), Vec::<(Box<[u8]>, Bits)>::new());
+            let mut any = empty.clone();
+            let mut keys: Vec<&[u8]> = Vec::new();
             for (i, (rule, link)) in rules.iter().enumerate() {
-                for t in p.rules[*rule].links[*link].targets.iter().filter(|t| source.is(t.var)) {
-                    let Some(Pick::Exact(key)) = &t.pick else {
+                let link = &p.rules[*rule].links[*link];
+                for t in link.targets.iter().filter(|t| source.is(t.var)) {
+                    if !matches!(t.pick, Some(Pick::Exact(_))) {
                         any.set(i);
-                        continue;
-                    };
-                    let at = named.iter().position(|n| n.0.eq_ignore_ascii_case(key)).unwrap_or_else(|| {
-                        named.push((key.clone(), empty.clone()));
-                        named.len() - 1
-                    });
-                    named[at].1.set(i);
+                    }
+                }
+                for t in link.targets.iter().chain(&link.hidden).filter(|t| source.is(t.var)) {
+                    if let Some(Pick::Exact(key)) = &t.pick
+                        && !keys.iter().any(|k| k.eq_ignore_ascii_case(key))
+                    {
+                        keys.push(key);
+                    }
                 }
             }
-            named.iter_mut().for_each(|n| n.1.add(&any));
+            // A rule that leaves a name out never gets to see its value, so nobody reads the value for it.
+            let rules_for = |key: &[u8]| {
+                let mut bits = empty.clone();
+                let sees = |(rule, link): &(usize, usize)| p.rules[*rule].links[*link].covering(source, key).next().is_some();
+                rules.iter().enumerate().filter(|(_, rule)| sees(rule)).for_each(|(i, _)| bits.set(i));
+                bits
+            };
+            let named: Vec<(Box<[u8]>, Bits)> = keys.into_iter().map(|key| (key.into(), rules_for(key))).collect();
             let lengths = named.iter().fold(0, |lengths, n| lengths | 1 << n.0.len().min(63));
             Plans { any: number(any), named: named.into_iter().map(|(key, rules)| (key, number(rules))).collect(), lengths }
         });

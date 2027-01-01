@@ -251,3 +251,26 @@ fn a_store_changes_its_size() {
     assert!((200..230).all(fill) && site.store.numbers().bytes > 600_000);
     assert!(site.store.suits(4 << 20) && !site.store.suits(1 << 30));
 }
+
+#[test]
+fn a_page_counts_for_as_long_as_a_visitor_holds_pieces_of_it() {
+    let limit = 8 << 20;
+    let site = Site::new(limit, |_| ());
+    let mut held = Vec::new();
+    for number in 0..40 {
+        let now = NOW + number;
+        let mut fill = site.fetch(&format!("https://example.com/long?{number}"), "", now);
+        let is_kept = fill.head(200, MINUTE.as_bytes(), now) && (0..3).all(|_| fill.piece(vec![b'x'; 256 << 10].into(), now));
+        let room = fill.room();
+        // Without room this visitor gets the page too, only nobody keeps it.
+        if is_kept && fill.commit(now).is_some() {
+            held.push(room.unwrap());
+        }
+    }
+    assert!((5..=10).contains(&held.len()), "{}", held.len());
+    assert!(site.store.numbers().bytes <= limit);
+    let after = NOW + 100;
+    assert!(site.put("https://example.com/other", "", MINUTE, &[b'x'; 768 << 10], after).is_none());
+    drop(held);
+    assert!(site.put("https://example.com/other", "", MINUTE, &[b'x'; 768 << 10], after).is_some());
+}

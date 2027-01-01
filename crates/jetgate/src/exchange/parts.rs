@@ -6,7 +6,7 @@
 use super::{
     Answer, Changes, Client, Plan, Read, Sender, Source, ahead,
     cached::{add, key, pieces_of, renew, reshaped, store},
-    forward,
+    forward, replace,
 };
 use crate::{
     http::{self, Body, write_field},
@@ -90,13 +90,18 @@ fn bytes_in(r: &http::Response) -> Option<(u64, u64, u64)> {
     (from <= last && last < total && r.body == Body::Length(last - from + 1)).then_some((from, last, total))
 }
 
-/// Whether a page is needed as a whole: the texts in it change on the way, or it is made smaller once for all who come.
+/// Whether a page is needed as a whole: the texts in it change on the way, the rules read more of it than its first part, or it is made smaller once
+/// for all who come.
 fn is_needed_whole(known: &Known, r: &http::Response, total: u64) -> bool {
+    let is_read_on = || {
+        let limit = known.area.settings.rules.map_or(0, |rules| known.setup.firewall(rules).0.program.settings.response_limit);
+        parts(known).is_some_and(|(size, _)| *size < limit as u64) && replace::is_for_rules(known, r)
+    };
     let is_kept_smaller = || {
         let smaller = known.setup.ready(known.area).smaller.as_ref();
         total <= LONGEST && store(known).is_some_and(|store| store.takes(total)) && smaller.is_some_and(|smaller| smaller.fits(200, r))
     };
-    Changes::new(known, 200, r).is_some() || is_kept_smaller()
+    Changes::new(known, 200, r).is_some() || is_read_on() || is_kept_smaller()
 }
 
 /// The lines of a head without the one that says how long the page is.
@@ -227,7 +232,15 @@ impl File {
 
 /// The first part of a large file is here, or coming in. Notes where its parts are from now on, and has this one kept. The visitor gets it
 /// from there, like everybody else.
-pub fn begin<'s>(plan: &mut Plan<'s>, app: &'s App, mut source: Source, part: Part, is_last: bool, total: u64) -> Next<'s> {
+pub fn begin<'s>(
+    plan: &mut Plan<'s>,
+    app: &'s App,
+    mut source: Source,
+    part: Part,
+    is_last: bool,
+    total: u64,
+    speed: Option<u64>,
+) -> Next<'s> {
     let (known, now) = (&plan.known, here().time());
     let setup = known.setup;
     let (Some(mut fill), Some(store), Some((size, settings)), Ok(number)) =
@@ -258,7 +271,7 @@ pub fn begin<'s>(plan: &mut Plan<'s>, app: &'s App, mut source: Source, part: Pa
         let folder = setup.live.temporary.clone();
         here().spawn(async move { drop(ahead::finish(source, first, &folder).await) });
     }
-    Next::Stored(page, app)
+    Next::Stored(page, app, speed)
 }
 
 /// What there is of a part.

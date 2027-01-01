@@ -6,7 +6,7 @@
 
 mod words;
 
-use std::{collections::HashMap, io::BufRead, mem, ops::Range};
+use std::{cell::Cell, collections::HashMap, io::BufRead, mem, ops::Range, rc::Rc};
 use words::{Command, Known};
 
 const OPENING: &[u8] = b"<!--#";
@@ -47,9 +47,10 @@ pub trait Values {
     /// The time now. `format` has signs such as `%H`. It comes from the page and may hold anything.
     fn time(&self, format: &str, is_local: bool) -> Vec<u8>;
 
-    /// Whether a pattern of the page fits a text. What its groups find can be variables from then on.
-    fn is_match(&mut self, _pattern: &[u8], _text: &[u8]) -> bool {
-        false
+    /// Whether a pattern of the page fits a text. What its groups find can be variables from then on. Who cannot tell says why: with
+    /// "no", a condition with `!=` would hold.
+    fn is_match(&mut self, _pattern: &[u8], _text: &[u8]) -> Result<bool, &'static str> {
+        Ok(false)
     }
 }
 
@@ -81,9 +82,17 @@ pub enum Step {
 pub struct Variables {
     values: HashMap<String, Vec<u8>>,
     held: usize,
+    /// Bytes that conditions have compared so far. A copy counts on together with these.
+    compared: Rc<Cell<usize>>,
 }
 
 impl Variables {
+    /// None of them, for a part that does not know these. What it compares counts together with them.
+    #[must_use]
+    pub fn without_values(&self) -> Self {
+        Self { compared: self.compared.clone(), ..Self::default() }
+    }
+
     fn get(&self, name: &str) -> Option<&[u8]> {
         self.values.get(&name.to_ascii_lowercase()).map(Vec::as_slice)
     }
@@ -252,7 +261,18 @@ impl<'a> Page<'a> {
             _ if level.has_else => Err(r#"only "endif" can follow "else""#),
             _ if level.is_decided => Ok(false),
             "else" => command.pick([]).map(|[]| true),
-            _ => command.condition().and_then(|text| values.map_or(Ok(false), |values| words::holds(&text, self.known(values)))),
+            _ => command.condition().and_then(|text| {
+                // Nobody looks at it any more, or it has too much to compare, and what a visitor sends can be the reason for both. Then
+                // `else` must not show its part either.
+                let Some(values) = values else {
+                    level.is_decided = true;
+                    return Ok(false);
+                };
+                words::check(&text, self.known(values))?;
+                let holds = words::holds(&text, self.known(values));
+                level.is_decided = holds.is_err();
+                holds
+            }),
         };
         level.counts = holds == Ok(true);
         level.is_decided |= level.counts;

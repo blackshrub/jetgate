@@ -36,8 +36,8 @@ pub enum Next<'s> {
     File(Rc<Entry>),
     /// The application has named a path inside this server that answers.
     Inside(Vec<u8>),
-    /// An answer that the application has given before.
-    Stored(Arc<cache::Stored>, &'s App),
+    /// An answer in the store. Only the request that fetched it can have a speed from the application.
+    Stored(Arc<cache::Stored>, &'s App, Option<u64>),
     /// An answer with this text, and what kind of text it is if its name does not say so.
     Say(u16, &'static str, Vec<u8>),
     /// The visitor has to go to this address.
@@ -220,7 +220,7 @@ fn believe(known: &mut Known, area: &Area) {
     let Some(name) = settings.trust_header.as_deref().filter(|_| !settings.trust.is_empty()) else { return };
     let is_trusted = |address: IpAddr| settings.trust.iter().any(|net| net.holds(address));
     let lines: Vec<&[u8]> = known.header(name.as_bytes()).collect();
-    let mut client = known.client;
+    let (mut client, mut private_counts) = (known.client, true);
     // `set_real_ip_from` is only about the address: with nginx, `$scheme` is that of the connection.
     let front_tls = if !settings.like_nginx && is_trusted(client.ip()) { front_tls(known) } else { None };
     for item in lines.iter().rev().flat_map(|line| line.rsplit(|&c| c == b',')) {
@@ -230,12 +230,26 @@ fn believe(known: &mut Known, area: &Area) {
         let item = std::str::from_utf8(item.trim_ascii()).unwrap_or_default();
         let address = item.parse().or_else(|_| item.trim_matches(['[', ']']).parse().map(|ip| SocketAddr::new(ip, 0)));
         let Ok(address) = address else { break };
+        // Who was named by a server that may name only public addresses may be invented, so it may not name private ones either.
+        private_counts = private_counts && settings.may_name_private(client.ip());
+        if !private_counts && !is_public(address.ip()) {
+            break;
+        }
         client = address;
         if settings.trust_last {
             break;
         }
     }
     (known.client, known.front_tls) = (client, front_tls);
+}
+
+/// Whether somebody on the internet can have this address, as Apache sees it for `RemoteIPTrustedProxy`.
+fn is_public(address: IpAddr) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(four) => !(four.is_private() || four.is_loopback() || four.is_link_local()),
+        // Only 2000::/3 is given out.
+        IpAddr::V6(six) => six.segments()[0] >> 13 == 1,
+    }
 }
 
 /// Whether the visitor has TLS, as the server in front says. The first word is that of the outermost one, and nothing else is a protocol.
@@ -453,7 +467,6 @@ fn reread<'s>(known: &mut Known<'s>, answer: &'s Answer, is_file: bool) -> Optio
         }
         others.retain(|other| !all.iter().any(|one| one.paths.contains(other)));
         if !others.is_empty() {
-            spelling::add_slashes(&mut others, readings);
             all.push(Others { of: (!is_raw && readings.judges).then(|| path.to_vec()), paths: others });
         }
     }
@@ -465,9 +478,13 @@ fn reread<'s>(known: &mut Known<'s>, answer: &'s Answer, is_file: bool) -> Optio
     judged.extend(known.left.iter().map(|path| known.site.find(path).number));
     for Others { of, paths } in all {
         let usual = of.map(|path| rules_at(known, path, None));
-        for other in paths {
-            if let Some(refused) = judge_spelling(known, readings, other, &judged, usual) {
-                return Some(refused);
+        let changed = spelling::with_slashes(&paths, readings);
+        let changed = changed.iter().map(|(path, from)| (&path[..], Some(*from)));
+        for (other, from) in paths.iter().map(|path| (&path[..], None)).chain(changed) {
+            let refused = judge_spelling(known, readings, other, from, &judged, usual);
+            known.added = None;
+            if refused.is_some() {
+                return refused;
             }
         }
     }
@@ -495,41 +512,60 @@ fn rules_at<'s>(known: &mut Known<'s>, path: Vec<u8>, called: Option<Led<'s>>) -
 }
 
 /// Has the rules for one of these spellings judge the request. `usual`: what `rules_at` says of the path itself. If lines of the site let it pass
-/// there because they change the path later, they let its spellings pass as well.
+/// there because they change the path later, they let its spellings pass as well. `from`: the spelling that this one differs from only by the slash at
+/// its end, which is not from the visitor then. The rules for that one have judged the request already.
 fn judge_spelling<'s>(
     known: &mut Known<'s>,
     readings: &'s Readings,
-    path: Vec<u8>,
+    path: &[u8],
+    from: Option<&[u8]>,
     judged: &[usize],
     usual: Option<Option<&'s Area>>,
 ) -> Option<Next<'s>> {
     let small = path.to_ascii_lowercase();
+    let from = from.map(|from| (from, from.to_ascii_lowercase()));
+    let is_added = from.is_some() && path.ends_with(b"/");
     // A pattern with capitals may hide behind another one that fits as well.
     for is_loose in [false, true].into_iter().take(1 + usize::from(readings.has_pattern)) {
         let mut patterns = Vec::new();
-        let spelling = Spelling { path: &path, small: &small, is_loose };
+        let spelling = Spelling { path, small: &small, is_loose, is_added };
         let block = known.site.find_alike(readings, &spelling, |pattern| patterns.push(pattern));
         let is_judged = judged.contains(&block.number);
         if is_judged && !readings.judges {
             continue;
         }
-        if !is_judged && !patterns.is_empty() && readings.parts.contains(&block.number) {
+        // A block that fits without this change as well is not there because of the slash: the configuration has chosen another one over it, such as
+        // `location ~ ^/a$` over `location /`. Then only conditions can tell the two apart.
+        let from = from.as_ref().filter(|(path, small)| {
+            let from = Spelling { path, small, is_loose, is_added: false };
+            known.site.may_lead_to(block, readings, &from)
+        });
+        if from.is_some() && !readings.judges {
+            continue;
+        }
+        if from.is_none() && !is_judged && !patterns.is_empty() && readings.parts.contains(&block.number) {
             return Some(unclear(known));
         }
-        let is_small = patterns.iter().any(|pattern| !pattern.is_match(&path));
-        let ways = [(&path, !is_small), (&small, is_small || readings.judges && small != path)];
-        for (path, _) in ways.into_iter().filter(|(_, is_meant)| *is_meant) {
+        let is_small = patterns.iter().any(|pattern| !pattern.is_match(path));
+        let ways = [
+            (path, from.map(|(from, _)| *from), !is_small),
+            (&small[..], from.map(|(_, small)| &small[..]), is_small || readings.judges && small != path),
+        ];
+        for (path, from, _) in ways.into_iter().filter(|(.., is_meant)| *is_meant) {
             let led = Led { block, patterns: patterns.clone() };
+            known.added = None;
+            let usual = from.map(|from| rules_at(known, from.to_vec(), Some(led.clone()))).or(usual);
+            known.added = is_added.then(|| path.to_vec());
             if let Some(usual) = usual {
-                let is_same = match (usual, rules_at(known, path.clone(), Some(led.clone()))) {
+                let is_same = match (usual, rules_at(known, path.to_vec(), Some(led.clone()))) {
                     (Some(one), Some(other)) => one.settings.asks_like(&other.settings) && one.settings.limits == other.settings.limits,
                     (one, other) => one.is_none() && other.is_none(),
                 };
-                if is_same && !matches!(&block.answer, Answer::Respond(respond) if respond.status >= 400) {
+                if is_same && (from.is_some() || !matches!(&block.answer, Answer::Respond(respond) if respond.status >= 400)) {
                     continue;
                 }
             }
-            let judge = |known: &mut Known<'s>| known.with_goal(|known| judge_at(known, path.clone(), Some(led.clone())));
+            let judge = |known: &mut Known<'s>| known.with_goal(|known| judge_at(known, path.to_vec(), Some(led.clone())));
             let refused = judge(known).or_else(|| if known.named_methods().len() == 1 { known.with_named(judge) } else { None });
             if refused.is_some() {
                 return refused;
@@ -657,6 +693,7 @@ fn in_order<'s>(known: &mut Known<'s>, block: &'s Area, all: &'s [Step], changed
                     None => {}
                 }
                 if is_moved || is_address {
+                    known.stay_here(Some(text), &mut to);
                     if let Some(query) = query.as_deref().or(known.query()).filter(|query| !query.is_empty()) {
                         to.push(b'?');
                         to.extend_from_slice(query);
@@ -717,15 +754,25 @@ pub fn holds(known: &mut Known, test: &Test) -> bool {
     match test {
         Test::Holds(text) => known.holds(text),
         Test::Is(one, others) => {
-            let one = known.filled(one);
-            others.iter().any(|other| one == known.filled(other))
+            let value = known.filled(one);
+            let is_one = |value: &[u8]| others.iter().any(|other| *value == *known.filled(other));
+            match one.0[..] {
+                // Each line of the header is asked by itself.
+                [Piece::Value(Value::HeaderLines(_))] => {
+                    value.split_inclusive(|sign| *sign == b'\n').any(|line| is_one(line.strip_suffix(b"\n").unwrap_or(line)))
+                }
+                _ => is_one(&value),
+            }
         }
         Test::Within(text, nets) => known.ip(text).is_some_and(|ip| nets.iter().any(|net| net.holds(ip))),
         Test::Matches(text, pattern) => {
             let (value, is_path) = (known.filled(text), known.is_path(text));
-            known.fits(pattern, &value, is_path)
+            !known.is_about_added(pattern, &value) && known.fits(pattern, &value, is_path)
         }
-        Test::Fits(text, pattern) => pattern.is_match(&known.filled(text)),
+        Test::Fits(text, pattern) => {
+            let value = known.filled(text);
+            pattern.is_match(&value) && !known.is_about_added(pattern, &value)
+        }
         Test::Exists(text, kind) => {
             let entry = known.look(known.area, &known.filled(text));
             match (&entry.what, kind) {
@@ -1347,12 +1394,7 @@ fn say<'s>(known: &mut Known<'s>, respond: &'s Respond) -> Next<'s> {
         (444, _) => Next::Drop,
         (status @ (301 | 302 | 303 | 307 | 308), to) => {
             let mut address = to.as_ref().map(|to| known.address(to)).unwrap_or_default();
-            // A redirect to the request path must keep the current authority even with repeated leading slashes.
-            if matches!(to.as_ref().and_then(|text| text.0.first()), Some(Piece::Value(Value::RawPath | Value::Uri)))
-                && matches!(address.as_slice(), [b'/', b'/' | b'\\', ..])
-            {
-                address.splice(..0, *b"/.");
-            }
+            known.stay_here(to.as_ref(), &mut address);
             Next::Move(status, address)
         }
         (status @ 300.., None) => Next::Refuse(status),
@@ -1426,7 +1468,9 @@ pub fn page<'s>(known: &mut Known<'s>, status: u16) -> Option<Next<'s>> {
         Some(b'/') => Some(known.way(&page.to, None, false)),
         _ => {
             let status = known.page_status.take().filter(|status| matches!(status, 301 | 303 | 307 | 308)).unwrap_or(302);
-            return Some(Next::Move(status, known.address(&page.to)));
+            let mut address = known.address(&page.to);
+            known.stay_here(Some(&page.to), &mut address);
+            return Some(Next::Move(status, address));
         }
     };
     known.is_fixed_page = page.to.values().all(|value| *value == Value::Status);

@@ -6,7 +6,11 @@ use common::{
     origin::{Origin, check_stays, reply, shop, target},
     *,
 };
-use rustls::{ClientConfig, ClientConnection, StreamOwned, crypto::aws_lc_rs::kx_group, pki_types::ServerName};
+use rustls::{
+    ClientConfig, ClientConnection, StreamOwned,
+    crypto::aws_lc_rs::{self, kx_group},
+    pki_types::ServerName,
+};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -15,7 +19,7 @@ use std::{
     process::Command,
     sync::Arc,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 type Stream = BufReader<StreamOwned<ClientConnection, TcpStream>>;
@@ -222,6 +226,54 @@ fn a_new_list_of_revoked_certificates_needs_no_reload() {
 }
 
 #[test]
+fn a_certificate_of_a_visitor_lets_nobody_in_after_its_end() {
+    let server = start("respond 200 a", "client-certificates root.pem\n respond 200 \"{tls.client.name}{tls.resumed}\"", &[]);
+    let second = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let get = |stream: &mut Stream| {
+        stream.get_mut().write_all(b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n").unwrap();
+        answer(stream)
+    };
+    for is_old in [false, true] {
+        // A busy machine may need longer for two visits than the certificate is good.
+        let (own, mut open, end) = [3, 20, 90]
+            .into_iter()
+            .find_map(|seconds| {
+                let begin = second();
+                let shown = signed_for(&["visitor"], -60, seconds);
+                let end = second() + seconds as u64;
+                let own = client_showing(aws_lc_rs::default_provider(), is_old, Some(&shown));
+                let said = ["CN=visitor.", "CN=visitorr"].map(|wanted| {
+                    let mut stream = visit(&server, "other.test", &own);
+                    let sent = stream.get_mut().write_all(b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n");
+                    sent.is_ok().then(|| (answer(&mut stream), wanted, stream))
+                });
+                if second() > begin + seconds as u64 {
+                    return None;
+                }
+                let [_, last] = said.map(|visit| {
+                    let ((status, head, body), wanted, stream) = visit.unwrap();
+                    assert_eq!((status, &*String::from_utf8(body).unwrap()), (200, wanted));
+                    assert!(!head.to_lowercase().contains("connection: close"), "{head}");
+                    stream
+                });
+                Some((own, last, end))
+            })
+            .unwrap();
+        while second() <= end {
+            thread::sleep(Duration::from_millis(50));
+        }
+        // The visitor has a ticket from before, which does not help.
+        let mut late = visit(&server, "other.test", &own);
+        let sent = late.get_mut().write_all(b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n");
+        assert!(sent.and_then(|()| late.read_line(&mut String::new())).is_err(), "{is_old}");
+        // An open connection gets one more answer at most.
+        let (status, head, _) = get(&mut open);
+        assert!(status == 200 && head.to_lowercase().contains("connection: close"), "{head}");
+        assert_eq!(open.read_to_end(&mut Vec::new()).unwrap(), 0);
+    }
+}
+
+#[test]
 fn a_new_certificate_is_used_after_a_change() {
     let config =
         |word: &str| format!("site.test {{\n listen 127.0.0.1:0 tls\n rules off\n certificate a.pem a.key\n respond 200 {word}\n}}\n");
@@ -403,4 +455,95 @@ fn a_visitor_stays_with_one_application_over_tls_too() {
         let fields = head.lines().filter_map(|line| line.split_once(": ")).map(|(name, value)| (name.to_lowercase(), value.to_owned()));
         Answer { head: [status].into_iter().chain(fields).collect(), body, ..Answer::default() }
     });
+}
+
+/// What visitors get from both sites, or nothing where they do not get in. Everybody asks over a connection of their own.
+fn both(server: &Server, client: &Arc<ClientConfig>) -> [Option<u16>; 2] {
+    ["site.test", "other.test"].map(|name| {
+        let (mut stream, mut line) = (visit(server, name, client), String::new());
+        write!(stream.get_mut(), "GET / HTTP/1.1\r\nHost: {name}\r\n\r\n").ok()?;
+        stream.read_line(&mut line).ok().filter(|length| *length > 0).map(|_| line[9..12].parse().unwrap())
+    })
+}
+
+fn start_again(server: &mut Server) {
+    server.signal(libc::SIGKILL);
+    server.ended();
+    server.again();
+}
+
+#[test]
+fn a_start_goes_on_without_the_certificate_of_one_site() {
+    let mut server = start("respond 200 a", "respond 200 b", &[]);
+    let plain = client(false, false);
+    let (all, one) = ([Some(200); 2], [Some(200), None]);
+    assert_eq!(both(&server, &plain), all);
+    let key = server.folder.join("b.key");
+    let good = fs::read(&key).unwrap();
+    // A hole takes no place on the disk. Nothing of it gets into the memory of the server.
+    fs::File::create(&key).unwrap().set_len(1 << 40).unwrap();
+    let (is_done, said) = server.say("reload");
+    assert!(!is_done && said.contains("b.key cannot be read: it has more than 4 MB"), "{said}");
+    fs::remove_file(&key).unwrap();
+    assert!(Command::new("mkfifo").arg(&key).status().unwrap().success());
+    // A running server has the key, so nothing takes its place that has not. Nobody waits for the pipe.
+    for (is_done, said) in [server.say("reload"), server.restart()] {
+        assert!(!is_done && said.contains("b.key cannot be read: it is not a plain file"), "{said}");
+    }
+    assert_eq!(both(&server, &plain), all);
+
+    // Without this server, the one site that lacks something is no reason to have none.
+    start_again(&mut server);
+    let then = "b.key cannot be read: it is not a plain file. Put the file itself there, and no folder, pipe or device. \
+                Until that is right, visitors do not get this certificate, and a site without another one lets nobody in.";
+    assert!(server.logged(then), "{}", server.log.lock().unwrap());
+    assert_eq!(both(&server, &plain), one);
+    let check = Command::new(env!("CARGO_BIN_EXE_jetgate")).arg("check").arg(server.folder.join("jetgate.conf")).output().unwrap();
+    assert!(!check.status.success());
+    // It had no key before this either.
+    let (is_done, said) = server.say("reload");
+    assert!(is_done && said.contains("lets nobody in."), "{said}");
+    assert_eq!(both(&server, &plain), one);
+
+    // The right key needs no reload. From then on the server has it, and does not give it away.
+    fs::remove_file(&key).unwrap();
+    fs::write(&key, good).unwrap();
+    server.say("certificates");
+    assert!(server.logged("There is a new certificate in "));
+    assert_eq!(both(&server, &plain), all);
+    fs::remove_file(&key).unwrap();
+    assert!(!server.say("reload").0);
+    assert_eq!(both(&server, &plain), all);
+}
+
+#[test]
+fn nobody_comes_in_while_the_authorities_of_visitors_are_missing() {
+    let mut server = start("respond 200 a", "client-certificates root.pem\n respond 200 b", &[]);
+    let (known, plain) = (client(false, true), client(false, false));
+    let (all, one) = ([Some(200); 2], [Some(200), None]);
+    assert_eq!((both(&server, &known), both(&server, &plain)), (all, one));
+    let roots = server.folder.join("root.pem");
+    let good = fs::read(&roots).unwrap();
+    // It looks like a certificate, and only what reads it notices.
+    fs::write(&roots, "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n").unwrap();
+    assert!(!server.say("reload").0);
+    start_again(&mut server);
+    assert!(server.logged("Until that is right, nobody gets in here."), "{}", server.log.lock().unwrap());
+    for _ in 0..2 {
+        assert_eq!((both(&server, &known), both(&server, &plain)), (one, one));
+        // The door of the other site is none for this one.
+        let mut stream = visit(&server, "site.test", &known);
+        stream.get_mut().write_all(b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n").unwrap();
+        assert_eq!(answer(&mut stream).0, 421);
+        // The certificate of the site itself is good, and is looked at again. That opens nothing.
+        server.say("certificates");
+        assert!(server.say("reload").0);
+    }
+    fs::write(&roots, "nothing else").unwrap();
+    server.say("certificates");
+    assert!(server.logged("root.pem cannot be used either."), "{}", server.log.lock().unwrap());
+    fs::write(&roots, good).unwrap();
+    server.say("certificates");
+    assert!(server.logged("root.pem is in use."), "{}", server.log.lock().unwrap());
+    assert_eq!((both(&server, &known), both(&server, &plain)), (all, one));
 }

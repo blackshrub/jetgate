@@ -11,7 +11,7 @@ mod fold;
 mod fuzzy;
 mod geo;
 pub mod injection;
-mod inspect;
+pub mod inspect;
 mod literals;
 mod memo;
 pub mod memory;

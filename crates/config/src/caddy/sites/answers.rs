@@ -1266,9 +1266,27 @@ impl Sites<'_> {
                 ("root", [folder]) => root = Some(self.path(folder)),
                 ("index", names @ [_, ..]) => index = names.to_vec(),
                 ("browse", []) if option.block.is_none() => lists = true,
+                ("hide", names @ [_, ..]) => self.hidden(option, names),
                 _ => self.unread(option, "\"file_server\""),
             }
         }
         Some(Answer::Files { index: make(line, "index", index), root, lists })
+    }
+
+    /// "hide" keeps files from visitors, so nobody should take it out without another line in its place.
+    fn hidden(&mut self, option: &Line, names: &[Word]) {
+        let is_plain = |name: &Word| !name.text.contains(|sign: char| sign.is_whitespace() || "/[]{}\\\"`".contains(sign));
+        let (matcher, place) = if names.iter().all(is_plain) {
+            let pattern = |name: &Word| escape(&name.text).replace("\\*", "[^/]*").replace("\\?", "[^/]");
+            let all = names.iter().map(pattern).collect::<Vec<_>>().join("|");
+            (format!("path_regexp (^|/)({all})(/|$)"), "")
+        } else {
+            ("path /private/*".to_owned(), ", with the addresses of these files")
+        };
+        let fix = format!(
+            "Do not only take it out: visitors could then open these files. Write two lines into the site in its place{place}: \
+             \"@hidden {matcher}\" and \"respond @hidden 404\""
+        );
+        self.wrong(option.at(), "jetgate does not read \"hide\" of \"file_server\"", fix);
     }
 }

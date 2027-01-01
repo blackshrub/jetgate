@@ -5,6 +5,8 @@ mod client;
 mod der;
 mod dns;
 mod hosts;
+#[cfg(test)]
+mod liar;
 mod local;
 mod route53;
 mod store;
@@ -359,14 +361,8 @@ impl<'a> Task<'a> {
         tries.last = tries.last.min(now);
         tries.next = if tries.failures == 0 { now } else { tries.next.min(latest) };
         tries.ask = tries.ask.min(latest);
-        match store::load(&settings.folder, &self.entry) {
-            Ok(Some((certificate, issued))) if certificate.from <= now && now < certificate.until => {
-                tell(ready(&certificate, &issued));
-                self.renew = certificate.renewal();
-                self.held = Some(certificate);
-            }
-            Ok(_) => {}
-            Err(why) => tell(Event::Failed { names: self.names.clone(), why, again: self.tries.next.max(now) }),
+        if let Err(why) = self.load(settings, now, tell) {
+            tell(Event::Failed { names: self.names.clone(), why, again: self.tries.next.max(now) });
         }
         if let Err(why) = self.look(now, tell)
             && self.held.is_none()
@@ -377,6 +373,17 @@ impl<'a> Task<'a> {
         if self.tries.next > now {
             tell(Event::Failed { names: self.tries.names.clone(), why: self.tries.why.clone(), again: self.tries.next });
         }
+    }
+
+    /// Takes what is in the store, if it is good for today.
+    fn load(&mut self, settings: &Settings, now: u64, tell: &mut impl FnMut(Event)) -> Result<(), String> {
+        let found = store::load(&settings.folder, &self.entry)?;
+        if let Some((certificate, issued)) = found.filter(|(certificate, _)| (certificate.from..certificate.until).contains(&now)) {
+            tell(ready(&certificate, &issued));
+            self.renew = certificate.renewal();
+            self.held = Some(certificate);
+        }
+        Ok(())
     }
 
     /// Takes what another program keeps in its files, if that is better than what is here. It may go on renewing for as long as it likes.
@@ -417,6 +424,10 @@ impl<'a> Task<'a> {
     fn work(&mut self, accounts: &mut Accounts, answers: &Answers, tell: &mut impl FnMut(Event)) {
         let settings = accounts.settings;
         let now = (settings.clock)();
+        // A machine can start with a wrong clock. What was not good for that day may be good now.
+        if self.held.is_none() && self.load(settings, now, tell).is_ok() && self.is_good_for(&self.names, now) {
+            self.tries = Tries { next: now, ask: self.tries.ask, ..Tries::default() };
+        }
         let _ = self.look(now, tell);
         if let Some(issued) = self.brought.take() {
             // From now on a restart finds it, also when the other program is gone with all its files.

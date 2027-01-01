@@ -757,6 +757,136 @@ fn a_value_of_the_request_leads_only_where_the_address_says() {
     fs::remove_dir_all(folder).unwrap();
 }
 
+/// For a browser, `//name` and `/\name` are addresses of another host.
+#[test]
+fn a_redirect_leaves_the_site_only_if_the_configuration_says_so() {
+    let origin = Origin::new(|head, _, stream| {
+        let to = format!("http://{}{}/", stream.local_addr().unwrap(), target(head));
+        reply(stream, 301, &format!("Location: {to}\r\n"), b"");
+    });
+    let at = origin.address;
+    let config = format!(
+        "map {{new}} from {{path}} {{\n/map //cdn.example/x\n/map2 /{{path}}\nelse /\n}}
+        example.org {{\nlisten 127.0.0.1:0\nrules off\napp http://{at}
+        /rule/* {{ app http://{at}; app-redirect http://{at}/rule / }}
+        /pattern/* {{ app http://{at}; app-redirect ~ ^http://[^/]+/pattern(/.*) {{1}} }}
+        /cdn/* {{ app http://{at}; app-redirect http://{at}/cdn/ //cdn.example/ }}
+        /value {{ redirect /{{query.to}} }}\n/whole {{ redirect {{query.to}} }}\n/fixed {{ redirect //cdn.example/x }}
+        /map* {{ redirect {{new}} }}\n}}"
+    );
+    let server = Server::with(&config, &[]);
+    for (path, expected) in [
+        ("/shop", "/shop/"),
+        ("//evil.example", "/.//evil.example/"),
+        ("/\\evil.example", "/./\\evil.example/"),
+        ("/rule/a", "/.//a/"),
+        ("/rule//evil.example", "/.///evil.example/"),
+        ("/pattern//evil.example", "/.//evil.example/"),
+        ("/pattern/a", "/a/"),
+        ("/cdn/a", "//cdn.example/a/"),
+        ("/value?to=/evil.example", "/.//evil.example"),
+        ("/value?to=a", "/a"),
+        ("/whole?to=//evil.example", "/.//evil.example"),
+        ("/fixed", "//cdn.example/x"),
+        ("/map", "//cdn.example/x"),
+        ("/map2", "/.//map2"),
+    ] {
+        let answer = ask(&server, path, "");
+        assert_eq!(field(&answer, "location"), Some(expected), "{path}: {answer}");
+    }
+}
+
+/// An application that lets another one answer has said something to the visitor too.
+#[test]
+fn headers_stay_when_an_application_leads_to_another_answer() {
+    let inner = Origin::new(|head, _, stream| {
+        let own = match target(head) {
+            "/own" => "Cache-Control: public, max-age=5\r\nSet-Cookie: inner=1\r\n",
+            "/next" => "Cache-Control: max-age=7\r\nX-Accel-Redirect: /inner/own\r\n",
+            _ => "",
+        };
+        reply(stream, if target(head) == "/none" { 404 } else { 200 }, own, b"inside")
+    });
+    let outer = Origin::new(|head, _, stream| {
+        let said = "Set-Cookie: a=1\r\nSet-Cookie: b=2\r\nCache-Control: no-store\r\nContent-Disposition: attachment\r\nX-Other: yes\r\n";
+        reply(stream, 200, &format!("{said}X-Accel-Redirect: {}\r\n", target(head).strip_prefix("/to").unwrap()), b"");
+    });
+    let (to, app) = (outer.address, inner.address);
+    let server = Server::with(
+        &format!(
+            "example.org {{\nlisten 127.0.0.1:0\nrules off\n/to/* app {to}\n/inner/* {{ internal; app http://{app}/ }}
+            /files/* {{ internal; files files }}\n}}"
+        ),
+        &[("files/a.txt", "a file")],
+    );
+    let lines = |target: &str| -> Vec<String> {
+        let answer = ask(&server, target, "");
+        let wanted = ["set-cookie:", "cache-control:", "content-disposition:", "x-other:"];
+        let mut lines: Vec<_> = answer.lines().map(str::to_ascii_lowercase).collect();
+        lines.retain(|line| wanted.iter().any(|name| line.starts_with(name)));
+        lines.sort();
+        lines
+    };
+    let cookies = ["set-cookie: a=1", "set-cookie: b=2"];
+    for target in ["/to/inner/a", "/to/files/a.txt"] {
+        assert_eq!(lines(target), [&["cache-control: no-store", "content-disposition: attachment"][..], &cookies].concat(), "{target}");
+    }
+    // What the second one says comes beside it, also a cookie. No cache may keep what the first has given to one visitor.
+    let own = ["cache-control: no-store", "cache-control: public, max-age=5", "content-disposition: attachment"];
+    let own = [&own[..], &cookies, &["set-cookie: inner=1"]].concat();
+    assert_eq!(lines("/to/inner/own"), own);
+    assert_eq!(lines("/to/inner/next")[..2], own[..2]);
+    // An error is no download.
+    assert_eq!(lines("/to/inner/none"), cookies);
+}
+
+#[test]
+fn header_lines_also_decide_about_a_file_that_an_application_leads_to() {
+    let app = Origin::new(|head, _, stream| {
+        let (file, cache) = target(head).strip_prefix("/to").unwrap().split_once('?').unwrap();
+        let said = "Content-Type: application/pdf\r\nContent-Disposition: attachment\r\n";
+        reply(stream, 200, &format!("{said}Cache-Control: {cache}\r\nX-Accel-Redirect: {file}\r\n"), b"");
+    });
+    let (there, missing) = ("/to/files/a.txt?max-age=5", "/to/files/none.txt?max-age=5");
+    let own = "text/plain; charset=utf-8";
+    for (line, target, [kind, disposition, cache]) in [
+        ("", there, ["application/pdf", "attachment", "max-age=5"]),
+        // An error page is no download, and nobody keeps it as long as the file.
+        ("", missing, [own, "", ""]),
+        ("header Content-Type text/csv", there, ["text/csv", "attachment", "max-age=5"]),
+        ("header Content-Type text/csv", missing, ["text/csv", "", ""]),
+        ("header Content-Type text/csv ok", missing, [own, "", ""]),
+        ("header -Content-Type", there, ["", "attachment", "max-age=5"]),
+        ("header +Content-Type application/pdf", there, ["application/pdf", "attachment", "max-age=5"]),
+        ("header -Content-Disposition", there, ["application/pdf", "", "max-age=5"]),
+        ("hide Content-Type", there, ["application/pdf", "attachment", "max-age=5"]),
+        // In 1.0 `hide` also takes the type of our own pages.
+        ("hide Content-Type", missing, ["", "", ""]),
+        ("header Cache-Control public", there, ["application/pdf", "attachment", "public"]),
+        // A line for all files does not open what the application has closed.
+        (
+            "header Cache-Control public",
+            "/to/files/a.txt?Private,no-store",
+            ["application/pdf", "attachment", "Private,no-store and public"],
+        ),
+        ("header Cache-Control public", "/to/files/a.txt?no-store", ["application/pdf", "attachment", "no-store and public"]),
+        ("header -Cache-Control", "/to/files/a.txt?no-cache", ["application/pdf", "attachment", "no-cache"]),
+    ] {
+        let text = format!(
+            "example.org {{\nlisten 127.0.0.1:0\nrules off\n/to/* app {}\n/files/* {{\ninternal\nfiles files\n{line}\n}}\n}}",
+            app.address
+        );
+        let server = Server::with(&text, &[("files/a.txt", "a file")]);
+        let answer = ask(&server, target, "");
+        let values = |name: &str| -> String {
+            let fields = answer.lines().filter_map(|line| line.split_once(": ")).filter(|(key, _)| key.eq_ignore_ascii_case(name));
+            fields.map(|(_, value)| value).collect::<Vec<_>>().join(" and ")
+        };
+        let found = ["content-type", "content-disposition", "cache-control"].map(values);
+        assert_eq!(found, [kind, disposition, cache], "{line} on {target}");
+    }
+}
+
 /// Who shares fonts writes these two lines, into the site or into a section for the files.
 #[test]
 fn a_header_of_apache_names_the_site_that_asked() {

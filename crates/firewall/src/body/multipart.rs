@@ -8,7 +8,7 @@ const LONGEST_HEADER: usize = 4096;
 /// So are parts with more headers. Real ones have two or three.
 const MOST_HEADERS: usize = 512;
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Report {
     /// The `MULTIPART_*` variables that are 1.
     pub flags: VarSet,

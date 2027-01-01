@@ -4,6 +4,7 @@ mod common;
 use common::{place, there_and_back};
 use config::{
     haproxy::{self, is_haproxy},
+    pattern::Pattern,
     report::{Kind, check},
     tree::{Problem, Sources, write},
 };
@@ -54,6 +55,13 @@ fn lines_are_split_like_haproxy_does() {
     let text = "server a\\ b \"$SHOP:${NOBODY_HAS_THIS-80}\" '$SHOP' $SHOP # more";
     assert_eq!(words(text).unwrap(), ["server|a b|10.0.0.5:80|$SHOP|$SHOP"]);
     assert_eq!(words("acl a path_reg ^/\\#\\.x\"b 'c' \\\"\"#more\n\n\tcookie A").unwrap(), ["acl|a|path_reg|^/#\\.xb 'c' \"", "cookie|A"]);
+    let paths = r#"acl read path_beg "${NO_SUCH_SHOP_PATHS[*]-/api   /v2}" /news"#;
+    assert_eq!(words(paths).unwrap(), ["acl|read|path_beg|/api|/v2|/news"]);
+    assert_eq!(words(&paths.replace("[*]", "")).unwrap(), ["acl|read|path_beg|/api   /v2|/news"]);
+    let blank = paths.replace("/api   /v2", "   ");
+    assert_eq!(words(&blank).unwrap(), ["acl|read|path_beg|/news"]);
+    assert_eq!(words(&blank.replace(" /news", "")).unwrap(), ["acl|read|path_beg"]);
+    assert_eq!(words(&blank.replace('$', "a$").replace('}', "}b")).unwrap(), ["acl|read|path_beg|ab|/news"]);
     let mistakes = [
         ("server a \"10.0.0.5", "the text behind this quote has no end"),
         ("server a \"$NOBODY_HAS_THIS:80\"", "the variable \"NOBODY_HAS_THIS\" has no value here"),
@@ -68,10 +76,33 @@ fn lines_are_split_like_haproxy_does() {
 fn a_file_is_known_by_its_first_part() {
     let is = |text: &str| is_haproxy("any.conf".as_ref(), text);
     assert!(is("# ours\n\nglobal\n    daemon\n") && is("listen stats\n    bind :8404\n") && is("frontend web\n    bind :80\n"));
+    assert!(is("global#all") && is("defaults#common"));
     assert!(is_haproxy("/etc/haproxy/haproxy.cfg".as_ref(), ""));
     assert!(
         !is("example.com {\n    listen 8080\n}\n") && !is("listen 8080\n") && !is("listen localhost;\n") && !is("upstream shop {\n}\n")
     );
+}
+
+#[test]
+fn a_list_of_paths_in_a_variable_keeps_each_prefix() {
+    let text = r#"global
+    setenv SHOP_PATHS "/api /v2"
+    setenv SHOP_NOTE ""
+defaults#common
+    mode http
+frontend web
+    bind :80
+    acl is_api path_beg "${SHOP_PATHS[*]}"
+    use_backend api if is_api
+    default_backend shop
+backend shop
+    server a 10.0.0.5:80
+backend api
+    server a 10.0.0.6:80
+"#;
+    let said = file("paths-from-variable", text);
+    assert!(said.problems.is_empty(), "{:?}", said.problems);
+    assert!(said.lines.contains("if {path.raw} ~ ^/api|^/v2 {"), "{}", said.lines);
 }
 
 #[test]
@@ -277,7 +308,10 @@ fn what_would_change_something_is_a_problem_with_its_line() {
         said.problems[1],
         "7: jetgate does not read \"http-request normalize-uri\" of HAProxy yet, and visitors may get something else without it"
     );
-    assert_eq!(said.notes, ["23: \"jetgate apps\" and the metrics say how the servers are, in place of these lines: stats"]);
+    assert_eq!(
+        said.notes,
+        ["23: The address of the statistics page answers 404 here. \"jetgate apps\" and the metrics say how the servers are: stats"]
+    );
     // Whoever knows better leaves a line or a whole part to HAProxy.
     let mut skipped =
         text.replace("mode tcp\n", "").replace("server b 10.0.0.6 weight 2\n", "").replace(" slowstart 30s send-proxy-v2-ssl", "");
@@ -366,7 +400,7 @@ fn unless_is_the_opposite() {
         "}",
         "if not {except-api} {",
         "app api",
-        "} else if {path.raw} !~ (^|[/?])shop([/?]|$) and {scheme} is https and {cookie.a} !~ ^b$ {",
+        "} else if {path.raw} !~ (^|[/?])shop([/?]|$) and {scheme} is https and {header.cookie} !~ (^|[;,])\\s*a\\s*=\\s*b\\s*([;,]|$) {",
         "app static",
         "}",
     ];
@@ -395,7 +429,7 @@ fn what_no_condition_can_say_gets_a_name() {
         "if {path.raw} ~ ^/v[0-9]+/ {",
         "set {is-api-2} 1",
         "}",
-        "if {query.v} ~ . {",
+        "if {query} ~ (^|[&;?])v= {",
         "set {is-api-2} 1",
         "}",
         "if {to-api} {",
@@ -865,6 +899,16 @@ fn the_path_can_change_before_an_application_gets_it() {
     assert!(["HTTP/2", "%2F"].iter().all(|text| said.notes.iter().any(|note| note.contains(text))), "{:?}", said.notes);
 }
 
+/// What stands above a change of the path when these patterns were asked before.
+fn guard(patterns: &[&str]) -> String {
+    let each = patterns.iter().map(|one| {
+        format!(
+            "if {{path-sent}} !~ {one} and {{path.raw}} ~ {one} {{|respond 400|}}|if {{path-sent}} ~ {one} and {{path.raw}} !~ {one} {{|respond 400|}}|"
+        )
+    });
+    format!("if {{path.raw}} ~ %|/[/.] {{|set {{path-sent}} {{path.raw}}|rewrite ^ {{path}} go-on|{}}}|", each.collect::<String>())
+}
+
 #[test]
 fn a_frontend_changes_the_path_for_all_that_follows() {
     let text = "http-request deny if { path_beg /private }\nhttp-request set-header X-Old %[path]\n\
@@ -877,6 +921,7 @@ fn a_frontend_changes_the_path_for_all_that_follows() {
                 if {path.raw} ~ ^/old/ {|rewrite ^/old/(.*)$ /new/{1} go-on|}|if {path.raw} ~ ^/new/x$ {|respond 404|}|\
                 if {path.raw} ~ ^/new/y$ {|redirect 302 /b|}|set {to-x-a} {header.x-a}|if {is-x-a} {|set {to-x-a} a|}|\
                 if {path.raw} ~ ^/api {|app api|}";
+    let site = site.replace("rewrite ^/old", &format!("{}rewrite ^/old", guard(&["^/private", "^/a"])));
     assert_eq!(front("path-front", text).1.join("|"), site);
     // A value that was made before the change says nothing about the new path.
     let text = "acl is_api path_beg /api\nacl is_api hdr(host) -i api.example.com\nhttp-request deny if is_api { method POST }\n\
@@ -899,10 +944,12 @@ fn a_backend_changes_the_path_only_of_its_own_requests() {
     );
     let site = "app shop|if {path.raw} ~ ^/api/x$ {|respond 403|}|if {path.raw} ~ ^/api {|app strip|rewrite /api(/)?(.*) /{2} go-on|\
                 } else if {path.raw} ~ ^/static {|app static|}";
+    let site = site.replace("rewrite", &format!("{}rewrite", guard(&["^/api/x$", "^/api", "^/static"])));
     assert_eq!(front("path-back", &text).1.join("|"), site);
     // Here it is only the one that gets what is left.
     let text = format!("use_backend static if {{ path_beg /static }}\ndefault_backend strip\n{strip}");
     let site = "app strip|if {path.raw} ~ ^/static {|app static|} else {|rewrite /api(/)?(.*) /{2} go-on|}";
+    let site = site.replace("rewrite", &format!("{}rewrite", guard(&["^/static"])));
     assert_eq!(front("path-usual", &text).1.join("|"), site);
     // A header above the change has the path from before.
     let text = "default_backend own\nbackend own\nserver a 10.0.0.8:80\nhttp-request set-header X-Path %[path]\nhttp-request set-path /x\n";
@@ -1549,4 +1596,127 @@ fn a_word_that_is_new_behind_a_line_is_said() {
         assert_eq!(problems(line), [text]);
     }
     assert_eq!(problems("cookie SRV insert domain .example.com nocache\noption forwardfor except 10.0.0.0/8"), Vec::<String>::new());
+}
+
+/// The value and the pattern of the first condition that a frontend with this line has.
+fn asked(name: &str, condition: &str) -> (String, Pattern) {
+    let (said, site) = front(name, &format!("http-request deny if {{ {condition} }}\ndefault_backend shop\n"));
+    let line = site.iter().find_map(|line| line.strip_prefix("if ")?.strip_suffix(" {"));
+    let (value, pattern) =
+        line.and_then(|line| line.split_once(" ~ ")).unwrap_or_else(|| panic!("{condition}: {site:?} {:?}", said.problems));
+    (value.to_owned(), Pattern::new(pattern.trim_matches('"'), false).unwrap())
+}
+
+#[test]
+fn a_parameter_is_asked_with_every_value_it_has() {
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        (
+            "url_param(r) guest",
+            &["r=guest", "r=a&r=guest", "x;r=guest", "?r=guest", "r=guest;b"],
+            &["r=guests", "R=guest", "xr=guest", "r=Guest", "a=r=guest", "r"],
+        ),
+        ("url_param(r) -i guest", &["r=GUEST", "a&r=Guest"], &["R=guest"]),
+        ("url_param(a.b) 1", &["a.b=1"], &["aXb=1"]),
+        ("url_param(r) -m found", &["r=", "a&r=", "r=0"], &["", "r", "ar=1", "a=1"]),
+        ("url_param_beg(r) gu", &["a=1&r=guest"], &["r=a&gu", "r=agu"]),
+        ("url_param_end(r) st", &["r=guest&a", "r=st"], &["r=a&st", "r=a&b=st"]),
+        ("url_param_sub(r) ue", &["r=guest"], &["r=a&b=ue"]),
+        ("url_param_dir(r) b", &["r=/a/b/c", "r=b"], &["r=ab", "r=a&x=/b"]),
+        ("url_param_reg(r) ^g.*t$", &["r=guest", "r=a&r=gt"], &["r=g&a=t", "r=ag;t"]),
+        ("url_param_reg(r) ue|^b[^x]+$", &["r=guest", "r=bcd"], &["r=a&ue", "r=bx", "r=b&c"]),
+        ("url_param_reg(r) ^\\S{2,3}$", &["r=ab"], &["r=a&b", "r=abcd"]),
+    ];
+    for (condition, yes, no) in cases {
+        let (value, pattern) = asked("every-param", condition);
+        assert_eq!(value, "{query}", "{condition}");
+        yes.iter().for_each(|query| assert!(pattern.is_match(query.as_bytes()), "{condition} {query} {}", pattern.text()));
+        no.iter().for_each(|query| assert!(!pattern.is_match(query.as_bytes()), "{condition} {query} {}", pattern.text()));
+    }
+}
+
+#[test]
+fn a_cookie_is_asked_with_every_value_it_has() {
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        (
+            "cook(role) guest",
+            &["role=guest", "role=a; role=guest", "a=b, role=guest", "role = guest ;b=c"],
+            &["role=guests", "Role=guest", "xrole=guest"],
+        ),
+        ("cook_reg(role) ^[^-a]+$", &["role=7"], &["role=-", "role=a"]),
+        ("cook(role) -m found", &["role=", "a=b; role=c"], &["", "a=role", "xrole=1"]),
+        ("cook_reg(role) ^[a-z]{1,3}$", &["a=1; role=abc"], &["role=abcd", "role=a1"]),
+    ];
+    for (condition, yes, no) in cases {
+        let (value, pattern) = asked("every-cookie", condition);
+        assert_eq!(value, "{header.cookie}", "{condition}");
+        yes.iter().for_each(|all| assert!(pattern.is_match(all.as_bytes()), "{condition} {all} {}", pattern.text()));
+        no.iter().for_each(|all| assert!(!pattern.is_match(all.as_bytes()), "{condition} {all} {}", pattern.text()));
+    }
+}
+
+#[test]
+fn a_condition_that_goes_beyond_one_value_is_a_problem() {
+    for condition in ["url_param(r) a&b", "url_param_reg(r) ^[!-~]+$", "url_param_reg(r) (^a|b)", "cook(role) a;b"] {
+        let text =
+            format!("defaults\nmode http\nfrontend web\nbind :80\nhttp-request deny unless {{ {condition} }}\ndefault_backend shop\n");
+        let said = file("beyond", &format!("{text}backend shop\nserver a 10.0.0.5:80\n"));
+        assert_eq!(said.problems.len(), 1, "{condition}: {:?}", said.problems);
+        assert!(said.problems[0].contains("goes beyond one value"), "{:?}", said.problems);
+    }
+}
+
+#[test]
+fn an_empty_header_is_found_too() {
+    let (said, here) = front("empty", "http-request deny if { hdr(X-Role) -m found }\ndefault_backend shop\n");
+    assert!(here.join("|").contains("if {header-lines.x-role} {|respond 403|}"), "{here:?}");
+    assert!(!said.notes.iter().any(|note| note.contains("empty")), "{:?}", said.notes);
+}
+
+#[test]
+fn a_path_that_only_looks_different_does_not_pass_a_check_before_it_changes() {
+    let deny = "http-request deny if { path_beg /app/admin }\n";
+    let change = "http-request replace-path /app(/.*) \\1\n";
+    let guard = format!("{}rewrite /app(/.*) {{1}} go-on", guard(&["^/app/admin"]));
+    let here = front("clean-front", &format!("{deny}{change}default_backend shop\n")).1.join("|");
+    assert!(here.contains(&format!("if {{path.raw}} ~ ^/app/admin {{|respond 403|}}|{guard}")), "{here}");
+    let there = front("clean-back", &format!("{deny}default_backend own\nbackend own\nserver a 10.0.0.8:80\n{change}")).1.join("|");
+    assert!(there.contains(&guard), "{there}");
+    // A choice of a backend is a check as well, and a new path without a part of the old one needs none.
+    let text = "use_backend api if { path_beg /app/admin }\ndefault_backend own\nbackend own\nserver a 10.0.0.8:80\n";
+    let choice = front("clean-choice", &format!("{text}{change}")).1.join("|");
+    assert!(choice.contains(&guard), "{choice}");
+    let fixed = front("clean-fixed", &format!("{deny}http-request set-path /new\ndefault_backend shop\n")).1.join("|");
+    assert!(!fixed.contains("{path-sent}"), "{fixed}");
+}
+
+#[test]
+fn the_address_of_the_statistics_page_stays_closed() {
+    let stats = "stats enable\nstats uri /stats\nstats auth ann:pw\n";
+    let closed = "if {uri} ~ ^/stats {|respond 404|}";
+    let (said, site) = front("stats-front", &format!("{stats}default_backend shop\n"));
+    assert!(site.join("|").contains(closed), "{site:?}");
+    assert!(said.notes.iter().any(|note| note.contains("answers 404")), "{:?}", said.notes);
+    let site = front("stats-back", &format!("default_backend own\nbackend own\nserver a 10.0.0.8:80\n{stats}")).1.join("|");
+    assert!(site.contains(closed), "{site}");
+    let site = front("stats-usual", "stats enable\ndefault_backend shop\n").1.join("|");
+    assert!(site.contains("if {uri} ~ ^/haproxy\\?stats {|respond 404|}"), "{site}");
+}
+
+#[test]
+fn a_gate_in_a_backend_is_offered_with_its_own_condition() {
+    let text = |gate: &str, back: &str| {
+        format!("defaults\nmode http\nfrontend web\nbind :80\n{gate}default_backend shop\nbackend shop\n{back}server a 10.0.0.5:80\n")
+    };
+    for (theirs, ours) in [
+        ("unless { src 10.9.0.7 }", "tcp-request connection reject if !{ src 10.9.0.7 }"),
+        ("if { src 10.9.0.0/16 }", "tcp-request connection reject if { src 10.9.0.0/16 }"),
+    ] {
+        let folder = place("gate-back");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("haproxy.cfg"), text("", &format!("tcp-request content reject {theirs}\n"))).unwrap();
+        let problems = check(&folder).problems;
+        fs::remove_dir_all(&folder).unwrap();
+        assert!(problems.len() == 1 && format!("{:?}", problems[0]).contains(ours), "{problems:?}");
+        assert_eq!(file("gate-front", &text(&format!("{ours}\n"), "")).problems, [""; 0]);
+    }
 }

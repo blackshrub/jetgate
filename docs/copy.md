@@ -26,6 +26,9 @@ metrics](metrics.md#reference) and never trigger alerts about failed client requ
 By default, a copy includes the original method, path, query, headers and body. The second application performs the same actions as
 the first. Give it a separate database and keep it disconnected from real mail servers and payment services.
 
+With [`buffer requests off`](applications.md#slow-clients), the first application can read the upload as it arrives.
+jetgate sends the second application the complete body. If the upload stops halfway, the second application receives no partial copy.
+
 ## Scope of the copies
 
 - **Without the body:** `copy 127.0.0.1:4000 without body` does not send large uploads twice.

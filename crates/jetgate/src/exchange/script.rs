@@ -1,5 +1,5 @@
 //! Applications that speak FastCGI, as PHP does, uwsgi or SCGI. What they are told, and what they answer in place of a head as HTTP has it.
-use super::{ANSWER_HEAD, Plan, fault::Fault, memcached};
+use super::{ANSWER_HEAD, Plan, fault::Fault, memcached, replace::Changes};
 use crate::{
     application::sticky,
     http::{self, Field, Names, hop_by_hop, write_field},
@@ -162,7 +162,13 @@ pub fn request(plan: &Plan<'_>, app: &App, fcgi: &Fcgi, whole: bool) -> Result<B
         }
     }
     let tags = if plan.asks_page { Vec::new() } else { tags::given(known, replaced) };
-    let is_replaced = |name: &[u8]| replaced.has(name) || tags.iter().any(|(tag, _)| tag.as_bytes().eq_ignore_ascii_case(name));
+    let is_whole =
+        !plan.asks_page && !Changes::can_ask_again(known, plan.body) && Changes::need_all(known) && Changes::asks_for_bytes(known);
+    let is_replaced = |name: &[u8]| {
+        is_whole && name.eq_ignore_ascii_case(b"range")
+            || replaced.has(name)
+            || tags.iter().any(|(tag, _)| tag.as_bytes().eq_ignore_ascii_case(name))
+    };
     // A name with an underscore has no variable of its own. If such names pass, they have the one of the same name with hyphens.
     let with_hyphens = |(name, value)| Some((http::with_hyphens(name, replaced)?, value));
     let cleaned = crate::signin::without_own(known.lines());

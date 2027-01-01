@@ -1,25 +1,25 @@
 //! Answers that are kept for the next ones who ask for the same.
 use super::{
-    Changes, Client, Plan, Read, Sender, Shape, bound, codings_for, conclude, forward, hints, is_replaced,
+    Changes, Client, Plan, Read, Sender, Shape, bound, codings_for, forward, hints, is_good, is_replaced,
     parts::{self, Section},
     prepare_as, send_smaller, tell_forms, write_path,
 };
 use crate::{
     http::{self, Body, Head, write_field},
-    known::{CONDITIONS, Known, bare, encode},
+    known::{CONDITIONS, Known, Reading, bare, encode},
     own::Own,
     part::{Part, Shared, Text},
-    records,
     reuse::Reused,
     route::Next,
     runtime::{self, here},
     smaller::{LONGEST, Smaller, Whole, form_of_page, smallest},
 };
 use aws_lc_rs::digest::{SHA256, digest};
-use cache::{Ask, Coming, Fill, Found, Head as Lead, KINDS, Look, More, Settings, Stale, Store, Stored, Told, Which};
+use cache::{Ask, Coming, Fill, Found, Head as Lead, KINDS, Look, More, Room, Settings, Stale, Store, Stored, Told, Which};
 use compress::{Coding, Codings, Then};
 use config::{
     model::{App, To},
+    pattern,
     value::{Text as Words, Value},
 };
 use std::{
@@ -27,6 +27,7 @@ use std::{
     fs::File,
     future::{Future, ready},
     io::{self, ErrorKind},
+    pin::pin,
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -37,6 +38,18 @@ const VAIN: u32 = 2;
 
 /// A piece of a page. The page counts as used until all of it has left.
 struct Piece(Arc<Stored>, usize, Own);
+
+/// A piece of a page that is still coming in. A slow visitor can hold all of them, and they count until then.
+struct Counted {
+    bytes: Arc<[u8]>,
+    _room: Arc<Room>,
+}
+
+impl Shared for Counted {
+    fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
 
 impl Shared for Piece {
     fn bytes(&self) -> &[u8] {
@@ -115,7 +128,7 @@ pub fn store_for<'s>(plan: &Plan<'s>) -> Option<&'s (usize, Arc<Settings>)> {
         .ready(known.area)
         .cache
         .as_ref()
-        .filter(|_| is_meant && !lacks_claim(known) && !is_named(known) && !bound::is_personal(known))
+        .filter(|_| is_meant && !lacks_claim(known) && !is_named(known) && !bound::is_personal(known) && known.reading() != Reading::Other)
 }
 
 /// Whether the application learns who this visitor is, and the key does not say it. Others would get a page that was made for this one.
@@ -165,10 +178,15 @@ pub fn address(known: &Known) -> Text {
 /// nobody finds them any more.
 pub const NAMELESS: &[u8] = b"\nnobody";
 
-/// The key that the configuration gives to a page, up to the first of the lines that say for whom it was made.
-pub fn own_key(known: &Known, text: &Words) -> Text {
+/// The key that the configuration gives to a page, up to the first of the lines that say for whom it was made. With `is_whole` the first of
+/// them follows that belongs to the values themselves: it says how long each of them is, so that `/a` for `bc` is not the page `/ab` for `c`.
+pub fn own_key(known: &Known, text: &Words, is_whole: bool) -> Text {
     let mut key = Text::new();
-    known.fill(text, &mut key);
+    if is_whole {
+        known.fill_key(text, &mut key)
+    } else {
+        known.fill(text, &mut key)
+    }
     key
 }
 
@@ -203,7 +221,7 @@ fn is_secret(name: &str) -> bool {
 /// What the key of a page begins with: its address, and who answers there.
 fn start_of_key(known: &Known, app: &App) -> Text {
     let own = known.area.settings.cache.key.as_ref();
-    let mut key = own.map_or_else(|| address(known), |text| own_key(known, text));
+    let mut key = own.map_or_else(|| address(known), |text| own_key(known, text, true));
     if own.is_none() {
         key.push(b'\n');
         // Another application has another answer, and so has the same one for another path.
@@ -264,12 +282,18 @@ impl Told for Lines<'_, '_> {
 /// Looks for the answer in the store.
 pub fn look<'s>(plan: &mut Plan<'s>, app: &'s App) -> Way {
     (plan.fill, plan.old, plan.asks_page, plan.section, plan.known.cache) = (None, None, false, None, "");
-    let Some((number, settings)) = store_for(plan) else { return Way::Past };
+    let Some((number, settings)) = store_for(plan) else {
+        if plan.known.reading() == Reading::Other {
+            plan.known.cache = "BYPASS";
+        }
+        return Way::Past;
+    };
     plan.known.store = *number;
     let known = &plan.known;
     let setup = known.setup;
     let holds = |texts: &[Words]| texts.iter().any(|text| known.holds(text));
-    let (is_skipped, is_left_out) = (holds(&known.area.settings.cache.skip), holds(&setup.ready(known.area).left_out));
+    let is_skipped = holds(&known.area.settings.cache.skip);
+    let is_left_out = known.reading() == Reading::Empty || holds(&setup.ready(known.area).left_out);
     if is_skipped && is_left_out {
         plan.known.cache = "BYPASS";
         return Way::Past;
@@ -527,7 +551,7 @@ async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, mut
             }
         };
         plan.known.cache = what;
-        return Ok(Some(Next::Stored(page, app)));
+        return Ok(Some(Next::Stored(page, app, None)));
     }
 }
 
@@ -592,6 +616,28 @@ fn has_words_of_its_own(known: &Known) -> bool {
     http::lines(known.lines()).any(|(name, _)| is_own(name))
 }
 
+/// Whether a line of `cache-leave-out` holds. It sees the status and the headers that the visitor gets, except those that depend on the request.
+fn is_left_out(known: &mut Known, status: u16, lines: &[u8]) -> bool {
+    let ready = known.setup.ready(known.area);
+    if ready.cache_reads_answer {
+        let is_good = is_good(status);
+        let mut seen = Vec::with_capacity(lines.len());
+        for (name, value) in http::lines(lines).filter(|(name, value)| !ready.dropped.takes(name, value, is_good)) {
+            write_field(name, value, &mut seen);
+        }
+        seen.extend_from_slice(&ready.every);
+        if is_good {
+            seen.extend_from_slice(&ready.good);
+        }
+        (known.status, known.answer_lines) = (status, seen);
+    }
+    let holds = known.area.settings.cache.leave_out.iter().any(|text| known.holds(text));
+    if ready.cache_reads_answer {
+        known.answer_lines.clear();
+    }
+    holds
+}
+
 /// Asks the store about the head of an answer. Returns what is done if the visitor does not get this answer. `is_start` says that there is
 /// more of the page than this answer has.
 pub fn read<'s>(plan: &mut Plan<'s>, app: &'s App, r: &http::Response, bytes: &[u8], is_whole: bool, is_start: bool) -> Option<Read<'s>> {
@@ -600,18 +646,19 @@ pub fn read<'s>(plan: &mut Plan<'s>, app: &'s App, r: &http::Response, bytes: &[
         && let Some(page) = fill.fall_back(Stale::Status(r.status), now)
     {
         plan.known.cache = "STALE";
-        return Some(Read::Stop(Next::Stored(page, app), is_whole));
+        return Some(Read::Stop(Next::Stored(page, app, None), is_whole));
     }
     let start = bytes.iter().position(|&c| c == b'\n').map_or(0, |end| end + 1);
     let lines = &bytes[start..r.head_len];
+    let known = &mut plan.known;
     if r.status == 304 && plan.old.is_some() {
-        plan.known.cache = "REVALIDATED";
-        return fill.refresh(lines, now).map(|page| Read::Stop(Next::Stored(page, app), is_whole));
+        known.cache = "REVALIDATED";
+        let page = fill.refresh_if(lines, now, |status, renewed| !is_left_out(known, status, renewed))?;
+        return Some(Read::Stop(Next::Stored(page, app, None), is_whole));
     }
-    let known = &plan.known;
     if bound::offer(r).is_some() {
         fill.refuse();
-    } else if known.area.settings.cache.leave_out.iter().any(|text| known.holds(text)) {
+    } else if is_left_out(known, r.status, lines) {
         fill.leave_out();
     } else if !plan.asks_page && parts::may_come_in_parts(known, app, r) {
         fill.leave_to_next(&parts::but_length(lines), now);
@@ -651,7 +698,11 @@ pub fn piece(fill: &mut Option<Fill>, bytes: &[u8]) -> Option<Part> {
         *fill = None;
         return None;
     }
-    Some(Part::shared(Rc::new(piece), 0, bytes.len()))
+    let shared: Rc<dyn Shared> = match page.room() {
+        Some(room) => Rc::new(Counted { bytes: piece, _room: room }),
+        None => Rc::new(piece),
+    };
+    Some(Part::shared(shared, 0, bytes.len()))
 }
 
 /// Fetches a page again while visitors still get the old one, or one part of it.
@@ -670,6 +721,9 @@ pub fn renew(
             let Some(r) = http::request_again(&head, &mut fields) else { return };
             prepare_as(&setup, &visitor, &r, true)
         };
+        if let Some(refusal) = super::inspect_slowly(&mut plan).await {
+            plan.next = refusal;
+        }
         if let Next::Forward(app) = plan.next
             && store_for(&plan).is_some()
             && self::key(&plan.known, app)[..] == key[..]
@@ -677,13 +731,11 @@ pub fn renew(
             (plan.fill, plan.old, plan.asks_page) = (Some(fill), old, true);
             plan.section = section.or_else(|| parts::start(&plan.known, app));
             // If that fails, there is still the old page, and the next visitor who asks for it tries again.
-            let _ = forward(&mut Client::Nobody, &mut plan, app).await;
+            let _ = pattern::alone(pin!(forward(&mut Client::Nobody, &mut plan, app))).await;
         }
-        if let Some((number, mut inspection)) = plan.inspection.take() {
-            if plan.is_judged {
-                conclude(&setup, number, &mut inspection, &plan.known, true, "");
-                records::write(&setup, &setup.firewall(number).0.program, &inspection, &plan.known, plan.records);
-            }
+        if plan.is_judged {
+            plan.conclude().await;
+        } else if let Some((_, inspection)) = plan.inspection.take() {
             setup.inspections.borrow_mut().push(inspection);
         }
     });

@@ -25,6 +25,10 @@ pub struct Config {
     pub relative: Vec<(At, String)>,
     /// The files with keys, passwords and other secrets, as the configuration names them.
     pub secrets: Vec<PathBuf>,
+    /// The files that it was read from, with their full paths. No visitor gets them.
+    pub read: std::sync::Arc<[PathBuf]>,
+    /// Where the files of `include` and the like were looked for, with stars.
+    pub sought: std::sync::Arc<[PathBuf]>,
     /// The claims that a text of this configuration names as `{login.NAME}`. A session has to keep them.
     pub login_claims: Vec<String>,
     /// Who the server becomes once it has opened its ports.
@@ -933,10 +937,15 @@ impl Map {
 
     /// The value that belongs to this one, and the pattern that has found it.
     pub fn find(&self, value: &[u8]) -> (&Text, Option<&Pattern>) {
+        self.find_without(value, |_| false)
+    }
+
+    /// The same, when some of its patterns do not count.
+    pub fn find_without(&self, value: &[u8], is_out: impl Fn(&Pattern) -> bool) -> (&Text, Option<&Pattern>) {
         if let Some(number) = self.listed(value) {
             return (&self.values[number], None);
         }
-        let found = self.patterns.iter().find(|(pattern, _)| pattern.is_match(value));
+        let found = self.patterns.iter().find(|(pattern, _)| pattern.is_match(value) && !is_out(pattern));
         found.map_or((&self.other, None), |(pattern, number)| (&self.values[*number], Some(pattern)))
     }
 
@@ -1013,8 +1022,49 @@ pub struct LogFile {
 pub struct Counter {
     pub name: String,
     pub key: Text,
-    /// Requests in a second, in thousandths. Zero: it counts connections.
-    pub rate: u64,
+    /// None: it counts connections.
+    pub rate: Option<Rate>,
+    /// The largest burst of the lines that use it.
+    pub burst: u32,
+}
+
+impl Counter {
+    /// Whether it counts the same. What was counted stays when only the burst is another one.
+    pub fn is_like(&self, other: &Self) -> bool {
+        (&self.name, &self.key, self.rate) == (&other.name, &other.key, other.rate)
+    }
+}
+
+/// So many requests in so many seconds, in the smallest numbers that say it. Neither is zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rate {
+    requests: u32,
+    seconds: u32,
+}
+
+impl Rate {
+    pub fn new(requests: u32, seconds: u32) -> Option<Self> {
+        let (mut common, mut rest) = (requests, seconds);
+        while rest > 0 {
+            (common, rest) = (rest, common % rest);
+        }
+        (requests > 0 && seconds > 0).then(|| Self { requests: requests / common, seconds: seconds / common })
+    }
+
+    /// What it makes up for in so many thousandths of a second, in thousandths of a request.
+    pub fn forgives(self, time: u64) -> u64 {
+        time.saturating_mul(self.requests.into()) / u64::from(self.seconds)
+    }
+
+    /// How many thousandths of a second it takes for so many thousandths of a request.
+    pub fn takes(self, count: u64) -> u64 {
+        count.saturating_mul(self.seconds.into()) / u64::from(self.requests)
+    }
+
+    /// In a second, in thousandths and rounded up. Servers of a cluster with version 1.0.0 know it like this.
+    pub fn rounded(self) -> u64 {
+        (u64::from(self.requests) * 1000).div_ceil(self.seconds.into())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1126,6 +1176,8 @@ pub struct Settings {
     pub trust_header: Option<String>,
     /// Only the last address of this header counts, even if it is that of somebody who is believed too.
     pub trust_last: bool,
+    /// Who of them may say that a visitor has a private address. Nothing: everybody of them. See `Settings::may_name_private`.
+    pub trust_private: Option<Vec<Net>>,
     /// Who is believed when the PROXY protocol says it. Without a line about that, it is everybody who reaches such a port.
     pub trust_front: Option<Vec<Net>>,
 
@@ -1592,6 +1644,16 @@ pub struct Retry {
     pub time: Duration,
 }
 
+/// A cookie or a field of the query that decides what a cache keeps and for whom.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asked {
+    pub value: Value,
+    /// Its name as the most generous application reads it.
+    pub like: String,
+    /// The key tells an empty value from a missing one.
+    pub is_apart: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cache {
     /// Nothing is kept without it.
@@ -1616,6 +1678,8 @@ pub struct Cache {
     /// What tells the application who the visitor is and is not in the key, each with what stands in the key for the same. Nothing is
     /// kept for a visitor who has one of these and none of those.
     pub named: Vec<(Value, Vec<Value>)>,
+    /// The cookies and the fields of the query that decide here what is kept and for whom.
+    pub asked: Vec<Asked>,
     /// What the configuration chooses to tell the application here, by the name of the line: it belongs to every key, so that nobody gets a
     /// page that was made for others.
     pub apart: Vec<(String, Text)>,
@@ -1716,12 +1780,21 @@ impl Default for Cache {
             named: Vec::new(),
             apart: Vec::new(),
             has_forms: false,
+            asked: Vec::new(),
             has_own_login: false,
         }
     }
 }
 
 impl Settings {
+    /// Whether a trusted server may say that a visitor has a private address. Behind `public`, only the servers behind `except` may. Where two
+    /// networks hold the same server, the smaller one decides.
+    pub fn may_name_private(&self, server: IpAddr) -> bool {
+        let Some(private) = &self.trust_private else { return true };
+        let smallest = |nets: &[Net]| nets.iter().filter(|net| net.holds(server)).map(|net| net.bits).max();
+        smallest(private) >= smallest(&self.trust)
+    }
+
     /// Whether a header of the application counts here. The name is in small letters.
     pub fn listens_to(&self, name: &str) -> bool {
         !self.cache.ignore.iter().any(|ignored| ignored == name)
@@ -1814,6 +1887,7 @@ impl Default for Settings {
             trust: Vec::new(),
             trust_header: None,
             trust_last: false,
+            trust_private: None,
             trust_front: None,
             app_headers: usual_app_headers(),
             app_certificate: None,
@@ -1889,6 +1963,11 @@ impl Site {
         area
     }
 
+    /// Whether a path would lead to one of the blocks as well if the others were not there: each one on the way to it has a name that fits.
+    pub fn may_lead_to(&self, block: &Area, readings: &Readings, spelling: &Spelling) -> bool {
+        self.area.may_lead_to(block, &Alike(readings, spelling))
+    }
+
     /// The block for a script, when something follows its name in the path. Nothing if a block names more of the path than the script itself.
     pub fn find_script<'a>(&'a self, path: &[u8], script: &[u8], each: impl FnMut(&'a Pattern)) -> Option<&'a Arc<Area>> {
         let mut area = &self.area;
@@ -1947,6 +2026,12 @@ impl Compare for &[u8] {
 /// then the one in small letters.
 struct Alike<'a>(&'a Readings, &'a Spelling<'a>);
 
+impl Alike<'_> {
+    fn starts_with(&self, start: &[u8]) -> bool {
+        self.1.path.get(..start.len()).is_some_and(|own| own.eq_ignore_ascii_case(start))
+    }
+}
+
 impl Compare for Alike<'_> {
     fn exact(&self, area: &Area) -> Option<usize> {
         let Self(readings, Spelling { path, small, .. }) = self;
@@ -1955,12 +2040,10 @@ impl Compare for Alike<'_> {
     }
 
     fn start(&self, area: &Area) -> Option<usize> {
-        let path = self.1.path;
-        let is_alike = |start: &[u8]| path.get(..start.len()).is_some_and(|own| own.eq_ignore_ascii_case(start));
-        let first = area.starts.iter().position(|(start, ..)| is_alike(start))?;
+        let first = area.starts.iter().position(|(start, ..)| self.starts_with(start))?;
         let length = area.starts[first].0.len();
         let same = || area.starts[first..].iter().take_while(|(start, ..)| start.len() == length);
-        let place = [path, self.1.small].into_iter().find_map(|path| same().position(|(start, ..)| path.starts_with(start)));
+        let place = [self.1.path, self.1.small].into_iter().find_map(|path| same().position(|(start, ..)| path.starts_with(start)));
         Some(first + place.unwrap_or_default())
     }
 
@@ -1980,6 +2063,16 @@ impl Area {
         let is_same =
             |area: &Self| area.answer == Answer::Files && area.settings.asks_like(settings) && !area.steps.iter().any(Step::turns_away);
         is_same(self) && self.cases.iter().all(|case| is_same(case))
+    }
+
+    fn may_lead_to(&self, block: &Self, path: &Alike) -> bool {
+        let is_named = |below: usize| {
+            path.exact(self) == Some(below)
+                || self.starts.iter().any(|(start, number, _)| *number == below && path.starts_with(start))
+                || self.patterns.iter().any(|(pattern, number)| *number == below && path.is_match(pattern))
+        };
+        let mut below = self.below.iter().enumerate();
+        self.number == block.number || below.any(|(n, below)| below.may_lead_to(block, path) && is_named(n))
     }
 
     /// An exact or pattern match settles the choice. A prefix alone can still yield to a pattern one level up.

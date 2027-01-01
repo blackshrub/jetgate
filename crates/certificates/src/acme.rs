@@ -30,6 +30,8 @@ use std::{
 
 /// How long an issuer may take to check a name or to write a certificate.
 const PATIENCE: Duration = Duration::from_secs(180);
+/// How long a whole order may take, without the time until the DNS shows a record. The certificates of other issuers wait for it.
+const WHOLE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 900 });
 
 /// Why there is no certificate, in plain words for the owner of the server.
 #[derive(Debug, Default)]
@@ -66,6 +68,8 @@ pub struct Account {
     /// The address of the account. Empty until the issuer has given one.
     url: String,
     nonce: Option<String>,
+    /// When the order has to be done.
+    end: Instant,
 }
 
 /// A name that the issuer could not check.
@@ -152,7 +156,17 @@ impl Account {
         let directory = Value::read(&answer.body).filter(|directory| answer.status == 200 && directory.get("newOrder").text().is_some());
         let directory =
             directory.ok_or_else(|| format!("{} is not the address of an issuer, or it has a problem of its own.", issuer.directory))?;
-        let mut account = Self { client, control, dns: issuer.dns.clone(), issuer: name, directory, key, url: String::new(), nonce: None };
+        let mut account = Self {
+            client,
+            control,
+            dns: issuer.dns.clone(),
+            issuer: name,
+            directory,
+            key,
+            url: String::new(),
+            nonce: None,
+            end: Instant::now() + WHOLE,
+        };
         let url = account.place("newAccount")?;
         let mut wish = String::from("{\"termsOfServiceAgreed\":true");
         if let Some(email) = &issuer.email {
@@ -183,6 +197,9 @@ impl Account {
     /// Sends a signed request. An empty one only asks for what is there.
     fn post(&mut self, url: &str, payload: &str) -> Result<Answer, Problem> {
         for _ in 0..8 {
+            if Instant::now() > self.end {
+                return Err(format!("{} did not finish within {} minutes.", self.issuer, WHOLE.as_secs() / 60).into());
+            }
             let nonce = match self.nonce.take() {
                 Some(nonce) => nonce,
                 None => {
@@ -279,6 +296,7 @@ impl Account {
         if let Some(profile) = profile.or(short.then_some("shortlived")) {
             wish.push_str(&format!(",\"profile\":{}", quote(profile)));
         }
+        self.end = Instant::now() + WHOLE;
         let place = self.place("newOrder")?;
         let mut replaces = replaces.filter(|_| self.directory.get("renewalInfo").text().is_some());
         // What could not be proven over HTTP is proven over TLS. That needs a new order.
@@ -295,7 +313,7 @@ impl Account {
             };
             let url = answer.location.ok_or_else(|| format!("{} gave no address for the order.", self.issuer))?;
             let order = Value::read(&answer.body).unwrap_or(Value::Null);
-            let mut refused = self.prove(&order, &over_tls, answers, now, tell)?;
+            let mut refused = self.prove(&order, names, &over_tls, answers, now, tell)?;
             if refused.is_empty() {
                 return self.finish(&url, names);
             }
@@ -322,9 +340,11 @@ impl Account {
     }
 
     /// Shows the issuer that the names of the order lead to this server. Gives back those where it did not see it.
+    #[allow(clippy::too_many_arguments)]
     fn prove(
         &mut self,
         order: &Value,
+        names: &[String],
         over_tls: &[Refused],
         answers: &Answers,
         now: u64,
@@ -332,7 +352,7 @@ impl Account {
     ) -> Result<Vec<Refused>, Problem> {
         let (dns, control) = (self.dns.clone(), self.control.clone());
         let mut records = dns.as_ref().map(|dns| Records::new(dns, &control));
-        let proven = self.prove_with(records.as_mut(), order, over_tls, answers, now, tell);
+        let proven = self.prove_with(records.as_mut(), order, names, over_tls, answers, now, tell);
         records.iter_mut().flat_map(Records::remove).for_each(|why| tell(Event::Left(why)));
         proven
     }
@@ -343,6 +363,7 @@ impl Account {
         &mut self,
         mut records: Option<&mut Records>,
         order: &Value,
+        names: &[String],
         over_tls: &[Refused],
         answers: &Answers,
         now: u64,
@@ -351,13 +372,27 @@ impl Account {
         let thumb = base64url(digest(&SHA256, self.public().as_bytes()).as_ref());
         let mut proofs = Proofs { answers, tokens: Vec::new(), names: Vec::new() };
         let (mut started, mut shown) = (Vec::new(), Vec::new());
-        for url in order.get("authorizations").list().iter().filter_map(Value::text) {
+        let checks = order.get("authorizations").list();
+        if checks.len() > names.len() {
+            return Err(format!("{} wants {} proofs for {} names.", self.issuer, checks.len(), names.len()).into());
+        }
+        for url in checks.iter().filter_map(Value::text) {
             let check = Value::read(&self.post(url, "")?.body).unwrap_or(Value::Null);
             if check.get("status").text() == Some("valid") {
                 continue;
             }
-            let domain = check.get("identifier").get("value").text().unwrap_or_default();
-            let name = if check.get("wildcard") == &Value::Null { domain.to_string() } else { format!("*.{domain}") };
+            let asked = check.get("identifier").get("value").text().unwrap_or_default();
+            let asked = if check.get("wildcard") == &Value::Bool(true) { format!("*.{asked}") } else { asked.to_string() };
+            // The issuer does not decide which record this server writes: from here on it is the name of the configuration.
+            let is_asked = |name: &&String| match (name.parse::<IpAddr>(), asked.parse::<IpAddr>()) {
+                (Ok(own), Ok(asked)) => own == asked,
+                _ => name.eq_ignore_ascii_case(&asked),
+            };
+            let Some(name) = names.iter().find(is_asked).cloned() else {
+                let why = format!("{} wants a proof for {asked:?}, which was not ordered. Nothing was changed for it.", self.issuer);
+                return Err(why.into());
+            };
+            let domain = name.strip_prefix("*.").unwrap_or(&name);
             let records = records.as_deref_mut().filter(|_| domain.parse::<IpAddr>().is_err());
             let find = |kind: &str| check.get("challenges").list().iter().find(|challenge| challenge.get("type").text() == Some(kind));
             let (http, tls) = (find("http-01"), find("tls-alpn-01"));
@@ -381,7 +416,7 @@ impl Account {
             if let Some(records) = records {
                 let value = base64url(digest(&SHA256, authorization.as_bytes()).as_ref());
                 records.add(domain, value).map_err(|why| Problem { names: vec![name.clone()], why, wait: 0 })?;
-                shown.push((name, url.to_string(), answer_at.to_string()));
+                shown.push((name.clone(), url.to_string(), answer_at.to_string()));
                 continue;
             }
             if challenge.get("type").text() == Some("http-01") {
@@ -401,7 +436,9 @@ impl Account {
             started.push((name, url.to_string()));
         }
         if let Some(records) = &records {
+            let start = Instant::now();
             records.wait()?;
+            self.end += start.elapsed();
         }
         for (name, url, answer_at) in shown {
             self.post(&answer_at, "{}")?;
@@ -439,7 +476,12 @@ impl Account {
         if !certificate.is_some_and(|certificate| names.iter().all(|name| covers(&certificate.names, name))) {
             return Err(format!("{} sent something else than the certificate for {}.", self.issuer, names.join(", ")).into());
         }
-        Ok(Issued { chain, key: PrivatePkcs8KeyDer::from(key.pkcs8).into() })
+        let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.pkcs8));
+        // What does not fit must not take the place of the certificate that is in use.
+        let parts = chain.iter().cloned().map(Into::into).collect();
+        CertifiedKey::from_der(parts, key.clone_key(), &default_provider())
+            .map_err(|error| format!("The certificate from {} does not fit the key that it was ordered for: {error}.", self.issuer))?;
+        Ok(Issued { chain, key })
     }
 
     /// When the issuer wants a certificate to be renewed, from and until, and after how many seconds to ask again.

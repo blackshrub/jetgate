@@ -164,8 +164,17 @@ impl<'a> Sites<'a> {
         };
         let file = self.file_of(line)?;
         if !file.is_file() {
+            let (at, text) = (line.at(), format!("there is no file {}", file.display()));
             let fix = format!("Make it with: htpasswd -c {} alice", file.display());
-            return self.no(line.at(), format!("there is no file {}", file.display()), &fix);
+            // Lines of a file `.htaccess` go by the rules for such files.
+            if self.sources.access.contains(&at.file) {
+                return self.no(at, text, &fix);
+            }
+            // The file may belong to the owner of one site, who shall keep nobody else from starting. The login stays, and nobody passes it
+            // until the file is there.
+            let text = format!("{text}, so nobody can log in here. {fix}");
+            self.sources.close(at, &text);
+            self.once(at, text, None);
         }
         let place = &line.words[1];
         let mut words = vec![word(place, file.display().to_string())];

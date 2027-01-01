@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "alerts"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aws-lc-rs",
  "certificates",
@@ -177,7 +177,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cache"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "cc"
@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "certificates"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aws-lc-rs",
  "rustls",
@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "cluster"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aws-lc-rs",
 ]
@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "compress"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "brotli",
  "brotli-decompressor",
@@ -249,10 +249,10 @@ dependencies = [
 
 [[package]]
 name = "config"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "firewall",
- "pcre2",
+ "lookaround",
  "tokens",
 ]
 
@@ -264,7 +264,7 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "countries"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "cpufeatures"
@@ -289,7 +289,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "dav"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "der-parser"
@@ -313,7 +313,7 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
 name = "disk"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "displaydoc"
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "events"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "rustix",
  "zlib-rs",
@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "fastcgi"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "fastrand"
@@ -388,13 +388,13 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "firewall"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aho-corasick",
  "countries",
+ "lookaround",
  "memchr",
  "mlua",
- "pcre2",
  "regex",
  "regex-automata",
  "regex-syntax",
@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "grpcweb"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "hashbrown"
@@ -486,16 +486,17 @@ dependencies = [
 
 [[package]]
 name = "history"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aws-lc-rs",
+ "plain",
  "rustix",
  "tempfile",
 ]
 
 [[package]]
 name = "http"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -506,7 +507,7 @@ dependencies = [
 
 [[package]]
 name = "includes"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "io-uring"
@@ -527,7 +528,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jetgate"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aws-lc-rs",
  "brotli-decompressor",
@@ -554,6 +555,7 @@ dependencies = [
  "mimalloc",
  "miniz_oxide",
  "passwords",
+ "plain",
  "quinn-proto",
  "rules",
  "rustls",
@@ -623,10 +625,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "log"
-version = "0.4.35"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+name = "lookaround"
+version = "1.0.1"
+dependencies = [
+ "libc",
+ "pcre2-sys",
+]
 
 [[package]]
 name = "lru-slab"
@@ -661,7 +665,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "messages"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "miniz_oxide",
 ]
@@ -811,21 +815,10 @@ dependencies = [
 
 [[package]]
 name = "passwords"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aws-lc-rs",
  "firewall",
-]
-
-[[package]]
-name = "pcre2"
-version = "0.2.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e970b0fcce0c7ee6ef662744ff711f21ccd6f11b7cf03cd187a80e89797fc67"
-dependencies = [
- "libc",
- "log",
- "pcre2-sys",
 ]
 
 [[package]]
@@ -850,6 +843,14 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "plain"
+version = "1.0.1"
+dependencies = [
+ "libc",
+ "tempfile",
+]
 
 [[package]]
 name = "powerfmt"
@@ -1006,7 +1007,7 @@ dependencies = [
 
 [[package]]
 name = "rules"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aws-lc-rs",
  "certificates",
@@ -1153,7 +1154,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "signin"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aws-lc-rs",
  "tokens",
@@ -1293,9 +1294,10 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tls"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aws-lc-rs",
+ "plain",
  "rcgen",
  "rustls",
  "webpki-roots",
@@ -1303,7 +1305,7 @@ dependencies = [
 
 [[package]]
 name = "tokens"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aws-lc-rs",
 ]

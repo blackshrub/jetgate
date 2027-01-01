@@ -4,6 +4,7 @@ use crate::texts::is_in;
 use crate::{
     load::is_public,
     nginx::{is_fetched, make, word},
+    pattern::Pattern,
     tree::{At, Fix, without},
 };
 use std::collections::HashSet;
@@ -25,9 +26,10 @@ mod proxy;
 mod rewrite;
 mod sections;
 mod smaller;
-mod usual;
+pub(super) mod usual;
 
 use marks::Asker;
+use paths::{block, quoted};
 pub use plain::Plain;
 
 /// What this version cannot translate yet, and what each group decides.
@@ -115,7 +117,27 @@ impl Host<'_> {
 
 /// Whether a site with HTTPS can write this name alone, so that jetgate sends people there from port 80.
 fn is_plain(name: &Word, hosts: &[Host]) -> bool {
-    !name.text.starts_with('~') && is_public(&name.text) && !hosts.iter().any(|host| !host.tls && host.has(name))
+    let is_taken = |host: &Host| !host.tls && host.names.iter().any(|one| one.text == name.text || covers(one, name));
+    !name.text.starts_with('~') && is_public(&name.text) && !hosts.iter().any(is_taken)
+}
+
+/// Whether the first name, which has signs for other ones, fits everything that the second one fits.
+fn covers(wide: &Word, name: &Word) -> bool {
+    if wide.text == name.text || name.text.starts_with('~') {
+        return false;
+    }
+    match (wide.text.strip_prefix('~'), wide.text.strip_prefix('*')) {
+        // A `*` may stand for nothing and for more than one sign. With `?` only one of them fits.
+        (Some(pattern), _) => Pattern::new(pattern, false)
+            .is_ok_and(|pattern| ["", "\u{1}\u{1}"].iter().all(|signs| pattern.is_match(name.text.replace('*', signs).as_bytes()))),
+        (_, Some(end)) => name.text.ends_with(end),
+        _ => false,
+    }
+}
+
+/// Whether one of these lines or of those inside them is like this.
+fn has_line(lines: &[Line], is_one: &dyn Fn(&Line) -> bool) -> bool {
+    lines.iter().any(|line| is_one(line) || line.block.as_deref().is_some_and(|inner| has_line(inner, is_one)))
 }
 
 pub struct Sites<'a> {
@@ -173,7 +195,12 @@ fn name(from: &Word) -> Word {
     if is_simple {
         return word(from, text);
     }
-    word(from, format!("~^{}$", text.replace('.', "\\.").replace('*', ".*").replace('?', ".")))
+    word(from, pattern(&text))
+}
+
+/// A name with signs for other ones, as a pattern.
+fn pattern(name: &str) -> String {
+    format!("~^{}$", name.replace('.', "\\.").replace('*', ".*").replace('?', "."))
 }
 
 impl<'a> Sites<'a> {
@@ -265,6 +292,7 @@ impl<'a> Sites<'a> {
             let comes_first = host.ports.iter().filter(|port| seen.insert((*port).clone())).count() > 0;
             host.first = comes_first && (host.names.is_empty() || !self.is_strict(host.lines));
         }
+        self.taken(&mut hosts);
         let files = all(main, htaccess::MAIN).next().and_then(|line| line.block.as_deref()).unwrap_or_default();
         for line in all(main, "listen") {
             let Some((own, Some(port))) = line.words.get(1).map(|word| address(&word.text)) else { continue };
@@ -283,6 +311,72 @@ impl<'a> Sites<'a> {
         let told: Vec<_> = hosts.iter().map(|host| fronts::is_told(host, &hosts, main)).collect();
         hosts.iter_mut().zip(told).for_each(|(host, told)| host.told = told);
         hosts
+    }
+
+    /// Apache takes the first site with a name that fits, also by `*`. jetgate looks for the exact name first, so a later site loses such a name.
+    fn taken(&mut self, hosts: &mut [Host]) {
+        for at in 1..hosts.len() {
+            let (before, rest) = hosts.split_at_mut(at);
+            let (host, mut lost) = (&mut rest[0], Vec::new());
+            for name in &host.names {
+                let wins = |port: &(Option<String>, u16)| {
+                    before.iter().filter(|one| one.ports.contains(port)).flat_map(|one| &one.names).find(|one| covers(one, name))
+                };
+                let winners: Vec<_> = host.ports.iter().filter_map(wins).collect();
+                let Some(wide) = winners.first() else {
+                    continue;
+                };
+                let (name_shown, wide_shown) = (self.spelled(name.at), self.spelled(wide.at));
+                let text = format!(
+                    "Apache gives {name_shown} to the site above that has the name {wide_shown}, because the first site that fits counts"
+                );
+                let fix = format!("To use this site for {name_shown}, move it above the other one");
+                if winners.len() == host.ports.len() {
+                    self.note(name.at, format!("{text}. jetgate does the same. {fix}"));
+                    lost.push(name.text.clone());
+                } else {
+                    let text =
+                        format!("{text}. That is so for some of the ports of this site only, and jetgate has one answer for all of them");
+                    self.wrong(name.at, text, format!("{fix}, or write one <VirtualHost> for each port"));
+                }
+            }
+            host.names.retain(|name| !lost.contains(&name.text));
+            // A name such as `b.*` is a pattern here, and those are asked last, in their order. So whoever comes after it is one too.
+            let near = before.iter().filter(|one| one.ports.iter().any(|port| host.ports.contains(port)));
+            if near.flat_map(|one| &one.names).any(|one| one.text.starts_with('~')) {
+                host.names.iter_mut().filter(|name| name.text.starts_with('*')).for_each(|name| name.text = pattern(&name.text));
+            }
+        }
+    }
+
+    /// A condition that goes by the address as it was sent does not see that `%2F` becomes a slash behind it. Apache answers 404 to such an
+    /// address, unless a line says something else. With `NoDecode` only an application gets it.
+    fn slashes(&self, host: &Host, made: &[Line]) -> Option<Line> {
+        let says = last(host.lines, "allowencodedslashes").or_else(|| last(self.main, "allowencodedslashes"));
+        let says = says.map(|word| word.text.to_ascii_lowercase()).unwrap_or_default();
+        let asks = |line: &Line| line.name() == "if" && line.words.iter().any(|word| word.text.contains("{request}"));
+        if says == "on" || !has_line(made, &asks) {
+            return None;
+        }
+        let about = &host.line.words[0];
+        let words = |all: &[&str]| all.iter().map(|text| word(about, *text)).collect::<Vec<_>>();
+        let mut head = words(&["if", "{path.raw}", "~*", "%2f"]);
+        if says == "nodecode" {
+            let hands_on = |line: &Line| line.name() == "app";
+            if made.iter().any(hands_on) {
+                return None;
+            }
+            let blocks = made.iter().filter(|line| line.name().starts_with('/') && line.block.iter().flatten().any(hands_on));
+            let start = |word: &Word| match word.text.strip_suffix('*') {
+                Some(start) => quoted(start),
+                None => format!("{}$", quoted(&word.text)),
+            };
+            let apps: Vec<_> = blocks.flat_map(|line| line.words.iter().map(start)).collect();
+            if !apps.is_empty() {
+                head.extend(words(&["and", "{path}", "!~", &format!("^(?:{})", apps.join("|"))]));
+            }
+        }
+        Some(block(head, vec![make(host.line, "respond", words(&["404"]))]))
     }
 
     /// `NAME` has HTTPS, and sends people there from port 80. `http://NAME` and `https://NAME` have only one of them.
@@ -395,10 +489,10 @@ impl<'a> Sites<'a> {
     /// A path without `/` at its start belongs below the folder of `ServerRoot`.
     pub fn path(&mut self, from: &Word) -> Word {
         if from.text.starts_with('/') {
-            return word(from, crate::value::plain(&from.text));
+            return word(from, crate::value::plain(&usual::clean(&from.text)));
         }
         match last(self.main, "serverroot") {
-            Some(root) => word(from, crate::value::plain(&format!("{}/{}", root.text.trim_end_matches('/'), from.text))),
+            Some(root) => word(from, crate::value::plain(&usual::clean(&format!("{}/{}", root.text, from.text)))),
             None => {
                 let text = format!("nothing says in which folder {} is", from.text);
                 self.wrong(from.at, text, format!("Write the whole path, such as /etc/apache2/{}", from.text));
@@ -619,6 +713,9 @@ impl<'a> Sites<'a> {
                 self.unused(&own);
             }
             lines.splice(start..start, first);
+            if let Some(line) = self.slashes(host, &lines[start..]) {
+                lines.insert(start, line);
+            }
             if std::mem::take(&mut self.asks) || every_site_asks {
                 // `{path}` becomes the file that was found, or the page of an error, before the answer goes out.
                 let about = &host.line.words[0];

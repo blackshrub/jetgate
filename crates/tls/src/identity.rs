@@ -1,5 +1,5 @@
 //! What logs and applications want to know about the certificate of a visitor, written the way openssl writes it.
-use crate::certificate::element;
+use crate::certificate::{element, expiry};
 use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use std::fmt::Write;
 
@@ -11,6 +11,8 @@ pub struct Identity {
     /// In hexadecimal digits, as is the fingerprint.
     pub serial: String,
     pub fingerprint: String,
+    /// The last second in which it is valid, counted from 1970.
+    pub until: Option<u64>,
 }
 
 /// The short names of what a name can consist of, by the bytes of their number.
@@ -54,6 +56,7 @@ impl Identity {
             issuer: name(issuer)?,
             serial: digits(serial).to_ascii_uppercase(),
             fingerprint: digits(digest(&SHA1_FOR_LEGACY_USE_ONLY, certificate).as_ref()),
+            until: expiry(certificate),
         })
     }
 }

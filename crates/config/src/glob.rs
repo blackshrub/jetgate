@@ -6,6 +6,13 @@ use std::{
 
 /// All files whose names fit, in the order of their names. A star stands for any part of a name, a question mark for one letter.
 pub fn find(base: &Path, pattern: &str) -> Vec<PathBuf> {
+    let mut found = paths(base, pattern);
+    found.retain(|path| path.is_file());
+    found
+}
+
+/// Expand the wildcards before checking what each path points to.
+pub(super) fn paths(base: &Path, pattern: &str) -> Vec<PathBuf> {
     let mut found = vec![if pattern.starts_with('/') { PathBuf::from("/") } else { base.to_owned() }];
     for part in Path::new(pattern).components() {
         let part = match part {
@@ -26,8 +33,21 @@ pub fn find(base: &Path, pattern: &str) -> Vec<PathBuf> {
         }
         found = next;
     }
-    found.retain(|path| path.is_file());
     found
+}
+
+/// Whether something new at this path is what the pattern finds, or a folder with the content of `source` brings that along.
+/// The folder around the path has to be there, without links in its name.
+pub fn would_find(pattern: &Path, path: &Path, source: Option<&Path>) -> bool {
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return false };
+    let (name, parts) = (name.to_string_lossy(), pattern.components().collect::<Vec<_>>());
+    let find = |base: &Path, parts: &[Component]| paths(base, &parts.iter().collect::<PathBuf>().to_string_lossy());
+    (1..parts.len()).any(|at| {
+        let rest = &parts[at + 1..];
+        fits(parts[at].as_os_str().as_encoded_bytes(), name.as_bytes())
+            && (rest.is_empty() || source.is_some_and(|source| find(source, rest).iter().any(|path| path.exists())))
+            && find(Path::new("/"), &parts[..at]).iter().any(|path| path.canonicalize().is_ok_and(|path| path == folder))
+    })
 }
 
 fn fits(pattern: &[u8], name: &[u8]) -> bool {
@@ -75,6 +95,21 @@ mod tests {
             ("*", "", true),
         ] {
             assert_eq!(fits(pattern.as_bytes(), name.as_bytes()), expected, "{pattern} {name}");
+        }
+        let here = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize().unwrap();
+        for (pattern, path, source, expected) in [
+            ("src/*.rs", "src/new.rs", None, true),
+            ("src/*.rs", "src/new.txt", None, false),
+            ("src/*.rs", "tests/new.rs", None, false),
+            ("src/../src/new.rs", "src/new.rs", None, true),
+            ("sr[a-c]/*.rs", "src/new.rs", None, true),
+            ("*/lib.rs", "new", None, false),
+            ("*/lib.rs", "new", Some("src"), true),
+            ("*/lib.rs", "new", Some("tests"), false),
+            ("new/*/matchers.rs", "new", Some("src/caddy"), true),
+        ] {
+            let source = source.map(|source| here.join(source));
+            assert_eq!(would_find(&here.join(pattern), &here.join(path), source.as_deref()), expected, "{pattern} {path} {source:?}");
         }
         assert_eq!(find(Path::new(env!("CARGO_MANIFEST_DIR")), "s*c/li?.rs"), [Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs")]);
     }

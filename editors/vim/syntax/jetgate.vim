@@ -32,8 +32,9 @@ syn keyword jetgateControl nextgroup=jetgateCondition skipwhite break else if
 
 " Words behind a directive.
 syn keyword jetgateOption contained as audience backup burst by check client every failures fails flags for from in issuer keep key of over param parents pass passes password pause per pick port queue renew root scope secret share slow-start split sticky tries until weight with within without
-" Also a directive. As a match it gives way to the keyword at the start of a line.
+" Also directives. As a match they give way to the keyword at the start of a line.
 syn match jetgateOption contained /\S\@1<!limit\S\@!/
+syn match jetgateOption contained /\S\@1<!except\S\@!/
 syn keyword jetgateSwitch contained all always any default never none off on private unlimited
 syn keyword jetgateTest contained and exists file folder is not or program
 syn match jetgateQuantity contained /\S\@1<!-\?\d\+\%(\.\d\+\)\?\%(\%(ms\|[smhdwMy]\)\%(\d\+\%(ms\|[smhdwMy]\)\)*\|[kKmMgGtT][bB]\?\|%\|r\?\/[smhd]\)\?\ze[,;}]\?\S\@!/
@@ -44,7 +45,7 @@ syn match jetgateAddress contained /\S\@1<!\%(\x*:[0-9A-Fa-f:]*:\)\@=[0-9A-Fa-f:
 syn match jetgateEscape contained /\\[{"'\\]/
 syn match jetgateOwnValue contained /{[A-Za-z_][A-Za-z0-9_-]*}/
 syn match jetgateValue contained /{\%(host\|path\|path\.raw\|uri\|query\|?query\|?\|method\|scheme\|https\|protocol\|request\|request\.size\|id\|client\|client\.network\|client\.port\|client\.country\|client\.country-name\|client\.continent\|client\.region\|client\.region-name\|client\.city\|client\.postcode\|client\.time-zone\|client\.latitude\|client\.longitude\|client\.network-number\|client\.network-owner\|peer\|forwarded-for\|user\|signed\|signed\.until\|server\.address\|port\|front\.address\|front\.port\|front\.client\|front\.client\.port\|server\.name\|site\|file\|script\|script\.rest\|root\|root\.real\|status\|sent\|sent\.body\|seconds\|time\|time\.iso\|time\.unix\|connection\|connection\.requests\|app\|app\.port\|app\.address\|app\.status\|app\.seconds\|app\.connect\|app\.head\|app\.size\|cache\|tls\|tls\.cipher\|tls\.name\|tls\.group\|tls\.quantum\|tls\.resumed\|tls\.early\|tls\.client\|tls\.client\.name\|tls\.client\.issuer\|tls\.client\.serial\|tls\.client\.print\|http2\|http3\|version\|process\)}/
-syn match jetgateValue contained /{\%(header\|cookie\|query\|answer\|app\.header\|login\|token\|token-header\|ask\|defined\)\.[^[:blank:]{}]\+}/
+syn match jetgateValue contained /{\%(header\|cookie\|query\|answer\|app\.header\|login\|token\|header-lines\|token-header\|ask\|defined\)\.[^[:blank:]{}]\+}/
 syn match jetgateValue contained /{[1-9]}/
 
 syn match jetgatePattern /\S\@1<!!\?\~\*\?\%([[:blank:]]\+["']\@!\%({[^[:blank:]{}]*}\|[^[:blank:]{}]\|[{}]\S\@=\)\{-1,}\|["']\@!\%({[^[:blank:]{}]*}\|[^[:blank:]{}]\|[{}]\S\@=\)\{-}\)\ze[,;}]\?\S\@!/ contains=jetgatePatternSign

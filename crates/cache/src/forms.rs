@@ -122,7 +122,7 @@ impl Forms {
     }
 
     /// Adds a form. If somebody was quicker, that one stays.
-    pub fn add(&self, which: Which, bytes: Vec<u8>, mut room: Room) {
+    pub fn add(&self, which: Which, bytes: Vec<u8>, room: Room) {
         room.shrink(bytes.len() as u64 + FORMS);
         let form = Form { bytes: bytes.into(), _room: room };
         if self.made[which.kind][usize::from(which.is_better)].set(form).is_ok() {

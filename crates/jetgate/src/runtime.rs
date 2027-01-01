@@ -376,10 +376,14 @@ pub struct Runtime {
     ring: RawFd,
 }
 
+/// So many results the kernel can lay down at once. The rest waits in a list of its own until the next call. In the tests it soon comes to that.
+const RESULTS: u32 = if cfg!(test) { 256 } else { 2048 };
+
 /// A ring as the workers need it.
 pub fn ring() -> io::Result<IoUring> {
     let mut builder = IoUring::builder();
-    builder.setup_single_issuer().setup_defer_taskrun().setup_submit_all().setup_cqsize(2048);
+    // With the flag a worker also hears what has come while some of its tasks go on and on. Otherwise only a call that waits does.
+    builder.setup_single_issuer().setup_defer_taskrun().setup_taskrun_flag().setup_submit_all().setup_cqsize(RESULTS);
     builder.build(256)
 }
 
@@ -476,10 +480,14 @@ pub fn run(listen: Listen, start: impl FnOnce() -> io::Result<()>) -> io::Result
         runtime.resume();
         runtime.look_at_clocks();
         while let Some(event) = completions.next() {
-            runtime.has_more.set(!completions.is_empty());
+            // What had no place comes with the next call, and nobody has seen it yet.
+            runtime.has_more.set(!completions.is_empty() || submissions.cq_overflow());
             runtime.complete(event.user_data(), event.result(), event.flags());
         }
-        runtime.rest();
+        // The buffers of such results are full, and nobody has counted them.
+        if !submissions.cq_overflow() {
+            runtime.rest();
+        }
     }
 }
 
@@ -1471,6 +1479,35 @@ pub mod tests {
         assert_eq!(in_both(answer_all), [true; 2]);
     }
 
+    /// More results at once than the kernel can lay down. The last ones wait with it and must neither be missed by those who ask for all that it
+    /// has told, nor lose their bytes when the worker rests in the same round.
+    #[test]
+    fn results_that_found_no_place_come_whole() {
+        async fn answers() -> usize {
+            let (mut other, own) = UnixStream::pair().unwrap();
+            // One for each place. They take no buffer.
+            let first: Vec<_> = (0..RESULTS).map(|_| own.try_clone().unwrap()).collect();
+            let to_read = |own: &UnixStream| Ask::Ready { descriptor: own.as_raw_fd(), events: libc::POLLIN };
+            let asked: Vec<_> = first.iter().map(|own| here().ask(to_read(own), Keep::Nothing)).collect();
+            let mut last: Vec<_> = (0..8).map(|_| pair()).collect();
+            last.iter().for_each(|(_, own)| own.receive_later());
+            // The kernel takes only so many requests with one call, and has to know of all before the first byte comes.
+            while !here().queue.borrow().is_empty() {
+                give_way().await;
+            }
+            other.write_all(b"All").unwrap();
+            last.iter_mut().for_each(|(other, _)| other.write_all(b"What?").unwrap());
+            here().rest_soon();
+            for asked in asked {
+                asked.once().await.unwrap();
+            }
+            all_heard().await;
+            let has_come = |own: &Socket| matches!(own.poll_receive(), Poll::Ready(Ok(part)) if part[..] == b"What?"[..]);
+            poll_fn(|_| Poll::Ready(last.iter().filter(|(_, own)| has_come(own)).count())).await
+        }
+        assert_eq!(in_both(answers), [8; 2]);
+    }
+
     #[test]
     fn many_handshakes_at_once_do_not_wait_for_a_round_each() {
         const MANY: usize = 10 * FEW_HEAVY;
@@ -1522,28 +1559,54 @@ pub mod tests {
     }
 
     #[test]
+    fn what_comes_in_is_heard_while_another_task_goes_on_and_on() {
+        async fn listen() -> usize {
+            let (mut other, own) = pair();
+            let is_heard = Rc::new(Cell::new(false));
+            let heard = is_heard.clone();
+            here().spawn(async move {
+                own.receive().await.unwrap();
+                heard.set(true);
+            });
+            give_way().await;
+            give_way().await;
+            other.write_all(b"Hello").unwrap();
+            let mut rounds = 0;
+            while !is_heard.get() && rounds < 200 {
+                // The kernel gets something to do in each round, as when a long answer is compressed and sent.
+                here().spawn(sleep(Duration::from_secs(60)));
+                give_way().await;
+                rounds += 1;
+            }
+            rounds
+        }
+        for rounds in in_both(listen) {
+            assert!(rounds < 10, "{rounds}");
+        }
+    }
+
+    #[test]
     fn what_comes_in_is_heard_between_long_heads() {
         async fn begin_all() -> usize {
-            let begun = Rc::new(Cell::new(0));
+            let (begun, (other, own)) = (Rc::new(Cell::new(0)), pair());
+            let other = Rc::new(RefCell::new(other));
             for _ in 0..100 {
-                let begun = begun.clone();
+                let (begun, other) = (begun.clone(), other.clone());
                 here().spawn(async move {
                     Turn::to_begin_long().await;
                     thread::sleep(Duration::from_millis(2));
                     begun.set(begun.get() + 1);
+                    // Not from another thread: on a busy machine that could begin much later.
+                    if begun.get() == 10 {
+                        other.borrow_mut().write_all(b"What?").unwrap();
+                    }
                 });
             }
-            let (mut other, own) = pair();
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(20));
-                other.write_all(b"What?").unwrap();
-                other
-            });
             own.receive().await.unwrap();
             begun.get()
         }
         for before in in_both(begin_all) {
-            assert!(before < 50, "{before} of 100");
+            assert!((10..15).contains(&before), "{before} of 100");
         }
     }
 

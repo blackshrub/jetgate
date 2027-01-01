@@ -87,6 +87,9 @@ use HTTPS with [a certificate that jetgate makes itself](certificates.md#names-i
 Use `udp://` for [UDP services](udp.md) that
 forward datagrams.
 
+`listen unix:/run/jetgate/shop.sock` opens a Unix socket for programs on the same machine. Every user who can enter its folder can connect,
+so the permissions of the folder decide who may use it. The folder has to exist before jetgate starts.
+
 When several sites match, jetgate looks for an exact name first, then the longest matching suffix (`*.example.com`), then the longest
 matching prefix (`www.example.*`). It tries patterns in file order before falling back to the site that matches every name. If no site
 matches, jetgate returns 421.
@@ -171,6 +174,13 @@ example.com {
 
 - **Paths with `..`:** if the path in this header contains `..`, also in the form `%2e%2e`, the client receives 404, as with nginx. A file
   name from a request can therefore not lead out of the folder. The application must still check which files a client may have.
+- **Headers of the application:** each `Set-Cookie` reaches the client, whatever the path returns. `Content-Type`, `Content-Disposition`,
+  `Cache-Control` and `Expires` apply to the file. If the path leads to another application, the values that it sends itself come first.
+  Only a `Cache-Control` with `private`, `no-store` or `no-cache` from the first application stays beside them. If the path returns an
+  error such as 404, the response does not receive these four headers.
+- **Your own `header` lines** for the path replace or remove those four headers too. With `header Content-Type text/csv` the file leaves
+  with this type, whatever the application has said. Only a `Cache-Control` with `private`, `no-store` or `no-cache` stays beside your
+  line, so that a cache never gives the file of one client to another.
 - **Applications of others:** with `cache-ignore X-Accel-Redirect`, jetgate sends the response of the application and does not follow the
   header. In files of nginx, `proxy_ignore_headers X-Accel-Redirect` does the same.
 
@@ -214,6 +224,7 @@ conditions, addresses and log formats, including inside quotation marks. Run `je
 | | `{method}`, `{scheme}`, `{protocol}`, `{https}`, `{http2}`, `{http3}` | For example `GET`, `https` and `HTTP/2.0`. The last three are `on`, `h2` and `h3`, or nothing |
 | | `{request}`, `{request.size}`, `{id}` | The first line of the request, its size in bytes, and its own number with 32 characters |
 | | `{header.user-agent}`, `{cookie.session}`, `{query.page}` | A header, a cookie and a field of the query by name |
+| | `{header-lines.x-role}` | Every line of this header in its order, with a line break after each one. An empty header gives one line break, a missing one gives nothing. `is guest` asks each line by itself, and so does the pattern `(?m)^guest$` |
 | | `{1}` to `{9}` | What the round brackets of the last pattern have matched. `(?<year>[0-9]+)` names it `{year}` |
 | Visitor | `{client}`, `{client.port}`, `{client.network}` | The address, its port, and the address reduced to its network of 64 bits for IPv6 |
 | | `{client.country}`, `{client.country-name}`, `{client.continent}`, `{client.region}`, `{client.region-name}`, `{client.city}`, `{client.postcode}` | For example `ID`, `Indonesia`, `AS`, `JK`, the name of this region, the city and the postcode. This row and the next one require the line `countries` |

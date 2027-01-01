@@ -227,6 +227,10 @@ pub fn check_request(fields: &mut Fields, extended_connect: bool) -> Result<Opti
         if method != b"CONNECT" && protocol.is_some() {
             return Err(Invalid(":protocol without CONNECT"));
         }
+        // What follows is no body, and an application would take the start of the next request for it.
+        if protocol.is_some() && length.is_some() {
+            return Err(Invalid("content-length with :protocol"));
+        }
         // It stands for the whole server, and there is nothing else to ask about that.
         if path == b"*" && method != b"OPTIONS" {
             return Err(Invalid("wrong :path"));
@@ -349,9 +353,13 @@ pub(crate) fn is_secret(name: &[u8]) -> bool {
 }
 
 /// Only digits: others read a sign or a space in their own way.
+/// As many digits as in HTTP/1.1. The head is written and read again in that form, which would fail with more of them.
 fn number(text: &[u8]) -> Option<u64> {
     let digit = |c: &u8| c.is_ascii_digit().then(|| u64::from(c - b'0'));
-    text.iter().try_fold(0u64, |number, c| number.checked_mul(10)?.checked_add(digit(c)?)).filter(|_| !text.is_empty())
+    if !(1..=18).contains(&text.len()) {
+        return None;
+    }
+    text.iter().try_fold(0, |number, c| Some(number * 10 + digit(c)?))
 }
 
 #[cfg(test)]
@@ -408,7 +416,7 @@ mod tests {
     #[test]
     fn takes_good_requests() {
         assert_eq!(check(&[GET]), Ok(None));
-        assert_eq!(check(&[GET, &[("content-length", "18446744073709551615"), ("te", "trailers")]]), Ok(Some(u64::MAX)));
+        assert_eq!(check(&[GET, &[("content-length", "999999999999999999"), ("te", "trailers")]]), Ok(Some(999_999_999_999_999_999)));
         assert_eq!(check(&[GET, &[("host", "A.example"), ("x", "a\tb \u{e4}"), ("y", "")]]), Ok(None));
         assert_eq!(check(&[&[(":method", "GET"), (":scheme", "https"), (":path", "/"), ("host", "a.example")]]), Ok(None));
         assert_eq!(check(&[&[(":method", "OPTIONS"), (":scheme", "https"), (":path", "*"), (":authority", "a")]]), Ok(None));
@@ -419,6 +427,9 @@ mod tests {
     #[test]
     fn refuses_bad_requests() {
         assert!(check_request(&mut fields(&[CHAT]), false).is_err());
+        for length in ["0", "28"] {
+            assert!(check(&[CHAT, &[("content-length", length)]]).is_err(), "a WebSocket with a body of {length}");
+        }
         for i in 0..GET.len() {
             let rest = [&GET[..i], &GET[i + 1..]].concat();
             assert!(check(&[&rest]).is_err(), "without {}", GET[i].0);
@@ -464,6 +475,8 @@ mod tests {
             ("content-length", "+1"),
             ("content-length", "1,1"),
             ("content-length", "18446744073709551616"),
+            ("content-length", "1000000000000000000"),
+            ("content-length", "0000000000000000001"),
         ] {
             assert!(check(&[&instead(name, value)]).is_err(), "{name:?} {value:?}");
         }

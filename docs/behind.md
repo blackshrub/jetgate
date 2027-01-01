@@ -48,11 +48,41 @@ example.com {
 jetgate reads addresses from right to left and stops at the first one outside the list of trusted servers. It ignores entries added by
 the client. For a CDN that sends a single address, use `trust 192.0.2.0/24 from X-Real-IP` with the CDN's address range.
 
-List only your own servers, and not a network that also contains clients. If a client's address is trusted, jetgate accepts the entry
+Each of these servers has to add the address of its client to the end of the header, or replace the header. List only your own servers, and not
+a network that also contains clients. If a client's address is trusted, jetgate accepts the entry
 before it, which this client may have invented. If you cannot avoid such a network, add `last`, and only the last address in the header
 counts. This requires that a single server sits between the clients and jetgate.
 
-These trusted proxies also report the protocol the client used. If a proxy terminates TLS and sends `X-Forwarded-Proto: https`,
+**Public addresses only:** a CDN serves clients on the internet, and none of them has a private address. With `public`, jetgate ignores a
+private address that such a server names.
+
+```jetgate
+example.com {
+  listen 10.0.0.5:8080
+  trust 192.0.2.0/24 from X-Forwarded-For public
+  app 127.0.0.1:3000
+}
+```
+
+jetgate stops reading at the private address, and the client is then the server that named it. Keep this in mind for rules such as
+`allow 10.0.0.0/8` if that server has a private address itself. Private addresses are `10.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16`,
+`172.16.0.0/12`, `192.168.0.0/16` and all IPv6 addresses outside `2000::/3`.
+
+If a load balancer of your own also passes on clients from your network, name it after `except`. It is then trusted as well, and may name
+private addresses:
+
+```jetgate
+example.com {
+  listen 10.0.0.5:8080
+  trust 192.0.2.0/24 from X-Forwarded-For public except 10.0.0.8
+  app 127.0.0.1:3000
+}
+```
+
+If a server belongs to a network before `from` and to one after `except`, the smaller of the two networks decides.
+The exception does not apply to a load balancer whose address only the CDN has named, because that address may be invented.
+
+Trusted servers also report the protocol the client used. If a proxy terminates TLS and sends `X-Forwarded-Proto: https`,
 jetgate treats the request as HTTPS for the application, cache, sign-in and HTTPS redirect. jetgate ignores this header from other
 sources. The line `trust ... from proxy` alone does not authorize it because a proxy that passes connections through unchanged cannot
 verify the header. A site that requires client certificates returns 403 when the proxy terminates TLS, since the certificate stays
@@ -124,6 +154,9 @@ example.com {
 }
 ```
 
+The request headers `Expect` and `Trailer` end at jetgate. It sends `100 Continue` to the client itself, so the application never has to wait
+for a body or refuse one in advance.
+
 Use [`app-proxy`](applications.md#source-address-and-proxy-protocol) if your application expects the PROXY protocol. This also works
 [without HTTP](tcp.md#client-address-for-the-application).
 
@@ -147,6 +180,8 @@ The following values can be used in every line, including those for logs:
 | `trust none from proxy` | No server is accepted. The address that was sent remains available as `{front.client}`. |
 | `trust 10.0.0.0/8 from X-Forwarded-For` | The servers whose entries in this header and in `X-Forwarded-Proto` are accepted. |
 | `trust 10.0.0.0/8 from X-Forwarded-For last` | The same, but only the last address in the header is that of the client, even if it is one of these servers. |
+| `trust 192.0.2.0/24 from X-Forwarded-For public` | The same as without `public`, but private addresses in the header do not count. |
+| `trust 192.0.2.0/24 from X-Forwarded-For public except 10.0.0.8` | The server after `except` is trusted too, and may name private addresses. |
 
 ## Migrating from nginx
 

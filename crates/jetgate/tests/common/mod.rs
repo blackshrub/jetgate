@@ -14,12 +14,18 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
-    os::{fd::AsRawFd, unix::process::CommandExt},
+    os::{
+        fd::AsRawFd,
+        unix::{fs::PermissionsExt, process::CommandExt},
+    },
     path::{Path, PathBuf},
     process::{self, Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{
+            AtomicBool, AtomicU32,
+            Ordering::{self, Relaxed},
+        },
     },
     thread,
     time::{Duration, Instant},
@@ -666,18 +672,53 @@ pub fn guarded(address: impl std::fmt::Display) -> String {
     format!("example.org {{\nlisten 127.0.0.1:0\nrules on own.conf\napp http://{address}\n}}\n")
 }
 
+/// An operator of a rule that asks a program. It needs a while to say whether a value is good.
+pub fn slow_look(name: &str) -> String {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("look.sh"), "#!/bin/sh\nsleep 0.1\n[ \"$1\" = good ] && echo 1 || echo 0\n").unwrap();
+    fs::set_permissions(folder.join("look.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    format!("@inspectFile {}", folder.join("look.sh").display())
+}
+
+/// How long somebody else waits for `/free` in the middle, while some do this all the time. The server has one worker.
+pub fn others_wait_while(server: &Server, busy: impl Fn(&AtomicBool) + Sync) -> Duration {
+    let is_over = AtomicBool::new(false);
+    thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| busy(&is_over));
+        }
+        thread::sleep(Duration::from_millis(100));
+        let mut times: Vec<_> = (0..15)
+            .map(|_| {
+                let begin = Instant::now();
+                has(&ask(server, "/free", "Connection: close\r\n"), &["HTTP/1.1 200 "]);
+                thread::sleep(Duration::from_millis(5));
+                begin.elapsed()
+            })
+            .collect();
+        is_over.store(true, Relaxed);
+        times.sort_unstable();
+        times[times.len() / 2]
+    })
+}
+
 /// Starts a server that finds this state of the OWASP rules, and the newer ones with the version 4.99.0.
 pub fn newer_rules(address: impl std::fmt::Display, state: &str) -> Server {
+    newer_rules_beside(&guarded(address), "SecResponseBodyAccess On\n", state)
+}
+
+/// The same with a configuration and a file `own.conf` of its own.
+pub fn newer_rules_beside(config: &str, own_rules: &str, state: &str) -> Server {
     let own = Path::new(env!("CARGO_MANIFEST_DIR")).join("../firewall/crs");
     let rules = fs::read_dir(own.join("rules")).unwrap().map(|file| format!("rules/{}", file.unwrap().file_name().to_str().unwrap()));
-    let mut files =
-        vec![("state/rules/state".to_owned(), state.to_owned()), ("own.conf".to_owned(), "SecResponseBodyAccess On\n".to_owned())];
+    let mut files = vec![("state/rules/state".to_owned(), state.to_owned()), ("own.conf".to_owned(), own_rules.to_owned())];
     for name in ["crs-setup.conf.example".to_owned(), "jetgate.conf".to_owned()].into_iter().chain(rules) {
         let more = if name == "jetgate.conf" { NEWER } else { "" };
         files.push((format!("state/rules/4.99.0/{name}"), fs::read_to_string(own.join(&name)).unwrap() + more));
     }
     let files: Vec<_> = files.iter().map(|(name, text)| (&**name, &**text)).collect();
-    Server::with(&guarded(address), &files)
+    Server::with(config, &files)
 }
 
 /// The state in which the newer rules are on trial since now.

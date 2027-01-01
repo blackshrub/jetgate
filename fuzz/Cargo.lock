@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "certificates"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aws-lc-rs",
  "rustls",
@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "cluster"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aws-lc-rs",
 ]
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "compress"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "brotli",
  "zlib-rs",
@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "dav"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "dunce"
@@ -164,7 +164,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "fastcgi"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "find-msvc-tools"
@@ -225,11 +225,11 @@ dependencies = [
 
 [[package]]
 name = "grpcweb"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "http"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -512,7 +512,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tls"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aws-lc-rs",
  "rustls",
@@ -521,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "tokens"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aws-lc-rs",
 ]

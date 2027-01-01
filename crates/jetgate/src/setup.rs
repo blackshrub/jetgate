@@ -171,6 +171,8 @@ pub struct Lines {
     pub filled: Vec<(String, Text, bool)>,
     /// Headers of an application's answer that end here.
     pub dropped: Dropped,
+    /// The same without those of `hide`, which is meant for the application behind this address and not for one that leads here.
+    pub dropped_for_own: Dropped,
     /// Headers of a request that the application does not get, or gets as we write them.
     pub replaced: Names,
     pub added: Vec<u8>,
@@ -180,6 +182,10 @@ pub struct Lines {
     /// Somebody wants to know the header lines of the answer afterwards, or those of the application's.
     pub wants_answer: bool,
     pub wants_reply: bool,
+    /// A condition on storing a response reads its status or one of its visible headers.
+    pub cache_reads_answer: bool,
+    /// The rules read the answers of an application.
+    pub reads_answers: bool,
     /// What is dropped from an answer if the visitor has it already.
     pub dropped_if_known: Dropped,
     /// The number of the store for the answers of the application, and how they are kept there.
@@ -337,6 +343,7 @@ impl Lines {
         if settings.expires.is_some() {
             ["expires", "cache-control"].into_iter().for_each(|name| ready.dropped.add(name, false));
         }
+        ready.dropped_for_own = ready.dropped.clone();
         settings.hidden.iter().for_each(|name| ready.dropped.add(name.clone(), true));
         // What an application says about its own ports would lead visitors past this server.
         if site.tls.http3 {
@@ -390,10 +397,10 @@ impl Lines {
             || later.iter().any(|value| matches!(value, Value::Answer(_) | Value::Map(_)));
         // A page for everybody is asked for as it is, and gets smaller here. The rules would have to unpack an answer that is
         // compressed, and nothing can be replaced or filled in.
-        let is_read = settings.rules.is_some_and(|rules| firewalls[rules].firewall.program.settings.response_body);
+        ready.reads_answers = settings.rules.is_some_and(|rules| firewalls[rules].firewall.program.settings.response_body);
         let is_filled_in = settings.includes.as_ref().is_some_and(|includes| includes.of_apps);
         if settings.cache.store.is_some() && gets_smaller
-            || is_read
+            || ready.reads_answers
             || !settings.replace.is_empty()
             || settings.recode.is_some()
             || is_filled_in
@@ -406,6 +413,8 @@ impl Lines {
         ready.parts = keeping_parts(settings, &config.caches);
         ready.keeps_personal = settings.cache.key.iter().flat_map(Text::values).any(|value| !is_of_address(value, &config.maps, 4));
         let left_out = if ready.cache.is_some() { &settings.cache.leave_out[..] } else { &[] };
+        ready.cache_reads_answer =
+            left_out.iter().flat_map(Text::values).any(|value| matches!(value, Value::Status | Value::Answer(_) | Value::Map(_)));
         let later = later.into_iter().chain(left_out.iter().flat_map(Text::values));
         ready.wants_reply = later.into_iter().any(|value| matches!(value, Value::AppHeader(_) | Value::Map(_)));
         ready.left_out = left_out.iter().filter(|text| !text.values().any(comes_later)).cloned().collect();
@@ -477,6 +486,8 @@ impl Judge {
         if set.responses == Some(true) {
             // A long page leaves after its start is judged. Otherwise nobody would get it.
             text += "SecResponseBodyLimitAction ProcessPartial\n";
+            // A client can often choose in which of these forms it gets a page. A file of the administrator may name others.
+            text += "SecResponseBodyMimeType text/plain text/html text/xml application/xml application/json +xml +json null\n";
         }
         // An exception only counts for rules behind it.
         text += &config::allowed::rules(&set.allowed, FIRST_EXCEPTION);
@@ -596,7 +607,7 @@ fn stream_name(stream: &model::Stream) -> &str {
 fn same_counter(config: &Config, number: usize, before: &Config) -> Option<usize> {
     let wanted = &config.counters[number];
     if !wanted.name.starts_with("line ") {
-        return before.counters.iter().position(|old| old == wanted);
+        return before.counters.iter().position(|old| old.is_like(wanted));
     }
     let fits = |other: &model::Counter| other.name.starts_with("line ") && (&other.key, other.rate) == (&wanted.key, wanted.rate);
     let place = config.counters[..number].iter().filter(|other| fits(other)).count();
@@ -632,9 +643,9 @@ impl Live {
             // The pages of a block are alike in all its cases, and it comes before them.
             let same = if area.block == area.number { same } else { ready[area.block].smaller.as_ref() };
             let smaller = Smaller::new(&area.settings.compress, &learner, same);
-            let Settings { trust, trust_header, trust_last, trust_front, .. } = &*area.settings;
+            let Settings { trust, trust_header, trust_last, trust_private, trust_front, .. } = &*area.settings;
             let next = trusted.len();
-            let trust = *trusted.entry((trust, trust_header, trust_last, trust_front)).or_insert(next);
+            let trust = *trusted.entry((trust, trust_header, trust_last, trust_private, trust_front)).or_insert(next);
             let alike = shared.entry((site.area.number, Arc::as_ptr(&area.settings))).or_default();
             let lines = match alike.iter().find(|(fcgi, _)| *fcgi == area.fcgi()) {
                 Some((_, lines)) => lines.clone(),
@@ -657,13 +668,13 @@ impl Live {
         // With another key every visitor has another number, and what was counted under the old one says nothing.
         let same_key = before.filter(|before| mates::have_same_key(before.mates.as_ref(), mates.as_ref()));
         let counters = config.counters.iter().enumerate().map(|(number, counter)| {
-            let before = if counter.rate == 0 { before } else { same_key };
+            let before = if counter.rate.is_none() { before } else { same_key };
             let same = before.and_then(|before| Some(before.counters[same_counter(&config, number, &before.config)?].clone()));
             let new = || match &mates {
-                Some(mates) if counter.rate > 0 => Counter::shared(counter.rate, mates.secret),
-                _ => Counter::new(counter.rate),
+                Some(mates) if counter.rate.is_some() => Counter::shared(counter.rate, counter.burst, mates.secret),
+                _ => Counter::new(counter.rate, counter.burst),
             };
-            same.unwrap_or_else(|| Arc::new(new()))
+            same.inspect(|same| same.allow(counter.burst)).unwrap_or_else(|| Arc::new(new()))
         });
         let stores = config.caches.iter().map(|store| {
             let same = before.and_then(|before| Some(&before.stores[before.config.caches.iter().position(|old| old.name == store.name)?]));
@@ -678,13 +689,15 @@ impl Live {
         });
         let depots = places.collect();
         let machine = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_owned();
-        let mut ports = Ports::new(&config, base, place)?;
+        // Another server still has the certificates when this one takes over from it.
+        let is_strict = is_check || before.is_none() && crate::handover::takes_over();
+        let mut ports = Ports::new(&config, base, place, before.map(|before| &before.ports), is_strict)?;
         let atlas = Atlas::new(&config, base, before.map(|before| &before.atlas))?;
         ports.read.extend(atlas.read());
         let lookup = before.map(|before| before.lookup.clone()).unwrap_or_default();
         let found = lookup.add(&config);
         // The last step, because it cannot be taken back.
-        let logs_before = before.map_or(&[][..], |before| &before.logs);
+        let logs_before = before.map(|before| &before.logs[..]);
         let mut logs = Vec::new();
         for log in &config.logs {
             let path = base.join(&log.path);
@@ -704,16 +717,19 @@ impl Live {
             }
             stream_logs.push(own);
         }
-        let mut open = |path, mode| records::place(path, mode, &mut logs, logs_before);
-        let rule_logs: Result<_, _> = config.rule_logs.iter().map(|path| open(base.join(path), records::MODE)).collect();
+        let rule_logs = config.rule_logs.iter().map(|path| records::place(base.join(path), records::MODE, &mut logs, logs_before));
+        let rule_logs: Result<_, _> = rule_logs.collect();
         let rule_logs = rule_logs?;
         let (mut rule_notes, mut noted) = (Vec::new(), HashSet::new());
         let records = firewalls.iter().enumerate().map(|(number, judge)| {
             let program = &judge.firewall.program;
-            let (target, trouble) = Target::named(program, base, |path, mode| match is_check {
+            let (mut target, mut trouble) = Target::named(program, base, |path, mode| match is_check {
                 true => log::can_write(&path).map(|()| None).map_err(|e| log::trouble(&path, &e)),
-                false => open(path, mode).map(Some),
+                false => records::place(path, mode, &mut logs, logs_before).map(Some),
             });
+            if let Some(closed) = target.log.map(|log| &logs[log]).filter(|log| log.is_closed()) {
+                (target.log, trouble) = (None, closed.note.clone());
+            }
             // Those behind them are the same sets with the rules before.
             for note in program.notes.iter().chain(&trouble).filter(|_| number < config.rules.len()) {
                 // Many sites may share a file, or have one of their own with the same line in it.
@@ -725,6 +741,9 @@ impl Live {
             target
         });
         let records = records.collect();
+        // Several formats may share a file, and the rules have named theirs.
+        let closed = logs.iter().filter_map(|log| log.note.clone()).filter(|note| noted.insert(note.clone()));
+        rule_notes.extend(closed.map(|note| (At::default(), note)));
         let temporary = base.join(config.temporary.as_deref().unwrap_or(Path::new("/var/tmp"))).into();
         let tokens = blocks(&config).into_iter().filter_map(|(_, area)| area.settings.token.as_deref());
         let rules = || blocks(&config).into_iter().filter_map(|(_, area)| area.settings.sign_in.as_ref());
@@ -957,7 +976,7 @@ impl Setup {
 
     /// What lies at a place in the file system. Nothing stands against links unless there is a rule.
     pub fn look(&self, path: &[u8], rule: Option<Rule>, is_drive: bool) -> Rc<Entry> {
-        self.files.look(path, rule, is_drive, &self.live.shelf)
+        self.files.look(path, rule, is_drive, &self.live.shelf, &self.live.config.read)
     }
 
     /// A store of pages, and those of them that this worker holds.
@@ -1076,7 +1095,8 @@ impl Setup {
             // The files were read before this configuration was taken.
             (how, shown) => {
                 let known = self.live.ports.clients.get(shown).and_then(|known| known.get(how)?.clone());
-                known.unwrap_or_else(tls::Client::known)
+                // Without the files, nobody knows whom to trust.
+                known.unwrap_or_else(tls::Client::nobody)
             }
         }
     }

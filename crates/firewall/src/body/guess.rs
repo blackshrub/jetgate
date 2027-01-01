@@ -87,6 +87,46 @@ pub fn in_utf8(body: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(text.into_bytes())
 }
 
+/// The text of an answer with its letters where ASCII has them. Some applications let a client choose how the answer is written. In UTF-16 and UTF-32
+/// the letters of ASCII have zeros beside them, and no other text has any.
+pub fn in_ascii(text: &[u8]) -> Cow<'_, [u8]> {
+    if memchr::memchr(0, text).is_some() {
+        return text.iter().copied().filter(|&byte| byte != 0).collect::<Vec<_>>().into();
+    }
+    // The blank of EBCDIC is the sign for "at" in ASCII, and its letters are no UTF-8.
+    let is_on_mainframes = || str::from_utf8(text).is_err_and(|e| e.error_len().is_some()) && text.contains(&0x40);
+    if memchr::memchr(b' ', text).is_none() && is_on_mainframes() {
+        return text.iter().map(|&byte| of_mainframe(byte)).collect::<Vec<_>>().into();
+    }
+    text.into()
+}
+
+/// A sign of EBCDIC in ASCII, as far as all its versions agree on it.
+fn of_mainframe(byte: u8) -> u8 {
+    const SIGNS: [(u8, &[u8]); 16] = [
+        (0x05, b"\t"),
+        (0x15, b"\n"),
+        (0x25, b"\n"),
+        (0x40, b" "),
+        (0x4b, b".<(+"),
+        (0x50, b"&"),
+        (0x5b, b"$*);"),
+        (0x60, b"-/"),
+        (0x6b, b",%_>?"),
+        (0x7a, b":#@'=\""),
+        (0x81, b"abcdefghi"),
+        (0x91, b"jklmnopqr"),
+        (0xa2, b"stuvwxyz"),
+        (0xc1, b"ABCDEFGHI"),
+        (0xd1, b"JKLMNOPQR"),
+        (0xe2, b"STUVWXYZ"),
+    ];
+    match byte {
+        0xf0..=0xf9 => byte - 0xc0,
+        _ => SIGNS.iter().find_map(|(first, signs)| signs.get(usize::from(byte.checked_sub(*first)?)).copied()).unwrap_or(b'.'),
+    }
+}
+
 fn lossy(body: &[u8]) -> Cow<'_, [u8]> {
     match String::from_utf8_lossy(body) {
         Cow::Borrowed(_) => Cow::Borrowed(body),
@@ -234,6 +274,29 @@ pub fn parameter<'a>(line: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_is_read_in_every_encoding_that_a_client_can_choose() {
+        let text = "You have an error in your SQL syntax; near '1' at line 20 (a*b), <B>x=3</B>";
+        let wide = |unit: fn(u32) -> Vec<u8>| text.chars().flat_map(|letter| unit(letter.into())).collect::<Vec<_>>();
+        let forms = [
+            wide(|unit| (unit as u16).to_le_bytes().into()),
+            wide(|unit| (unit as u16).to_be_bytes().into()),
+            wide(|unit| unit.to_le_bytes().into()),
+            wide(|unit| unit.to_be_bytes().into()),
+        ];
+        for form in &forms {
+            assert_eq!(String::from_utf8_lossy(&in_ascii(form)), text);
+        }
+        // The same words as a program in Java writes them in IBM037.
+        let words = b"\xe8\x96\xa4\x40\x88\x81\xa5\x85\x40\x81\x95\x40\x85\x99\x99\x96\x99\x7a\x40\x4d\xf1\x5d\x25\x4c\x81\x6e\x7d\x5e";
+        assert_eq!(String::from_utf8_lossy(&in_ascii(words)), "You have an error: (1)\n<a>';");
+        for same in ["", "ann@example.org", "Größe: 5 m²", "价格@店", "{\"a\":1}"] {
+            assert!(matches!(in_ascii(same.as_bytes()), Cow::Borrowed(text) if text == same.as_bytes()), "{same}");
+        }
+        // Cut in the middle of a letter.
+        assert!(matches!(in_ascii(&"a@é".as_bytes()[..3]), Cow::Borrowed(_)));
+    }
 
     #[test]
     fn a_put_to_the_name_of_a_file_stores_it() {

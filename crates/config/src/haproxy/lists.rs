@@ -7,6 +7,7 @@ pub const PROTOCOLS: &str = "HTTP/1.1, HTTP/2 and HTTP/3 are on without these li
 pub const LOG: &str = "The lines of the log have a form of their own here, without these lines";
 pub const FAILURES: &str = "When a server fails, the next one gets the request at once, without these lines";
 pub const NUMBERS: &str = "\"jetgate apps\" and the metrics say how the servers are, in place of these lines";
+pub const STATS: &str = "The address of the statistics page answers 404 here. \"jetgate apps\" and the metrics say how the servers are";
 pub const ERRORS: &str = "jetgate has error pages of its own, in place of these lines";
 pub const CHECKS: &str = "All servers of a group are checked in the same way, whatever these say";
 
@@ -42,7 +43,7 @@ pub const NOTES: List = &[
     ("http-check", " comment send-state ", PROGRAM),
     ("", " bind-process description email-alert guid hash-balance-factor hash-type id load-server-state-from-file ", PROGRAM),
     ("", " compression ", "Answers are compressed without these lines"),
-    ("", " stats ", NUMBERS),
+    ("", " stats ", STATS),
 ];
 
 /// Whole parts that change nothing for visitors.
@@ -74,7 +75,11 @@ pub const LATER: List = &[
     ("http-response", " set-status ", "Let the application send this status."),
     ("http-after-response", " replace-header replace-value ", "Write the whole value: http-after-response set-header X-Frame-Options DENY"),
     ("http-after-response", " set-status ", "Let the application send this status."),
-    ("", " tcp-request ", "Write it into the frontend: tcp-request connection reject if { src 10.0.0.9 }"),
+    (
+        "",
+        " tcp-request ",
+        "Write a line with the same condition into each frontend that leads here. \"tcp-request connection reject\" can ask for src.",
+    ),
     ("", " tcp-response ", LINES),
     (
         "",

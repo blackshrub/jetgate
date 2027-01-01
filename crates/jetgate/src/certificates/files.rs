@@ -43,8 +43,7 @@ impl Files {
         let mut groups: Vec<Group> = Vec::new();
         for number in 0..live.config.sites.len() + live.config.streams.len() {
             let Some(model::Certificate::Files(files)) = live.config.tls(number).map(|tls| &tls.certificate) else { continue };
-            // Without a port for TLS, nobody has read them.
-            if live.ports.shown(number).is_empty() {
+            if !live.ports.is_open(number) {
                 continue;
             }
             let pairs: Vec<_> = files.iter().map(|pair| pair.below(base)).collect();
@@ -64,7 +63,7 @@ impl Files {
 
     /// Has visitors get what is new in the files, also if it is too early for the usual look. Gives back the names of new files that need
     /// the whole configuration to be taken over again.
-    pub fn look(&mut self, live: &Live) -> Option<String> {
+    pub fn look(&mut self, live: &Live) -> Option<Vec<PathBuf>> {
         self.next = Instant::now() + OFTEN;
         for (list, said) in &mut self.lists {
             let note = list.note();
@@ -87,15 +86,18 @@ impl Files {
                 let is_said = before.is_some_and(|(known, is_said)| is_said && known == why);
                 // The first time, somebody may still be writing.
                 if !is_new && !is_said {
-                    say::error!("{why} Until then, visitors get the one from before.");
+                    let until = match live.ports.shown(group.sites[0]).is_empty() {
+                        true => "nobody gets in who needs it",
+                        false => "visitors get the one from before",
+                    };
+                    say::error!("{why} Until then, {until}.");
                 }
                 group.wrong = Some((why, is_said || !is_new));
             }
             live.ports.troubles.note_files(&group.sites, group.wrong.as_ref().map(|(why, _)| &**why));
         }
-        let new: Vec<_> =
-            self.others.iter().filter(|(path, then)| stamp(path) != *then).map(|(path, _)| path.display().to_string()).collect();
-        (!new.is_empty()).then(|| new.join(" and "))
+        let new: Vec<_> = self.others.iter().filter(|(path, then)| stamp(path) != *then).map(|(path, _)| path.clone()).collect();
+        (!new.is_empty()).then_some(new)
     }
 
     /// The configuration could not be taken over again with what is in the files now.
@@ -154,6 +156,7 @@ impl Group {
             ));
         }
         self.sites.iter().for_each(|&site| live.ports.renew(site, &new, Vec::new()));
+        self.pairs.iter().for_each(|pair| live.ports.found(pair));
         say::info!("There is a new certificate in {path}, and it is in use. It is good until {}.", clock::date(until));
         Ok(())
     }

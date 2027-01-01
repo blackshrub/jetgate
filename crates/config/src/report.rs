@@ -173,6 +173,9 @@ pub(crate) fn check_without(path: &Path, given: &str, without: &[At]) -> Checked
     let mut new = Checked::nothing();
     let start = if path.is_dir() { first_file(path) } else { path.to_path_buf() };
     let files = if start.is_dir() { files_of(&start) } else { vec![start.clone()] };
+    if start.is_dir() {
+        new.sources.seek(&start, "*.conf");
+    }
     if files.is_empty() {
         let text = format!("there is no file with the ending .conf in {}", path.display());
         new.problems.push(Problem::new(Default::default(), text, Fix::Do("Write the path of a file or of another folder.".to_owned())));
@@ -403,7 +406,9 @@ impl Checked {
         match load(&self.lines, &base) {
             // nginx starts with a site that never answers, and only warns.
             Ok((config, notes)) if self.kind != Kind::Own || !notes.iter().any(is_mistake) => {
-                self.config = Some(config);
+                let read = self.files().into_iter().filter_map(|(path, _)| std::path::absolute(path).ok()).collect();
+                let sought = self.sources.sought().collect();
+                self.config = Some(crate::model::Config { read, sought, ..config });
                 self.notes.extend(notes);
             }
             Ok((_, notes)) => self.problems.extend(notes.into_iter().filter(is_mistake)),

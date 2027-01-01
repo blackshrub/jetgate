@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
+plain = { path = "../plain" }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "brotli", "std", "tls12", "zlib"] }
 webpki-roots = "1"
 

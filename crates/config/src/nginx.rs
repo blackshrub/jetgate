@@ -1,6 +1,6 @@
 //! Reads the configuration of nginx, Angie, OpenResty and Tengine, and says the same in our language.
 use crate::{
-    behind, encodings, glob,
+    behind, encodings,
     load::{self, is_public},
     model::REQUEST_HEAD,
     texts::{behind, is_in, pairs},
@@ -227,7 +227,7 @@ pub fn read(sources: &mut Sources, path: &Path) -> Result<Vec<Line>, Problem> {
     let main = mains.iter().map(|name| path.join(name)).find(|path| path.is_file());
     let files = match main {
         Some(main) => vec![main],
-        None if path.is_dir() => glob::find(path, "*.conf"),
+        None if path.is_dir() => sources.find(path, "*.conf"),
         None => vec![path.to_owned()],
     };
     let mut all = Vec::new();
@@ -298,7 +298,7 @@ pub(crate) fn include(sources: &mut Sources, lines: Vec<Line>, base: &Path, dept
         }
         let pattern = word.text.find(['*', '?', '[']);
         let folder = pattern.and_then(|start| word.text[..start].rsplit_once('/')).map(|(folder, _)| folder);
-        let mut found = glob::find(base, &word.text);
+        let mut found = sources.find(base, &word.text);
         let mut rest = word.text.trim_start_matches('/');
         // A copy of the folder may lie somewhere else than its paths say. If the folder is there, it has no such files, and that is all.
         let is_elsewhere = word.text.starts_with('/') && !folder.is_some_and(|folder| Path::new(folder).is_dir());
@@ -309,7 +309,7 @@ pub(crate) fn include(sources: &mut Sources, lines: Vec<Line>, base: &Path, dept
                 break;
             }
             rest = shorter;
-            found = glob::find(base, rest);
+            found = sources.find(base, rest);
         }
         let name = word.text.rsplit('/').next().unwrap_or("");
         if found.is_empty() && pattern.is_none() && !STANDARD.contains(&name) {
@@ -861,7 +861,10 @@ pub fn translate(lines: &[Line]) -> Translated {
     // A single file of `conf.d` or `sites-enabled` is the inside of `http`.
     let is_piece = !has("http") && !has("stream");
     let (mut http, mut streams) = (if is_piece { lines.to_vec() } else { inside("http") }, inside("stream"));
-    [&mut http, &mut streams].into_iter().for_each(keep_last_tables);
+    for lines in [&mut http, &mut streams] {
+        keep_last_tables(lines);
+        behind::nginx_flags(lines);
+    }
     let http = &http[..];
     let mut out = Vec::new();
     if !is_piece {
@@ -1594,7 +1597,7 @@ pub fn in_our_words(line: &Line) -> Option<String> {
 
 fn uses_rules(lines: &[Line]) -> bool {
     lines.iter().any(|line| {
-        line.name() == "modsecurity" && line.words.get(1).is_some_and(|word| word.text == "on")
+        line.name() == "modsecurity" && line.words.get(1).is_some_and(|word| word.text.eq_ignore_ascii_case("on"))
             || line.block.as_deref().is_some_and(uses_rules)
     })
 }
@@ -4729,6 +4732,48 @@ mod tests {
         assert!(problems.is_empty() && notes.iter().any(|note| note.contains("\"charset_map\" is left out")), "{problems:?} {notes:?}");
         let (_, problems, _) = say("charset_map klingon utf-8 { 80 E282AC; } server { root /w; }");
         assert!(problems[0].contains("jetgate does not know the encoding \"klingon\""), "{problems:?}");
+    }
+
+    #[test]
+    fn the_spelling_of_a_flag_does_not_change_its_meaning() {
+        for line in [
+            "autoindex on",
+            "ssi on",
+            "gzip off",
+            "gzip_static always",
+            "mirror_request_body on; mirror /part",
+            "proxy_request_buffering off; proxy_pass http://127.0.0.1:8888",
+            "proxy_buffering off; proxy_pass http://127.0.0.1:8888",
+            "proxy_cache_lock on; proxy_pass http://127.0.0.1:8888",
+            "proxy_ssl_verify on; proxy_ssl_trusted_certificate /etc/shop.pem; proxy_pass https://127.0.0.1:8888",
+            "modsecurity on; modsecurity_rules_file /etc/shop-rules.conf",
+        ] {
+            let text = format!("server {{ root /srv; location / {{ {line}; }} }}");
+            let mixed = text.replace(" on;", " ON;").replace(" off;", " OfF;").replace(" always;", " ALWAYS;");
+            assert_ne!(text, mixed);
+            assert_eq!(say(&text), say(&mixed), "{line}");
+        }
+        let mut sources = Sources::default();
+        let file = sources.add(Path::new("nginx.conf"), "map $host $answer { gzip ON; }".to_owned());
+        let mut lines = parse(&sources, file).unwrap();
+        behind::nginx_flags(&mut lines);
+        assert_eq!(lines[0].block.as_ref().unwrap()[0].words[1].text, "ON");
+        let rules = "http { modsecurity on; server { listen 80; root /srv; } }";
+        assert_eq!(say(rules), say(&rules.replace(" on;", " ON;")));
+        let stream = "stream { server { listen 9000; proxy_pass 10.0.0.5:9000; proxy_ssl on; proxy_ssl_verify on; } }";
+        assert_eq!(say(stream), say(&stream.replace(" on;", " ON;")));
+    }
+
+    #[test]
+    fn the_mode_of_add_header_inherit_leaves_the_header_values_alone() {
+        for mode in ["ON", "OfF", "MeRgE"] {
+            let text = format!(
+                r#"server {{ root /srv; add_header X-Mode "ON"; location /shop/ {{ add_header_inherit "{mode}"; add_header X-Shop "OfF"; }} }}"#
+            );
+            let (output, _) = good(&text);
+            assert!(output.contains("+X-Shop OfF") && output.contains("+X-Mode ON"), "{output}");
+            assert_eq!(output.matches("+X-Mode ON").count(), if mode == "MeRgE" { 2 } else { 1 });
+        }
     }
 
     #[test]

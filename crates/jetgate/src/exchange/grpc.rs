@@ -1,7 +1,7 @@
 //! Calls with gRPC. Both directions go at once, and each piece goes on as soon as it is here: nothing is held, made smaller or stored.
 use super::{
     App, Body, Client, Fault, Head, Hold, IN_MEMORY, Kept, Known, MOST_HELD, Next, Part, Plan, Refused, Reply, Reused, Shape, Text,
-    add_lines, complete, fault, group_for, here, hold_body, http, say, unless_gone, write_field,
+    add_lines, complete, fault, give_up, group_for, here, hold_body, http, say, unless_gone, write_field,
 };
 use crate::{
     application::{Busy, Tried},
@@ -156,6 +156,9 @@ pub async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s 
     let settings = plan.settings();
     let (retry, times) = (&settings.retry, &settings.times);
     let text = complete(plan, app, false);
+    if let Some(refusal) = give_up(plan) {
+        return Ok(Some(refusal));
+    }
     let mut fields = crate::grpc::fields_of(&text, contact.secured.is_some(), true);
     if let Some(web) = &web {
         fields.retain(|(name, _)| !Web::takes(name));
@@ -315,8 +318,10 @@ async fn refuse<'s>(
     let _ = write!(head, "HTTP/1.1 200 OK\r\ngrpc-status: {code}\r\ngrpc-message: {sentence}\r\n");
     let packed = packs.and_then(|form| grpcweb::answer_type(form, b"application/grpc"));
     write_field(b"content-type", packed.as_deref().unwrap_or(b"application/grpc"), &mut head);
+    // The limits, the log and the numbers go by what really happened.
+    plan.known.status = status;
+    plan.known.end_attempts();
     add_lines(&mut plan.known, 200, true, &mut head);
-    // The log and the numbers tell what really happened.
     plan.known.status = status;
     client.answer(head, Body::Chunked, Part::EMPTY, true).await.map(|()| None)
 }

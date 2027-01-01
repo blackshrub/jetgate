@@ -433,6 +433,78 @@ fn what_is_for_one_visitor_goes_to_nobody_else() {
 }
 
 #[test]
+fn a_response_can_be_left_out_when_the_application_confirms_the_old_page() {
+    let mut cases = Vec::new();
+    for (value, hide, kept) in
+        [("answer.x-once", "", false), ("answer.x-once", "hide X-Once", true), ("app.header.x-once", "hide X-Once", false)]
+    {
+        let origin = Origin::new(|_, count, stream| match count {
+            0 => reply(stream, 200, &format!("{SHORT}ETag: \"one\"\r\n"), b"old"),
+            1 => reply(stream, 304, &format!("{LONG}X-Once: 1\r\n"), b""),
+            _ => reply(stream, 200, LONG, b"new"),
+        });
+        let server = server(&origin, &format!("cache-stale off\ncache-leave-out {{{value}}}\n{hide}"), true);
+        assert_eq!(how(&ask(&server, "/same", "")), "MISS");
+        cases.push((server, origin, kept));
+    }
+    wait_a_little();
+    for (server, origin, kept) in cases {
+        let next = ask(&server, "/same", "");
+        assert!(next.ends_with("\r\n\r\nold") && how(&next) == "REVALIDATED", "{next}");
+        let last = ask(&server, "/same", "");
+        let (status, body, count) = if kept { ("HIT", "old", 2) } else { ("EXPIRED", "new", 3) };
+        assert!(last.ends_with(body) && how(&last) == status, "{last}");
+        assert_eq!(origin.count("/same"), count);
+    }
+}
+
+#[test]
+fn a_response_header_can_leave_the_answer_out_of_the_cache() {
+    for (value, hide, kept) in
+        [("answer.x-once", "", false), ("answer.x-once", "hide X-Once", true), ("app.header.x-once", "hide X-Once", false)]
+    {
+        let origin = Origin::new(|_, count, stream| {
+            let once = if count == 0 { "X-Once: 1\r\n" } else { "" };
+            reply(stream, 200, &format!("{LONG}{once}"), format!("{count}!").as_bytes());
+        });
+        let settings = format!("cache-leave-out {{{value}}}\n{hide}");
+        let server = server(&origin, &settings, true);
+        let first = ask(&server, "/page", "");
+        assert_eq!(how(&first), "MISS");
+        if !kept {
+            assert_eq!(how(&ask(&server, "/page", "")), "MISS");
+        }
+        let last = ask(&server, "/page", "");
+        assert_eq!(how(&last), "HIT");
+        assert!(last.ends_with(if kept { "0!" } else { "1!" }), "{last}");
+    }
+}
+
+#[test]
+fn a_fixed_header_can_leave_an_answer_out() {
+    for (field, expected) in [("header X-Once 1", "MISS"), ("header X-Once 1 ok", "MISS"), ("header -X-Once", "HIT")] {
+        let origin = Origin::new(|_, _, stream| reply(stream, 200, LONG, b"site"));
+        let server = server(&origin, &format!("{field}\ncache-leave-out {{answer.x-once}}"), false);
+        assert_eq!(how(&ask(&server, "/site", "")), "MISS");
+        assert_eq!(how(&ask(&server, "/site", "")), expected, "{field}");
+    }
+}
+
+#[test]
+fn a_map_of_the_status_can_leave_an_answer_out() {
+    let origin = Origin::new(|_, _, stream| reply(stream, 200, LONG, b"page"));
+    let site = format!(
+        "map {{skip}} from {{status}} {{\n200 1\nelse 0\n}}\nexample.org {{\nlisten 127.0.0.1:0\nrules off\ncache 1m\napp {}\ncache-leave-out {{skip}}\n}}",
+        origin.address
+    );
+    let server = Server::begin(&site, &[], false);
+    for _ in 0..2 {
+        assert!(ask(&server, "/same", "").ends_with("page"));
+    }
+    assert_eq!(origin.count("/same"), 2);
+}
+
+#[test]
 fn nobody_can_change_a_page_for_all_others() {
     let origin = Origin::new(|head, _, stream| reply(stream, 200, LONG, head.to_ascii_lowercase().as_bytes()));
     let server = server(&origin, "", true);

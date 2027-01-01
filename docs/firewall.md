@@ -16,6 +16,9 @@ rules own.conf             # only the rules of the file
 rules off
 ```
 
+To leave out single rules, write [`SecRuleRemoveById`](#custom-rules-and-exceptions) into the file. `rules off 920350` is reported as a mistake, because `off` ends
+the whole firewall.
+
 If you use a rules file on its own, as in the third line, start the file with `SecRuleEngine On`. Without that setting, none of the
 rules in the file run. `jetgate check` reports the missing setting.
 
@@ -94,13 +97,21 @@ sites, for one site or for a path:
 rules responses on
 ```
 
-HTML pages and plain texts are checked, up to 512 KB of each. A longer page is delivered after its first 512 KB have been checked. The client
-receives a page only after the check, so the line is best placed at paths that do not send their pages piece by piece. A rule file can set
-other limits with `SecResponseBodyLimit` and `SecResponseBodyMimeType`.
+HTML, XHTML, XML, JSON and plain texts from an application are checked, up to 512 KB of each, and so is a response without a type. A longer
+page is delivered after its first 512 KB have been checked. The client receives a page only after the check, so the line is best placed at
+paths that do not send their pages piece by piece. A rule file can set other limits with `SecResponseBodyLimit` and `SecResponseBodyMimeType`.
 
-A page that the application has already compressed with gzip, deflate, Brotli or Zstandard is unpacked for the check. The client receives it
-exactly as the application sent it. If the compressed data is damaged or incomplete, everything before that point is checked, because browsers
-display it.
+- **Parts of a page:** a client that asks for some bytes of a page with `Range` receives the whole page with status 200, because the rules
+  cannot judge a part. jetgate asks the application for it, which can mean a second request. Images, videos and other types that the rules do
+  not read still arrive in parts.
+- **Pages made of parts:** with `includes`, each part that an application sends is checked as well. The page shows its error text in place of
+  a part that is refused.
+- **Encodings:** UTF-16, UTF-32 and EBCDIC are read like UTF-8. UTF-7 is not read.
+- **Not checked:** files that jetgate serves itself, and other types such as JavaScript, CSV and event streams.
+
+A page that the application has already compressed with gzip, deflate, Brotli or Zstandard is unpacked for the check, also if it was
+compressed more than once. The client receives it exactly as the application sent it. If the compressed data is damaged or incomplete,
+everything before that point is checked, because browsers display it.
 
 ### WebSocket messages
 
@@ -124,7 +135,11 @@ rules websocket on
 - **Custom rules:** a message is the body of the request that opened the connection. The values of a JSON document are in `ARGS` under their
   names, for example `ARGS:json.text`, and a plain text is `ARGS:message`.
 - **Detection mode:** with `rules watch`, every message passes, and the log shows which ones would have been refused.
-- **Cost:** the check of a chat message takes about 0.01 ms of one processor core.
+- **Long messages and rules that take long:** a message above 64 KB is checked on a separate thread, and so is every message if one of the
+  [custom rules can take long](#custom-rule-limits). Other visitors do not wait for it. The message waits for its check, and the next ones
+  of this connection wait behind it. If there is no free thread within 30 seconds, the connection ends with the code 1013.
+- **Cost:** the check of a chat message takes about 0.01 ms of one processor core. If many arrive together, the firewall
+  reads the request that opened the connection once for all of them, and after a millisecond other visitors have their turn.
 
 Messages from the application to the client are not checked. The only extension of WebSocket that the rules can read is its compression,
 `permessage-deflate`. If the application and the client agree on another one, the client receives status 502.
@@ -341,9 +356,14 @@ When a key is a public IPv6 address, its network (the first 64 bits) counts as o
 | `SecCollectionTimeout 3600` | Removes a collection that has not changed for this number of seconds. The default is one hour. |
 | `SecWebAppId shop` | Separates the collections of this rule file from those of other sites. |
 
-All sites share up to 64 MB for their collections. When this memory is used up, the site that holds the most loses the collections that
-expire first, and sites that hold less keep theirs. `SecWebAppId` distinguishes the sites: all sites without it count as one. Collections
+All sites share up to 64 MB for their collections. When this memory is used up, room is made where the most is stored: one kind of collection
+of one site, such as its `session`, loses the entries that expire first. All others keep theirs, so a client that sends many session
+numbers does not erase what `ip` knows about addresses. `SecWebAppId` distinguishes the sites: all sites without it count as one. Collections
 remain after a change of the configuration, an upgrade and a restart. The servers of a [cluster](cluster.md) count separately.
+
+Build the key of a collection that protects something only from values that the client cannot choose, such as `%{REMOTE_ADDR}`. With
+`%{REQUEST_HEADERS.User-Agent}` in the key, each new name starts a new count.
+
 Without rules, [`limit`](access.md#rate-limits) restricts the number of requests or of failed logins.
 
 ## Log
@@ -375,8 +395,11 @@ rule that matched, in the format of ModSecurity 3. Programs that read its audit 
 
 Secrets are not written, neither to this file nor to the journal:
 
-- Values of cookies, of `Authorization` and of every parameter, form field and header whose name points to a password, a token, a key or a
-  card number appear as `***`. The names remain.
+- Values of cookies, of `Authorization` and of every parameter, form field and header whose name points to a password, a token, a session, a
+  signature, a key or a card number appear as `***`. The names remain. Words for a password in Dutch, French, German, Indonesian, Portuguese
+  and Spanish count too. A parameter that is called only `code` stays readable: hide it with `sanitiseArg:code` if it is a secret at your site.
+- The password in an address such as `https://user:password@example.org/` appears as `***`, and so does a field that contains JSON with a
+  password in it.
 - A rule file can hide further values with `sanitiseArg`, `sanitiseRequestHeader` and `sanitiseResponseHeader`.
 - The body of a request is not recorded. A rule file that adds it with `SecAuditLogParts` receives a form without its secrets. Any other body
   that contains the name of a secret is left out.
@@ -441,7 +464,8 @@ These options apply to a rule file that you supply. Review its contents, scripts
 
 | Function | Behaviour |
 | --- | --- |
-| Regular expressions | Ordinary expressions use the linear engine. Fixed expressions that need look-around, backreferences or UTF matching use PCRE2 with limits. `SecPcreMatchLimit` and `SecPcreMatchLimitRecursion` can lower its ceilings of 100,000 steps and 512 levels per match. Check `MSC_PCRE_ERROR` and `MSC_PCRE_LIMITS_EXCEEDED` in your rules. Expressions built from request values use only the linear engine. |
+| Regular expressions | Ordinary expressions use the linear engine. Fixed expressions that need look-around, backreferences or UTF matching use PCRE2 with limits. `SecPcreMatchLimit` and `SecPcreMatchLimitRecursion` can lower its ceilings of 100,000 steps and 512 levels per match. Check `MSC_PCRE_ERROR` and `MSC_PCRE_LIMITS_EXCEEDED` in your rules. Expressions built from request values use only the linear engine. All searches of both kinds together have 250 ms of processor time per request. A request that needs more receives the status 403, because nobody knows whether the remaining rules would match. The same applies to a value of more than 16 KB for an expression with `\G`, `(*SKIP)`, `(*COMMIT)` or `(*FAIL)`. |
+| Rules that take long | A phase runs on a separate thread if one of its rules starts a script or a program, needs PCRE2, or contains an expression built from request values. Other visitors do not wait for it. During the [trial of a new rule version](#self-updating-protection), the second check with the previous version runs there too. So do the checks of [WebSocket messages](#websocket-messages). |
 | Variables and identifiers | `RULE` exposes rule metadata. `setenv` and `ENV` share values within one request. Rules have no access to the service environment. `@verifyCC`, `@verifyCPF`, `@verifySSN` and `@verifySVNR` check candidate numbers and support captures. |
 | XML | `SecParseXmlIntoArgs` accepts `On`, `Off` or `OnlyArgs`. Paths support child and descendant elements, namespaces, text tests and equality tests for attributes and local names. `@validateDTD` and `@validateSchema` read local definitions and support a subset of element sequences, attributes and scalar types. An unsupported definition produces a warning and validation fails. External entities stay disabled. |
 | Uploads | `SecUploadFileLimit` limits the files collected. Use `SecTmpSaveUploadedFiles On` and `FILES_TMPNAMES` for temporary files, or `SecUploadKeepFiles On` to retain them. Choose a private `SecUploadDir` outside the document root. Files default to mode 0600. Arrange deletion of retained files. |

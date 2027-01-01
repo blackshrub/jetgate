@@ -414,6 +414,14 @@ impl<'a> Sites<'a> {
                 let versions: Vec<_> = ["1.2", "1.3"].into_iter().filter(|version| (from..=to).contains(version)).collect();
                 if option.name() == "protocols" && !from.is_empty() && !versions.is_empty() {
                     out.push(Line::new(option.at(), std::iter::once("tls").chain(versions)));
+                } else if option.name() == "client_auth" {
+                    let named = |line: &&Line| line.name() == "trusted_ca_cert_file" && line.words.len() == 2;
+                    let file = option.block.iter().flatten().find(named).map_or("/etc/ssl/ca.pem", |line| &line.words[1].text);
+                    let fix = format!(
+                        "Do not only take it out: everybody would then get in without a certificate. Write the site in the language of jetgate, \
+                         with the line client-certificates {file}"
+                    );
+                    self.wrong(option.at(), "jetgate does not read \"client_auth\" of \"tls\"", fix);
                 } else {
                     self.unread(option, "\"tls\"");
                 }

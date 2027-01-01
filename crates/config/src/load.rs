@@ -76,8 +76,8 @@ fn time_of_day(text: &str) -> Option<u32> {
     parts.next().is_none().then_some(hour * 3600 + minute * 60 + second)
 }
 
-/// Reads how often something may happen, in thousandths for a second: `20/s`, `5/m`. Also how many that are in its own time.
-pub fn rate(text: &str) -> Option<(u64, u32)> {
+/// Reads how often something may happen: `20/s`, `5/m`. Also how many that are in its own time.
+pub fn rate(text: &str) -> Option<(Rate, u32)> {
     let (number, unit) = text.split_once('/')?;
     let number: u32 = number.trim_end_matches('r').parse().ok().filter(|&number| number > 0)?;
     let seconds = match unit {
@@ -87,7 +87,7 @@ pub fn rate(text: &str) -> Option<(u64, u32)> {
         "d" | "day" => 86400,
         _ => return None,
     };
-    Some(((u64::from(number) * 1000).div_ceil(seconds), number))
+    Some((Rate::new(number, seconds)?, number))
 }
 
 pub fn net(text: &str) -> Option<Net> {
@@ -522,7 +522,9 @@ impl Loader {
         let may_be_locked = matches!(line.name(), "certificate" | "app-client-certificate");
         let is_longer = may_be_locked && has("password") || line.name() == "client-certificates" && has("revoked");
         let more = if is_longer { 2 } else { 0 };
-        let most = most(line.name(), line.words.get(1).map_or("", |word| &word.text)) + more;
+        let is_off = |word: &Word| matches!(&*word.text, "off" | "none") && !word.quoted;
+        let is_off = line.words.get(1).is_some_and(is_off) && matches!(line.name(), "rules" | "hide" | "header" | "app-header");
+        let most = if is_off { 1 } else { most(line.name(), line.words.get(1).map_or("", |word| &word.text)).saturating_add(more) };
         let Some(word) = most.checked_add(1).and_then(|first| line.words.get(first)) else { return false };
         if line.name() == "login" {
             let title: Vec<&str> = line.words[most..].iter().map(|word| &*word.text).take_while(|word| *word != "for").collect();
@@ -530,8 +532,18 @@ impl Loader {
             self.wrong(word.at, "a title of several words needs quotation marks", fix);
             return true;
         }
-        let (_, fix) = if self.trial { (None, Fix::Nothing) } else { self.right(line, Some(word), "") };
         let before = &line.words[most].text;
+        // Who names rules here wants to leave out these, and not the whole firewall.
+        let is_number = |word: &Word| word.text.starts_with(|first: char| first.is_ascii_digit());
+        if line.name() == "rules" && line.words[2..].iter().all(is_number) {
+            let numbers = line.words[2..].iter().map(|word| &*word.text).collect::<Vec<_>>().join(" ");
+            let text = format!("\"rules {before}\" turns the whole firewall off here, not only these rules");
+            let fix =
+                format!("Write \"SecRuleRemoveById {numbers}\" into a file such as exceptions.conf, and here: rules on exceptions.conf");
+            self.wrong(word.at, text, Fix::Do(fix));
+            return true;
+        }
+        let (_, fix) = if self.trial { (None, Fix::Nothing) } else { self.right(line, Some(word), "") };
         let text = match before.starts_with('/') {
             true => format!("nothing may follow here. Is it one name with a space? Then write \"{before} {}\"", word.text),
             false => format!("nothing may follow \"{before}\" here"),
@@ -1520,6 +1532,8 @@ struct Trusted {
     header: Option<String>,
     /// Only the last address of the header counts.
     only_last: bool,
+    /// See `Settings::trust_private`.
+    private: Option<Vec<Net>>,
 }
 
 struct Host {
@@ -1537,9 +1551,15 @@ impl Loader {
 
     fn host(&mut self, word: &Word) -> Option<Host> {
         let mut host = Host { at: word.at, name: String::new(), pattern: None, port: None, tls: None };
-        if let Some(pattern) = word.text.strip_prefix('~') {
+        // Small and large letters mean different things in a pattern.
+        let (tls, name) = match (word.text.strip_prefix("https://"), word.text.strip_prefix("http://")) {
+            (Some(name), _) => (Some(true), name),
+            (_, Some(name)) => (Some(false), name),
+            _ => (None, &*word.text),
+        };
+        if let Some(pattern) = name.strip_prefix('~') {
             let pattern = self.pattern(&Word { text: pattern.to_owned(), ..word.clone() }, true)?;
-            host.name = word.text.clone();
+            (host.name, host.tls) = (name.to_owned(), tls);
             host.pattern = Some(pattern);
             return Some(host);
         }
@@ -2032,7 +2052,7 @@ impl Loader {
         let before = self.problems.len();
         let is_nobody = matches!(&line.words[1..], [none, rest @ ..] if matches!(&*none.text, "none" | "off") && rest.first().is_none_or(|word| word.text == "from"));
         let (mut rest, mut nets, mut header) = (line.words.iter().skip(1 + usize::from(is_nobody)), Vec::new(), None);
-        let mut only_last = false;
+        let (mut only_last, mut private, mut is_except) = (false, None, false);
         while let Some(word) = rest.next() {
             if word.text == "from" {
                 let Some(name) = rest.next() else { return self.needs(line, Some(word), "the name of a header") };
@@ -2044,8 +2064,33 @@ impl Loader {
                     return None;
                 }
                 only_last = true;
+            } else if word.text == "public" && header.is_some() {
+                if header.as_deref() == Some("proxy") {
+                    let words = line.words.iter().take_while(|other| other.at != word.at).map(|word| &*word.text).collect::<Vec<_>>();
+                    let text = "\"public\" is about the addresses in a header, and the PROXY protocol has none";
+                    self.wrong(word.at, text, Fix::Line(words.join(" ")));
+                    return None;
+                }
+                private = Some(Vec::new());
+            } else if word.text == "except" && header.is_some() {
+                if private.is_none() {
+                    let words = line.words.iter().flat_map(|other| {
+                        let public = (other.at == word.at).then_some("public");
+                        public.into_iter().chain([&*other.text])
+                    });
+                    let text = "\"except\" names the servers for which \"public\" does not hold, and this line has no \"public\"";
+                    self.wrong(word.at, text, Fix::Line(words.collect::<Vec<_>>().join(" ")));
+                    return None;
+                }
+                if rest.len() == 0 {
+                    return self.needs(line, Some(word), "the servers that may name private addresses, such as 10.0.0.5");
+                }
+                is_except = true;
             } else {
-                self.nets(line, word, &mut |net| nets.push(net));
+                self.nets(line, word, &mut |net| {
+                    nets.push(net);
+                    private.iter_mut().filter(|_| is_except).for_each(|private| private.extend(net));
+                });
             }
         }
         if nets.is_empty() && !is_nobody && self.problems.len() == before {
@@ -2055,10 +2100,11 @@ impl Loader {
             let text = "everybody could say here that they are somebody else, because this line believes every address";
             let from = header.as_ref().map_or_else(String::new, |name| format!(" from {name}"));
             let last = if only_last { " last" } else { "" };
-            let fix = Fix::Line(format!("trust 10.0.0.0/8{from}{last}"));
+            let public = if private.is_some() { " public" } else { "" };
+            let fix = Fix::Line(format!("trust 10.0.0.0/8{from}{last}{public}"));
             self.careless(line.at(), text, fix);
         }
-        Some(Trusted { nets: nets.into_iter().flatten().collect(), header, only_last })
+        Some(Trusted { nets: nets.into_iter().flatten().collect(), header, only_last, private })
     }
 
     /// Whoever reaches a port for the PROXY protocol can say to be anybody, unless a line names the servers in front.
@@ -3518,12 +3564,13 @@ impl Loader {
             // One line for a header and one for the PROXY protocol hold beside each other: two servers may stand in front.
             "trust" => match self.trusted(line) {
                 Some(Trusted { nets, header: Some(header), .. }) if header == "proxy" => settings.trust_front = Some(nets),
-                Some(Trusted { nets, header, only_last }) => {
+                Some(Trusted { nets, header, only_last, private }) => {
                     // Without a header, "none" is about both.
                     if nets.is_empty() && header.is_none() {
                         settings.trust_front = Some(Vec::new());
                     }
                     (settings.trust, settings.trust_header, settings.trust_last) = (nets, header, only_last);
+                    settings.trust_private = private;
                 }
                 None => {}
             },
@@ -4040,8 +4087,8 @@ impl Loader {
         let what = words.first().and_then(|word| rate(&word.text));
         let many = words.first().and_then(|word| word.text.parse::<u32>().ok());
         let (rate, burst, mut at) = match (what, many, words.get(1).map(|word| &*word.text)) {
-            (Some((rate, burst)), ..) => (rate, burst, 1),
-            (None, Some(many), Some("connections" | "connection")) => (0, many, 2),
+            (Some((rate, burst)), ..) => (Some(rate), burst, 1),
+            (None, Some(many), Some("connections" | "connection")) => (None, many, 2),
             _ => return self.needs(line, words.first(), "how often, like 20/s, or how many connections").unwrap_or_default(),
         };
         let mut limit = Limit { counter: 0, burst, waiting: 0, statuses: Vec::new(), at: Written(line.at()) };
@@ -4058,10 +4105,10 @@ impl Loader {
                     let fix = "Write \"per client\", or a value as in: per {header.x-api-key}. If one limit for all is meant, put the text in quotes.";
                     key = self.key(next, "visitors, so they would share one limit", fix);
                 }
-                ("burst", _, Some(number)) if rate > 0 => limit.burst = number,
-                ("wait", _, Some(number)) if rate > 0 => (limit.waiting, waits) = (number, Some(at - 2)),
+                ("burst", _, Some(number)) if rate.is_some() => limit.burst = number,
+                ("wait", _, Some(number)) if rate.is_some() => (limit.waiting, waits) = (number, Some(at - 2)),
                 ("as", Some(next), _) => name = Some(next.text.clone()),
-                ("for", ..) if rate > 0 => {
+                ("for", ..) if rate.is_some() => {
                     at -= 1;
                     let before = limit.statuses.len();
                     while let Some(range) = words.get(at).and_then(|word| statuses(&word.text)) {
@@ -4073,7 +4120,7 @@ impl Loader {
                         return self.needs(line, Some(next.unwrap_or(word)), what).unwrap_or_default();
                     }
                 }
-                _ if rate > 0 => return self.needs(line, Some(word), "per, for, burst, wait or as").unwrap_or_default(),
+                _ if rate.is_some() => return self.needs(line, Some(word), "per, for, burst, wait or as").unwrap_or_default(),
                 _ => return self.needs(line, Some(word), "per or as, because it counts connections").unwrap_or_default(),
             }
         }
@@ -4087,12 +4134,12 @@ impl Loader {
         limit.waiting = limit.waiting.min(limit.burst);
         let At { file, line: number, column, .. } = line.at();
         let name = name.unwrap_or_else(|| format!("line {file}:{number}:{column}"));
-        let counter = Counter { name, key, rate };
+        let counter = Counter { name, key, rate, burst: limit.burst };
         let next = self.config.counters.len();
         limit.counter = self.config.counters.iter().position(|known| known.name == counter.name).unwrap_or(next);
         if limit.counter == next {
             self.config.counters.push(counter);
-        } else if self.config.counters[limit.counter] != counter {
+        } else if !self.config.counters[limit.counter].is_like(&counter) {
             let mut words = line.words.clone();
             if let Some(name) = words.last_mut() {
                 name.text.push_str("-2");
@@ -4100,6 +4147,8 @@ impl Loader {
             let text = format!("another limit is called \"{}\" and counts something else", counter.name);
             return self.wrong(line.at(), text, Fix::Line(as_written(&words, false)));
         }
+        let known = &mut self.config.counters[limit.counter];
+        known.burst = known.burst.max(limit.burst);
         settings.limits.push(limit);
     }
 
@@ -5414,7 +5463,7 @@ pub fn include(sources: &mut crate::tree::Sources, lines: Vec<Line>, base: &Path
             return Err(Problem::new(line.at(), "these files include each other without end", fix));
         }
         for word in &line.words[1..] {
-            let found = crate::glob::find(base, &word.text);
+            let found = sources.find(base, &word.text);
             if found.is_empty() && !word.text.contains('*') {
                 return Err(no_file(base, word));
             }
@@ -5887,6 +5936,31 @@ mod tests {
             assert_eq!(notes(fine), [], "{fine}");
         }
         assert_eq!(notes("~ ^/dl?/.*[.]sec$ deny all\n/dl/* expires 30d").len(), 1);
+        // A condition in the rule decides here, also below another one.
+        for rule in [
+            "if {client} is not 192.0.2.1 { deny all }",
+            "if {client} is not 192.0.2.1 { respond 403 }",
+            "if {client} is not 192.0.2.1 { login /etc/users }",
+            "if {method} is POST { expires 1d }\nif {method} is GET { expires 2d\nif {client} is not 192.0.2.1 { deny all } }",
+        ] {
+            let rule = rule.replace(" {", " {\n").replace(" }", "\n}").replace("{\nclient", "{client").replace("{\nmethod", "{method");
+            let said = notes(&format!("~ [.]sec$ {{\n{rule}\n}}\n/dl/* expires 30d"));
+            assert_eq!((said.len(), said.first().map(|note| note.0)), (1, Some(3)), "{rule} {said:?}");
+        }
+        let inner = "if {client} is not 192.0.2.1 {\ndeny all\n}";
+        let other = "if {client} is not 192.0.2.1 {\nexpires 1d\n}";
+        assert_eq!(notes(&format!("~ [.]sec$ {{\n{inner}\n}}\n/dl/* {{\n{other}\n}}")).len(), 1);
+        for fine in [
+            format!("~ [.]sec$ {{\n{inner}\n}}"),
+            format!("~ [.]sec$ {{\n{inner}\n}}\n/dl/* deny all"),
+            format!("~ [.]sec$ {{\n{inner}\n}}\n/dl/* {{\nexpires 30d\n{inner}\n}}"),
+            "*.sec allow 10.0.0.0/8\n/dl/* allow 10.0.0.0/8".to_owned(),
+            // This one counts in every block.
+            format!("{inner}\n~ [.]sec$ expires 1d\n/dl/* expires 30d"),
+            format!("{inner}\n~ [.]sec$ {{\nif {{method}} is POST {{\nexpires 1d\n}}\n}}\n/dl/* expires 30d"),
+        ] {
+            assert_eq!(notes(&fine), [], "{fine}");
+        }
     }
 
     #[test]
@@ -6197,7 +6271,10 @@ mod tests {
             b.test { cache 200 301 10m any 1m; cache-stale updating failure 502; app :1; limit 3 connections per client }",
         );
         assert_eq!(config.counters.len(), 3);
-        assert_eq!((config.counters[0].rate, config.counters[1].rate, config.counters[2].rate), (100_000, 84, 0));
+        assert_eq!(
+            config.counters.iter().map(|counter| (counter.rate, counter.burst)).collect::<Vec<_>>(),
+            [(Rate::new(100, 1), 100), (Rate::new(1, 12), 10), (None, 3)]
+        );
         let x = config.sites[0].find(b"/x");
         assert_eq!(x.settings.limits.iter().map(|limit| (limit.burst, limit.waiting)).collect::<Vec<_>>(), [(100, 0), (10, 5)]);
         let cache = &config.sites[1].area.settings.cache;
@@ -6222,7 +6299,7 @@ mod tests {
             (time("1h30m"), time("500ms"), time("5"), time("x")),
             (Some(Duration::from_secs(5400)), Some(Duration::from_millis(500)), Some(Duration::from_secs(5)), None)
         );
-        assert_eq!((rate("20/s"), rate("10r/m"), rate("0/s")), (Some((20_000, 20)), Some((167, 10)), None));
+        assert_eq!((rate("20/s"), rate("10r/m"), rate("0/s")), (Rate::new(20, 1).zip(Some(20)), Rate::new(1, 6).zip(Some(10)), None));
         assert!(net("10.0.0.0/8").is_some_and(|net| net.holds(IpAddr::from([10, 1, 2, 3])) && !net.holds(IpAddr::from([11, 0, 0, 0]))));
         assert!(net("10.0.0.0/33").is_none() && net("::1").is_some());
     }

@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    os::unix::net::UnixStream,
+    os::unix::{net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -427,8 +427,9 @@ fn is_there(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|folder| folder.join(program).is_file()))
 }
 
-fn run(command: &[&str]) -> Result<(), String> {
-    let done = Command::new(command[0]).args(&command[1..]).output();
+/// Ctrl+C reaches every program of the terminal, and would end this one between two services. In a group of its own it goes on.
+pub fn run(command: &[&str]) -> Result<(), String> {
+    let done = Command::new(command[0]).args(&command[1..]).process_group(0).output();
     let text = command.join(" ");
     match done {
         Ok(out) if out.status.success() => Ok(()),

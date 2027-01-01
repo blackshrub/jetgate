@@ -118,6 +118,89 @@ fn nobody_guesses_faster_than_the_limit() {
     }
 }
 
+/// Also where the limit lets more through at once than it gives back in an hour.
+#[test]
+fn a_limit_for_a_day_stops_guesses_too() {
+    let limits = [("10/d", 10), ("30/d", 30), ("1/h burst 5", 5), ("10/h burst 20", 20)];
+    let block =
+        |(number, (limit, _)): (usize, &(&str, u32))| format!("/{number}/* {{ limit {limit} per client for 401; respond 200 in }}\n");
+    let blocks: String = limits.iter().enumerate().map(block).collect();
+    let config = format!("workers 1\nexample.org {{\nlisten 127.0.0.1:0\nrules off\nlogin ./users\n{blocks}}}\n");
+    let server = Server::with(&config, &[("users", USERS)]);
+    for (number, (limit, most)) in limits.iter().enumerate() {
+        let guess = |n: &u32| get(&server, &format!("/{number}/"), &format!("alice:wrong{n}")).0;
+        let all: Vec<_> = (0..most + 3).map(|n| guess(&n)).collect();
+        assert_eq!(all.iter().position(|status| *status == 429), Some(*most as usize), "{limit}: {all:?}");
+    }
+}
+
+#[test]
+fn many_guesses_at_once_are_no_way_around_the_limit() {
+    let lines = "listen 127.0.0.1:0\nrules off\nlogin ./users\nlimit 3/h per client for 401\nrespond 200 in";
+    let server = Server::with(&format!("example.org {{\n{lines}\n}}\n"), &[("users", SLOW)]);
+    let at_once = |password: &(dyn Fn(usize) -> String + Sync)| {
+        let mut all: Vec<u16> = thread::scope(|scope| {
+            let send = |number| {
+                let server = &server;
+                scope.spawn(move || get(server, &format!("/{number}"), &format!("alice:{}", password(number))).0)
+            };
+            let threads: Vec<_> = (0..24).map(send).collect();
+            threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+        });
+        all.sort_unstable();
+        all
+    };
+    assert_eq!(at_once(&|_| "secret".to_owned()), [200; 24], "a page with many files brings the same password with each");
+    let all = at_once(&|number| number.to_string());
+    assert_eq!((&all[..3], &all[3..]), (&[401; 3][..], &[429; 21][..]));
+}
+
+#[test]
+fn guesses_at_an_application_are_counted_one_by_one() {
+    let house = Origin::new(|head, _, stream| {
+        thread::sleep(Duration::from_millis(200));
+        let is_right = head.contains(&basic("alice:secret"));
+        reply(stream, if is_right { 200 } else { 401 }, "", b"");
+    });
+    let lines = format!("listen 127.0.0.1:0\nrules off\napp {}\nlimit 3/h per client for 401", house.address);
+    let server = Server::with(&format!("example.org {{\n{lines}\n}}\n"), &[]);
+    for (password, wanted) in [("secret", [200; 12]), ("", [401, 401, 401, 429, 429, 429, 429, 429, 429, 429, 429, 429])] {
+        let mut all: Vec<u16> = thread::scope(|scope| {
+            let send = |number: usize| {
+                let (server, password) = (&server, if password.is_empty() { number.to_string() } else { password.to_owned() });
+                scope.spawn(move || get(server, "/", &format!("alice:{password}")).0)
+            };
+            let threads: Vec<_> = (0..12).map(send).collect();
+            threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+        });
+        all.sort_unstable();
+        assert_eq!(all, wanted);
+    }
+}
+
+#[test]
+fn a_long_answer_keeps_no_place_of_a_limit() {
+    let house = Origin::new(|head, _, stream| {
+        if target(head) == "/long" {
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nbegin").unwrap();
+            thread::sleep(Duration::from_secs(3));
+            let _ = stream.write_all(b"begin");
+        } else {
+            reply(stream, 200, "", b"");
+        }
+    });
+    let lines = format!("listen 127.0.0.1:0\nrules off\napp {}\nlimit 1/h per client for 401", house.address);
+    let server = Server::with(&format!("example.org {{\n{lines}\n}}\n"), &[]);
+    let start = Instant::now();
+    let post = |target: &str| server.send(&request(target, "Content-Length: 0\r\nConnection: close\r\n").replacen("GET", "POST", 1));
+    thread::scope(|scope| {
+        let long = scope.spawn(|| parts(&post("/long")));
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(parts(&post("/short")).0, 200);
+        assert!(start.elapsed() < Duration::from_secs(2), "it has waited for the end of the long one: {:?}", start.elapsed());
+        assert_eq!(long.join().unwrap(), (200, b"beginbegin".to_vec()));
+    });
+}
 #[test]
 fn guesses_from_one_network_do_not_keep_others_out() {
     let config = "example.org {\nlisten 127.0.0.1:0\nrules off\ntrust 127.0.0.0/8 from X-Forwarded-For\nlogin ./users\nrespond 200 in\n}\n";
@@ -159,6 +242,50 @@ fn a_changed_file_counts_without_a_reload() {
     fs::write(&file, "bob:{PLAIN}three\n").unwrap();
     wait("bob:three", 200);
     wait("alice:two", 401);
+}
+
+/// The file may lie in the folder of a site. Its owner shall take neither the memory nor the workers of all others.
+#[test]
+fn a_file_with_very_many_lines_lets_nobody_in_and_no_worker_reads_it() {
+    let server = site(USERS);
+    let users = server.folder.join("users");
+    assert_eq!(get(&server, "/", "bob:bobs").0, 200);
+    let threads = fs::read_dir(format!("/proc/{}/task", server.first())).unwrap();
+    let names = threads.filter_map(|thread| fs::read_to_string(thread.unwrap().path().join("comm")).ok()).collect::<String>();
+    assert!(names.lines().any(|name| name == "password files"), "{names}");
+
+    let wait = |status: u16| {
+        let start = Instant::now();
+        while get(&server, "/", "bob:bobs").0 != status {
+            assert!(start.elapsed() < PATIENCE, "bob does not get {status}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let put = |more: &str| {
+        let other = server.folder.join("other");
+        fs::write(&other, format!("{USERS}{more}")).unwrap();
+        fs::rename(&other, &users).unwrap();
+    };
+    for (more, said) in [
+        ("x\n".repeat(50_000), "it has more than 50000 lines. Keep at most 4 MB and 50000 lines in it"),
+        (format!("#{}\n", "x".repeat(4 << 20)), "it has more than 4 MB. Keep at most 4 MB and 50000 lines in it"),
+    ] {
+        put(&more);
+        wait(403);
+        assert!(server.logged(said), "{}", server.log.lock().unwrap());
+        assert_eq!(get(&server, "/", "").0, 401);
+        assert_eq!(get(&server, "/open/a", "").0, 200);
+        put("");
+        wait(200);
+    }
+    // The log names a line, and not all that is in it.
+    put(&"y".repeat(3 << 20));
+    let start = Instant::now();
+    while !(get(&server, "/", "bob:bobs").0 == 200 && server.log.lock().unwrap().contains("users:5: nobody gets in with this line")) {
+        assert!(start.elapsed() < PATIENCE, "the log does not name the line");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(server.log.lock().unwrap().len() < 10_000);
 }
 
 #[test]

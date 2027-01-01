@@ -33,12 +33,21 @@ or `--json` for the same data in JSON. Both return exit code 0 when all checks p
 
 `jetgate reload` reads the configuration files again. Existing connections continue with the new configuration, including those over HTTP/2,
 HTTP/3 and WebSocket. The pages in the cache and the counters of all limits are retained. A port that is no longer configured is closed when
-all clients connected to it have received their last response.
+all clients connected to it have received their last response. When jetgate frees the old configuration, workers using `epoll` keep their
+list of connections that are ready to read or write.
 
 **A mistake changes nothing.** jetgate checks the entire configuration before applying it. If a check fails, the command identifies
 the file and line and explains how to fix the error. The server keeps its current configuration. Running `jetgate check` first is optional.
 
 Changes to the lines `workers` and `user` take effect with the next `jetgate restart`. The command reports when one of them has changed.
+
+If several servers run on the machine, name the one you mean by its process ID or its configuration: `jetgate reload 4200` or
+`jetgate reload /etc/jetgate`. All commands for a running server look for servers of root and of the user who runs the command. They address
+the server of another user only if there is no other, or if you name it. `jetgate setup`, `jetgate switch` and
+[`jetgate trust`](certificates.md#names-inside-your-network) never choose such a server themselves.
+
+If the server does not answer a command within 10 seconds, the command says so and names its process ID. The server of another user
+has 60 seconds to carry out a command. After that, the command ends with an error.
 
 ## Returning to an Earlier Configuration
 
@@ -237,8 +246,13 @@ shop.example.com {
 ```
 
 jetgate looks for a container with this name first, then for a service of Docker Compose, and last for a computer in the network. Requests
-go to the new address as soon as the container has been replaced. If two Compose projects have a service with the same name, write the full
-name of the container, as in `web-shop-1`.
+go to the new address as soon as jetgate learns of a replacement. This also works when a `map` selects the name for each request. A request already under way can finish at the old address. When
+Docker renames a container, jetgate looks up the old name again. If nothing else has that name, a request for it gets `502 Bad Gateway`.
+If two Compose projects have a service with the same name, write the full name of the container, as in `web-shop-1`.
+
+A command started with `docker compose run` has its own container. For example, while `docker compose run shop migrate`
+updates the database, requests for `shop:3000` still go only to the service. You can address the temporary container by its
+own name.
 
 ### With a configuration file
 
@@ -322,6 +336,25 @@ source, create the file `/etc/logrotate.d/jetgate`:
 
 When `jetgate reopen` has finished, nothing is written to the old file any more, so `delaycompress` is not necessary.
 
+### If a log cannot be opened
+
+This happens, for example, when a folder has the name of the log, or when its own folder is missing. The sites continue to answer.
+
+- **At the start:** jetgate starts without this log and states the reason. The number of lost lines is in the
+  [metric](metrics.md) `jetgate_log_lines_lost_total`.
+- **With `jetgate reload` and `jetgate reopen`:** a log that is already in use goes on in the old file. `jetgate reopen` then ends with an
+  error. A reload that adds a log which cannot be opened is refused, like every other mistake.
+- **After the repair:** type `jetgate reload`.
+
+`jetgate check` reports such a log as an error.
+
+If the server runs as `root`, the owner of a folder must not be able to lead a log to another place. jetgate follows a symbolic link in the
+place of the log only if `root` or the user of the server has created it. A link to one of the folders above the log counts if it leads to
+something that belongs to the user who created the link.
+
+A log can be a named pipe. Start the program that reads it before jetgate. If it does not read fast enough, lines are lost, and requests do
+not wait.
+
 ## Access log
 
 A `log` line writes one line for each request to a file. It is valid above the sites, in a site and in a path. Without a format, the lines
@@ -372,6 +405,9 @@ Loki and Elasticsearch can read these messages without a custom pattern.
 - `copy` is present with the value `yes` in a message about [a copy of a request](copy.md). It concerns no visitor.
 - `firewall` is present in a message of the firewall, with the value `refused` or `noticed`.
 
+With and without this line, a line break or another control character in the address of a request appears as a code such as `\u000a`, so each
+message stays on one line.
+
 The access log has [formats of its own](#access-log).
 
 ## User and permissions
@@ -394,6 +430,13 @@ user jetgate
 ```
 
 This user should have no other purpose on the machine. jetgate reports at the start if the user has no access to a folder of a site.
+
+When a worker runs a program such as a [file inspector](firewall.md#custom-rule-limits), the worker collects its result.
+The main thread leaves that result for the worker even if the program ends first.
+
+Sometimes other programs have the same user, for example the PHP scripts of a site as `www-data`. They cannot stop or pause jetgate, or reduce
+the number of files that it may open. They can still change the pages in a [cache on disk](cache.md#cache-on-disk) and the priority of the
+threads, so a separate user remains the better choice.
 
 On Debian and Ubuntu, the first installation of the package adds the user to the group `www-data`, because only this group may open the
 socket of PHP-FPM. jetgate can then also read files that are open to this group only, for example a configuration with the password of a
@@ -464,7 +507,8 @@ The new machine then has valid certificates before the first visitor arrives. Ch
 ## Removing the package
 
 Your sites in `/etc/jetgate/sites`, the certificates in `/var/lib/jetgate`, the logs in `/var/log/jetgate` and the user `jetgate` remain
-when the package is removed. On Debian and Ubuntu, `apt purge jetgate` also deletes the certificates and the logs.
+when the package is removed. On Debian and Ubuntu, `apt purge jetgate` also deletes the certificates, the logs and what
+[`jetgate switch`](switching.md#change-over) has saved in `/var/lib/jetgate-switch`.
 
 ## Stopping the server
 

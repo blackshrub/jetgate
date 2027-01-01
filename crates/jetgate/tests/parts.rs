@@ -51,6 +51,20 @@ fn miss(body: &[u8]) -> (u16, String, Vec<u8>) {
 }
 
 #[test]
+fn the_first_download_in_parts_obeys_the_speed_of_the_application() {
+    let all = body(2 * PART);
+    let fields = format!("{LONG}Content-Type: video/mp4\r\nX-Accel-Limit-Rate: 262144\r\n");
+    let origin = Origin::with(&Held::new("one", &fields, all.clone()));
+    let server = server(&origin, "");
+    let start = Instant::now();
+    assert_eq!(get(&server, "/film", ""), miss(&all));
+    // Five steps of a tenth of a second. The first two leave at once.
+    assert!(start.elapsed() >= Duration::from_millis(250));
+    assert_eq!(get(&server, "/film", ""), hit(200, &all));
+    assert_eq!(asked(&origin, "/film"), [range(0, all.len()), range(1, all.len())]);
+}
+
+#[test]
 fn a_large_file_is_kept_in_parts() {
     let all = body(10 * PART + 1000);
     let held = Held::new("one", &format!("{LONG}Content-Type: video/mp4\r\nX-Own: yes\r\n"), all.clone());

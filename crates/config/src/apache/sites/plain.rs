@@ -4,7 +4,7 @@ use super::{
     Line, Problem, Word,
     groups::balancer,
     paths::SPECIAL,
-    proxy::{covers, is_wide},
+    proxy::{are_wide, covers},
 };
 use crate::{
     nginx::{make, word},
@@ -273,7 +273,7 @@ impl Plain {
                 };
                 let is_balancer = balancer(&about).is_some();
                 let (kept, others): (Vec<_>, Vec<_>) = line.block.take().unwrap_or_default().into_iter().partition(is_of_balancer);
-                if !others.iter().all(is_wide) {
+                if !are_wide(others.iter()) {
                     match start(&line) {
                         Some(start) => rules.push(Rules { section: line.clone(), start, lines: others }),
                         None => {

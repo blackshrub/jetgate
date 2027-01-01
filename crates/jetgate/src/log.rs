@@ -40,6 +40,8 @@ pub struct Log {
     is_json: bool,
     /// Who may read a new file, and write there.
     mode: u32,
+    /// Why the file with this name was not opened, and what to do.
+    pub note: Option<String>,
 }
 
 /// What a file has not taken, for all who write there.
@@ -49,30 +51,49 @@ struct Lost {
     lines: AtomicU64,
     /// Whether the file ends in the middle of a line.
     is_cut: AtomicBool,
+    /// Whether no file was ever opened.
+    is_closed: AtomicBool,
 }
 
 impl Log {
     /// Opens a log. Whoever writes to the same one already goes on in the new file with this name, if there is a new one.
-    pub fn open(path: PathBuf, format: Text, mode: u32, before: &[Self]) -> io::Result<Self> {
+    ///
+    /// Its folder may belong to the owner of one site, and the others want to go on. So if a server that starts cannot open it, or one that
+    /// runs cannot open what it has had until now, a note says why, and nothing else stops. A log that is new to a server that runs has to
+    /// be right.
+    pub fn open(path: PathBuf, format: Text, mode: u32, before: Option<&[Self]>) -> io::Result<Self> {
         let is_json = matches!(format.0.first(), Some(Piece::Fixed(text)) if text.starts_with('{'));
-        let (file, lost) = match before.iter().find(|log| log.path == path) {
-            Some(log) => {
-                log.reopen()?;
-                (log.file.clone(), log.lost.clone())
+        let (file, lost) = match before.unwrap_or_default().iter().find(|log| log.path == path) {
+            Some(log) => (log.file.clone(), log.lost.clone()),
+            None if before.is_some() => {
+                return Ok(Self { file: Arc::new(open(&path, mode)?), lost: Arc::default(), path, format, is_json, mode, note: None });
             }
-            None => (Arc::new(open(&path, mode)?), Arc::default()),
+            // Nobody can write into what is only open for reading, so each line counts as lost.
+            None => (Arc::new(File::open("/dev/null")?), Arc::new(Lost { is_closed: true.into(), ..Lost::default() })),
         };
-        Ok(Self { path, format, file, lost, is_json, mode })
+        let mut log = Self { path, format, file, lost, is_json, mode, note: None };
+        log.note = log.reopen().err();
+        Ok(log)
     }
 
-    /// Goes on in the file that has this name now. The old one was moved away, and somebody wants to pack it.
-    pub fn reopen(&self) -> io::Result<()> {
-        let new = open(&self.path, self.mode)?;
-        // SAFETY: both are open. Whoever writes right now is done with one of them or the other.
-        match unsafe { libc::dup3(new.as_raw_fd(), self.file.as_raw_fd(), libc::O_CLOEXEC) } {
-            0.. => Ok(()),
-            _ => Err(io::Error::last_os_error()),
-        }
+    /// Goes on in the file that has this name now. The old one was moved away, and somebody wants to pack it. Otherwise says why not.
+    pub fn reopen(&self) -> Result<(), String> {
+        let done = open(&self.path, self.mode).and_then(|new| {
+            // SAFETY: both are open. Whoever writes right now is done with one of them or the other.
+            match unsafe { libc::dup3(new.as_raw_fd(), self.file.as_raw_fd(), libc::O_CLOEXEC) } {
+                0.. => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            }
+        });
+        done.map(|()| self.lost.is_closed.store(false, Relaxed)).map_err(|e| {
+            let meanwhile = if self.is_closed() { "its lines are lost" } else { "it goes on in the old file" };
+            format!("{}. Then run: jetgate reload. Until then, {meanwhile}", trouble(&self.path, &e))
+        })
+    }
+
+    /// Whether there is no file, because it could not be opened.
+    pub fn is_closed(&self) -> bool {
+        self.lost.is_closed.load(Relaxed)
     }
 
     pub fn path(&self) -> &Path {
@@ -86,12 +107,12 @@ impl Log {
 }
 
 pub fn open(path: &Path, mode: u32) -> io::Result<File> {
-    links::open_to_write(path, File::options().append(true).create(true).mode(mode), 0)
+    links::open_to_write(path, libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT, mode)
 }
 
 /// Whether a file can be written, without creating it.
 pub fn can_write(path: &Path) -> io::Result<()> {
-    match links::open_to_write(path, File::options().append(true), 0) {
+    match links::open_to_write(path, libc::O_WRONLY | libc::O_APPEND, 0) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => can_create(path),
         other => other.map(|_| ()),
     }
@@ -103,7 +124,12 @@ pub fn can_create(path: &Path) -> io::Result<()> {
     // SAFETY: the text ends with a zero, and lives until the call is over.
     match unsafe { libc::faccessat(libc::AT_FDCWD, folder.as_ptr(), libc::W_OK | libc::X_OK, libc::AT_EACCESS) } {
         0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
+        _ => {
+            let error = io::Error::last_os_error();
+            // Linux before version 5.8 answers for the real user of a thread, and a worker has another one. A file without a name shows it.
+            let file = File::options().write(true).custom_flags(libc::O_TMPFILE).open(path.parent().unwrap_or(path));
+            file.map(|_| ()).map_err(|_| error)
+        }
     }
 }
 
@@ -111,6 +137,14 @@ pub fn can_create(path: &Path) -> io::Result<()> {
 pub fn trouble(path: &Path, error: &io::Error) -> String {
     let cure = match (error.kind(), path.parent()) {
         (io::ErrorKind::NotFound, Some(folder)) => format!("Make its folder first: mkdir -p {}", folder.display()),
+        (io::ErrorKind::IsADirectory, _) => "Remove the folder with this name, or write another path".to_owned(),
+        // The kernel says "No such device or address".
+        _ if error.raw_os_error() == Some(libc::ENXIO) => {
+            return format!(
+                "the log {} cannot be written: it is a pipe that nobody reads. Start the program that reads it first, or remove the pipe",
+                path.display()
+            );
+        }
         _ => "Let the user that runs jetgate write there, or write another path".to_owned(),
     };
     format!("the log {} cannot be written: {error}. {cure}", path.display())
@@ -193,7 +227,8 @@ fn write(lines: &mut Vec<u8>, log: &Log) {
             }
             let number = lines[written.max(added)..].iter().filter(|&&c| c == b'\n').count() as u64;
             ALL_LOST.fetch_add(number, Relaxed);
-            if lost.lines.fetch_add(number, Relaxed) == 0 {
+            // One that is closed was named at the start.
+            if lost.lines.fetch_add(number, Relaxed) == 0 && !log.is_closed() {
                 say::error!("the log {} cannot be written, so its lines are lost: {why}", path.display());
             }
         }
@@ -243,6 +278,15 @@ pub fn escape(value: &[u8], is_json: bool, out: &mut Vec<u8>) {
     }
 }
 
+/// A message in which a visitor may have a say. It stays one line, and no sign in it is a command for a terminal or turns the text around.
+pub fn one_line(text: String) -> String {
+    let is_hidden = |c: char| c.is_control() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    if !text.contains(is_hidden) {
+        return text;
+    }
+    text.chars().map(|c| if is_hidden(c) { format!("\\u{:04x}", c as u32) } else { c.to_string() }).collect()
+}
+
 /// Writes one word of a line for people. What a visitor has sent can neither end the word or the line, nor fill the journal.
 pub fn word(value: &[u8], out: &mut Vec<u8>) {
     const LONGEST: usize = 200;
@@ -261,6 +305,12 @@ pub fn word(value: &[u8], out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_stays_one_line() {
+        let text = "The page /a\nlistening\u{1b}[2J\u{202e}\u{9b}: caf\u{e9}".to_owned();
+        assert_eq!(one_line(text), "The page /a\\u000alistening\\u001b[2J\\u202e\\u009b: caf\u{e9}");
+    }
 
     #[test]
     fn a_word_ends_neither_itself_nor_its_line() {

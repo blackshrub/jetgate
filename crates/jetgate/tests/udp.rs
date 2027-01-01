@@ -390,6 +390,21 @@ fn a_new_configuration_leaves_sessions_as_they_are() {
     });
 }
 
+#[test]
+fn a_reply_after_the_idle_time_does_not_revive_a_session() {
+    both(|has_ring| {
+        let app = late(Duration::from_millis(30));
+        let port = free();
+        let server = begin(&format!("udp://:{port} {{\n app {app}\n answers 1\n timeout idle 10ms\n log streams.log\n}}\n"), has_ring);
+        let socket = client("127.0.0.1", "127.0.0.1", port);
+        socket.send(b"question").unwrap();
+        let log = server.written("streams.log", "end=");
+        assert!(log.contains("in=8 out=0 ") && log.contains("end=idle"), "{log}");
+        socket.set_nonblocking(true).unwrap();
+        assert_eq!(socket.recv(&mut [0; 32]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    });
+}
+
 /// Answers each question after this time.
 fn late(time: Duration) -> SocketAddr {
     behind(move |socket, bytes, from| {

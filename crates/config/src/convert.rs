@@ -4,7 +4,10 @@ use crate::{
     secret,
     tree::{self, At, Fix, Line, Problem, Word},
 };
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::{BTreeSet, HashSet},
+    path::{Path, PathBuf},
+};
 
 impl Checked {
     /// All of it as one file that may lie anywhere. `base` is the folder from which its paths count until now.
@@ -19,6 +22,7 @@ impl Checked {
                 word.text = base.join(&word.text).display().to_string();
             }
         });
+        self.close(&mut lines);
         let text = self.beginning() + &tree::write(&lines);
         // Nobody should find out later that the new file says something else.
         let new = check_text("jetgate.conf", text.clone(), "");
@@ -41,6 +45,23 @@ impl Checked {
         Err(vec![Problem::new(At::default(), what, Fix::Do(fix.to_owned()))])
     }
 
+    /// The new file does not read those of before, so it has to say itself that nobody gets them if they lie in the folder of a site.
+    fn close(&self, lines: &mut [Line]) {
+        let files: Vec<PathBuf> = self.files().iter().filter_map(|(path, _)| path.canonicalize().ok()).collect();
+        // "internal" takes them out of lists too, and "respond" closes them for a path that the configuration itself has changed.
+        for site in lines {
+            let at = site.at();
+            let Some(block) = &mut site.block else { continue };
+            let mut paths = BTreeSet::new();
+            paths_to(&files, block, "/", &mut paths);
+            // Other signs could mean a pattern or a value.
+            paths.retain(|path| path.chars().all(|c| c.is_alphanumeric() || "/._-+@~".contains(c)));
+            paths.retain(|path| block.iter().all(|line| line.words.iter().all(|word| word.text != *path)));
+            let closed = |path| Line::new(at, [path]).with_block(vec![Line::new(at, ["internal"]), Line::new(at, ["respond", "404"])]);
+            block.extend(paths.into_iter().map(closed));
+        }
+    }
+
     /// Where the new file comes from, and what there is to know about it.
     fn beginning(&self) -> String {
         let files = self.files();
@@ -49,6 +70,23 @@ impl Checked {
         let mut text = format!("Converted from {first}{others}.\n");
         self.not_needed(usize::MAX, &mut text);
         text.lines().map(|line| format!("# {line}").trim_end().to_owned() + "\n").chain(["\n".to_owned()]).collect()
+    }
+}
+
+/// The paths at which a visitor could ask for one of these files. `start` is what the block around these lines takes off a path.
+fn paths_to(files: &[PathBuf], lines: &[Line], start: &str, paths: &mut BTreeSet<String>) {
+    for line in lines {
+        let folder = line.words.get(1).filter(|_| matches!(line.name(), "files" | "root"));
+        if let Some(folder) = folder.and_then(|word| Path::new(&word.text).canonicalize().ok()) {
+            let inner = files.iter().filter_map(|file| file.strip_prefix(&folder).ok()?.to_str());
+            inner.for_each(|name| paths.extend([format!("/{name}"), format!("{start}{name}")]));
+        }
+        let Some(block) = &line.block else { continue };
+        let mut starts = line.words.iter().filter_map(|word| word.text.strip_suffix('*')).filter(|text| text.starts_with('/')).peekable();
+        if starts.peek().is_none() {
+            paths_to(files, block, start, paths);
+        }
+        starts.for_each(|start| paths_to(files, block, start, paths));
     }
 }
 

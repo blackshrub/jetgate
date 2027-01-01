@@ -29,6 +29,7 @@ const SMALL: usize = 16 << 10;
 pub async fn connect(member: &Rc<Member>, time: Duration, contact: &Contact) -> io::Result<Box<Connected>> {
     here().limit(time);
     let contact = Rc::new(contact.clone());
+    let revision = member.revision();
     grpc::reach(member, time, &contact).await?;
     let (socket, near) = Socket::pair()?;
     let (member, own) = (Rc::downgrade(member), contact.clone());
@@ -37,7 +38,7 @@ pub async fn connect(member: &Rc<Member>, time: Duration, contact: &Contact) -> 
         while serve(&near, &mut came, &member, time, &own).await.is_some() {}
     });
     let is_for_one = Cell::new(contact.told.is_some());
-    Ok(Box::new(Connected { socket, from: contact.from, is_for_one, seat: RefCell::default(), translated: Some(contact) }))
+    Ok(Box::new(Connected { socket, revision, from: contact.from, is_for_one, seat: RefCell::default(), translated: Some(contact) }))
 }
 
 /// What is still to come of the body of a request.

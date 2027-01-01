@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -13,7 +13,7 @@ use config::{
     value::{Piece, Text, Value},
 };
 
-use crate::setup;
+use crate::{certificates, rights, setup};
 
 /// The endings of copies of a database, of keys and of configurations.
 const SECRET: [&[u8]; 11] = [b"sql", b"sqlite", b"dump", b"key", b"pem", b"p12", b"pfx", b"ppk", b"jks", b"kdbx", b"conf"];
@@ -111,7 +111,7 @@ pub fn keeps(settings: &Settings, path: &[u8]) -> bool {
 
 /// What somebody should know about each block, and about the files that belong to it.
 pub fn notes(config: &Config, base: &Path, sources: &[PathBuf]) -> Vec<(At, String)> {
-    let mut all = Vec::new();
+    let mut all: Vec<_> = state(&certificates::state()).map(|text| (At::default(), text)).into_iter().collect();
     let is_moved = config.sites.iter().any(|site| site.area.settings.guard == Guard::Scripts);
     if is_moved && config.sites.iter().any(|site| site.area.settings.watch) {
         let text = "the firewall only watches, because this file is one of another server: it writes down what it would refuse, and lets it \
@@ -135,8 +135,8 @@ pub fn notes(config: &Config, base: &Path, sources: &[PathBuf]) -> Vec<(At, Stri
 
 /// Whether visitors write this value with their request.
 fn is_theirs(value: &Value) -> bool {
-    use Value::{Cookie, Field, Group, Header, MarkedQuery, Path, Query, RawPath, Uri};
-    matches!(value, Header(_) | Cookie(_) | Field(_) | Query | MarkedQuery | Path | RawPath | Uri | Group(_))
+    use Value::{Cookie, Field, Group, Header, HeaderLines, MarkedQuery, Path, Query, RawPath, Uri};
+    matches!(value, Header(_) | HeaderLines(_) | Cookie(_) | Field(_) | Query | MarkedQuery | Path | RawPath | Uri | Group(_))
 }
 
 fn begins_with_theirs(text: &Text) -> bool {
@@ -305,6 +305,19 @@ pub fn weak(path: &Path, text: &[u8]) -> Option<String> {
          among them. Make a new one for each with: htpasswd -B {file} {name:?}",
         names.len()
     ))
+}
+
+/// The folder in which the server keeps what it needs after a restart, if somebody else can change what lies there.
+pub fn state(folder: &Path) -> Option<String> {
+    let about = fs::metadata(folder).ok()?;
+    let (user, place) = (about.uid(), folder.display());
+    let what = "the keys and certificates of this server";
+    if user != 0 && !rights::is_own(user) {
+        let (name, own) = (rights::user_name(user), rights::own_name());
+        return Some(format!("{place} belongs to the user {name}, who can replace {what} there. Change that with: chown -R {own} {place}"));
+    }
+    let is_open = about.permissions().mode() & 0o002 != 0;
+    is_open.then(|| format!("every user of this machine can replace {what} in {place}. Close it with: chmod o-w {place}"))
 }
 
 /// Files that other users of this machine may read or change.

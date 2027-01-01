@@ -7,7 +7,7 @@ use crate::{
     http,
     part::{Part, Pieces, Text},
     runtime::{Bell, give_way, here},
-    spool::{self, LOOK, Spool, Weight},
+    spool::{self, Spool, Weight},
 };
 use cache::Fill;
 use config::model::{IN_MEMORY, Settings};
@@ -50,7 +50,6 @@ struct Queue {
     spool: RefCell<Option<Rc<Spool>>>,
     read: Cell<u64>,
     written: Cell<u64>,
-    looked: Cell<u64>,
     /// Why there is no file, for somebody who can say so.
     trouble: Cell<Option<io::Error>>,
     /// Whether the answer is complete, once nothing more comes, and otherwise what has broken it off.
@@ -74,7 +73,6 @@ impl Queue {
             spool: RefCell::default(),
             read: Cell::new(0),
             written: Cell::new(0),
-            looked: Cell::new(0),
             trouble: Cell::default(),
             end: Cell::default(),
             broken: Cell::default(),
@@ -125,7 +123,7 @@ impl Queue {
     /// Writes a part into the file. Returns what does not get into it, once the visitor has all that came before.
     async fn write(&self, part: Part) -> Part {
         if self.in_file() == 0 {
-            [&self.read, &self.written, &self.looked].iter().for_each(|place| place.set(0));
+            [&self.read, &self.written].iter().for_each(|place| place.set(0));
         }
         let (error, rest) = match self.file().await {
             Ok(spool) => {
@@ -155,19 +153,12 @@ impl Queue {
             return Err(ErrorKind::QuotaExceeded.into());
         }
         let known = self.spool.borrow().clone();
-        let spool = match known {
-            Some(spool) => spool,
-            None => {
-                let new = Rc::new(Spool::new(&self.room.folder).await?);
-                self.spool.replace(Some(new.clone()));
-                new
-            }
-        };
-        if self.written.get() >= self.looked.get() {
-            self.looked.set(self.written.get() + LOOK);
-            spool.has_room()?;
+        if let Some(spool) = known {
+            return Ok(spool);
         }
-        Ok(spool)
+        let new = Rc::new(Spool::new(&self.room.folder).await?);
+        self.spool.replace(Some(new.clone()));
+        Ok(new)
     }
 
     fn finish(&self, result: io::Result<()>) {

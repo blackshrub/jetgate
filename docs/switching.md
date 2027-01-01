@@ -110,6 +110,8 @@ seconds and then reverses the move if the difference persists. Raw TCP, TLS and 
 
 - **The files of the other servers stay as they are.** jetgate writes a file for each site to `/etc/jetgate/sites`.
   It saves the list needed by `jetgate switch back` before it stops any service. A failed move restores the previous list.
+- **You can stop a move at any time.** After Ctrl+C, jetgate starts the previous servers again and only then ends. If you lose the SSH
+  connection in the middle, the move goes on to its end. Later, `jetgate status` shows whether jetgate has the sites.
 - **Sites that you do not tick go on.** With nginx, Angie and Caddy 2.7 or newer, jetgate takes ports 80 and 443 and hands these sites on by
   their names, still encrypted. The other server keeps their certificates and sees the address of the visitor. A change in its files is
   live as soon as you save it, if that server finds no mistake in it. If jetgate cannot read the new site list or refuses to reload
@@ -124,10 +126,12 @@ Return to the previous servers at any time, with their files as they are now:
 sudo jetgate switch back
 ```
 
-The command saves the site files before it stops jetgate. If a copy fails, the active files and services stay in place.
+The command copies all site files before replacing any saved copy. It then stops jetgate.
+If a move recreated a site file that you removed after an earlier move, the command saves that file once.
+If copying fails, the earlier copies, active files and services stay in place.
 Correct the file permissions or free the disk space indicated by the error, then run the same command again.
 If the saved list of moved sites is empty or ends in the middle of an entry, restore the file named in the message from
-the last successful move before trying again.
+the last successful move before trying again. The list and the saved site files are in `/var/lib/jetgate-switch`, which only root can open.
 
 You can select a site by any of its names, including an alias that appears only in the HTTPS block.
 For scripts, `jetgate switch --json` prints the list, `jetgate switch shop.example.com --yes` moves one site, and `jetgate switch --all --yes`
@@ -221,6 +225,8 @@ With a file of HAProxy or Caddy, the firewall starts in detection mode as well. 
 ## Directives of nginx
 
 Each page of this documentation names the directives that jetgate reads unchanged, and the points that differ.
+For switches such as `proxy_ssl_verify` and `proxy_buffering`, `ON` and `OFF` work the same as `on` and `off`.
+A value in a `map` keeps its spelling.
 
 | Subject | Directives | Details |
 | --- | --- | --- |
@@ -245,6 +251,11 @@ Each page of this documentation names the directives that jetgate reads unchange
 jetgate reads virtual hosts, folders, access rules, logins, redirects, headers, expiry times, error pages and `.htaccess` files. The
 `.htaccess` files are read together with the configuration, so a change to one of them takes effect with `jetgate reload`.
 
+If the file in `AuthUserFile` is missing, nobody gets in where a section of the configuration requires it, and everything else is served.
+
+`Include sites` reads all files in that folder and its subfolders in name order. To read only files ending in `.conf` in that
+folder, use `Include sites/*.conf`.
+
 `ProxyPass` is read with the lines that belong to it, in a site and in `<Location>`:
 
 ```apache
@@ -267,6 +278,21 @@ jetgate reads virtual hosts, folders, access rules, logins, redirects, headers, 
   `FallbackResource`, `php_value` and `php_flag` are read. The WordPress rules in `.htaccess` work without changes. If PHP runs inside
   Apache (`mod_php`), install PHP-FPM first. In folders with `php_flag engine off` or `RemoveHandler .php`, and in sites with an `index.php`
   but no line for PHP, scripts are refused with status 403, so that nobody sees their source.
+- **Folders:** `<Directory>` counts with `*`, `?` and `[...]` in its name, and the deepest folder has the last word, as in Apache. A path
+  without a slash at its start is a mistake, because Apache then looks in the folder in which somebody started it. As in Apache, rules for the
+  target of a symbolic link do not count for an address that leads through the link. `jetgate check` names sections that no address leads to.
+- **Symbolic links:** `Options` with or without `FollowSymLinks` and `SymLinksIfOwnerMatch` becomes the line
+  [`links`](access.md#symbolic-links), which begins to count at the folder of its section. `Options None` and `Options Indexes` also switch links
+  off, as in Apache. If a folder is named with `*` and lies below the folder of the site, links on the way to it do not count either.
+  A section for a folder behind a link does not open that link, because Apache asks for it before. jetgate looks for such links when it reads
+  the configuration. A section with `*` below the folder of the site opens no links that a line around it forbids, and `jetgate check` says so.
+- **Names of sites:** Apache uses the first site with a matching name, including names with `*`. If `ServerAlias *.example.com` stands in an
+  earlier site, `shop.example.com` in a later one is never used. jetgate does the same, and `jetgate check` names the site to move up.
+- **Groups of rules:** a `<RequireAll>` that is empty or only has lines with `Require not` lets nobody in with Apache. It stops the start, and the
+  message says what to add.
+- **Encoded slashes:** Apache answers an address with `%2F` with status 404, unless `AllowEncodedSlashes` allows it. jetgate does this on sites with
+  a `RewriteCond` for `%{THE_REQUEST}`, because such a condition sees the address before it is decoded. With `NoDecode`, only the addresses of
+  `ProxyPass` lead to the application with `%2F`.
 - **Rules for specific methods:** jetgate reads `<Limit>`, `<LimitExcept>`, `AllowMethods` and `SSLRequireSSL`, including in `.htaccess` files.
   If another directive grants everyone access and makes a `<Limit>` ineffective, jetgate explains how to correct it.
 - **Patterns and shared settings:** `ProxyPassMatch` with a pattern about beginnings, such as `^/(app|api)/(.*)$`, `ProxySet`, and the
@@ -276,8 +302,11 @@ jetgate reads virtual hosts, folders, access rules, logins, redirects, headers, 
 - **Server status:** a `<Location>` with `SetHandler server-status` shows the [metrics](metrics.md) of jetgate. The access rules around it
   stay. `server-info` answers with 404, because the configuration is not shown to visitors.
 - **Servers in front:** `RemoteIPHeader`, the lists of internal and trusted proxies and `RemoteIPProxyProtocol` become
-  [`trust` and `listen ... proxy`](behind.md). Without a list, Apache accepts the address from every client. jetgate keeps this, and a note
-  recommends naming the servers.
+  [`trust` and `listen ... proxy`](behind.md). Without a list, Apache accepts the address from every client. jetgate accepts it from nobody
+  and uses the address of the connection. If the configuration also has a rule by address, such as `Require ip`, `Require local` or a
+  `RewriteCond` with `%{REMOTE_ADDR}`, jetgate does not start until `RemoteIPInternalProxy` names the servers. A
+  `RemoteIPTrustedProxy` becomes [`trust ... public`](behind.md#header-in-each-request): as in Apache, private addresses count only from a
+  `RemoteIPInternalProxy`.
 - **Files that can be changed:** `Dav On` opens the folder as a [Shared Drive](drive.md#migrating-from-apache).
 
 Balancers (`balancer://`) are translated if the site has `ProxyPreserveHost On`. Rewrite rules (`RewriteRule`, `RewriteCond`) become steps
@@ -299,6 +328,10 @@ jetgate reads `frontend`, `backend`, `listen` and `defaults`, with `mode http` a
 conditions (`acl`), redirects, headers, access by address, logins from a `userlist`, limits from a `stick-table`, and cookies that keep a
 visitor with one server. [Migrating from HAProxy](applications.md#migrating-from-haproxy) lists its lines beside those of jetgate.
 
+With `setenv SHOP_PATHS "/api /v2"` in `global`, the condition `acl is_api path_beg "${SHOP_PATHS[*]}"` matches paths beginning
+with either `/api` or `/v2`. A list containing only spaces adds no argument. Without `[*]` the value is one argument,
+including the spaces. A comment may follow a section name directly, as in `defaults#common`.
+
 - **Limits:** `http_req_rate(10s)` above 100 becomes a limit of 10 requests per second that lets 100 pass at once. Nobody is refused who was
   let in before.
 - **Logins:** `http-request auth` with a `userlist` becomes `login` with the same usernames. Rules above it still apply to every visitor.
@@ -306,6 +339,12 @@ visitor with one server. [Migrating from HAProxy](applications.md#migrating-from
 - **Same server for a visitor:** `stick on src` becomes `pick by {client}`. jetgate selects a server by client address without a table.
 - **Choice of a server:** `use-server` becomes an `if` with a separate group. The selected server comes first and the others use
   `backup`. If the selected server is down, the other servers take over.
+- **Parameters and cookies:** a condition with `url_param` or `cook` looks at every value of that name, also when a request has the name
+  twice. `-m found` also holds for a header, a parameter or a cookie without a value.
+- **Changes to the path:** jetgate cleans a path before it changes it, so `/app/./x` becomes `/app/x`. If a condition above
+  `replace-path` has another answer for the cleaned path, the visitor gets the status 400.
+- **Statistics page:** jetgate has no such page. The address in `stats uri`, or `/haproxy?stats` without that line, answers 404 and does not
+  reach the application.
 - **Changes to a response:** jetgate reports `http-response set-status` and `http-response deny` as errors. The application must send
   the required status code.
 - **Runtime socket:** `jetgate pause`, `jetgate resume` and `jetgate apps` take the place of `set server` and `show stat`.
@@ -343,6 +382,16 @@ jetgate uses the longest matching path. The conversion preserves the response th
   `handle_path` and `uri strip_prefix`, `%2F` in an address reaches the application as a slash, and capitals count in the prefix.
 - **Upper and lower case:** Caddy treats `/Admin` and `/admin` as the same path. jetgate preserves this behavior on paths that require
   a login so changing the case cannot bypass it. Other paths match the case you specify. A note lists those paths.
+- **Headers in a matcher:** if a request repeats a header, `header` and `header_regexp` look at each of its lines, as Caddy does.
+  `header X-Role *` also matches an empty header.
+- **Query fields in a matcher:** `query role=guest` also matches `?role=%67uest`, and every field named `role` counts. `query role=*` matches
+  a field without a value too. With a value to fill in, as in `query shop={host}`, only the first field counts, as it was sent.
+- **Client certificates:** jetgate does not read `client_auth` in `tls`. Write such a site in the language of jetgate, with
+  [`client-certificates`](certificates.md#client-certificates). Without one of the two lines, everybody gets in without a certificate.
+- **Hidden files:** jetgate does not read `hide` in `file_server`. `jetgate check` shows two lines of Caddy that answer 404 for the same files.
+- **The Caddyfile itself:** visitors get 404 for it and for the files that it imports, as with Caddy. `jetgate convert` writes a block for
+  each of them that lies in the folder of a site, so they stay closed under the new file. It writes none for a symbolic link to them or
+  for a name with special characters. Move the old files out of the folder when you no longer need them.
 - **Values that are read:** `{host}`, `{uri}`, `{path}`, `{query}`, `{?query}`, `{method}`, `{scheme}`, `{orig_uri}`, `{remote_host}`,
   `{remote_port}`, `{client_ip}`, `{system.hostname}`, headers, cookies, and the names of `vars` and `map`.
   The name of a cookie has to be written with the same capital letters as in the browser.

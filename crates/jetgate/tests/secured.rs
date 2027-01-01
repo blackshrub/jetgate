@@ -287,6 +287,27 @@ fn a_revoked_certificate_of_an_application_is_refused_without_a_reload() {
 }
 
 #[test]
+fn an_application_is_not_trusted_while_its_authority_is_missing() {
+    let address = application(authority().signed.first());
+    let lines = format!("/a {{\napp https://{address}\napp-certificate root.pem as site.test\n}}\nrespond 200 b");
+    let mut server =
+        Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}\n"), &[("root.pem", &*authority().root)]);
+    assert_eq!((server.get("/a").0, server.get("/b").0), (200, 200));
+    let roots = server.folder.join("root.pem");
+    fs::remove_file(&roots).unwrap();
+    assert!(!server.say("reload").0);
+    server.signal(libc::SIGKILL);
+    server.ended();
+    server.again();
+    assert!(server.logged("Until that is right, there is no connection to this application."));
+    assert_eq!((server.get("/a").0, server.get("/b").0), (502, 200));
+    fs::write(&roots, &authority().root).unwrap();
+    server.say("certificates");
+    assert!(server.logged("root.pem is in use."), "{}", server.log.lock().unwrap());
+    assert_eq!((server.get("/a").0, server.get("/b").0), (200, 200));
+}
+
+#[test]
 fn a_kept_connection_belongs_to_its_name_and_its_check() {
     let address = application(Some(&authority().signed[0]));
     let lines = [

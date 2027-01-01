@@ -124,6 +124,92 @@ fn other_paths_stay_open() {
     assert_eq!(others(&server, 200, &["/open/..;/papp/x", "/%25252570app/x", "/papp;/x"]), []);
 }
 
+/// Lists of folders are often closed like this, in front of a program that would show them.
+#[test]
+fn a_rule_for_every_folder_is_not_one_for_files() {
+    let application = Application::start();
+    let app = format!("proxy_pass http://{};", application.address);
+    for (rule, status) in [
+        ("location ~ /$ { return 404; }", 404),
+        ("location ~ ^/files/.*/$ { deny all; }", 403),
+        ("location ~ /$ { auth_basic x; auth_basic_user_file users; }", 401),
+        ("if ($uri ~ /$) { return 404; }", 404),
+        ("if ($is_folder) { return 404; }", 404),
+        ("if ($whole ~ /$) { return 404; }", 404),
+        ("location ~ /$ { return 404; } location ~ ^/admin/ { deny all; }", 404),
+    ] {
+        let config = format!(
+            "events {{}}\nhttp {{\nmap $uri $is_folder {{ default ''; ~/$ 1; }}\nmap $uri $whole {{ default $host$uri; }}\n\
+             server {{\nlisten 127.0.0.1:0;\nserver_name example.org;\n{rule}\nlocation / {{ {app} }}\n}}\n}}\n"
+        );
+        let server = Server::with(&config, &[("users", USERS)]);
+        assert_eq!(others(&server, 200, &["/files/b.jpg", "/files/2026/b.jpg", "/files/B%20c.jpg", "/a"]), [], "{rule}");
+        assert_eq!(others(&server, status, &["/files/c/", "/files/c/;x", "/files/c%2f", "/files/c//"]), [], "{rule}");
+        let admin = if rule.contains("admin") { 403 } else { 200 };
+        assert_eq!(others(&server, admin, &["/admin", "/ADMIN", "/admin;x"]), [], "{rule}");
+    }
+}
+
+/// A path that one block answers would often fall to another one with a slash behind it: to `location /`, or to the site itself. Both are there for the
+/// path without the slash as well, so the configuration has chosen between them, and that choice counts.
+#[test]
+fn a_block_that_was_passed_over_says_nothing_about_a_slash() {
+    let application = Application::start();
+    let app = format!("proxy_pass http://{};", application.address);
+    // The rules, which paths get through, and which ones do not.
+    let cases: [(&str, &[&str], &[&str]); 12] = [
+        // Without `location /`, other paths get 404 from the site.
+        ("USED location ~ ^/a/x/.+$ { deny 192.0.2.1; APP }", &["/a/used", "/a/x/1", "/a/x/1/"], &[]),
+        ("USED location ~ ^/a/x/.+$ { internal; APP }", &["/a/used"], &[]),
+        ("USED location / { limit_except POST { deny all; } return 200 a; } location ~ ^/x/.+ { internal; }", &["/a/used"], &["/a/b"]),
+        // Only what is listed is open, and every other spelling stays closed.
+        (
+            "USED location ~ ^/files/.*/$ { APP } location ~ \\.css$ { APP } location / { deny all; }",
+            &["/a/used", "/files/b/", "/files/b/c/", "/b.css"],
+            &["/a/used/", "/a/used;x", "/A/used", "/files/b", "/b.css/", "/a;.css", "/a%3f.css", "/%2561/used"],
+        ),
+        ("USED location /a/ { deny all; } location ~ ^/a/.+/$ { deny all; } location / { APP }", &["/a/used", "/b"], &["/a/b", "/a/b/"]),
+        ("USED location / { auth_basic x; auth_basic_user_file users; APP } location ~ ^/x/.+ { deny all; }", &["/a/used"], &["/x/y"]),
+        // A rule for the path with the slash is about the slash.
+        ("USED location ~ ^/a/used/$ { deny all; } location / { APP }", &["/a/b"], &["/a/used", "/a/used/"]),
+        ("location ~ ^/a$ { APP } location ^~ /a/ { deny all; } location / { APP }", &["/b"], &["/a", "/a/", "/a/b"]),
+        ("location ~ ^/a/$ { APP } location ~ ^/a$ { deny all; } location / { APP }", &["/b"], &["/a", "/a/"]),
+        // This one is for the list of the folder, and not for what lies in it.
+        (
+            "location = /.well-known/ { return 403; } location / { APP }",
+            &["/.well-known/a", "/.well-known/a/b"],
+            &["/.well-known", "/.well-known/"],
+        ),
+        // A condition can be about the slash as well, wherever it stands.
+        ("if ($uri ~ ^/shut/) { return 403; } location ~ ^/(a|shut)$ { APP } location / { deny all; }", &["/a"], &["/shut", "/b"]),
+        ("location ~ ^/(a|shut)$ { APP } location / { if ($uri ~ ^/shut/) { return 403; } APP }", &["/a", "/b"], &["/shut", "/shut/"]),
+    ];
+    for (rules, open, closed) in cases {
+        let config = format!(
+            "events {{}}\nhttp {{\nserver {{\nlisten 127.0.0.1:0;\nserver_name example.org;\n{}\n}}\n}}\n",
+            rules.replace("USED", "location ~ ^/a/used$ { APP }").replace("APP", &app)
+        );
+        let server = Server::with(&config, &[("users", USERS)]);
+        assert_eq!(others(&server, 200, open), [], "{rules}");
+        assert_eq!(others(&server, 403, closed), [], "{rules}");
+    }
+}
+
+/// The same in our own language, in its own order and in that of nginx.
+#[test]
+fn a_block_of_our_own_that_was_passed_over_says_nothing_about_a_slash() {
+    let application = Application::start();
+    for closed in ["deny all", "match like nginx\n/* deny all"] {
+        let lines = "~ ^/a/used$ allow all\n~ ^/files/.*/$ allow all\n~ ^/shut$ allow all\n~ ^/shut/ deny all";
+        let server = site(&application, &format!("{closed}\n{lines}"));
+        assert_eq!(others(&server, 200, &["/a/used", "/files/b/"]), [], "{closed}");
+        assert_eq!(others(&server, 403, &["/a/used/", "/a/used;x", "/A/used", "/files/b", "/shut", "/shut/", "/b"]), [], "{closed}");
+    }
+    // A limit for what a pattern finds is not asked either, and nobody has to guess what it would find.
+    let server = site(&application, "~ ^/of/all$ allow all\n~ ^/of/(\\w+) limit 1/h per {1} burst 0");
+    assert_eq!(["/of/all", "/of/all", "/of/a", "/of/a"].map(|target| says(&server, target, "")), [200, 200, 200, 429]);
+}
+
 #[test]
 fn every_kind_of_rule_holds_for_other_spellings() {
     let application = Application::start();

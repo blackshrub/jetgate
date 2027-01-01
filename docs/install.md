@@ -206,6 +206,10 @@ cargo build --locked --release -p jetgate
 ./target/release/jetgate --version
 ```
 
+`jetgate -V` names the commit that a release build was made of, and adds `with changes` if you had changed files that are not committed.
+Compare this commit with a security advisory to see whether your program contains the correction. An archive of the source that Git or
+GitHub has created names its commit as well.
+
 The archive created by [`packaging/source.sh`](../packaging/source.sh) includes the locked dependencies for jetgate and the client used for
 [profile-guided optimization](numbers.md#test-method). From the extracted folder, use `cargo build --frozen --release -p jetgate`
 to build without downloading dependencies. When you create a program archive outside Git, `packaging/build.sh packages`

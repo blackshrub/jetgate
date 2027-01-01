@@ -1,15 +1,18 @@
 //! The way from a command to the server that runs. It is a local socket with a name and no file, so nothing is left behind, and it works
 //! where nothing can be written.
-use crate::rights;
+use crate::{certificates, net, rights, spool};
 use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     os::{
         fd::{AsRawFd, RawFd},
         linux::net::SocketAddrExt,
-        unix::net::{SocketAddr, UnixListener, UnixStream},
+        unix::{
+            fs::MetadataExt,
+            net::{SocketAddr, UnixListener, UnixStream},
+        },
     },
-    process,
+    process, thread,
     time::{Duration, Instant},
 };
 
@@ -21,8 +24,14 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// How long a server may take to say which one it is. It may have to read a large configuration first.
 pub const LONG_ENOUGH: Duration = Duration::from_secs(10);
 
+/// How long a server with a full waiting line holds up a command that has found another one.
+const MOMENT: Duration = Duration::from_secs(1);
+
 /// The longest line, which may name a page.
 const LONGEST: u64 = 100_000;
+
+/// How long a server of another user may take to do something, and how much it may say about that. Anything can be behind its name.
+const STRANGER: (Duration, u64) = (Duration::from_secs(60), 64 << 20);
 
 /// What a command says to find out which server this is.
 pub const WHO: &str = "who";
@@ -48,8 +57,15 @@ fn ending() -> String {
 
 impl Control {
     pub fn open() -> io::Result<Self> {
-        let name = format!("{NAME}{}{}", process::id(), ending());
-        let listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(name)?)?;
+        let open = |more: &str| {
+            let name = format!("{NAME}{}{more}{}", process::id(), ending());
+            UnixListener::bind_addr(&SocketAddr::from_abstract_name(name)?)
+        };
+        // Anybody can take the name of a process that is still to come. Nobody guesses this one, and commands find it in the list of the system.
+        let listener = open("").or_else(|e| match e.kind() {
+            io::ErrorKind::AddrInUse => open(&format!(".{:032x}", u128::from_ne_bytes(spool::random()?))),
+            _ => Err(e),
+        })?;
         listener.set_nonblocking(true)?;
         Ok(Self(listener))
     }
@@ -116,43 +132,95 @@ impl Call {
 pub struct Server {
     name: String,
     number: String,
+    /// The user that it runs as.
+    owner: u32,
     /// Where it has its configuration from, or why nobody knows.
     pub path: Result<String, &'static str>,
 }
 
 impl Server {
-    /// All servers that can be reached from here.
+    /// All servers that can be reached from here and that whoever asks can rely on. Anybody can listen behind such a name, so those of
+    /// other users are not among them.
     pub fn all() -> Vec<Self> {
-        // While others open and close sockets, the kernel may leave a line out. It hardly does so twice in a row for the same one.
-        let known: Vec<String> = (0..3).map(|_| fs::read_to_string("/proc/net/unix").unwrap_or_default()).collect();
-        let lines = known.iter().flat_map(|known| known.lines());
-        let mut names: Vec<&str> = lines.filter_map(|line| line.rsplit(' ').next()?.strip_prefix('@')).collect();
-        let ending = ending();
-        names.retain(|name| name.starts_with(NAME) && name.ends_with(&ending));
-        // A connection to it is in the list too.
-        names.sort_unstable();
-        names.dedup();
-        Self::with(names.into_iter().filter_map(|name| name[NAME.len()..].strip_suffix(&*ending)), LONG_ENOUGH)
+        Self::with(Self::listed(), is_ours, is_keeper, LONG_ENOUGH)
+    }
+
+    /// The servers of other users.
+    pub fn of_others() -> Vec<Self> {
+        Self::with(Self::listed(), |owner| !is_ours(owner), |_| false, LONG_ENOUGH)
     }
 
     /// The one with this process, if it runs.
     pub fn of(number: &str) -> Option<Self> {
-        Self::with([number].into_iter(), LONG_ENOUGH).pop()
+        let mut named = Self::listed();
+        named.retain(|server| server.number == number);
+        // Should the kernel have left it out of its list, this is its name.
+        let usual = format!("{NAME}{number}{}", ending());
+        if named.iter().all(|server| server.name != usual) {
+            named.push(Self::new(usual, number));
+        }
+        Self::with(named, is_ours, |_| true, LONG_ENOUGH).pop()
     }
 
-    /// Those with these processes, if they run. All of them are asked before the first answer is waited for: one that is busy holds up
-    /// nobody else, and one that hangs does so only for this long.
-    fn with<'a>(numbers: impl Iterator<Item = &'a str>, time: Duration) -> Vec<Self> {
-        let ask = |number: &str| {
-            let new = Self { name: format!("{NAME}{number}{}", ending()), number: number.to_owned(), path: Err(SILENT) };
-            let stream = new.reach().ok()?;
-            say(&stream, WHO).ok()?;
-            Some((new, stream))
+    fn new(name: String, number: &str) -> Self {
+        Self { name, number: number.to_owned(), owner: u32::MAX, path: Err(SILENT) }
+    }
+
+    /// Whatever has a name like a server.
+    fn listed() -> Vec<Self> {
+        // While others open and close sockets, the kernel may leave a line out. It hardly does so twice in a row for the same one.
+        let known: Vec<Vec<u8>> = (0..3).map(|_| fs::read("/proc/net/unix").unwrap_or_default()).collect();
+        // Everybody chooses names there, also some that are no text.
+        let known: Vec<_> = known.iter().map(|known| String::from_utf8_lossy(known)).collect();
+        let lines = known.iter().flat_map(|known| known.lines());
+        let mut names: Vec<&str> = lines.filter_map(|line| line.rsplit(' ').next()?.strip_prefix('@')).collect();
+        names.retain(|name| name.starts_with(NAME));
+        // A connection to it is in the list too.
+        names.sort_unstable();
+        names.dedup();
+        let ending = ending();
+        let server = |name: &str| {
+            let number = name.strip_prefix(NAME)?.strip_suffix(&*ending)?.split('.').next()?;
+            Some(Self::new(name.to_owned(), number))
         };
-        let asked: Vec<_> = numbers.filter_map(ask).collect();
+        names.into_iter().filter_map(server).collect()
+    }
+
+    /// Those of these that run and belong to such a user, or if there is none, to one of the second kind. Each comes with its configuration.
+    /// All of them are asked before the first answer is waited for: one that is busy holds up nobody else, and one that hangs does so only
+    /// for this long.
+    fn with(mut named: Vec<Self>, is_wanted: impl Fn(u32) -> bool, or: impl Fn(u32) -> bool, time: Duration) -> Vec<Self> {
+        let (begin, mut asked, mut others) = (Instant::now(), Vec::new(), Vec::new());
+        loop {
+            let mut full = Vec::new();
+            for mut server in named {
+                match server.reach() {
+                    Ok((stream, owner)) => {
+                        server.owner = owner;
+                        if is_wanted(owner) {
+                            asked.push((server, stream));
+                        } else if or(owner) {
+                            // Its connection ends here. There may be thousands, and a process can hold only so many.
+                            others.push(server);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => full.push(server),
+                    Err(_) => {}
+                }
+            }
+            if full.is_empty() || begin.elapsed() >= if asked.is_empty() { time } else { time.min(MOMENT) } {
+                break;
+            }
+            named = full;
+            thread::sleep(Duration::from_millis(10));
+        }
+        if asked.is_empty() {
+            asked = others.into_iter().filter_map(|server| server.reach().ok().map(|(stream, _)| (server, stream))).collect();
+        }
+        asked.retain(|(_, stream)| say(stream, WHO).is_ok());
         let until = Instant::now() + time;
         let hear = |(server, stream)| {
-            let path = match hear(stream, Some(until)) {
+            let path = match hear(stream, Some((until, LONGEST))) {
                 Ok(answer) => answer.ok().filter(|path| !path.trim().is_empty()).ok_or("It belongs to somebody else."),
                 Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => Err(SILENT),
                 // It has ended meanwhile.
@@ -167,36 +235,76 @@ impl Server {
         &self.number
     }
 
-    /// A connection to it.
-    fn reach(&self) -> io::Result<UnixStream> {
-        let stream = UnixStream::connect_addr(&SocketAddr::from_abstract_name(&self.name)?)?;
-        // Anybody could take such a name, but nobody the number of another process.
-        if rights::other_end(&stream)?.pid.to_string() != self.number {
-            return Err(io::ErrorKind::ConnectionRefused.into());
-        }
-        Ok(stream)
+    pub fn owner(&self) -> u32 {
+        self.owner
     }
 
-    /// Has it do something, and waits until it is done.
-    pub fn ask(&self, word: &str) -> io::Result<Result<String, String>> {
-        let stream = self.reach()?;
-        say(&stream, word)?;
-        hear(stream, None)
+    /// Whether whoever asks can rely on what it says.
+    pub fn is_reliable(&self) -> bool {
+        is_ours(self.owner) || is_keeper(self.owner)
     }
+
+    /// A connection to it, and the user that it belongs to.
+    fn reach(&self) -> io::Result<(UnixStream, u32)> {
+        let stream = net::connect_by_name(&self.name)?;
+        let who = rights::other_end(&stream)?;
+        // Anybody could take such a name, but nobody the number of another process.
+        if who.pid.to_string() != self.number {
+            return Err(io::ErrorKind::ConnectionRefused.into());
+        }
+        Ok((stream, who.uid))
+    }
+
+    /// Has it do something, and waits until it is done. Only one that can be relied on has as much time as it needs.
+    pub fn ask(&self, word: &str) -> io::Result<Result<String, String>> {
+        self.ask_within(word, (!self.is_reliable()).then_some(STRANGER))
+    }
+
+    fn ask_within(&self, word: &str, limits: Option<(Duration, u64)>) -> io::Result<Result<String, String>> {
+        let until = Instant::now() + LONG_ENOUGH;
+        let (stream, owner) = loop {
+            match self.reach() {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => thread::sleep(Duration::from_millis(10)),
+                reached => break reached?,
+            }
+        };
+        // It may have ended, and somebody else may have got its number since.
+        if owner != self.owner {
+            return Err(io::ErrorKind::ConnectionRefused.into());
+        }
+        say(&stream, word)?;
+        hear(stream, limits.map(|(time, most)| (Instant::now() + time, most))).map_err(|e| match (limits, e.kind()) {
+            (Some((time, _)), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                let (owner, time) = (self.owner, time.as_secs());
+                io::Error::other(format!("It belongs to the user with the number {owner}, and has not finished within {time} seconds"))
+            }
+            _ => e,
+        })
+    }
+}
+
+/// Whether a server of this user is as good as one of whoever asks.
+fn is_ours(owner: u32) -> bool {
+    owner == 0 || rights::is_own(owner)
+}
+
+/// For root, whether this is the user that systemd starts the server as. Only root can have given that one the folder for its state.
+fn is_keeper(owner: u32) -> bool {
+    rights::is_own(0) && fs::metadata(certificates::state()).is_ok_and(|folder| folder.uid() == owner)
 }
 
 fn say(mut stream: &UnixStream, word: &str) -> io::Result<()> {
     stream.write_all(format!("{word}\n").as_bytes())
 }
 
-/// What it answers until it closes the connection. With such a time, this is a short answer, and later only what is there already counts.
-fn hear(mut stream: UnixStream, until: Option<Instant>) -> io::Result<Result<String, String>> {
+/// What it answers until it closes the connection. The limits are a moment, after which only what is there already counts, and a length.
+fn hear(mut stream: UnixStream, limits: Option<(Instant, u64)>) -> io::Result<Result<String, String>> {
     let (mut answer, mut part) = (Vec::new(), [0; 4096]);
     loop {
-        if let Some(until) = until {
+        if let Some((until, most)) = limits {
             let left = until.saturating_duration_since(Instant::now());
             stream.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
-            if answer.len() as u64 > LONGEST {
+            if answer.len() as u64 > most {
                 return Err(io::ErrorKind::TimedOut.into());
             }
         }
@@ -217,23 +325,93 @@ fn hear(mut stream: UnixStream, until: Option<Instant>) -> io::Result<Result<Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread;
+    use std::sync::Mutex;
 
-    #[test]
-    fn a_server_that_hangs_is_waited_for_only_for_a_while() {
-        let (control, number) = (Control::open().unwrap(), process::id().to_string());
-        let ask = |milliseconds| Server::with([&*number].into_iter(), Duration::from_millis(milliseconds)).pop().map(|server| server.path);
-        assert_eq!(ask(50), Some(Err(SILENT)));
-        let path = thread::scope(|scope| {
-            let asked = scope.spawn(|| ask(60_000));
+    /// The names in these tests carry the number of this process, so they come one after the other.
+    static NAMES: Mutex<()> = Mutex::new(());
+
+    /// Those that say they are this process.
+    fn here(is_of_others: bool, milliseconds: u64) -> Vec<Result<String, &'static str>> {
+        known(|owner| is_ours(owner) != is_of_others, |_| false, milliseconds).into_iter().map(|server| server.path).collect()
+    }
+
+    fn known(is_wanted: impl Fn(u32) -> bool, or: impl Fn(u32) -> bool, milliseconds: u64) -> Vec<Server> {
+        let number = process::id().to_string();
+        let named = Server::listed().into_iter().filter(|server| server.number == number).collect();
+        Server::with(named, is_wanted, or, Duration::from_millis(milliseconds))
+    }
+
+    /// Does this while the server answers.
+    fn answered<T: Send>(control: &Control, work: impl FnOnce() -> T + Send) -> T {
+        thread::scope(|scope| {
+            let asked = scope.spawn(work);
             while !asked.is_finished() {
                 control.next().into_iter().for_each(|call| call.answer(&Ok("/etc/jetgate/jetgate.conf\n".to_owned())));
                 thread::sleep(Duration::from_millis(1));
             }
             asked.join().unwrap()
-        });
-        assert_eq!(path, Some(Ok("/etc/jetgate/jetgate.conf".to_owned())));
+        })
+    }
+
+    /// Another user of this machine who listens behind a name and never answers, and the connections that fill the waiting line.
+    fn stranger(name: &[u8], is_full: bool) -> (UnixListener, Vec<UnixStream>) {
+        let listen = || {
+            // SAFETY: the call takes numbers only. Unlike the function of the library it changes the user of this thread alone, which ends.
+            assert_eq!(unsafe { libc::syscall(libc::SYS_setresuid, 65534, 65534, 65534) }, 0);
+            let listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(name).unwrap()).unwrap();
+            if is_full {
+                // SAFETY: the socket is open.
+                assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+            }
+            listener
+        };
+        let listener = thread::scope(|scope| scope.spawn(listen).join().unwrap());
+        let wait = || is_full.then(|| net::connect_by_name(str::from_utf8(name).unwrap()).ok()).flatten();
+        (listener, std::iter::from_fn(wait).collect())
+    }
+
+    #[test]
+    fn a_server_that_hangs_is_waited_for_only_for_a_while() {
+        let _alone = NAMES.lock().unwrap();
+        let control = Control::open().unwrap();
+        assert_eq!(here(false, 50), [Err(SILENT)]);
+        assert_eq!(answered(&control, || here(false, 60_000)), [Ok("/etc/jetgate/jetgate.conf".to_owned())]);
         drop(control);
-        assert_eq!(ask(50), None);
+        assert_eq!(here(false, 50), []);
+    }
+
+    #[test]
+    fn nobody_else_gets_between_a_command_and_its_server() {
+        // SAFETY: the call takes nothing.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: only root can listen as another user");
+            return;
+        }
+        let _alone = NAMES.lock().unwrap();
+        let (number, ending) = (process::id().to_string(), ending());
+        let name = |more: &str| format!("{NAME}{number}{more}{ending}").into_bytes();
+        let fine = || Ok("/etc/jetgate/jetgate.conf".to_owned());
+        // The name of this process is taken before it begins, others look like it, and one is no text.
+        let all = [stranger(&name(""), true), stranger(&name(".silent"), false), stranger(b"\xff\xfe", false)];
+        assert!(!all[0].1.is_empty());
+        let control = Control::open().unwrap();
+        let begin = Instant::now();
+        assert_eq!(answered(&control, || here(false, 60_000)), [fine()]);
+        assert_eq!(answered(&control, || Server::of(&number).map(|server| server.path)), Some(fine()));
+        let server = answered(&control, || Server::of(&number)).unwrap();
+        assert!(answered(&control, || server.ask("reload")).unwrap().is_ok());
+        assert!(begin.elapsed() < LONG_ENOUGH, "{:?}", begin.elapsed());
+        // A server of another user is asked only if somebody asks for it, or if root has given that user the state folder.
+        assert_eq!(here(true, 50), [Err(SILENT)]);
+        drop(control);
+        assert_eq!(here(false, 50), []);
+        let kept = known(is_ours, |owner| owner == 65534, 50);
+        assert_eq!(kept.iter().map(|server| (server.owner(), server.is_reliable())).collect::<Vec<_>>(), [(65534, false)]);
+        // It hears a word and says nothing, so the command ends.
+        let limits = Some((Duration::from_millis(50), LONGEST));
+        let why = kept[0].ask_within("status", limits).unwrap_err().to_string();
+        assert_eq!(why, "It belongs to the user with the number 65534, and has not finished within 0 seconds");
+        drop(all);
+        assert_eq!(here(false, 50), []);
     }
 }

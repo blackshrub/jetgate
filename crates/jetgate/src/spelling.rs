@@ -27,14 +27,11 @@ fn counts_slash(small: &[u8], readings: &Readings) -> bool {
     small != b"/" && (readings.judges || has_slash && readings.takes || !has_slash && readings.adds || readings.slashes.contains(small))
 }
 
-/// Adds the spellings with a slash at the end more or less, where that may lead to other rules.
-pub fn add_slashes(all: &mut Vec<Vec<u8>>, readings: &Readings) {
-    for n in 0..all.len() {
-        if counts_slash(&all[n].to_ascii_lowercase(), readings) {
-            let other = all[n].strip_suffix(b"/").map_or_else(|| [&all[n][..], b"/"].concat(), <[u8]>::to_vec);
-            note(all, other);
-        }
-    }
+/// The same spellings with a slash at the end more or less, where that may lead to other rules, each with the one that it comes from.
+pub fn with_slashes<'a>(all: &'a [Vec<u8>], readings: &Readings) -> Vec<(Vec<u8>, &'a [u8])> {
+    let other = |path: &[u8]| path.strip_suffix(b"/").map_or_else(|| [path, b"/"].concat(), <[u8]>::to_vec);
+    let counting = all.iter().filter(|path| counts_slash(&path.to_ascii_lowercase(), readings));
+    counting.map(|path| (other(path), &path[..])).filter(|(other, _)| !all.contains(other)).collect()
 }
 
 fn note(all: &mut Vec<Vec<u8>>, path: Vec<u8>) {
@@ -77,8 +74,10 @@ pub fn read(path: &[u8], with_scripts: bool, all: &mut Vec<Vec<u8>>) -> bool {
     if with_scripts {
         for n in first..all.len() {
             let path = &all[n];
-            let ends = (1..path.len())
-                .filter(|&end| path[end] == b'/' && path[..end].iter().rev().take_while(|&&sign| sign != b'/').any(|&sign| sign == b'.'));
+            // The name of a script has its ending behind something: `.well-known` is a folder.
+            let has_ending = |name: &[u8]| name.iter().skip(1).any(|&sign| sign == b'.');
+            let is_script = |path: &[u8]| path.rsplit(|&sign| sign == b'/').next().is_some_and(has_ending);
+            let ends = (1..path.len()).filter(|&end| path[end] == b'/' && is_script(&path[..end]));
             let scripts: Vec<Vec<u8>> = ends.take(SCRIPTS).map(|end| path[..end].to_vec()).collect();
             scripts.into_iter().for_each(|script| note(all, script));
         }
@@ -173,6 +172,8 @@ mod tests {
             ("/a%252fb", &["/a%252fb", "/a%2fb", "/a/b"]),
             ("/a?/b", &["/a", "/a?/b"]),
             ("/a.php/b/c.d/e", &["/a.php/b/c.d/e", "/a.php", "/a.php/b/c.d"]),
+            ("/.well-known/a", &["/.well-known/a"]),
+            ("/.a.php/b", &["/.a.php/b", "/.a.php"]),
             ("/100%", &["/100%"]),
             ("/...", &["/", "/..."]),
             ("/..a", &["/..a"]),

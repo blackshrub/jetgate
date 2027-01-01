@@ -218,6 +218,125 @@ fn compressed_answers_are_checked_as_well() {
     }
 }
 
+/// A visitor can often choose how a page comes: as a part, in another format, or in another encoding.
+#[test]
+fn a_page_that_is_refused_is_refused_in_every_form() {
+    const FINE: &str = "<p>Good morning, this is a page that everybody may read, from its first word to the last one</p>";
+    let wide = |text: &str| text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+    let forms = move |name: &str| -> (&str, Vec<u8>) {
+        let plain = || LEAK.as_bytes().to_vec();
+        match name {
+            "json" => ("Content-Type: application/json\r\n", plain()),
+            "problem" => ("Content-Type: application/problem+json; charset=utf-8\r\n", plain()),
+            "xml" => ("Content-Type: text/xml\r\n", plain()),
+            "xhtml" => ("Content-Type: application/xhtml+xml\r\n", plain()),
+            "none" => ("", plain()),
+            "any" => ("Content-Type: */*\r\n", plain()),
+            "two" => ("Content-Type: text/html\r\nContent-Type: image/png\r\n", plain()),
+            "list" => ("Content-Type: image/png, text/html\r\n", plain()),
+            "wide" => ("Content-Type: text/html; charset=utf-16\r\n", wide(LEAK)),
+            "twice" => ("Content-Type: text/html\r\nContent-Encoding: gzip, br\r\n", twice(LEAK)),
+            "lines" => ("Content-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Encoding: br\r\n", twice(LEAK)),
+            "picture" => ("Content-Type: image/png\r\n", plain()),
+            "page" => ("Content-Type: text/html\r\n", b"<h1>Shop</h1><!--#include virtual=\"/html\" --><p>The end</p>".to_vec()),
+            "fine" => ("Content-Type: text/html\r\n", FINE.as_bytes().to_vec()),
+            _ => ("Content-Type: text/html\r\n", plain()),
+        }
+    };
+    let origin = Origin::new(move |head, _, stream| {
+        let name = head.split([' ', '/']).nth(2).unwrap();
+        let (lines, body) = forms(name);
+        // As most applications do it: one range as it is, and several as the start of an answer in parts.
+        let range = head.to_lowercase().split_once("\r\nrange: bytes=").map(|(_, rest)| rest.split("\r\n").next().unwrap().to_owned());
+        match range.as_deref().map(|range| range.split_once('-').unwrap()) {
+            None => reply(stream, 200, lines, &body),
+            Some((_, rest)) if rest.contains(',') => {
+                let part = format!("--Q\r\nContent-Type: text/html\r\n\r\n{}\r\n--Q--\r\n", String::from_utf8_lossy(&body));
+                reply(stream, 206, "Content-Type: multipart/byteranges; boundary=Q\r\n", part.as_bytes());
+            }
+            Some((from, last)) => {
+                let (from, last) = (from.parse::<usize>().unwrap(), last.parse::<usize>().unwrap().min(body.len() - 1));
+                let lines = format!("{lines}Content-Range: bytes {from}-{last}/{}\r\n", body.len());
+                reply(stream, 206, &lines, &body[from..=last]);
+            }
+        }
+    });
+    let config =
+        format!("example.org {{\nlisten 127.0.0.1:0\napp {}\nrules responses on\nincludes responses on in text/html\n}}\n", origin.address);
+    let server = Server::with(&config, &[]);
+    let forms = "html json problem xml xhtml none any two list wide twice lines".split(' ');
+    let open: Vec<_> = forms.filter(|name| server.get(&format!("/{name}")).0 != 403).collect();
+    assert!(open.is_empty(), "{open:?}");
+    let part = |name: &str, range: &str| {
+        let answer = server.send(&request(&format!("/{name}"), &format!("Range: bytes={range}\r\nConnection: close\r\n")));
+        (String::from_utf8_lossy(&answer[9..12]).into_owned(), answer)
+    };
+    for range in ["5-24", "25-44", "0-9,10-200"] {
+        assert_eq!(part("html", range).0, "403", "{range}");
+    }
+    // What the rules do not read comes as the application sends it.
+    assert_eq!(server.get("/picture").0, 200);
+    let (status, answer) = part("picture", "5-24");
+    assert!(status == "206" && answer.ends_with(&LEAK.as_bytes()[5..25]), "{}", String::from_utf8_lossy(&answer));
+    let (status, page) = server.get("/page");
+    let page = String::from_utf8_lossy(&page);
+    assert!(status == 200 && page.contains("Shop") && page.contains("The end") && !page.contains("SQL"), "{status} {page}");
+}
+
+/// Without the line `rules responses on`, a rule file reads plain text and HTML, and the other types that it names.
+#[test]
+fn a_rule_file_names_the_types_of_the_responses_that_it_reads() {
+    let origin = Origin::new(|head, _, stream| {
+        let kind = head.split([' ', '?']).nth(2).unwrap();
+        let line = if kind == "none" { String::new() } else { format!("Content-Type: {kind}\r\n") };
+        reply(stream, 200, &line, LEAK.as_bytes());
+    });
+    let config = format!("example.org {{\nlisten 127.0.0.1:0\napp {}\nrules own.conf\n}}\n", origin.address);
+    let status = |types: &str, kind: &str| {
+        let rules = format!(
+            "SecRuleEngine On\nSecResponseBodyAccess On\n{types}\nSecRule RESPONSE_BODY \"@contains SQL syntax\" \"id:1,phase:4,deny,status:403\"\n"
+        );
+        Server::with(&config, &[("own.conf", &rules)]).get(&format!("/?{kind}")).0
+    };
+    let named = "SecResponseBodyMimeType text/plain text/html text/xml application/xml application/json +xml +json null";
+    for kind in ["text/html", "text/plain"] {
+        assert_eq!((status("", kind), status(named, kind)), (403, 403), "{kind}");
+    }
+    for kind in ["application/json", "application/problem+json", "text/xml", "application/xhtml+xml", "none"] {
+        assert_eq!((status("", kind), status(named, kind)), (200, 403), "{kind}");
+    }
+}
+
+/// Packed with gzip, and then with Brotli.
+fn twice(text: &str) -> Vec<u8> {
+    let (mut encoder, mut out) = (Encoder::new(Coding::Brotli, 5), Vec::new());
+    encoder.begin(None);
+    encoder.add(&packed("gzip", text), Then::Nothing, &mut out);
+    out
+}
+
+/// Who asks for a part of a page that the rules read gets all of it, as from a server that knows no parts.
+#[test]
+fn a_part_of_a_page_that_the_rules_read_comes_as_the_whole_page() {
+    let origin = Origin::new(|head, _, stream| match head.to_lowercase().contains("\r\nrange:") {
+        true => reply(stream, 206, "Content-Type: text/plain\r\nContent-Range: bytes 5-7/12\r\n", b"mor"),
+        false => reply(stream, 200, "Content-Type: text/plain\r\n", b"Good morning"),
+    });
+    let config = |line: &str| format!("example.org {{\nlisten 127.0.0.1:0\napp {}\n{line}\n}}\n", origin.address);
+    let answer = |line: &str, method: &str| {
+        let range = request("/list", "Range: bytes=5-7\r\nContent-Length: 0\r\nConnection: close\r\n").replacen("GET", method, 1);
+        String::from_utf8_lossy(&Server::with(&config(line), &[]).send(&range)).into_owned()
+    };
+    for method in ["GET", "POST"] {
+        let whole = answer("rules responses on", method);
+        assert!(whole.starts_with("HTTP/1.1 200 ") && whole.ends_with("\r\n\r\nGood morning"), "{method} {whole}");
+        let part = answer("rules responses off", method);
+        assert!(part.starts_with("HTTP/1.1 206 ") && part.ends_with("\r\n\r\nmor"), "{method} {part}");
+    }
+    // A program that looks at the lines of a request asks once, and the one that has sent a part is asked again.
+    assert_eq!(origin.count("/list"), 5);
+}
+
 #[test]
 fn whom_the_rules_refuse_is_locked_out() {
     let origin = Origin::new(|head, _, stream| {

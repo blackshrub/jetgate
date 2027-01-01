@@ -3,18 +3,100 @@
 jetgate follows [semantic versioning](https://semver.org/). [Versions and compatibility](docs/compatibility.md) describes what stays the same
 within version 1.
 
-## Changes since 1.0.0
+## 1.0.1
+
+Version 1.0.1 contains corrections, most of them for security, and the functions that were added since 1.0.0. If you use 1.0.0,
+[update](docs/install.md#updates) to it. Some corrections change what a configuration does: read
+[Changes of the configuration](#changes-of-the-configuration) first.
 
 ### Security
 
-These corrections are in the source code now and in the packages from version 1.1 on. Version 1.0.0 does not contain them. If you use one of
-the features named here, [build jetgate from source](docs/install.md#build-from-source) or apply what the
-[advisory](https://github.com/blackshrub/jetgate/security/advisories) for it recommends for version 1.0.0.
+Version 1.0.0 contains the problems listed here, version 1.0.1 corrects them. Each
+[advisory](https://github.com/blackshrub/jetgate/security/advisories) says who is affected and what helps until the update.
 
+**Still open in 1.0.1:** beside `login`, a line such as `limit 30/h per {user} for 401` does not count failed attempts, because no name is
+certain before the password is right. Limit the attempts by address, for example with `limit 10/m per client for 401`.
+
+- **Rules of your own that take long:** this concerns rule files with `@inspectFile`, Lua, a regular expression with look-around or a
+  backreference, or one that contains a value of the request (`@rx %{ARGS.find}`). A single small request could keep all other visitors of a
+  worker waiting for the time of the script, and for seconds or minutes with such an expression. Now these rules
+  [run on separate threads](docs/firewall.md#custom-rule-limits), and expressions have 250 ms per request. This applies to all five phases,
+  to the trial of a new rule version and to [messages of a WebSocket](docs/firewall.md#websocket-messages). The OWASP rules contain
+  none of them. Messages above 64 KB are checked on these threads too, whatever the rules are.
+- **Counters in rules of your own:** this concerns rule files that count by `ip` and also open a collection with a key that the client chooses,
+  such as `initcol:session=%{REQUEST_COOKIES.sid}`. Some ten thousand requests with new session numbers filled the memory for collections and
+  erased the counters, so a blocked address could try again. Now [each kind of collection makes room from its own entries](docs/firewall.md#custom-rules-and-exceptions).
+- **Look-around in the configuration:** an expression such as `^/(?!api/)` in a path or an `if` line could take 30 to 160 ms for one long
+  address or cookie, and other visitors waited. Now it has [5 ms for each value](docs/access.md#conditions), and a request that needs more
+  is refused.
+- **Responses in parts and in other formats:** `rules responses on` checked only whole pages in HTML and plain text. A client could still
+  receive an error message of a database by asking for the page in parts with `Range`, or as JSON or XML if the application offers that. It
+  also passed without a type, with two types, in UTF-16, compressed twice, and in a part that `includes` brings into a page. Now
+  [all of these are checked](docs/firewall.md#responses).
+- **Secrets in the records of the firewall:** `rules log` and `SecAuditLog` showed the values of session ids, signatures, private keys and
+  names such as `otpCode` or `userPin`, and passwords inside an address or inside JSON in a form field. They now
+  [appear as `***`](docs/firewall.md#audit-log).
+- **Temporary files:** with `buffer requests` or `buffer answers` above 1 MB, with files of nginx, and for uploads to PHP, each temporary
+  file looked only at its own size before it took more of the disk. Some hundred slow visitors at once could fill the last tenth, so
+  databases and other programs on the same disk could not write any more. Now all files count together, and
+  [the last 10 percent stay free](docs/applications.md#slow-clients). The same holds for the space that a [drive](docs/drive.md) leaves
+  free.
+- **WebSocket over HTTP/2 and HTTP/3:** a client could open a WebSocket and announce a body with `Content-Length`. The application received
+  this line but no body. If it refused the WebSocket and kept the connection, it took the start of the next request for the body. Other
+  visitors could receive wrong responses, and a stranger could reach pages behind `deny` and behind a login. In version 1.0.0, the firewall
+  refuses such a request, so only blocks without it are affected. Now [a WebSocket with a body is refused](docs/applications.md) everywhere.
+- **`Expect` over HTTP/2 and HTTP/3:** the application received this header together with the whole body. If it answered with an error before
+  it had read the body and kept the connection, it took the body for the next request. Other visitors could receive wrong responses, and a
+  stranger could reach pages behind access rules. In version 1.0.0, the firewall refused every attack of this kind that we tried. `Expect`
+  and `Trailer` [now end at jetgate](docs/behind.md#what-the-application-learns) over every version of HTTP.
+- **Log of the firewall over HTTP/2 and HTTP/3:** a client could keep its requests out of the file of `rules log` with a `Content-Length` of more
+  than 18 digits, most of them zeros. The firewall refused an attack all the same, and the journal named it. Such a request is now refused,
+  as over HTTP/1.1, and a rule that finds something [leaves its record](docs/firewall.md#audit-log).
+- **Parts of a page with `replace` or `includes`:** a client that asked an application for a part of a page with the header `Range` received
+  the text as the application had written it. It contained what `replace` takes away and what a condition in the page hides. jetgate now asks
+  the application for [the whole page](docs/applications.md#response-rewriting) and changes it. Files that jetgate serves itself were not affected.
+  Responses with some rows of a list, which PostgREST sends with status 206, still arrive, and `replace` now works in them.
+- **WebSocket messages behind a long request:** with `rules websocket on`, the firewall read the request that had opened the connection again for
+  every message. A client with a long `Cookie` header and many short messages could keep all other visitors waiting for seconds. The request
+  is now read once for [messages that arrive together](docs/firewall.md#websocket-messages), and other visitors have their turn in between.
+- **Long compressed downloads:** while jetgate compressed a long response of an application and the client took it quickly, the worker did not
+  look for new requests. A few such downloads at once could keep all other visitors waiting for seconds. Only servers that use io_uring were
+  affected. Now other requests have [their turn during the compression](docs/compression.md).
+- **Early Hints without end:** an application that kept sending 103 responses could fill the memory of the server if a browser did not read
+  them. jetgate now forwards [about 16 KB of hints](docs/order.md#predictive-loading) for each request.
+- **Line breaks in messages:** if a page with `includes` had a part that could not be included, the message showed the address of the page with
+  its line breaks. A client could write lines of its own into the log, also ones that look like a message of the firewall. Now
+  [each message stays on one line](docs/running.md#messages-as-json).
 - **Tokens in cookies and in the query:** with `token keys.json { from cookie session }`, a request with a second token under a name such as
   `session ` with a space, or `access.token` beside `access_token`, reached the application with both, although many applications read
   these names as the same. An application that left the signature to jetgate could believe a forged token. Such a request now
   [receives status 400](docs/access.md#json-web-tokens).
+- **Conditions with patterns in pages with includes:** the [patterns of a page](docs/applications.md#includes) compare up to 1 MB. Behind this
+  limit, a pattern counted as one that does not fit, so `<!--#if expr="$remote_addr != /^10\./" -->` showed its part to everybody. A client
+  could reach the limit with a long cookie if the page compares one in many conditions. The same happened with a wrong pattern. Now no part
+  of such a condition is sent, and the log names the reason.
+- **Conditions with long variables:** an author of pages with includes could keep a thread of the server busy for 0.7 seconds with one page of 1 MB.
+  The [conditions of a page](docs/applications.md#includes) now compare up to 16 MB.
+- **Slow limits for failed logins:** `limit 10/d per client for 401` never refused anybody, and neither did any other limit with `for` that allows
+  more attempts at once than its rate gives back in an hour, such as `1/h burst 5`. Rates below 3.6 requests an hour were also rounded up:
+  `3/d` gave back 86 attempts a day. Every limit now takes effect at the number in its line. See
+  [brute-force protection](docs/access.md#brute-force-protection).
+- **Limits for failed logins:** `limit ... for 401` did not hold back `GET` requests that were sent at the same time. A client could have
+  several hundred passwords checked at once before the limit refused it. Each password now takes one of the permitted attempts first. See
+  [Brute-force protection](docs/access.md#brute-force-protection).
+- **Certificate authorities:** if the configured authority returned a certificate for a different key, jetgate stored it in place of the
+  valid one, and the site had no certificate after a restart. An authority could also keep an order going without end, so that no other
+  certificate was renewed. jetgate now checks the certificate before it stores it, accepts proofs only for names that it has ordered,
+  and ends an order after 15 minutes. The [current certificate](docs/certificates.md#automatic-renewal) stays in use.
+- **Sudden load:** if more than 2,048 results of the kernel reached a worker at once while it returned unused memory, requests and parts of
+  responses could arrive as zero bytes. The worker now returns memory only when no result is waiting. It also takes waiting results into
+  account before it uses a [connection to an application](docs/applications.md#directive-reference) again. Servers that use epoll were not affected.
+- **Client certificates:** a client that resumed an earlier TLS session kept its access after its certificate had expired. The session now
+  [ends with the certificate](docs/certificates.md#client-certificates), and a connection that is open at this time is closed after the
+  next response.
+- **Names in files with passwords:** if the hashes of a file differ in cost, the time of a rejected login could reveal which names exist. After
+  a restart or a change of the file, many unknown names took another time than before, while the time of a real name stayed the same. Unknown
+  names now [keep their time](docs/access.md#names-and-passwords) as well.
 - **gRPC:** fields that a client sent after the body of a call went on to the application. Applications with the library for Go close the
   connection in that case, which ended up to 100 running calls of other clients. jetgate no longer passes these fields on, because
   [gRPC](docs/applications.md#grpc) does not define any for requests.
@@ -22,6 +104,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   as in `errors 403 /denied`, the request for this page announced a body that never followed. The application then took the start of the
   next request for this body. Other visitors could receive wrong responses, and a stranger could hide a request from the firewall, from
   `deny` and from a login. The same applied to bodies that arrived too slowly or were too large. A request for such a page now has no body.
+- **Unix sockets that jetgate opens:** with `listen unix:/home/shop/run/web.sock`, jetgate set the permissions of the new socket through its
+  path. A user who owned a folder on that path could lead it to another file at this moment, and every user could then read and change a
+  file of root. The socket now has [its permissions](docs/configuration.md#sites-and-their-names) from the start. Sockets in folders that only
+  root can change, such as `/run/jetgate`, were not affected.
 - **Firewall and internal redirects:** if a request came from a block with `rules off`, `rules watch` or other rules, through `try`, `errors`,
   an authentication service or `X-Accel-Redirect`, the rules of the block that it reached did not check it. They did not check a request
   that `deny`, a login or a limit had refused either, if an application provided the page for this status. An attack that the firewall had
@@ -44,6 +130,11 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Files of nginx with `satisfy any`:** a list without `deny all`, such as `allow 10.0.0.0/8;`, admitted every address, so the password or the
   authentication service next to it was not asked for. One of the conditions now has to be met, as in nginx. This also applies to files that
   version 1.0.0 converted. They contain `allow all` in this place, and `jetgate check` names the line.
+- **Responses that stay out of the cache:** `cache-leave-out` had no effect with a header of the response, such as `{answer.x-private}`, with
+  `{status}` and with a `map` over them, and neither had `proxy_no_cache` with `$sent_http_x_private` in files of nginx. `jetgate check` said
+  nothing about it. A page that such a line should keep out of the cache was stored, and other visitors could receive it. These lines now
+  [take effect](docs/cache.md#directive-reference), also when the application confirms a stored page with status 304. In
+  that case `{app.header.x-private}` had no effect either.
 - **Folders from a value of the request:** with `files /var/www/sites/{host}`, a request with the host name `.` reached the folder that
   contains all sites, where the access rules of the sites did not apply. Values from cookies, the query and patterns had the same gap, and so
   had `root` in the block of `php`. A value that is empty, that is `.` or `..`, or that begins with a dot now leads to no folder.
@@ -79,6 +170,13 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Files behind One-Line Sign-On:** if an application answered with `X-Accel-Redirect` and no `Cache-Control`, jetgate sent the file without
   `Cache-Control: private`. A CDN or another cache in front of jetgate could store it and give it to visitors who had not signed in. The
   [line](docs/access.md#one-line-sign-on) is now there, as it is for every other response behind this login.
+- **`X-Accel-Redirect` to another application:** if the first application said `Cache-Control: private` and the second one said `public`,
+  only the word of the second one reached the client. A CDN in front of jetgate could store the response to one user and give it to others.
+  A `private`, `no-store` or `no-cache` of the first application [now stays](docs/configuration.md#named-blocks-and-internal-paths), unless
+  the second one answers with an error.
+- **Sign-out of One-Line Sign-On:** a copy of a session cookie was accepted again after a restart of jetgate, and the other servers of a
+  cluster never heard of the sign-out. A [sign-out](docs/access.md#signing-out) now outlives restarts and crashes, and applies to all
+  servers of the cluster.
 - **Conditions about the visitor:** `if {user} is bob { deny all }` had no effect, because conditions were evaluated before the login, when no
   name was known. An account that such a condition refuses was admitted, and `if {user} is not alice { respond 403 }` refused everybody. The
   same applied to `{login.email}`, to claims of a token that only a path requires, to names that `ask` fills with `set`, and to `map`, `set`
@@ -104,7 +202,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   the path without these signs. jetgate compared a rule such as `/admin/* deny all` only with the path as it was written, so these requests
   reached the application. The rules now apply to [other spellings of a path](docs/access.md#other-spellings-of-a-path) too. Before you
   update, check rules like `/admin/*`: they close `/admin` as well if an application responds there. If this path is to stay open, add
-  `/admin allow all`.
+  `/admin allow all`. A path that a block of its own leaves open stays open, also if `location / { deny all; }` closes all others.
 - **Access rules next to `rewrite`:** a path block with `login`, `deny`, `limit` or another access rule and a `rewrite` to another path did not
   apply its rule. `/admin/* { login ./users; rewrite ^/admin/(.*) /index.php }` admitted everybody. The rule of the block now
   [applies first](docs/access.md#conditions-and-internal-redirects). In files of nginx, `rewrite` comes before the access rules, as in nginx.
@@ -161,6 +259,18 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   client certificate, and if the application did not mark the page as `private`. jetgate now stores such a page only if the key of the cache
   contains the name, and `jetgate check` names each block to which this applies. Pages that an earlier version has stored there are no longer
   used. Visitors without access were never admitted. Reported by [Arrizki Sydiq](https://github.com/arizkis).
+- **Cache keys with several values:** the values of a `cache-key` stood side by side without a border. With
+  `cache-key {host}{uri}{user}`, the user `b` received the stored page `/account` of the user `bob` at the address `/accountbo`. With
+  `{host}{uri}{cookie.theme}`, a client without an account could replace the page `/login` for everybody. The key now also contains
+  [the length of each value](docs/cache.md#which-requests-share-a-response).
+- **Cache keys with `{path}`:** a path may contain an encoded line break. In programs built from the source code of 31 December 2026 or later,
+  the path `/hidden%0a/hidden` could name the stored page of a block that is closed to this client, with a key such as
+  `cache-key {host}{path}`. Version 1.0.0 is not affected. The key of such a path now contains
+  [the length of each value](docs/cache.md#which-requests-share-a-response) too.
+- **Cache and names that applications read differently:** a cookie such as `user.id`, which PHP reads as `user_id`, was not noticed by
+  `cache-private {cookie.user_id}` or by a key with this cookie. The page made for it was stored for clients without the cookie. The same
+  applied to a cookie that was sent twice or without a value, and to query parameters such as `l%61ng`. jetgate no longer stores
+  [these responses](docs/cache.md#which-requests-share-a-response) for others.
 - **Cache and conditions:** with `if {cookie.role} is admin { app-header X-Role admin }` and `cache 10m`, everybody could receive the page that
   the application had made for an administrator. The same applied to values from `map` and `set`, and to `Vary` with the name of a header that
   jetgate sets. What the configuration itself decides is now a part of every key, so these visitors receive
@@ -168,6 +278,14 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Cache and error pages:** with a `cache-key` of its own, or with a named block for the same application, a page behind a login could be
   delivered as the page for status 401, and so could a page that an application had released with `X-Accel-Redirect`. A purge with `PURGE`
   removes all responses of an address.
+- **Memory of the cache:** a page that a slow client was still receiving no longer counted once newer pages had taken its place. A hundred
+  clients that each requested another page of 30 MB and did not read it made a server with a cache of 256 MB use 2.9 GB. Such a page now
+  counts until its last client has received it. While there is no room, clients receive
+  [responses that are not stored](docs/cache.md#responses-that-are-not-stored).
+- **Copies of uploads:** with [`copy`](docs/copy.md) and `rules off`, each upload of up to 64 MB was held in memory until it was complete,
+  and no limit counted it. Ten clients that stopped shortly before the end of a 30 MB upload took 300 MB. Now the first application reads an
+  upload as it arrives. With [`buffer requests`](docs/applications.md#slow-clients), large uploads wait on disk until they are complete. All
+  copies of a worker together take at most 64 MB. The second application still receives only complete uploads.
 - **Cache and upgrade:** the cache begins empty once after the upgrade, so that no page remains that version 1.0.0 has stored for others.
 - **Cache and logins that jetgate sends:** with `app-header Authorization "Bearer {cookie.token}"`, the page of one user was stored for
   everybody. It is now only stored if the application marks it as `public`, as if the user had sent the login.
@@ -191,6 +309,15 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Lines that are left out with `# jetgate: skip`:** if such a line decides who gets in, for example `auth_pam`, `AuthLDAPURL` or
   `http-request deny`, `jetgate check` now names it each time and says what can take its place. Before, the path was open without a word.
   `jetgate check` also names an `alias` without a slash at its end, where nginx finds no files and jetgate delivers them.
+- **Files of the server:** if `JETGATE_STATE` names a folder of another user, jetgate now [warns](docs/certificates.md#storage) that this user
+  can replace its keys, and a named pipe in this folder no longer prevents the start. With `umask 0`, other users could change files and
+  folders that jetgate had created. The usual folder `/var/lib/jetgate` of the packages was not affected.
+- **Folder of a `cache-store`:** if the folder of one store was inside the folder of another, a worker process that an attacker had taken over
+  could make jetgate create a folder in a place that only root can change. The worker processes now create such folders themselves.
+- **Programs with the same user as jetgate:** if `user` named a user that other programs also have, such as `www-data` for the PHP scripts of a
+  site, one of these programs could stop or pause the whole server, although root had started it. This is
+  [no longer possible](docs/running.md#user-and-permissions). The packages create a user of their own, `jetgate`, and were not affected as
+  long as the configuration did not name another one.
 - **UDP services:** a client with many ports, or datagrams with a forged sender, could use up all UDP ports of the machine. New clients and
   the DNS lookups of other programs then failed. jetgate now uses at most three quarters of the ports, and a flood ends its own sessions
   first. [Many clients](docs/udp.md#many-clients) describes the order.
@@ -211,17 +338,59 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Cluster:** messages from an address that is not in the line `cluster` are now discarded before they are decrypted, as the documentation
   already said. Before, a stranger who could reach the port was able to keep the servers from hearing each other. If an address translation
   between your servers changes the address of the sender, exclude them from it.
+- **Certificates behind a CDN:** a CDN such as Cloudflare can ask this server over `https://` for the proof that a certificate authority
+  wants to see over `http://`. jetgate did not answer there, so the certificate was not renewed. It now
+  [answers on both ways](docs/certificates.md#sites-behind-a-cdn).
 - **Cluster:** when a server hands on the proof for a certificate, the others name it in their logs. The documentation now says what somebody
   [who controls one server](docs/cluster.md#security) can do to the others.
+- **Commands for a running server:** every user of the machine could prevent `jetgate reload`, `jetgate setup` and other commands from finding the
+  server, for example the reload after a new certificate. The command then reported several servers or none, or it waited without end.
+  Commands now look for [servers of root and of the user who runs them](docs/running.md#fail-safe-configuration) first. The server itself
+  was not affected.
 - **Compression:** if another website makes a browser request something in the background, and the browser sends the cookies or the password of
   its user with the request, the response is no longer compressed. This stops the usual form of the
   [BREACH attack](https://en.wikipedia.org/wiki/BREACH), which guesses a secret in a page by the length of the responses. Links from other
   websites, and websites that may read the response, still receive it compressed.
 - **Compression:** each part of a streamed response now has a random length of its own. Before, only the first part had one, and its shortest
   and longest lengths were as frequent as all others, which made averages easier.
+- **Redirects to another host:** an application that redirects to its own internal address could lead visitors off the site. For
+  `GET //evil.example`, jetgate turned `http://10.0.0.5:3000//evil.example/` into `//evil.example/`, which is another host to a browser.
+  Redirects of the configuration with a part of the request behind a slash, such as `return 302 /$1`, did the same. Now
+  [only an address that the configuration itself begins with `//`](docs/applications.md#redirects-and-cookies) leads to another host.
+- **Logs, passwords and certificates in the folder of a site:** this concerns servers on which another user can change the folder of a log, of
+  a file with passwords or of a certificate, as on a server that several customers share. With a named pipe or a folder in place of the file,
+  that user could stop all sites: requests with a password waited without end, `jetgate reload` did not finish, and after a restart no site
+  answered. A file with more than a million short lines in place of the passwords took several hundred megabytes of memory. A symbolic link in
+  place of a folder above a log could have a server that runs as `root` create the log in a folder of `root`. Now a start goes on without such a
+  file and names it, and the other sites answer: for [logs](docs/running.md#if-a-log-cannot-be-opened),
+  [passwords](docs/access.md#names-and-passwords) and [certificates](docs/certificates.md#if-a-file-is-missing-or-damaged). A file with
+  passwords can have up to 4 MB and 50,000 lines. `jetgate reload` still refuses a certificate or a key that cannot be used.
+- **Files with passwords of Apache:** with a configuration of Apache, a missing file in `AuthUserFile` kept all sites from starting. Now nobody
+  gets in [where a section of the configuration requires this file](docs/switching.md#apache), and everything else is served.
+- **Permissions of the configuration:** `jetgate setup` takes the start page of the package out of `jetgate.conf` when you add a site without a
+  domain. Every user of the machine could open the new file for a moment, even if the one before was open to `root` only, and the file lost
+  its owner and its group. Now it keeps both, and no other user can open it in the meantime.
+- **`<Directory>` in files of Apache:** jetgate left out a section with `*`, `?` or `[...]` below the folder of the site, such as
+  `<Directory "/var/www/*/private">`, and one whose path contains `//`, `/./` or `/../`. Visitors could open what the section closes, and
+  `jetgate check` only showed a note. These sections now [count as in Apache](docs/switching.md#apache), also for `AllowOverride`. A section
+  for a single file did not count either, and now it does, also if the file is created later. A path that does not begin with a slash now stops
+  the start, and the message says what to write.
+- **Lists in files of HAProxy:** jetgate took a list such as `acl closed path_beg "${CLOSED[*]}"` for a single path. With `/admin /private`
+  in the variable, `http-request deny if closed` refused nobody, visitors could open both paths, and `jetgate check` did not report it. Now
+  [each path of the list counts](docs/switching.md#haproxy), as in HAProxy.
+- **Folders in `Include` of Apache:** with `Include conf.d/*`, jetgate read the files in this folder and left out those in its subfolders. If a
+  file there closed a path, for example with `Require all denied`, visitors could open it, and `jetgate check` did not report the file. Now
+  [all subfolders are read](docs/switching.md#apache), as in Apache, also with `Include conf.d`.
+- **Switches in capital letters in files of nginx:** nginx reads `ON` like `on`, jetgate did not. With `proxy_ssl_verify ON` it accepted any
+  certificate of the application, so somebody on the way there could read and change the traffic. With `modsecurity ON` the firewall only
+  watched and did not refuse attacks. Now [`ON` and `OFF` count as in nginx](docs/switching.md#directives-of-nginx).
+- **Addresses from the request:** with `app {host}:8080` and similar lines, a name whose DNS answered slowly stopped all other requests of the
+  same worker for up to 10 seconds. Now only the requests for [this name](docs/applications.md#an-address-that-depends-on-the-request) wait.
 
 ### Building from source
 
+- [`jetgate -V`](docs/install.md#build-from-source) now names the commit that a release build was made of, so a security advisory can be
+  compared with the program in use. A build with changes that are not committed says so.
 - [Profile training](docs/numbers.md#test-method) now stops if a visitor fails or a comparison reports different answers, errors or
   missing visits. A failure in one worker could previously leave the build running with incomplete counts.
 - The [source archive](docs/install.md#build-from-source) now includes the exact dependencies of the client used to train the release build.
@@ -261,6 +430,15 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - [`jetgate switch`](docs/switching.md#change-over) lists the sites it finds on this machine. Choose which ones to move.
   The rest continue to run on nginx, Angie or Caddy behind jetgate. jetgate compares responses before and after the move
   and rolls back if the comparison fails. To return to the previous servers, run `jetgate switch back`.
+  Ctrl+C takes the move back before the command ends, and a lost SSH connection does not interrupt it. The list for the way back is in
+  `/var/lib/jetgate-switch`, which belongs to root even if the server runs as another user.
+- [`jetgate switch back`](docs/switching.md#change-over) keeps the previous copies of site files if copying fails partway through.
+  If a site file was removed and then created again by another move, the command saves and removes it only once.
+- Matchers of a [Caddyfile](docs/switching.md#caddy) compare as Caddy does when a request repeats a header, repeats a query field or encodes
+  its letters. `query NAME=*` also matches a field without a value, and `header NAME *` an empty header. For `hide` in `file_server` and
+  `client_auth` in `tls`, `jetgate check` now shows the lines that do the same.
+- Visitors [never get the files of the configuration](docs/access.md#files-of-the-configuration), such as a Caddyfile in the folder of its site. Drives do not
+  change them and take no new file where an `include` with `*` would read it. After `jetgate convert`, the files of before stay closed as well.
 - Text files from the folders of a Caddyfile are sent with `charset=utf-8`, as Caddy does. Without it, a page that does not name its
   encoding could show wrong characters.
 - Each site now has its own configuration file. Previously, `jetgate setup FILE` wrote one file for all sites.
@@ -271,6 +449,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Firewall
 
+- **Updates on a busy server:** other programs on the same machine could make new rules look slower than they are, and jetgate put them off
+  until the next query. It now measures such rules for longer before it decides. The limit is the same.
 - The [firewall](docs/firewall.md#what-is-checked) now accepts common application traffic without extra rules. Previously, you had to
   allow methods such as `PUT`, `PATCH` and `DELETE`, most content types, compressed request bodies and many header fields explicitly.
 - Of a compressed request body, jetgate checks both the text and the compressed bytes, because many applications read a body without
@@ -306,6 +486,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   they [begin with `https://`](docs/certificates.md#names-inside-your-network).
 - **`jetgate trust`:** the system, Firefox and Chrome accept these certificates without a warning after this command. `jetgate trust show` prints
   the file for [phones and other computers](docs/certificates.md#phones-and-other-computers), and `jetgate trust remove` undoes it.
+  The certificate has to come from a server of root, unless you name the process of another one.
 - **Files of Caddy:** `localhost` and other local names use HTTPS as in Caddy, and `tls internal` and `local_certs` are read. Version 1.0.0
   served `localhost` over HTTP and refused the others.
 - `jetgate check` names a local name with `https://` that shares a block with public names and therefore has no certificate.
@@ -318,7 +499,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   and go with their containers, without a reload. `docker` in the configuration switches this on, and in the container image it is enough
   to mount the socket of Docker.
 - **`app shop:3000`** also finds a [container by its name](docs/running.md#containers-as-applications), without a label and without a published
-  port, and follows it to its new address.
+  port, and follows it to its new address. A command started with `docker compose run` no longer receives requests for the
+  service.
+- When Docker renames a container, jetgate looks up the old name again. After a change of address, new requests no longer use a
+  connection to the old address.
 
 ### Nginx Proxy Manager
 
@@ -337,13 +521,33 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   the configuration, and what to write if that was a mistake.
 - [`jetgate allow`](docs/help.md#the-firewall-was-wrong) lets a request through that the firewall refused by mistake: this rule, this field,
   this address, and nothing else. Exceptions work beside the files of nginx, Apache, HAProxy and Caddy as well.
+- `jetgate allow` now writes signs such as `;`, a space or a quotation mark into `allowed.rules` [with their number](docs/help.md#the-firewall-was-wrong).
+  They became a `*`, so an exception for the address `/;` held on the whole site.
 - While the firewall only watches, `jetgate why` lists what it would have refused, so the exceptions can be there before it refuses anything.
 - [`jetgate explain`](docs/help.md#try-it-as-this-visitor) tries the request of one visitor and shows which line decides.
 
 ### Changes of the configuration
 
+- An Apache configuration with `RemoteIPHeader` and a rule by address has to
+  [name the servers in front](docs/switching.md#apache) with `RemoteIPInternalProxy`. Without this line, the rule would look at the address of
+  the server in front instead of the visitor.
+- [`trust ... from X-Forwarded-For public`](docs/behind.md#header-in-each-request) ignores private addresses that a CDN or another server on
+  the internet names as the client. `except` lists your own servers that may still name them. An Apache configuration with
+  `RemoteIPTrustedProxy` now means the same in jetgate as in Apache, and also works next to `Require local`.
+- `Options -FollowSymLinks`, `Options None` and `SymLinksIfOwnerMatch` in [files of Apache](docs/switching.md#apache) now become the line
+  `links`. Before, jetgate followed all links there, and a note said that it does not look at who owns one.
+- A `server` of nginx that listens on port 80 alone can have a [pattern as its name](docs/switching.md), such as
+  `server_name ~^(.+)\.example\.com$`. jetgate refused such a file with "is not the name of a site".
+- If an earlier Apache site has a name with `*` that matches the name of a later site, the
+  [earlier site answers](docs/switching.md#apache), as in Apache. Before, jetgate chose the exact name.
+- On an Apache site with `RewriteCond %{THE_REQUEST}`, an address with `%2F` now gets status 404, as in Apache, unless `AllowEncodedSlashes`
+  allows it. An empty `<RequireAll>`, `<RequireAny>` or `<RequireNone>` stops the start, because Apache does not accept it either, and so does
+  a `<RequireAll>` that only has lines with `Require not`.
+- `<Proxy>` in an [Apache configuration](docs/switching.md#apache) with `Order allow,deny` and no `Allow` line now refuses every request, as in
+  Apache. Before, jetgate ignored this in the `<Proxy>` of a balancer.
 - **Rules that a folder leaves out:** with `*.key deny all` and `/downloads/* expires 30d`, `/downloads/a.key` can be read, because a block for
-  the start of a path comes first. `jetgate check` now names such rules and [where to repeat the line](docs/configuration.md#paths).
+  the start of a path comes first. `jetgate check` now names such rules, also if they close only under a condition, and
+  [where to repeat the line](docs/configuration.md#paths).
 - The [configuration guide](docs/configuration.md) explains how to name a file such as `access` where a keyword is also valid.
 
 - [`jetgate changes`](docs/running.md#returning-to-an-earlier-configuration) lists saved configurations and backups. After a rejected
@@ -351,12 +555,35 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Reliability and HTTP
 
+- A [worker](docs/running.md#user-and-permissions) can now collect the result of a program that it started even if the main thread
+  hears of its exit first. A missing result could turn an approved request into a 403.
+- When a [request names the application](docs/applications.md#an-address-that-depends-on-the-request), jetgate now checks its DNS again even if it keeps using the same
+  connection. New requests could stay on the former address after the application moved.
+- A busy worker using `epoll` keeps its list of ready connections after a [reload](docs/running.md#fail-safe-configuration).
+  Freeing the old configuration could erase the list while the worker was still using it.
+- With `cache-parts`, the first download now respects the [speed limit](docs/applications.md#limiting-the-speed-of-a-response)
+  that the application sets with `X-Accel-Limit-Rate`.
+- **Downloads:** if an application [leads to a path with `X-Accel-Redirect`](docs/configuration.md#named-blocks-and-internal-paths) and
+  another application answers this path, the cookies of the first one and its `Cache-Control`, `Expires` and `Content-Disposition` now reach the
+  visitor. They were lost.
+- If an application leads to a file with `X-Accel-Redirect`, the [`header` lines](docs/configuration.md#named-blocks-and-internal-paths) of
+  the path now apply to what the application said about the file. Two `Content-Type` headers could reach the visitor. If the file was
+  missing, browsers could save the error page as a download.
 - A client that connects to an HTTPS port and sends something other than TLS is refused at once, even if its bytes arrive in pieces. Before,
   jetgate could wait for more until the time for the handshake was over.
 - A request in chunks whose last lines contain one without a name and a colon now receives 400. Before, jetgate ignored such a line. If an
   application sends one, the response counts as broken.
+- **Lines with `off` and `none`:** `rules off 920350` switched off the whole firewall without a word about the number. `hide none`, `header none`
+  and `app-header none` ignored further words as well. `jetgate check` now reports such a line and says how to
+  [leave out a single rule](docs/firewall.md#custom-rules-and-exceptions). If your configuration contains one, correct it before the update.
+- **Updates of the OWASP rules:** a release is refused if its rules start a program, open other files or change settings of the server. If
+  GitHub names an older version as the newest, the log says so. Rules that only took too long in the
+  [test](docs/firewall.md#self-updating-protection) are tried again the next day.
+- **Compression:** for what [responses have in common](docs/compression.md#personalized-pages), jetgate believes `X-Forwarded-For` only from a
+  proxy in a private network. Before, one client could pretend to be many and make the pages of the others larger.
 - **UDP services:** a [server](docs/udp.md) that does not answer in time now stops receiving questions at once. Before, some could still go
   there after the log had reported it.
+  A reply that arrives after `timeout idle` now stays out of the session even if the worker has yet to close it.
 - Each worker now allocates space for the headers and references to [compressed versions of a cached page](docs/cache.md#default-functions)
   only when it needs them.
 - The [compression exception for event streams](docs/compression.md#content-types) now matches the full media type.
@@ -375,6 +602,14 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - Enabling health checks during a failure no longer keeps a recovered application out of service.
 - Requests in the [queue](docs/applications.md#connection-limits-and-request-queue) keep their place when a reload changes
   connection limits or disables the queue. Each free slot goes to the first request that can use it.
+- Conditions of [HAProxy](docs/switching.md#haproxy) with `url_param` and `cook` look at every value of that name in a request, and
+  `url_param(debug) -m found` also holds for `?debug=`, and `hdr(NAME) -m found` for an empty header.
+- [`{header-lines.NAME}`](docs/configuration.md#values) gives every line of a header by itself. `is` and patterns can tell a
+  repeated header from one line with a comma, and an empty header from a missing one.
+- A path that reads differently once it is cleaned, such as `/app/./admin`, gets the status 400 when a condition of HAProxy above
+  `replace-path` or `set-path` has another answer for the cleaned path.
+- The address of the statistics page of HAProxy answers 404 and no longer reaches the application. For `tcp-request content reject`
+  in a backend, `jetgate check` offers the same condition as a line for the frontend.
 - Imports from Caddy preserve upload and buffer limits in bytes. Configuration history shows when a link points to a different file with
   identical contents.
 - Certificate renewal checks calendar dates and time zone offsets. Request duration totals in metrics and `jetgate top` stay accurate on
@@ -392,11 +627,21 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - An interim response from an application lets an upload continue. If the application sends its final response in parts, the
   remaining headers use the configured response timeout.
 - A cache purge counts each stored variant once, even when it is present both in memory and on disk.
+- **Folders in a [drive](docs/drive.md#security-properties):** if `/private/*` has a block of its own and the folder did not exist yet, anybody with
+  an account for the drive could create it empty with `COPY` or `MOVE`. Nothing could be put into it or read from it. Now this is refused.
 - WebDAV reports all active shared locks. A shallow copy of a folder preserves its properties without copying its children.
+- **Files that change twice within milliseconds:** if both versions had the same length, jetgate could go on sending the first one until the
+  file changed again. It now reads a file again until the last change is two seconds old. Two versions in a
+  [drive](docs/drive.md#security-properties) also no longer share an entity tag, so a program cannot overwrite a version it has not seen.
+- **Locks in a [drive](docs/drive.md#security-properties) after a stop and a start:** a locked file could be overwritten until the server had read
+  its cache from the disk. In a cluster, all locks were gone after a stop of more than a minute. Locks now apply from the first request on, and so does what
+  [rules](docs/firewall.md#counting-across-requests) have stored about a visitor.
 - **WebDAV:** a file with 128 or more properties lost all of them, although the program that stored them received status 200. Now only their size
   counts, [60,000 bytes per file](docs/drive.md#limits). Properties that version 1.0.0 no longer showed appear again if no program has changed
   the properties of the file since.
 - Imports from nginx and Apache keep temporary redirects temporary when the destination site also serves HTTPS.
+- **Stopping on Alpine:** `rc-service jetgate stop`, and with it a restart or the removal of the package, could report a failure while a
+  visitor was still downloading. OpenRC waited only as long as jetgate gives its visitors to finish. Now it waits up to a minute.
 
 ### On the command line
 

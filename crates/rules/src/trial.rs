@@ -11,6 +11,8 @@ const HARMLESS: &str = include_str!("trial/harmless.txt");
 const ATTACKS: &str = include_str!("trial/attacks.txt");
 /// The least time of so many runs counts, because others work on the same machine.
 const RUNS: usize = 5;
+/// Rules that seem slow get more runs, up to this number. Five take only some milliseconds, and a busy moment can last longer.
+const MOST_RUNS: usize = 200;
 /// What every browser sends.
 const BROWSER: [(&str, &str); 5] = [
     ("Host", "www.example.org"),
@@ -97,16 +99,26 @@ impl Judge {
     }
 }
 
+/// Why new rules are not used.
+#[derive(Debug, PartialEq, Eq)]
+pub enum No {
+    /// They are wrong about a request, and will be the next time as well.
+    Wrong(String),
+    /// They took too long, which can also come from other work on the machine.
+    Slow(String),
+}
+
 /// Whether the rules in a file may take the place of those in use. If not, it says why.
-pub fn check(new: &Path, used: &Path) -> Result<(), String> {
+pub fn check(new: &Path, used: &Path) -> Result<(), No> {
     let samples = Sample::all();
-    let mut both = [Judge::load(new)?, Judge::load(used)?];
+    let load = |rules| Judge::load(rules).map_err(No::Wrong);
+    let mut both = [load(new)?, load(used)?];
     if let Some(sample) = samples.iter().find(|sample| !both[0].is_right(sample)) {
         let what = if sample.is_harmless { "refuse a harmless request" } else { "let an attack pass" };
-        return Err(format!("they {what}: {}", sample.line));
+        return Err(No::Wrong(format!("they {what}: {}", sample.line)));
     }
-    let mut least = [Duration::MAX; 2];
-    for _ in 0..RUNS {
+    let (mut least, mut times) = ([Duration::MAX; 2], f64::MAX);
+    for run in 1..=MOST_RUNS {
         // Work in turns and count only this thread's time. Either run may be interrupted.
         for (judge, least) in both.iter_mut().zip(&mut least) {
             let start = clock_gettime(ClockId::ThreadCPUTime);
@@ -114,12 +126,15 @@ pub fn check(new: &Path, used: &Path) -> Result<(), String> {
             let elapsed = Duration::try_from(clock_gettime(ClockId::ThreadCPUTime) - start)
                 .ok()
                 .filter(|time| !time.is_zero())
-                .ok_or("the processor clock did not advance during the test")?;
+                .ok_or_else(|| No::Slow("the processor clock did not advance during the test".to_owned()))?;
             *least = elapsed.min(*least);
         }
+        times = least[0].as_secs_f64() / least[1].as_secs_f64();
+        if run >= RUNS && times <= 1.5 {
+            return Ok(());
+        }
     }
-    let times = least[0].as_secs_f64() / least[1].as_secs_f64();
-    if times > 1.5 { Err(format!("they take {times:.1} times as long as the rules in use")) } else { Ok(()) }
+    Err(No::Slow(format!("they took {times:.1} times as long as the rules in use")))
 }
 
 #[cfg(test)]
@@ -144,6 +159,6 @@ mod tests {
         fs::write(&fast, "SecRuleEngine On\n").unwrap();
         let result = check(&built_in(), &fast);
         fs::remove_file(&fast).unwrap();
-        assert!(result.is_err_and(|why| why.contains("times as long")));
+        assert!(matches!(&result, Err(No::Slow(why)) if why.contains("times as long")), "{result:?}");
     }
 }

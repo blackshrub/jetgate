@@ -177,7 +177,7 @@ mod tests {
         fs::write(folder.join(file), text).unwrap();
         // The language of a file shows only when it is read as one.
         let mut checked = match file {
-            "nginx.conf" => report::check_with(&folder.join(file), ""),
+            "nginx.conf" | "Caddyfile" | "haproxy.cfg" => report::check_with(&folder.join(file), ""),
             _ => report::check_text(file, text.to_owned(), ""),
         };
         let problems: Vec<_> = checked.problems.iter().map(|problem| &problem.text).collect();
@@ -244,6 +244,51 @@ mod tests {
         let bot = tried("header", site, "192.0.2.1", "GET http://example.org:8080/\nUser-Agent: A Bot");
         assert_eq!(bot.status, Some(410));
         assert_eq!(tried("header", site, "192.0.2.1", "GET http://example.org:8080/").status, Some(200));
+    }
+
+    #[test]
+    fn each_line_of_a_header_counts_by_itself() {
+        let folder = folder("header-lines");
+        let ask = |name: &str, text: &str, lines: &[&str]| {
+            let lines: String = lines.iter().map(|line| format!("\nX-Role: {line}")).collect();
+            tried_in(&folder, name, text, "192.0.2.1", &format!("GET http://example.org:8080/{lines}"))
+        };
+        type Lines = &'static [&'static str];
+        let cases: [(&str, &[Lines], &[Lines]); 12] = [
+            ("header X-Role guest", &[&["guest"], &["admin", "guest"]], &[&[], &[""], &["a, guest"], &["guest, a"]]),
+            ("header X-Role gu*", &[&["a", "guest"]], &[&[], &["a, guest"]]),
+            (
+                "header X-Role https://{host}",
+                &[&["https://example.org"], &["a", "https://example.org"]],
+                &[&[], &["a"], &["a, https://example.org"]],
+            ),
+            ("header X-Role \"\"", &[&[""], &["a", ""]], &[&[], &["a"], &["a", "b"]]),
+            ("header X-Role *", &[&[""], &["0"], &["a", "b"]], &[&[]]),
+            ("header !X-Role", &[&[]], &[&[""], &["a"]]),
+            ("header_regexp X-Role ^[^,]+$", &[&["a"], &["a, b", "c"]], &[&[], &[""], &["a, b"]]),
+            ("header_regexp X-Role ^a[^c]b$", &[&["a b"]], &[&["a", "b"]]),
+            ("header_regexp X-Role ^a(?s:.)*\\sb$", &[&["a b"]], &[&["a", "b"], &["a", "c b"]]),
+            ("header_regexp X-Role ^a[\\s,]\\Wb$", &[&["a, b"]], &[&["a", ",b"], &["a,", "b"]]),
+            ("header_regexp X-Role ^$", &[&[""], &["a", ""]], &[&[], &["a"]]),
+            ("header_regexp X-Role .*", &[&[""], &["a"]], &[&[]]),
+        ];
+        for (matcher, fits, others) in cases {
+            let text = format!(":8080 {{\n\t@a {matcher}\n\trespond @a 403\n\trespond 200\n}}\n");
+            for (all, status) in [(fits, 403), (others, 200)] {
+                for lines in all {
+                    assert_eq!(ask("Caddyfile", &text, lines).status, Some(status), "{matcher}: {lines:?}");
+                }
+            }
+        }
+        let text = ":8080 {\n\t@a header_regexp r X-Role ([^,\\s]+)$\n\tredir @a /{re.r.1}\n\trespond 200\n}\n";
+        for (lines, part) in [(["a, b", "c"], "/b"), (["a,", "c"], "/c")] {
+            let result = ask("Caddyfile", text, &lines).result;
+            assert!(result.ends_with(part), "{result}");
+        }
+        let text = "defaults\n\tmode http\nfrontend web\n\tbind :8080\n\thttp-request deny if { hdr(x-role) -m found }\n\t\
+                    default_backend shop\nbackend shop\n\tserver a 127.0.0.1:3000\n";
+        let statuses = [&[] as Lines, &[""], &["0"], &["a", "b"]].map(|lines| ask("haproxy.cfg", text, lines).status);
+        assert_eq!(statuses, [None, Some(403), Some(403), Some(403)]);
     }
 
     #[test]

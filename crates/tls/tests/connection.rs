@@ -464,6 +464,47 @@ fn certificates_of_visitors_are_checked() {
     assert!(run(&Arc::new(client(&[], Some(&other), &[])), &optional).is_err());
 }
 
+#[test]
+fn a_ticket_ends_with_the_certificate_of_the_visitor() {
+    let second = || SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+    let certificate = certificate("P-256");
+    let run = |config: &Arc<ClientConfig>, name: &str, tls: &Tls| {
+        let mut link = Link::new(config, name, tls);
+        link.run().map(|()| link.server.handshake().unwrap())
+    };
+    for newest in [Version::Tls12, Version::Tls13] {
+        // Without a name, the ticket is written in another way.
+        for name in ["example.com", "192.0.2.1"] {
+            // A busy machine may need longer for two visits than the certificate is good.
+            let (config, tls, end) = [2, 20, 90]
+                .into_iter()
+                .find_map(|seconds| {
+                    let (end, key) = (second() + seconds, KeyPair::generate().unwrap());
+                    let mut params = CertificateParams::default();
+                    params.not_after = date_time_ymd(1970, 1, 1) + Duration::from_secs(end);
+                    let shown = params.self_signed(&key).unwrap().der().clone();
+                    let clients = Clients::Required(vec![shown.clone()]);
+                    let tls = server(vec![site(&[], certificate.clone(), Rules { clients, newest, ..Rules::default() })]);
+                    let key = PrivateKeyDer::Pkcs8(key.serialize_der().into());
+                    let key = default_provider().key_provider.load_private_key(key).unwrap();
+                    let mut config = client(&[], None, &[]);
+                    config.client_auth_cert_resolver = Arc::new(SingleCertAndKey::from(CertifiedKey::new(vec![shown], key)));
+                    let config = Arc::new(config);
+                    let kinds = [(); 3].map(|()| run(&config, name, &tls));
+                    (second() <= end).then(|| {
+                        assert_eq!(kinds, [Ok(HandshakeKind::Full), Ok(HandshakeKind::Resumed), Ok(HandshakeKind::Resumed)]);
+                        (config, tls, end)
+                    })
+                })
+                .unwrap();
+            while second() <= end {
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert!(run(&config, name, &tls).is_err(), "{newest:?} {name}");
+        }
+    }
+}
+
 type Issuer = CertifiedIssuer<'static, KeyPair>;
 
 fn issuer(name: &str) -> Issuer {

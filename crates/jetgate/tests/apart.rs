@@ -282,6 +282,34 @@ fn a_page_that_an_application_has_sent_somebody_to_is_not_for_all() {
     }
 }
 
+/// A path may hold the end of a line, and behind it the line that the key of a page for somebody else has.
+#[test]
+fn a_path_cannot_write_a_line_into_a_key() {
+    let origin = Origin::new(|head, _, stream| match (target(head), field(head, "cookie")) {
+        ("/report", Some("role=admin")) => reply(stream, 200, "Cache-Control: no-store\r\nX-Accel-Redirect: /hidden\r\n", b""),
+        ("/hidden", _) => reply(stream, 200, PUBLIC, b"numbers"),
+        ("/page", _) => reply(stream, 200, PUBLIC, format!("for {}", field(head, "x-role").unwrap_or("-")).as_bytes()),
+        _ => reply(stream, 200, PUBLIC, b"nothing here"),
+    });
+    for key in ["{host}{path}", "{path}", "{scheme}{host}{path}"] {
+        let lines = format!("cache-key {key}\n/hidden internal\n/page app-header X-Role {{cookie.role}}");
+        for is_first in [true, false] {
+            let server = site(&origin, &lines);
+            let others = || {
+                for target in ["/hidden%0a/hidden", "/page%0aX-Role:%20admin"] {
+                    has(&ask(&server, target, ""), &["HTTP/1.1 200 ", "\r\n\r\nnothing here"]);
+                }
+            };
+            if is_first {
+                others();
+            }
+            has(&ask(&server, "/report", ADMIN), &["HTTP/1.1 200 ", "\r\n\r\nnumbers"]);
+            has(&ask(&server, "/page", ADMIN), &["HTTP/1.1 200 ", "\r\n\r\nfor admin"]);
+            others();
+        }
+    }
+}
+
 /// A condition sends some visitors to another path or block, and the key that the configuration gives does not say so.
 #[test]
 fn a_condition_that_chooses_the_path_chooses_the_page() {
@@ -304,5 +332,122 @@ fn a_condition_that_chooses_the_path_chooses_the_page() {
         assert!(ask(&server, "/page", ADMIN).contains("HIT") && ask(&server, "/page", "").contains("HIT"), "{lines}");
         let purged = server.send("PURGE /page HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n");
         assert!(purged.ends_with(b"2 pages were taken out of the cache.\n"), "{lines}\n{}", String::from_utf8_lossy(&purged));
+    }
+}
+
+/// The path and the cookie of one page, written one behind the other, can be those of another one.
+#[test]
+fn a_page_is_kept_for_each_value_of_its_key() {
+    let named = "map {theme} from {cookie.theme} {\nelse \"{cookie.theme}\"\n}\n";
+    for (lines, first, second) in [
+        ("cache-key {host}{uri}{cookie.theme}", ("/", "Cookie: theme=login\r\n"), ("/login", "")),
+        ("cache-key {host}{uri}|{cookie.theme}", ("/a", "Cookie: theme=b|c\r\n"), ("/a|b", "Cookie: theme=c\r\n")),
+        ("cache-key {host}{path}{query.lang}", ("/?lang=login", ""), ("/login", "")),
+        ("cache-key {cookie.a}{cookie.b}", ("/", "Cookie: a=12; b=3\r\n"), ("/", "Cookie: a=1; b=23\r\n")),
+        ("cache-key {host}{uri}{theme}", ("/", "Cookie: theme=login\r\n"), ("/login", "")),
+        ("set {mine} {uri}{cookie.theme}\ncache-key {host}{mine}", ("/", "Cookie: theme=login\r\n"), ("/login", "")),
+        // An application may take a name with nothing behind it for something else than no name.
+        ("cache-key {host}{uri}{cookie.theme}", ("/", "Cookie: theme=\r\n"), ("/", "")),
+        ("cache-key {cookie.theme}", ("/", "Cookie: theme=\r\n"), ("/", "")),
+        ("cache-key {host}{path}{query.lang}", ("/?lang=", ""), ("/", "")),
+        // Many applications know no field with capitals here, and answer as if there was none.
+        ("cache-key {host}{path}{query.lang}", ("/a?LANG=de", ""), ("/a?lang=de", "")),
+    ] {
+        let origin = Origin::new(|head, _, stream| {
+            let body = format!("for {} with {}", target(head), field(head, "cookie").unwrap_or("nothing"));
+            reply(stream, 200, "", body.as_bytes());
+        });
+        let app = origin.address;
+        let site = format!(
+            "example.org {{\nlisten 127.0.0.1:0\nrules off\nheader X-Cache {{cache}}\ncache 10m\napp {app}\ncache-purge\n{lines}\n}}\n"
+        );
+        let server = Server::with(&format!("{named}{site}"), &[]);
+        for how in ["MISS", "HIT"] {
+            for (path, headers) in [first, second] {
+                let with = headers.strip_prefix("Cookie: ").map_or("nothing", str::trim_end);
+                check(&server, path, headers, 200, how, &format!("for {path} with {with}"));
+            }
+        }
+        // One of them leaves the cache, and the other one stays there.
+        let (path, headers) = first;
+        let purged = server.send(&format!("PURGE {path} HTTP/1.1\r\nHost: example.org\r\n{headers}Connection: close\r\n\r\n"));
+        assert!(purged.ends_with(b"One page was taken out of the cache.\n"), "{lines}\n{}", String::from_utf8_lossy(&purged));
+        check(&server, second.0, second.1, 200, "HIT", "for ");
+        check(&server, first.0, first.1, 200, "MISS", "for ");
+    }
+}
+
+/// PHP, ASP.NET and others take some names for the same, and do not agree which of two values counts.
+#[test]
+fn what_an_application_may_read_in_another_way_stays_out_of_the_cache() {
+    const KEY: &str = "cache-key {host}{uri}{cookie.user_id}";
+    const PRIVATE: &str = "cache-private {cookie.user_id}";
+    const SET: &str = "if {cookie.user_id} {\nset {who} 1\n}\ncache-private {who}";
+    const QUERY: &str = "cache-key {host}{path}{query.lang}";
+    const PATH: &str = "cache-key {host}{path}\ncache-private {query.lang}";
+    let odd = [
+        "user.id=5",
+        "user id=5",
+        "user[id=5",
+        "user%5Fid=5",
+        "USER_ID=5",
+        "user_id[a]=5",
+        "a=1, user_id=5",
+        "a=\"1; user_id=5\"",
+        "user_id=5 ; a=1",
+    ];
+    let cookies = [KEY, PRIVATE, SET].into_iter().flat_map(|lines| odd.map(|cookie| (lines, "/", cookie)));
+    let twice = ["user.id=5; user_id=1", "user_id=1; user_id=5", "user_id=; user_id=5"].map(|cookie| (KEY, "/", cookie));
+    let begins = [("cache-private {cookie.logged_in_*}", "/", "logged.in_ab=eve")];
+    let fields = ["/?lang=de&lang=xx", "/?l%61ng=xx", "/?lang=de;lang=xx", "/?lang[]=xx"].map(|path| (QUERY, path, ""));
+    let site = |lines: &str| {
+        let origin = Origin::new(|_, _, stream| reply(stream, 200, "", b"a page"));
+        (site(&origin, lines), origin)
+    };
+    for (lines, path, cookie) in cookies.chain(twice).chain(begins).chain(fields) {
+        let (server, origin) = site(lines);
+        let headers = if cookie.is_empty() { String::new() } else { format!("Cookie: {cookie}\r\n") };
+        for _ in 0..2 {
+            check(&server, path, &headers, 200, "BYPASS", "a page");
+        }
+        assert_eq!(origin.asked(path).len(), 2, "{lines} {path} {cookie}");
+        check(&server, "/", "", 200, "MISS", "a page");
+        check(&server, "/", "", 200, "HIT", "a page");
+    }
+    // With an empty value, a visitor gets the page of those who have none, and nobody gets the one that is made for this visitor.
+    for (lines, path, cookie, last) in [
+        (PRIVATE, "/", "user_id=", "HIT"),
+        (PRIVATE, "/", "user_id", "HIT"),
+        (SET, "/", "user_id=", "HIT"),
+        (KEY, "/", "user_id", "HIT"),
+        ("cache-skip {cookie.user_id}", "/", "user_id=", "HIT"),
+        ("cache-private {cookie.logged_in_*}", "/", "logged_in_ab=", "HIT"),
+        (PATH, "/?lang=", "", "HIT"),
+        (PATH, "/?lang", "", "HIT"),
+        ("set {mine} {cookie.user_id}\ncache-key {host}{uri}{mine}", "/", "user_id=", "MISS"),
+    ] {
+        let (server, _origin) = site(lines);
+        let headers = if cookie.is_empty() { String::new() } else { format!("Cookie: {cookie}\r\n") };
+        for (path, headers, how) in
+            [(path, &*headers, "MISS"), (path, &headers, "MISS"), ("/", "", "MISS"), ("/", "", "HIT"), (path, &headers, last)]
+        {
+            check(&server, path, headers, 200, how, "a page");
+        }
+    }
+    // What everybody reads in the same way is kept as before.
+    for (lines, path, cookie) in [
+        (KEY, "/", "user_id=5"),
+        (KEY, "/", "user_id=5; user_id=5; user=6; theme=\"a, b\""),
+        (PRIVATE, "/", "user=5; id.user=6"),
+        (QUERY, "/?lang=de&language=fr", ""),
+        (QUERY, "/?LANG=de", ""),
+        (KEY, "/", "user_id="),
+        ("cache-private {query.lang}", "/?lang=", ""),
+        (PRIVATE, "/", "user_id=0"),
+    ] {
+        let (server, _origin) = site(lines);
+        for how in ["MISS", "HIT"] {
+            check(&server, path, &format!("Cookie: {cookie}\r\n"), 200, how, "a page");
+        }
     }
 }

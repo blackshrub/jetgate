@@ -2,6 +2,7 @@
 use crate::{
     careless, clock,
     exchange::fault,
+    files::Origins,
     known::Known,
     later::Later,
     links::{self, Rule},
@@ -137,13 +138,14 @@ pub async fn of(known: &Known<'_>, path: Vec<u8>, place: Vec<u8>) -> Result<Made
     let (links, from) = (settings.links, known.links_from(known.area));
     let reach = Reach::of(known).ok_or(500_u16)?;
     let shown = String::from_utf8_lossy(&place).into_owned();
+    let own = Origins::of(&known.setup.config().read);
     let work = move || {
         let rule = (links != Links::Followed).then_some(Rule { links, from: &from });
         let is_open = |name: &[u8], is_folder: bool| {
             (is_folder || !careless::keeps(&reach.settings, name))
                 && reach.sees(&[&path[..], name, if is_folder { b"/" } else { b"" }].concat())
         };
-        read(&place, rule, is_open).map(|(things, is_cut)| match is_json {
+        read(&place, rule, &own, is_open).map(|(things, is_cut)| match is_json {
             true => Made { kind: b"application/json", text: json(&things), is_cut },
             false => Made { kind: b"text/html; charset=utf-8", text: page(&path, &things, is_cut), is_cut },
         })
@@ -171,7 +173,7 @@ fn lets_in(settings: &Settings, client: IpAddr, given: [bool; 5]) -> bool {
 }
 
 /// What is in a folder, folders first, and whether that is not all of it.
-fn read(place: &[u8], rule: Option<Rule>, is_open: impl Fn(&[u8], bool) -> bool) -> io::Result<(Vec<Thing>, bool)> {
+fn read(place: &[u8], rule: Option<Rule>, own: &Origins, is_open: impl Fn(&[u8], bool) -> bool) -> io::Result<(Vec<Thing>, bool)> {
     let folder = links::folder(place, rule)?;
     let mut things = Vec::new();
     // By its number it is this folder, whatever somebody has put at its place in the meantime.
@@ -190,7 +192,9 @@ fn read(place: &[u8], rule: Option<Rule>, is_open: impl Fn(&[u8], bool) -> bool)
             Some(rule) => links::open(&[place, b"/", &name].concat(), rule).map(|(about, _)| about),
         });
         // Whatever cannot be opened is not shown: a link that leads nowhere or may not be followed, and what is neither file nor folder.
-        if let Some(about) = about.ok().filter(|about| (about.is_dir() || about.is_file()) && is_open(&name, about.is_dir())) {
+        if let Some(about) =
+            about.ok().filter(|about| (about.is_dir() || about.is_file()) && !own.holds(about) && is_open(&name, about.is_dir()))
+        {
             let changed = u64::try_from(about.mtime()).unwrap_or_default();
             things.push(Thing { name, is_folder: about.is_dir(), size: about.size(), changed });
         }

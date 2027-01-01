@@ -8,7 +8,7 @@ use crate::{
     memo::Memo,
     memory::{Facts, Kept, Memory, Opened},
     operator::Operator,
-    pattern::Pattern,
+    pattern::{self, Pattern},
     program::{Change, Control, Link, Mode, Name, Outcome, PHASES, Pick, Processor, Program, Remember, Rule, SetVar, Target},
     secret,
     template::{Names, Piece, Template, number},
@@ -17,6 +17,7 @@ use crate::{
 };
 use std::{
     borrow::Cow,
+    collections::HashSet,
     io::Write,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
@@ -69,7 +70,7 @@ const ABOUT_FILES: &[u32] = &[
     200_027, 200_074, 200_075, 200_076, 200_077, 200_078, 911_100, 920_340, 920_420, 920_440, 920_450, 920_451, 920_500, 920_640, 930_130,
 ];
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash)]
 pub struct Span {
     start: u32,
     end: u32,
@@ -85,6 +86,7 @@ impl Span {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Value {
     pub source: Source,
     pub name: Span,
@@ -122,6 +124,7 @@ enum Label {
 }
 
 /// A value that matches the first test of a rule, or may do so.
+#[derive(Clone)]
 struct Hit {
     value: u32,
     /// The text that was tested. `None` when nobody has needed it since.
@@ -133,7 +136,7 @@ const NONE: u32 = u32::MAX;
 const NOWHERE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 
 /// What the filter leaves for the rules to check.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Hits {
     list: Vec<Hit>,
     first: Vec<u32>,
@@ -174,6 +177,7 @@ impl Hits {
 }
 
 /// A rule that matched and is to be logged.
+#[derive(Clone)]
 pub struct Event {
     pub rule: usize,
     pub(crate) message: Span,
@@ -200,6 +204,7 @@ pub struct Worker {
 }
 
 /// Everything known about one request. Meant to be used again for the next one.
+#[derive(Clone)]
 pub struct Inspection {
     pub(crate) arena: Vec<u8>,
     pub(crate) values: Vec<Value>,
@@ -214,13 +219,17 @@ pub struct Inspection {
     trial: bool,
     /// What rules keep of this request is kept already, by the inspection of another firewall.
     pub is_counted: bool,
+    /// The rules have nothing more to say about it.
+    pub is_over: bool,
     pub(crate) hits: Hits,
     /// Rules that a `ctl` action turned off.
     removed: Bits,
     /// Targets that a `ctl` action hides: the rule, link and action that say so.
     hidden: Vec<(u32, u16, u16)>,
-    /// Single values that one hides, each with the set of rules.
-    hidden_values: Vec<(usize, Span)>,
+    /// Single values that one hides, each with the set of rules. A form can have as many of them as it has fields, so nobody goes through them all.
+    hidden_values: HashSet<(usize, Span)>,
+    /// The sets that stand in it.
+    hiding: Vec<usize>,
     has_hidden: Bits,
     /// Rules that no guard skips.
     active: Bits,
@@ -259,8 +268,10 @@ pub struct Inspection {
     /// Why the request was refused without a rule.
     refused: Option<&'static str>,
     body_length: usize,
-    uploads: Vec<tempfile::NamedTempFile>,
+    uploads: Vec<Arc<tempfile::NamedTempFile>>,
     inspections: crate::inspect::Budget,
+    /// How long the patterns that take time may still take.
+    pattern_time: Duration,
     script_calls: u8,
     script_error: bool,
     regex_error: bool,
@@ -307,10 +318,12 @@ impl Default for Inspection {
             loose: false,
             trial: false,
             is_counted: false,
+            is_over: false,
             hits: Hits::default(),
             removed: Bits::default(),
             hidden: Vec::new(),
-            hidden_values: Vec::new(),
+            hidden_values: HashSet::new(),
+            hiding: Vec::new(),
             has_hidden: Bits::default(),
             active: Bits::default(),
             stale: true,
@@ -339,6 +352,7 @@ impl Default for Inspection {
             body_length: 0,
             uploads: Vec::new(),
             inspections: Default::default(),
+            pattern_time: pattern::TIME,
             script_calls: 0,
             script_error: false,
             regex_error: false,
@@ -420,6 +434,7 @@ pub struct Firewall {
     id: u64,
     about_kinds: Vec<usize>,
     about_files: Vec<usize>,
+    slow: [bool; PHASES + 1],
     /// What outlives a request, and the number under which these rules keep it there.
     memory: Option<(Arc<Memory>, u64)>,
 }
@@ -451,7 +466,11 @@ impl Firewall {
             program.rules.iter().enumerate().filter(is_one).map(|(at, _)| at).collect()
         });
         let id = COUNT.fetch_add(1, Relaxed);
-        let mut f = Self { short: full.clone(), full, program, fold, id, about_kinds, about_files, memory: None };
+        let has_slow = |phase: usize| {
+            phase > 0 && program.rules[program.starts[phase - 1]..program.starts[phase]].iter().any(|rule| rule.links.iter().any(is_slow))
+        };
+        let slow = std::array::from_fn(has_slow);
+        let mut f = Self { short: full.clone(), full, program, fold, id, about_kinds, about_files, slow, memory: None };
         if shortcuts {
             f.fold = Fold::new(&f);
             f.short = filters(&f.program, &f.fold);
@@ -460,6 +479,12 @@ impl Firewall {
         f.worker();
         Pattern::forget();
         f
+    }
+
+    /// Whether rules of this phase can take long for one value: they run a script or a program, look around themselves, or read a pattern that
+    /// comes with the request. Nobody else should wait for that.
+    pub fn is_slow(&self, phase: usize) -> bool {
+        self.slow[phase]
     }
 
     /// Lets rules know a visitor again who comes back. Without a memory, collections live as long as the request.
@@ -538,7 +563,7 @@ impl Firewall {
         if r.watch {
             t.mode = Mode::DetectionOnly;
         }
-        t.is_counted = r.is_counted;
+        (t.is_counted, t.is_over) = (r.is_counted, false);
         t.read_head(&self.program, r);
         let others: &[usize] = match r.purpose {
             Purpose::Page => &[],
@@ -587,8 +612,18 @@ impl Firewall {
     /// let the head of that request through before, so what they find in it again is not told a second time.
     pub fn message(&self, w: &mut Worker, t: &mut Inspection, r: &Request, content: &[u8]) -> Verdict {
         let verdict = self.request_head(w, t, r);
-        if verdict != Verdict::Pass || t.mode == Mode::Off {
-            return verdict;
+        if verdict == Verdict::Pass { self.message_behind(w, t, content) } else { verdict }
+    }
+
+    /// The same for one of many messages that come together. `head` is what `request_head` has made of `r`, once for all of them.
+    pub fn next_message(&self, w: &mut Worker, t: &mut Inspection, head: &Inspection, content: &[u8]) -> Verdict {
+        t.clone_from(head);
+        self.message_behind(w, t, content)
+    }
+
+    fn message_behind(&self, w: &mut Worker, t: &mut Inspection, content: &[u8]) -> Verdict {
+        if t.mode == Mode::Off {
+            return Verdict::Pass;
         }
         t.events.clear();
         t.quiet.clear();
@@ -619,15 +654,17 @@ impl Firewall {
             }
             t.add(&self.program, Var::OutboundDataError, b"", if is_cut { b"1" } else { b"0" });
             t.add(&self.program, Var::ResponseContentLength, b"", seen.len().to_string().as_bytes());
-            t.add(&self.program, Var::ResponseBody, b"", seen);
+            t.add(&self.program, Var::ResponseBody, b"", &crate::body::guess::in_ascii(seen));
             t.keep_for_audit(b'E', seen);
         }
         self.phase(w, t, 4)
     }
 
-    /// Runs phase 5, after the response was sent.
+    /// Runs phase 5, after the response was sent. Another thread may have done that already.
     pub fn finish(&self, w: &mut Worker, t: &mut Inspection) {
-        self.phase(w, t, 5);
+        if !std::mem::replace(&mut t.is_over, true) {
+            self.phase(w, t, 5);
+        }
         t.uploads.clear();
     }
 
@@ -667,7 +704,9 @@ impl Firewall {
             t.answered = true;
             t.forget_scans();
         }
-        let verdict = self.rules(w, t, phase, start, end);
+        let mut left = t.pattern_time;
+        let verdict = pattern::within(&mut left, || self.rules(w, t, phase, start, end));
+        t.pattern_time = left;
         t.at = end;
         if t.arena.len() < FULL || t.mode != Mode::On || phase == 5 {
             return verdict;
@@ -684,6 +723,14 @@ impl Firewall {
             } else {
                 (at..end).find(|i| !t.removed.has(*i) && !(t.folded && self.fold.fixed.has(*i)))
             };
+            if pattern::is_over() && phase != 5 {
+                let why = "the patterns of your own rules take too long for this request. Patterns without look-around, and without a \
+                           part of the request in them, are always fast";
+                let verdict = t.refuse(403, why);
+                if t.mode == Mode::On {
+                    return verdict;
+                }
+            }
             let Some(i) = next else { return Verdict::Pass };
             let rule = &self.program.rules[i];
             t.rule = i;
@@ -1060,6 +1107,13 @@ fn lists(targets: &[Target], var: Var, name: &[u8]) -> bool {
     targets.iter().any(|t| t.var == var && picks(t, name))
 }
 
+fn is_slow(link: &Link) -> bool {
+    let is_extended = |t: &Target| matches!(&t.pick, Some(Pick::Pattern(r) | Pick::Slots(r, _)) if r.extended());
+    matches!(link.operator, Operator::Script(_) | Operator::Inspect(_) | Operator::Dynamic(..) | Operator::Bounded(_))
+        || !link.exec.is_empty()
+        || link.targets.iter().chain(&link.hidden).any(is_extended)
+}
+
 /// Whether the key of a target allows `name`.
 fn picks(target: &Target, name: &[u8]) -> bool {
     match &target.pick {
@@ -1094,6 +1148,7 @@ impl Inspection {
         self.forget_scans();
         self.hidden.clear();
         self.hidden_values.clear();
+        self.hiding.clear();
         self.has_hidden.reset(p.rules.len());
         self.mode = p.settings.mode;
         (self.audit, self.parts) = (p.settings.audit.engine, p.settings.audit.parts);
@@ -1114,6 +1169,7 @@ impl Inspection {
         self.body_length = 0;
         self.uploads.clear();
         self.inspections = Default::default();
+        self.pattern_time = pattern::TIME;
         self.script_calls = 0;
         self.script_error = false;
         self.regex_error = false;
@@ -1387,22 +1443,12 @@ impl Inspection {
         if !is_whole {
             self.complain(body::TOO_BIG);
         }
+        // A program that ignores the type finds something else in a body that only claims to come in envelopes.
+        let is_in_envelopes = self.processor == Some(Processor::Json) && self.names_envelopes() && self.read_envelopes(p, whole);
         let error = match self.processor {
+            _ if is_in_envelopes => None,
             Some(Processor::UrlEncoded) => {
                 self.read_form(p, body);
-                None
-            }
-            Some(Processor::Json) if self.bytes_of(self.content_type).starts_with(b"application/connect+") => {
-                // Messages in envelopes: a sign, the length in four bytes, and the document.
-                let mut rest = whole;
-                while let [sign, a, b, c, d, more @ ..] = rest {
-                    let (message, next) = more.split_at(more.len().min(u32::from_be_bytes([*a, *b, *c, *d]) as usize));
-                    // The first bit says that this one is packed.
-                    if sign & 1 == 0 {
-                        self.read_loose_json(p, message, false);
-                    }
-                    rest = next;
-                }
                 None
             }
             Some(Processor::Json) => {
@@ -1454,7 +1500,7 @@ impl Inspection {
                             if s.keep_uploads {
                                 file.keep().map_err(|_| "Cannot keep an upload. Check SecUploadDir")?;
                             } else {
-                                self.uploads.push(file);
+                                self.uploads.push(file.into());
                             }
                         }
                     }
@@ -1493,7 +1539,7 @@ impl Inspection {
         self.read_arguments(p, body, Source::BODY);
         // Some send JSON and forget to say so, and some applications read it all the same.
         if let Guess::Json(text) = guess::guess(body, true) {
-            self.read_loose_json(p, &text, false);
+            _ = self.read_loose_json(p, &text, false);
         }
     }
 
@@ -1534,7 +1580,7 @@ impl Inspection {
         }
         let limit = p.settings.request_limit_without_files;
         match guess::guess(body, !kind.is_empty()) {
-            Guess::Json(text) => self.read_loose_json(p, &text, is_outside),
+            Guess::Json(text) => _ = self.read_loose_json(p, &text, is_outside),
             Guess::Xml if body.len() > limit => self.complain(body::TOO_BIG),
             Guess::Xml => {
                 let mut text = Vec::new();
@@ -1587,12 +1633,13 @@ impl Inspection {
     }
 
     /// Reads JSON that nobody has announced. Some applications read the beginning of a text that is not JSON to its end, or JSON in a looser
-    /// way than this, so what follows is one value.
-    fn read_loose_json(&mut self, p: &Program, text: &[u8], is_outside: bool) {
+    /// way than this, so what follows is one value. Returns whether all of it is JSON.
+    fn read_loose_json(&mut self, p: &Program, text: &[u8], is_outside: bool) -> bool {
         let each = &mut |name: &[u8], value: Option<&[u8]>| self.add_argument(p, Source::BODY, name, value);
-        let Err((why, at)) = json::parse_all(text, p.settings.json_depth, p.reads_all, each) else { return };
+        let Err((why, at)) = json::parse_all(text, p.settings.json_depth, p.reads_all, each) else { return true };
         if [body::TOO_MANY, body::TOO_BIG, json::TOO_DEEP, json::TOO_LONG].contains(&why) {
-            return self.complain(why);
+            self.complain(why);
+            return true;
         }
         if text.starts_with(b"{") && !text.starts_with(b"{{") && !text.starts_with(b"{\\") {
             if let Err(e) = self.add_argument(p, Source::BODY, b"json", Some(&text[at..])) {
@@ -1601,6 +1648,36 @@ impl Inspection {
         } else if is_outside {
             self.read_text(p, text);
         }
+        false
+    }
+
+    /// Whether the type says that messages in JSON come in envelopes, as Connect and gRPC have them.
+    fn names_envelopes(&self) -> bool {
+        let kind = self.bytes_of(self.content_type);
+        [&b"application/connect+"[..], b"application/grpc"].iter().any(|start| kind.starts_with(start))
+    }
+
+    /// Reads messages in envelopes: a sign, the length in four bytes, and the document. Returns whether the body is made of them and of
+    /// nothing else. Otherwise it is read as if its type said only JSON.
+    fn read_envelopes(&mut self, p: &Program, body: &[u8]) -> bool {
+        let (mut rest, mut is_right) = (body, true);
+        // The first bit says that the message is packed, the second and the last one that it is the end.
+        while let [sign, a, b, c, d, more @ ..] = rest
+            && sign & !0x83 == 0
+        {
+            let length = u32::from_be_bytes([*a, *b, *c, *d]) as usize;
+            let (message, next) = more.split_at(more.len().min(length));
+            is_right &= message.len() == length;
+            // What is packed is no text, whatever its sign says.
+            if sign & 1 == 0 || guess::is_text(message) {
+                is_right &= message.is_empty() || self.read_loose_json(p, message, true);
+            }
+            rest = next;
+        }
+        if !rest.is_empty() && rest.len() < body.len() {
+            self.read_loose_json(p, rest, true);
+        }
+        is_right && rest.is_empty()
     }
 
     /// The length stays 0. The rules take a body with a length for one that came over HTTP, which has to say of what type it is.
@@ -1615,16 +1692,15 @@ impl Inspection {
         use Var::*;
         self.add(p, ResponseProtocol, b"", protocol);
         self.add(p, ResponseStatus, b"", status.to_string().as_bytes());
-        let mut kind = &b"null"[..];
+        let is_type = |name: &[u8]| name.eq_ignore_ascii_case(b"content-type");
         for (name, value) in headers {
             let value = trim_blanks(value);
             self.add_pair(p, [ResponseHeaders, ResponseHeadersNames].map(Source::from), name, Some(value));
-            if name.eq_ignore_ascii_case(b"content-type") {
-                kind = media_type(value);
-                self.add(p, ResponseContentType, b"", kind);
+            if is_type(name) {
+                self.add(p, ResponseContentType, b"", media_type(value));
             }
         }
-        self.response_fits = p.settings.response_types.iter().any(|t| t.as_bytes().eq_ignore_ascii_case(kind));
+        self.response_fits = p.settings.reads_response(headers.iter().filter(|(name, _)| is_type(name)).map(|(_, value)| *value));
     }
 
     /// Writes the texts an operator has to see: the value after all transformations, or after each one.
@@ -1661,7 +1737,7 @@ impl Inspection {
 
     /// Whether a rule has found out that this very value is harmless for `rule`.
     fn hides_value(&self, p: &Program, rule: usize, value: Span) -> bool {
-        self.hidden_values.iter().any(|(set, hidden)| *hidden == value && p.sets[*set].has(rule))
+        self.hiding.iter().any(|set| p.sets[*set].has(rule) && self.hidden_values.contains(&(*set, value)))
     }
 
     fn is_hidden(&self, p: &Program, rule: usize, link: &Link, var: Var, name: &[u8]) -> bool {
@@ -2065,8 +2141,11 @@ impl Inspection {
             }
             Control::RemoveValue(set) => {
                 if let Some(Item { data: Data::Text(value), .. }) = self.matched {
-                    self.hidden_values.push((*set, value));
-                    self.has_hidden.add(&p.sets[*set]);
+                    self.hidden_values.insert((*set, value));
+                    if !self.hiding.contains(set) {
+                        self.hiding.push(*set);
+                        self.has_hidden.add(&p.sets[*set]);
+                    }
                 }
             }
         }
@@ -2468,7 +2547,7 @@ fn trim_blanks(mut value: &[u8]) -> &[u8] {
 }
 
 /// A content type without its parameters.
-fn media_type(value: &[u8]) -> &[u8] {
+pub(crate) fn media_type(value: &[u8]) -> &[u8] {
     trim_blanks(value.split(|b| *b == b';').next().unwrap_or_default())
 }
 
@@ -2494,8 +2573,45 @@ fn origin_form<'a>(target: &'a [u8], method: &[u8]) -> Cow<'a, [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::program::load_text;
+    use crate::program::{load, load_text};
     use std::path::Path;
+
+    fn head<'a>(headers: &'a [(&'a [u8], &'a [u8])]) -> Request<'a> {
+        Request {
+            method: b"GET",
+            target: b"/chat?room=1",
+            protocol: b"HTTP/1.1",
+            headers,
+            client: NOWHERE,
+            server: NOWHERE,
+            watch: false,
+            purpose: Purpose::Page,
+            is_counted: true,
+        }
+    }
+
+    #[test]
+    fn many_messages_are_judged_as_each_alone() {
+        let rules = "SecRequestBodyAccess On
+            SecRule REQUEST_HEADERS:X-Kind \"@streq strict\" \"id:1,phase:1,pass,nolog,setvar:tx.limit=3\"
+            SecAction \"id:2,phase:1,pass,nolog,setvar:tx.score=1\"
+            SecRule ARGS \"@contains bad\" \"id:3,phase:2,pass,log,msg:'Bad',setvar:tx.score=+1\"
+            SecRule ARGS \"@contains worse\" \"id:4,phase:2,pass,log,msg:'Worse',setvar:tx.score=+1,ctl:ruleRemoveById=5\"
+            SecRule REQUEST_COOKIES|ARGS \"@contains worst\" \"id:5,phase:2,pass,log,msg:'Worst',setvar:tx.score=+2\"
+            SecRule TX:score \"@ge %{tx.limit}\" \"id:6,phase:2,deny,status:403,msg:'Too much'\"";
+        let f = Firewall::new(program(rules));
+        for kind in [&b"strict"[..], b"none"] {
+            let headers = [(&b"Host"[..], &b"a"[..]), (b"X-Kind", kind), (b"Cookie", b"a=1; b=2; c=fine")];
+            let (mut w, mut first, mut alone, mut next) = (f.worker(), Inspection::default(), Inspection::default(), Inspection::default());
+            assert_eq!(f.request_head(&mut w, &mut first, &head(&headers)), Verdict::Pass);
+            for text in ["hello", "bad", "bad worst", "{\"a\":\"worse\",\"b\":\"worst\"}", "hello", "worst bad worse", "", "bad"] {
+                let verdict = f.message(&mut w, &mut alone, &head(&headers), text.as_bytes());
+                assert_eq!(f.next_message(&mut w, &mut next, &first, text.as_bytes()), verdict, "{text}");
+                let ids = |t: &Inspection| t.events.iter().map(|e| f.program.rules[e.rule].id).collect::<Vec<_>>();
+                assert_eq!(ids(&next), ids(&alone), "{text}");
+            }
+        }
+    }
 
     /// The verdicts of the first four phases, the ids of the rules that matched and the inspection.
     fn send(rules: &str, target: &str, body: &[u8], answer: &[u8]) -> (Vec<Verdict>, Vec<u32>, Inspection) {
@@ -2930,6 +3046,79 @@ mod tests {
         let rules = "SecRequestBodyNoFilesLimit 100000000\nSecRule REQUEST_BODY|ARGS nothing \"id:1,phase:2,pass\"\n";
         assert_eq!(send(rules, "/", &body, b"").0[1], Verdict::Deny(413));
         assert_eq!(send(&rules.replace("REQUEST_BODY|", ""), "/", &body, b"").0[1], Verdict::Pass);
+    }
+
+    /// PCRE2 itself would read each of these for seconds or minutes.
+    #[test]
+    fn patterns_of_the_administrator_end_in_time() {
+        let runs = [vec![b'a'; 4000], vec![b'!']].concat().repeat(60);
+        let bodies = [[b"a=".to_vec(), vec![b'a'; 900_000], b"!%3D".to_vec()].concat(), [b"a=", &runs[..], b"%3D"].concat()];
+        for (pattern, body) in [(r"(?!x)\w+=", &bodies[0]), (r"\w+(?!x)=", &bodies[1]), (r"(?:\w+ ?)+(?!x)=", &bodies[1])] {
+            let rules = format!("SecRule ARGS \"@rx {pattern}\" \"id:1,phase:2,deny,status:406\"");
+            let begin = Instant::now();
+            let (verdicts, _, t) = send(&rules, "/", body, b"");
+            let exceeds = t.regex_limit || t.refused().is_some_and(|why| why.contains("take too long"));
+            assert!(exceeds && verdicts[1] != Verdict::Deny(406), "{pattern}: {verdicts:?}");
+            assert!(begin.elapsed() < Duration::from_secs(5), "{pattern} took {:?}", begin.elapsed());
+            // Nothing that comes behind it gets through unread.
+            let more = format!("{rules}\nSecRule ARGS:a \"@rx ^(?!b)a\" \"id:2,phase:2,deny,status:407\"");
+            assert!(matches!(send(&more, "/", body, b"").0[1], Verdict::Deny(403 | 407)), "{pattern}");
+            let watched = format!("{more}\nSecRuleEngine DetectionOnly");
+            let (verdicts, found, t) = send(&watched, "/", body, b"");
+            // A pattern that ends at its steps leaves the time for the next rule, which finds the text.
+            assert!(verdicts[1] == Verdict::Pass && (t.refused().is_some() || found.contains(&2)), "{pattern}: {verdicts:?}");
+        }
+        // A long value that is no work for the pattern does not get past it, and one that it cannot take up again is refused.
+        let padded = [b"a=".to_vec(), vec![b'a'; 9000], vec![b'.'; 50_000], b"evil%3D".to_vec()].concat();
+        for (pattern, status) in [(r"evil(?!x)=", 406), (r"(?:\\G.|evil(?!x))=", 403)] {
+            let rules = format!("SecRule ARGS \"@rx {pattern}\" \"id:1,phase:2,deny,status:406\"");
+            assert_eq!(send(&rules, "/", &padded, b"").0[1], Verdict::Deny(status), "{pattern}");
+        }
+        // The next request has all the time again, and a value that can be read is.
+        let rules = "SecRule ARGS \"@rx (?!x)\\w+=\" \"id:1,phase:2,deny,status:406\"";
+        assert_eq!(send(rules, "/", b"a=aaa!%3D", b"").0[1], Verdict::Pass);
+        assert_eq!(send(rules, "/", &[b"a=".to_vec(), vec![b'!'; 900_000], b"a%3D".to_vec()].concat(), b"").0[1], Verdict::Deny(406));
+    }
+
+    /// A request can bring a pattern and hundreds of values for it.
+    #[test]
+    fn a_pattern_that_comes_with_a_request_is_read_once() {
+        let many = |pattern: &str, value: &str| format!("find={pattern}{}", format!("&a={value}").repeat(900)).into_bytes();
+        let rule = |more: &str| format!("SecRule ARGS:a \"@rx %{{ARGS.find}}\" \"id:1,phase:2,deny,status:406{more}\"");
+        let begin = Instant::now();
+        assert_eq!(send(&rule(""), "/", &many(r"(\w{50}){40}", "b"), b"").0[1], Verdict::Pass);
+        assert!(begin.elapsed() < Duration::from_secs(5), "it took {:?}", begin.elapsed());
+        assert_eq!(send(&rule(""), "/", &many("^b$", "b"), b"").0[1], Verdict::Deny(406));
+        assert_eq!(send(&rule(""), "/", &many("(", "b"), b"").0[1], Verdict::Pass);
+        // A long value is read in parts, and a match can stand anywhere in it.
+        for at in [0, 4094, 4095, 4096, 4097, 20_000, 60_000] {
+            let body = [b"find=(x)(y$|z)&a=".to_vec(), vec![b'-'; at], b"xy".to_vec()].concat();
+            let (verdicts, _, t) = send(&rule(",capture,setvar:tx.found=%{tx.1}%{tx.2}"), "/", &body, b"");
+            assert_eq!(verdicts[1], Verdict::Deny(406), "at {at}");
+            drop(t);
+            let more = [&body[..], b"-"].concat();
+            assert_eq!(send(&rule(""), "/", &more, b"").0[1], Verdict::Pass, "at {at}");
+        }
+    }
+
+    #[test]
+    fn knows_the_phases_that_can_take_long() {
+        let slow = |rules: &str| {
+            let f = Firewall::new(program(rules));
+            (1..=PHASES).filter(|phase| f.is_slow(*phase)).collect::<Vec<_>>()
+        };
+        assert_eq!(slow("SecRule ARGS \"@rx ^a\" \"id:1,phase:2,deny\"\nSecRule ARGS:/^a/ b \"id:2,phase:1,deny\""), [0; 0]);
+        assert_eq!(slow("SecRule ARGS \"@rx (?!a)b\" \"id:1,phase:2,deny\""), [2]);
+        assert_eq!(
+            slow("SecRule ARGS \"@rx %{ARGS.a}\" \"id:1,phase:1,deny\"\nSecRule RESPONSE_BODY \"@rx (a)\\1\" \"id:2,phase:4,deny\""),
+            [1, 4]
+        );
+        assert_eq!(slow("SecRule ARGS:/^(?!a)/ b \"id:1,phase:2,deny\""), [2]);
+        assert_eq!(slow("SecRule ARGS a \"id:1,phase:2,deny,chain\"\nSecRule ARGS \"@inspectFile /bin/true\""), [2]);
+        // The OWASP rules run where the visitors are served, and have to stay fast there.
+        let f =
+            Firewall::new(load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/crs/jetgate.conf"))).unwrap_or_else(|e| panic!("{}", e[0])));
+        assert!((1..=PHASES).all(|phase| !f.is_slow(phase)));
     }
 
     #[test]

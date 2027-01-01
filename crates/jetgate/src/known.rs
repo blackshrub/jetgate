@@ -5,6 +5,7 @@ use crate::{
     exchange::fault,
     files::{Entry, What},
     http::{self, Places, values},
+    limits::Attempt,
     links::Rule,
     part::Text as Bytes,
     runtime::here,
@@ -16,8 +17,9 @@ use crate::{
     why::Why,
 };
 use config::{
-    model::{Answer, Area, Ask, ByMethod, CopyTo, Links, Net, Purge, Settings, Signed, Site, To, Token},
+    model::{Answer, Area, Ask, Asked, ByMethod, CopyTo, Links, Net, Purge, Settings, Signed, Site, To, Token},
     pattern::Pattern,
+    spelling::is_about_slash,
     tree::At,
     value::{Piece, Text, Value},
 };
@@ -34,6 +36,8 @@ use std::{
 use tls::Identity;
 
 pub mod again;
+mod apart;
+pub use apart::{Reading, as_read, unescaped};
 
 /// What is known about a connection.
 #[derive(Clone)]
@@ -133,6 +137,8 @@ struct Slot {
     is_told: bool,
     /// It comes from a step that asks who the visitor is.
     is_late: bool,
+    /// How long the values in it are, if it does not show that itself.
+    lengths: Vec<u8>,
 }
 
 /// The address of an application while it is filled in.
@@ -272,6 +278,8 @@ pub struct Known<'s> {
     named_methods: OnceCell<Vec<Vec<u8>>>,
     /// It is judged as if it had the first of them.
     is_named: bool,
+    /// How an application may read the cookies, for the block whose list lies there.
+    cookies_read: Cell<(*const Asked, Reading)>,
     /// The same, and nothing else may change it any more.
     pub is_final: bool,
     /// The method is GET, whatever the visitor has sent.
@@ -297,10 +305,14 @@ pub struct Known<'s> {
     pub at_hand: Option<AtHand<'s>>,
     /// The settings of those that had nothing against it. Their limits count as well.
     pub passed: Vec<&'s Settings>,
+    /// For the limits that count only bad ends.
+    pub attempts: Vec<Attempt<'s>>,
     /// The rules for the script have been looked for, although something follows its name in the path.
     pub is_known_script: bool,
     /// The rules for other spellings of the path have been looked for.
     pub is_reread: bool,
+    /// The spelling that is judged now, if the server has added the slash at its end.
+    pub added: Option<Vec<u8>>,
     /// The paths from which the configuration has sent the request on, if a program may go by one of them in another way than the rules.
     pub left: Vec<Vec<u8>>,
     /// The answer is the page for an error, and this is its status.
@@ -342,6 +354,8 @@ pub struct Known<'s> {
     pub answer_lines: Vec<u8>,
     /// Header lines that belong to the answer, whoever gives it.
     pub extra: Vec<u8>,
+    /// What an application said about a file or another answer that it has led to. Only good answers get these lines.
+    pub led_with: Option<Vec<u8>>,
     pub reply: Reply,
     /// It is a request of the server's own that goes out beside that of a visitor, who has been let in already or is asked about.
     pub is_beside: bool,
@@ -666,6 +680,7 @@ impl<'s> Known<'s> {
             is_goal: false,
             named_methods: OnceCell::new(),
             is_named: false,
+            cookies_read: Cell::new((std::ptr::null(), Reading::Same)),
             is_final: false,
             gets: false,
             turns: 0,
@@ -679,8 +694,10 @@ impl<'s> Known<'s> {
             behind: None,
             at_hand: None,
             passed: Vec::new(),
+            attempts: Vec::new(),
             is_known_script: false,
             is_reread: false,
+            added: None,
             left: Vec::new(),
             is_page: false,
             is_fixed_page: false,
@@ -706,6 +723,7 @@ impl<'s> Known<'s> {
             sent_head: 0,
             answer_lines: Vec::new(),
             extra: Vec::new(),
+            led_with: None,
             reply: Reply::default(),
             is_beside: false,
             is_copy: false,
@@ -756,6 +774,18 @@ impl<'s> Known<'s> {
     pub fn is_secure(&self) -> bool {
         let is_so = || self.front_tls.unwrap_or(self.visitor.secure.is_some());
         self.stands_for.map_or_else(is_so, |(_, is_secure)| is_secure)
+    }
+
+    /// The answer begins, so its status is known, unless the rules still refuse what follows.
+    pub fn begin_answer(&mut self) {
+        let status = self.status;
+        self.attempts.retain_mut(|attempt| !attempt.begins_badly(status));
+    }
+
+    /// The last status of the answer is known, and with it which attempts were bad.
+    pub fn end_attempts(&mut self) {
+        let status = self.status;
+        self.attempts.drain(..).for_each(|attempt| attempt.end_with(status));
     }
 
     /// Whether its method takes a page out of the cache, from an address that may do so. No application sees it.
@@ -1022,7 +1052,8 @@ impl<'s> Known<'s> {
     /// The same with a text of the configuration.
     pub fn set_to(&mut self, slot: usize, text: &Text) {
         let (is_of_path, is_ours, led) = (self.is_path(text), self.is_ours(text), self.lead(text));
-        self.put(slot, Slot { text: led.address, is_of_path, is_ours, leads_away: led.is_away, ..Slot::default() });
+        let lengths = self.lengths_in(text);
+        self.put(slot, Slot { text: led.address, is_of_path, is_ours, leads_away: led.is_away, lengths, ..Slot::default() });
     }
 
     fn put(&mut self, slot: usize, new: Slot) {
@@ -1064,6 +1095,11 @@ impl<'s> Known<'s> {
             }
             _ => false,
         })
+    }
+
+    /// Whether a pattern fits a value only because of the slash that the server has added to the path.
+    pub fn is_about_added(&self, pattern: &Pattern, value: &[u8]) -> bool {
+        self.added.as_ref().is_some_and(|path| value.ends_with(path) && is_about_slash(pattern, value))
     }
 
     /// Whether a pattern fits. If it does, what it has found can be filled in from now on. `is_path`: the value is that of the path.
@@ -1180,6 +1216,32 @@ impl<'s> Known<'s> {
         out
     }
 
+    /// Keeps the visitor on this site. To a browser `//` at the start of an address is another host, and `/\` is too. Only the configuration
+    /// may name one like that, never a part of the request or of an answer.
+    pub fn stay_here(&self, text: Option<&Text>, address: &mut Vec<u8>) {
+        // Browsers leave these signs out before they read an address.
+        let second = address.iter().skip(1).find(|c| !matches!(c, b'\t' | b'\r' | b'\n'));
+        if address.first() != Some(&b'/') || !matches!(second, Some(b'/' | b'\\')) {
+            return;
+        }
+        let mut start = Vec::new();
+        if let Some(text) = text {
+            self.fill_start(text, &mut start);
+        }
+        if !start.starts_with(b"//") {
+            address.splice(..0, *b"/.");
+        }
+    }
+
+    /// What the configuration itself says before the first value.
+    fn fill_start(&self, text: &Text, out: &mut Vec<u8>) {
+        match text.0.first() {
+            Some(Piece::Fixed(text)) => out.extend_from_slice(text.as_bytes()),
+            Some(Piece::Value(Value::Map(number))) => self.map(*number, out, Self::fill_start),
+            _ => {}
+        }
+    }
+
     fn fill_address(&self, text: &Text, out: &mut Vec<u8>) {
         for piece in &text.0 {
             match piece {
@@ -1212,6 +1274,11 @@ impl<'s> Known<'s> {
             out[from..].iter_mut().filter(|c| c.is_ascii_control() && **c != b'\t').for_each(|c| *c = b' ');
         }
         out.extend_from_slice(b"\r\n");
+    }
+
+    /// As with `$http_api_key` in nginx, two names are taken only as written.
+    fn accepts_underscores(&self, name: &str) -> bool {
+        self.area.settings.underscores && !["user-agent", "x-forwarded-for"].iter().any(|exact| exact.eq_ignore_ascii_case(name))
     }
 
     /// Whether a text is neither empty nor a zero.
@@ -1465,7 +1532,7 @@ impl<'s> Known<'s> {
         let Some(map) = self.setup.config().maps.get(number).filter(|_| self.depth.get() <= 8) else { return };
         self.depth.set(self.depth.get() + 1);
         let (value, is_path) = (self.filled(&map.from), self.is_path(&map.from));
-        let (text, pattern) = map.find(&value);
+        let (text, pattern) = map.find_without(&value, |pattern| self.is_about_added(pattern, &value));
         let pattern = pattern.filter(|pattern| !pattern.names().is_empty() || text.has_parts());
         match pattern.and_then(|pattern| Some((pattern, Groups::of(pattern, &value, is_path)?))) {
             Some((pattern, groups)) => self.with_groups(pattern, groups, |known| fill(known, text, out)),
@@ -1522,7 +1589,10 @@ impl<'s> Known<'s> {
             Value::Group(number) => self.groups.borrow().get(*number).is_some(),
             Value::Field(name) => self.field(name).is_some(),
             Value::Cookie(name) => self.cookie(name).is_some(),
-            Value::Header(name) => self.header(name.as_bytes()).next().is_some(),
+            Value::HeaderLines(name) if self.accepts_underscores(name) => {
+                self.places.lines(&self.head).any(|line| http::value_of_either(line, name.as_bytes()).is_some())
+            }
+            Value::Header(name) | Value::HeaderLines(name) => self.header(name.as_bytes()).next().is_some(),
             Value::Answer(name) => values(&self.answer_lines, name.as_bytes()).next().is_some(),
             Value::AppHeader(name) => values(&self.reply.lines, name.as_bytes()).next().is_some(),
             _ => false,
@@ -1536,14 +1606,26 @@ impl<'s> Known<'s> {
                 let all: Vec<_> = self.header(b"cookie").map(signin::others).filter(|one| !one.is_empty()).collect();
                 return join(all.iter().map(Vec::as_slice), between(name), out);
             }
-            Value::Header(name)
-                if self.area.settings.underscores
-                    && !["user-agent", "x-forwarded-for"].iter().any(|exact| exact.eq_ignore_ascii_case(name)) =>
-            {
+            Value::Header(name) if self.accepts_underscores(name) => {
                 let all = self.places.lines(&self.head).filter_map(|line| http::value_of_either(line, name.as_bytes()));
                 return join(all, between(name), out);
             }
             Value::Header(name) => return join(self.header(name.as_bytes()), between(name), out),
+            Value::HeaderLines(name) => {
+                let mut add = |line: &[u8]| {
+                    out.extend_from_slice(line);
+                    out.push(b'\n');
+                };
+                if name == "cookie" && signin::has_own(self.lines()) {
+                    self.header(b"cookie").map(signin::others).filter(|one| !one.is_empty()).for_each(|one| add(&one));
+                } else if self.accepts_underscores(name) {
+                    let all = self.places.lines(&self.head).filter_map(|line| http::value_of_either(line, name.as_bytes()));
+                    all.for_each(add);
+                } else {
+                    self.header(name.as_bytes()).for_each(add);
+                }
+                return;
+            }
             Value::Host => {
                 let name = self.header(b"host").next().map(host).filter(|name| !name.is_empty());
                 return match name {

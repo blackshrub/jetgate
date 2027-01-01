@@ -167,10 +167,12 @@ pub(super) fn time(text: &str) -> Option<String> {
     number.parse::<u32>().ok().filter(|number| *number > 0).map(|number| format!("{number}{unit}"))
 }
 
-/// Whether a line lets everybody in.
-pub(super) fn is_wide(line: &Line) -> bool {
-    let text = format!("{} {}", line.name(), values(line)).to_ascii_lowercase();
-    matches!(&*text, "require all granted" | "order deny,allow" | "order allow,deny" | "allow from all")
+/// Whether these lines let everybody in. `Order allow,deny` keeps out whoever no line `Allow` lets in.
+pub(super) fn are_wide<'l>(lines: impl Iterator<Item = &'l Line>) -> bool {
+    let said: Vec<_> = lines.map(|line| format!("{} {}", line.name(), values(line)).to_ascii_lowercase()).collect();
+    let has = |text: &str| said.iter().any(|line| line == text);
+    let is_wide = |line: &String| matches!(&**line, "require all granted" | "order deny,allow" | "order allow,deny" | "allow from all");
+    said.iter().all(is_wide) && (!has("order allow,deny") || has("allow from all"))
 }
 
 /// Whether `<Proxy *>` lets everybody in, as it is without it.
@@ -179,7 +181,7 @@ pub(super) fn is_open(section: &Line) -> bool {
     section.name() == "proxy"
         && section.words.get(1).is_some_and(|about| about.text == "*")
         && lines.iter().any(|line| matches!(line.name(), "require" | "allow"))
-        && lines.iter().all(is_wide)
+        && are_wide(lines.iter())
 }
 
 /// Apache asks `ProxyPass` before `Redirect`, so a site with both does not send everybody away.

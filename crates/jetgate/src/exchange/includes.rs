@@ -15,7 +15,7 @@ use crate::{
     smaller::Whole,
     socket::{Either, first_of},
 };
-use config::nginx::value_for_page;
+use config::{nginx::value_for_page, pattern};
 use firewall::pattern::Small;
 use includes::{Limits, Page, Step, Values, Variables};
 use std::{
@@ -269,7 +269,9 @@ impl<'s> Walk<'_, '_, 's> {
                 while self.under_way() >= AT_ONCE {
                     self.advance().await?;
                 }
-                let errand = self.start(head, target.clone(), within);
+                // An application sees no variables of this page, but the conditions of all parts share one limit.
+                let variables = Some(Rc::new(RefCell::new(page.variables.without_values())));
+                let errand = self.start(head, target.clone(), Within { variables, ..within });
                 if wish.set.is_none() {
                     let stub = wish.stub.map(|text| Stub { text, variables: page.variables.clone(), deep: own.deep + 1 });
                     let (mistake, path) = (page.mistake().to_vec(), own.path.to_vec());
@@ -400,11 +402,11 @@ async fn fetch(
     plan.next = begin(&mut plan.known, &head, carried, within, &target);
     let mut aside = Aside::for_page(LONGEST_PART);
     let unwanted = std::future::poll_fn(|_| if errand.is_unwanted.get() { Poll::Ready(()) } else { Poll::Pending });
-    let answered = match first_of(pin!(answer(&mut Client::Aside(&mut aside), &mut plan)), pin!(unwanted)).await {
+    let answered = match first_of(pin!(pattern::alone(pin!(answer(&mut Client::Aside(&mut aside), &mut plan)))), pin!(unwanted)).await {
         Either::First(answered) => answered,
         Either::Second(()) => return,
     };
-    plan.conclude();
+    plan.conclude().await;
     let status = plan.known.status;
     let (head, text) = aside.into_parts();
     let packed =
@@ -447,22 +449,26 @@ impl Values for Names<'_, '_> {
         clock::written(format, here().second(), is_local)
     }
 
-    fn is_match(&mut self, pattern: &[u8], text: &[u8]) -> bool {
+    fn is_match(&mut self, pattern: &[u8], text: &[u8]) -> Result<bool, &'static str> {
         thread_local!(static KEPT: RefCell<HashMap<Vec<u8>, Option<Rc<Small>>>> = RefCell::default());
-        let compared = self.compared.get() + pattern.len() + text.len();
-        if pattern.len() > LONGEST_PATTERN || compared > MOST_COMPARED {
-            return false;
+        if pattern.len() > LONGEST_PATTERN {
+            return Err("a pattern in a condition has more than 1,024 bytes");
         }
+        let compared = self.compared.get() + pattern.len() + text.len();
         self.compared.set(compared);
+        if compared > MOST_COMPARED {
+            return Err("the patterns of the page have more than 1 MB to compare");
+        }
         let found = KEPT.with_borrow_mut(|kept| {
             if kept.len() >= 256 && !kept.contains_key(pattern) {
                 kept.clear();
             }
             kept.entry(pattern.to_vec()).or_insert_with(|| Small::new(pattern).map(Rc::new)).clone()
         });
-        let Some(groups) = found.as_ref().and_then(|small| small.groups(text)) else { return false };
+        let Some(small) = found else { return Err("a pattern in a condition is not a regular expression, or is too large") };
+        let Some(groups) = small.groups(text) else { return Ok(false) };
         *self.groups = groups.into_iter().map(<[u8]>::to_vec).collect();
-        true
+        Ok(true)
     }
 }
 

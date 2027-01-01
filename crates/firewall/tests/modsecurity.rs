@@ -10,6 +10,7 @@ use std::{
     fs,
     net::SocketAddr,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -308,4 +309,59 @@ fn regression_tests() {
             || deviating == DEVIATIONS.iter().map(|d| d.0).chain(OTHER_RECORDS.iter().map(|d| d.0)).map(<[_]>::len).sum::<usize>(),
         "a listed test did not run"
     );
+}
+
+/// A rule can say of each value that it is harmless for another one. The time for that grows with the form, not with its square.
+#[test]
+fn many_harmless_values_are_not_slow() {
+    let rules = r#"
+        SecRuleEngine On
+        SecRequestBodyAccess On
+        SecRequestBodyNoFilesLimit 8388608
+        SecArgumentsLimit 100000
+        SecRule ARGS "@contains fine" "id:1,phase:2,pass,nolog,ctl:ruleRemoveTargetById=3;MATCHED_VAR"
+        SecRule ARGS "@contains good" "id:2,phase:2,pass,nolog,ctl:ruleRemoveTargetById=4;MATCHED_VAR"
+        SecRule ARGS "@contains union" "id:3,phase:2,deny,status:403"
+        SecRule ARGS "@contains select" "id:4,phase:2,deny,status:404"
+    "#;
+    let f = Firewall::new(load_text(rules, Path::new("test.conf")).unwrap());
+    let (mut w, mut i) = (f.worker(), Inspection::default());
+    let mut ask = |body: &str| {
+        let length = body.len().to_string();
+        let headers = [(&b"content-type"[..], &b"application/x-www-form-urlencoded"[..]), (b"content-length", length.as_bytes())];
+        let head = Request {
+            method: b"POST",
+            target: b"/",
+            protocol: b"HTTP/1.1",
+            headers: &headers,
+            client: ([127, 0, 0, 1], 1).into(),
+            server: ([127, 0, 0, 1], 80).into(),
+            watch: false,
+            purpose: Purpose::Page,
+            is_counted: false,
+        };
+        let seen = [f.request_head(&mut w, &mut i, &head), f.request_body(&mut w, &mut i, body.as_bytes())];
+        f.finish(&mut w, &mut i);
+        seen.iter().find_map(status)
+    };
+    let many = "a=a fine union&a=a good select&".repeat(45_000);
+    // Where others want the processor too, one try may take longer, so the fastest of five counts. A form of eight times the size takes about
+    // eight times as long, and 64 times as long if every value were compared with all others.
+    let mut fastest = |body: &str| {
+        let tries = (0..5).map(|_| {
+            let begin = Instant::now();
+            assert_eq!(ask(body), None);
+            begin.elapsed()
+        });
+        tries.min().unwrap()
+    };
+    let (short, long) = (fastest(&many[..many.len() / 8]), fastest(&many));
+    assert!(long < short * 24, "{short:?} for an eighth, {long:?} for the whole form");
+    // A value is harmless for the rule that was named and for no other one, and only in the request that has it.
+    for (body, by) in
+        [("a=a fine union&a=union", 403), ("a=a fine select", 404), ("a=a good union", 403), ("a=select&a=a good select", 404)]
+    {
+        assert_eq!(ask(body), Some(by), "{body}");
+        assert_eq!(ask(&format!("{many}{body}")), Some(by), "many and {body}");
+    }
 }

@@ -12,23 +12,25 @@ use crate::{
 };
 use cache::carry::{Fields, push, push_text};
 use config::{
+    glob,
     model::{Drive, Links, Settings},
     tree::At,
 };
 use dav::{Asked, Blocked, Caller, Change, Depth, Entry, Held, Locks, Properties, Tokens, Wish, Wrong};
 use std::{
     cell::Cell,
-    ffi::{CStr, CString},
+    ffi::{CStr, CString, OsStr},
     fs::{self, File, FileTimes, Metadata, Permissions},
     io::{self, ErrorKind},
     mem,
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{
-            ffi::OsStringExt,
+            ffi::{OsStrExt, OsStringExt},
             fs::{MetadataExt, PermissionsExt},
         },
     },
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::SystemTime,
 };
@@ -43,7 +45,7 @@ pub static LONG: Later = Later::wide("jetgate-folders", 5);
 pub const OWN: &[u8] = b".jetgate-";
 
 /// So much of the last tenth of a disk stays free.
-const RESERVE: u64 = 1 << 30;
+pub const RESERVE: u64 = 1 << 30;
 /// So many files of a folder are listed at most.
 const MOST: usize = 50_000;
 /// So many folders may lie in each other: all of them are open at the same time while something happens to them.
@@ -385,11 +387,6 @@ impl Coming {
     pub fn file(&self) -> Option<&Arc<File>> {
         self.0.as_ref().map(|arrival| &arrival.file)
     }
-
-    /// Fails if the disk has no room for so much more.
-    pub fn has_room(&self, size: u64) -> io::Result<()> {
-        self.0.as_ref().map_or(Ok(()), |arrival| arrival.has_room(size))
-    }
 }
 
 impl Drop for Coming {
@@ -469,9 +466,8 @@ fn write_out(arrival: &Arrival, mode: Option<u32>, changed: Option<SystemTime>) 
     if let Some(mode) = mode {
         arrival.file.set_permissions(Permissions::from_mode(mode))?;
     }
-    if let Some(changed) = changed {
-        arrival.file.set_times(FileTimes::new().set_modified(changed))?;
-    }
+    // The clock of the file system stands still for some milliseconds, and two versions of the same length would have one entity tag.
+    arrival.file.set_times(FileTimes::new().set_modified(changed.unwrap_or_else(SystemTime::now)))?;
     // Otherwise a loss of power could leave a file that is there and empty.
     arrival.file.sync_data()
 }
@@ -507,6 +503,10 @@ impl Left {
 /// A request for a drive, with all that the disk has to know about it.
 pub struct Work {
     pub reach: Reach,
+    /// The files of the configuration. For a drive they are not there, and nothing takes their place.
+    pub own: files::Origins,
+    /// Where the configuration looks for more files.
+    pub sought: Arc<[PathBuf]>,
     pub settings: Arc<Settings>,
     pub drive: Drive,
     /// The folder of the drive, without a slash at the end.
@@ -562,7 +562,9 @@ impl Work {
         if !self.reach.is_own(&path) || route::is_kept_back(&path) {
             return Err(403.into());
         }
-        Ok(Place { on_disk: Self::on_disk(&self.top, self.skip, &path).ok_or(403)?, path })
+        let place = Place { on_disk: Self::on_disk(&self.top, self.skip, &path).ok_or(403)?, path };
+        // A program may leave out the slash of a folder, and another block may answer for what is in it.
+        if self.reach.changes(&place.member(b"", false), b"PUT") { Ok(place) } else { Err(403.into()) }
     }
 
     fn is_top(&self, place: &Place) -> bool {
@@ -584,6 +586,8 @@ impl Work {
         let found = links::way(folder, self.rule()).and_then(|folder| Spot::new(folder, name)).and_then(|spot| Ok((spot.about()?, spot)));
         match found.map_err(|e| no(&place.on_disk, &e))? {
             (Some(about), _) if place.is_named_as_folder() && about.is_file() => Err(404.into()),
+            (Some(about), _) if self.own.holds(&about) => Err(404.into()),
+            (Some(about), _) if about.is_dir() && self.own.has_below(&place.on_disk) => Err(403.into()),
             (Some(about), spot) => Ok((spot, about)),
             (None, _) => Err(404.into()),
         }
@@ -600,7 +604,18 @@ impl Work {
         let around = around.map_err(|e| if is_missing(&e) { 409.into() } else { no(folder, &e) })?;
         let spot = Spot::new(around, name).map_err(|e| no(&place.on_disk, &e))?;
         let about = spot.about().map_err(|e| no(&place.on_disk, &e))?;
-        Ok((spot, about))
+        if about.as_ref().is_some_and(|about| self.own.holds(about) || about.is_dir() && self.own.has_below(&place.on_disk)) {
+            return Err(403.into());
+        }
+        if self.is_sought(place, None) { Err(403.into()) } else { Ok((spot, about)) }
+    }
+
+    /// Whether the configuration would read what comes to this place, or something in it if it is a folder with this content.
+    fn is_sought(&self, place: &Place, content: Option<&Place>) -> bool {
+        let (folder, name) = split(&place.on_disk);
+        let Ok(folder) = fs::canonicalize(OsStr::from_bytes(folder)) else { return false };
+        let (path, content) = (folder.join(OsStr::from_bytes(name)), content.map(|place| Path::new(OsStr::from_bytes(&place.on_disk))));
+        self.sought.iter().any(|pattern| glob::would_find(pattern, &path, content))
     }
 
     /// Makes all folders that are missing on the way.
@@ -814,6 +829,9 @@ impl Work {
             return Err(403.into());
         }
         let (goal, target) = self.goal(there)?;
+        if self.is_sought(there, Some(&self.here)) {
+            return Err(403.into());
+        }
         if target.is_some() && !replaces {
             return Err(412.into());
         }
@@ -915,7 +933,8 @@ impl Work {
             (about, None) if about.is_dir() => (about, links::folder(place, rule)?),
             _ => return Err(ErrorKind::PermissionDenied.into()),
         };
-        if self.here.is_named_as_folder() && !about.is_dir() { Err(ErrorKind::NotFound.into()) } else { Ok((about, file)) }
+        let is_closed = self.own.holds(&about) || self.here.is_named_as_folder() && !about.is_dir();
+        if is_closed { Err(ErrorKind::NotFound.into()) } else { Ok((about, file)) }
     }
 
     /// Copies what the request is about.
@@ -988,7 +1007,10 @@ impl Work {
             }
             let how = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW;
             let file = links::open_at(Some(source), &name, how)?;
-            self.copy_file(&file, &file.metadata()?, to, false)?;
+            let about = file.metadata()?;
+            if !self.own.holds(&about) {
+                self.copy_file(&file, &about, to, false)?;
+            }
         }
         Ok(())
     }
@@ -1025,8 +1047,9 @@ impl Work {
                 Some(rule) => links::open(&inner, rule).map(|(about, _)| about),
             });
             // What cannot be opened is not shown, as in the list for people.
-            let is_shown =
-                |about: &Metadata| (about.is_dir() || about.is_file()) && self.reach.sees(&self.here.member(&name, about.is_dir()));
+            let is_shown = |about: &Metadata| {
+                (about.is_dir() || about.is_file()) && !self.own.holds(about) && self.reach.sees(&self.here.member(&name, about.is_dir()))
+            };
             if let Some(about) = about.ok().filter(is_shown) {
                 found.push((name, inner, about));
             }

@@ -2,7 +2,7 @@
 //! that it answers with may be meant for this visitor alone, so it is kept only if the key of the cache tells these visitors apart. And what
 //! the application learns in this way, no visitor may say about itself.
 use crate::{
-    model::{Answer, App, Area, Branch, Config, Fcgi, Map, NewPath, Otherwise, Settings, Site, Speaks, Step, To},
+    model::{Answer, App, Area, Asked, Branch, Config, Fcgi, Map, NewPath, Otherwise, Settings, Site, Speaks, Step, Test, To},
     tree::{At, Fix, Problem},
     value::{Piece, Text, Value},
 };
@@ -44,8 +44,11 @@ pub fn mark(config: &mut Config) -> Vec<Problem> {
     let mut notes = Vec::new();
     for site in &mut config.sites {
         let sources = Sources::new(site, &config.maps);
-        let mut rewrites = Vec::new();
-        site.steps.iter().chain(site.areas().iter().flat_map(|area| &area.steps)).for_each(|step| new_paths(step, &mut rewrites));
+        let (mut rewrites, mut tests) = (Vec::new(), Vec::new());
+        site.steps.iter().chain(site.areas().iter().flat_map(|area| &area.steps)).for_each(|step| {
+            new_paths(step, &mut rewrites);
+            asked(step, &mut tests);
+        });
         let has_certificates = site.tls.clients.is_some();
         for area in iter::once(&mut site.area).chain(site.named.values_mut()) {
             visit(area, &mut |area| {
@@ -64,6 +67,10 @@ pub fn mark(config: &mut Config) -> Vec<Problem> {
                 }
                 if !named.is_empty() {
                     Arc::make_mut(&mut area.settings).cache.named = named;
+                }
+                let asked = sources.asked(area, &tests);
+                if !asked.is_empty() {
+                    Arc::make_mut(&mut area.settings).cache.asked = asked;
                 }
             });
         }
@@ -175,6 +182,14 @@ fn new_paths(step: &Step, out: &mut Vec<Text>) {
     branches(step).iter().flat_map(|branch| &branch.steps).for_each(|step| new_paths(step, out));
 }
 
+/// What the conditions look at.
+fn asked(step: &Step, out: &mut Vec<Text>) {
+    for branch in branches(step) {
+        out.extend(branch.test.iter().flat_map(Test::texts).cloned());
+        branch.steps.iter().for_each(|step| asked(step, out));
+    }
+}
+
 pub(crate) fn new_values(step: &Step, out: &mut HashMap<usize, Vec<Text>>) {
     if let Step::Set(slot, text) = step.inner() {
         out.entry(*slot).or_default().push(text.clone());
@@ -245,7 +260,9 @@ fn tell_apart(config: &mut Config) {
             choices.mark(area, &groups);
         }
         for cache in site.areas().into_iter().filter(|area| kept(area).is_some()).map(|area| &area.settings.cache) {
-            if let Some(store) = cache.store.filter(|_| cache.has_forms || !cache.apart.is_empty()) {
+            if let Some(store) =
+                cache.store.filter(|_| cache.has_forms || !cache.apart.is_empty() || cache.key.as_ref().is_some_and(|key| !key.is_clear()))
+            {
                 config.caches[store].has_forms = true;
             }
         }
@@ -548,6 +565,42 @@ impl<'c> Sources<'c> {
             (value, same)
         };
         found.into_iter().map(with_key).collect()
+    }
+
+    /// The cookies and the fields of the query that decide in this block what is kept and for whom, with their names as an application may
+    /// read them. `tests` is what the conditions of the site look at: they can choose each of its lines.
+    fn asked(&self, area: &Area, tests: &[Text]) -> Vec<Asked> {
+        let cache = &area.settings.cache;
+        let mut found: Vec<Asked> = Vec::new();
+        if kept(area).is_some() {
+            cache.key.iter().chain(&cache.skip).chain(&cache.leave_out).chain(tests).for_each(|text| self.find_asked(text, 0, &mut found));
+        }
+        let has = |wanted: &Value| cache.key.iter().flat_map(Text::values).any(|value| value == wanted);
+        let has_query = cache.key.is_none() || has(&Value::Uri) || has(&Value::Query);
+        for asked in &mut found {
+            asked.is_apart = has(&asked.value) || has_query && matches!(asked.value, Value::Field(_));
+        }
+        found
+    }
+
+    fn find_asked(&self, text: &Text, depth: usize, out: &mut Vec<Asked>) {
+        for value in text.values().filter(|_| depth < 8) {
+            match value {
+                Value::Cookie(name) | Value::Field(name) if out.iter().all(|other| other.value != *value) => {
+                    let like = name.trim_end_matches('*').replace('.', "_").to_ascii_lowercase();
+                    out.push(Asked { value: value.clone(), like, is_apart: false });
+                }
+                Value::Map(number) => {
+                    let map = &self.maps[*number];
+                    let texts = [&map.from, &map.other].into_iter().chain(&map.values);
+                    texts.for_each(|text| self.find_asked(text, depth + 1, out));
+                }
+                Value::Slot(number) => {
+                    self.sets.get(number).into_iter().flatten().for_each(|text| self.find_asked(text, depth + 1, out));
+                }
+                _ => {}
+            }
+        }
     }
 
     /// The values in a key, also those that a name brings into it. If a name has several, only what is in all of them is sure.

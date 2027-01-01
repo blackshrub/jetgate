@@ -2,13 +2,13 @@
 //! `listen` lines. The copy is made anew whenever its files change, so whoever works on them goes on as before.
 use super::{
     Changes,
-    around::Care,
+    around::{self, Care},
     fail,
     found::{self, One, Source},
     replace, running,
-    switch::Record,
+    switch::{KEPT, Record},
 };
-use crate::{USUAL, certificates};
+use crate::USUAL;
 use config::glob;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -145,7 +145,7 @@ pub fn prepare(
     let copy = with_ending(&known.file);
     changes.write(&copy, &known.copy()?)?;
     try_it(&known.name, &copy)?;
-    let _ = fs::create_dir_all(certificates::state());
+    changes.folder(Path::new(KEPT), 0o700)?;
     changes.write(&Known::path(service), &format!("{}\n{}\n{}\n{}\n", known.file.display(), known.http, known.https, known.name))?;
     let units = Path::new(UNITS);
     changes.folder(&units.join(format!("{service}.service.d")), 0o755)?;
@@ -297,9 +297,7 @@ fn program() -> String {
 }
 
 fn systemctl(words: &[&str]) -> Result<(), String> {
-    let out = Command::new("systemctl").args(words).output().map_err(|e| format!("systemctl does not run: {e}"))?;
-    let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-    if out.status.success() { Ok(()) } else { Err(format!("\"systemctl {}\" says: {said}", words.join(" "))) }
+    around::run(&[&["systemctl"], words].concat())
 }
 
 fn free(from: u16) -> Result<u16, String> {
@@ -401,7 +399,7 @@ fn hand_on(known: &Known, rest: &[&One], taken: &mut BTreeSet<String>) -> String
 
 impl Known {
     fn path(service: &str) -> PathBuf {
-        certificates::state().join(format!("beside-{service}"))
+        Path::new(KEPT).join(format!("beside-{service}"))
     }
 
     fn read(service: &str) -> Option<Self> {

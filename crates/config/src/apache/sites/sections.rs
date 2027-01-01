@@ -4,7 +4,7 @@
 //! addresses, and the blocks for file names stand in each of them: no file gets past a rule because another block won.
 use super::folders::{Folders, Reach};
 use super::{
-    Line, Sites, Word, is_in, limits,
+    Line, Sites, Word, is_in, last, limits,
     logins::{self, How, Login},
     make,
     marks::{Asker, When, goes_by, is_set},
@@ -17,6 +17,8 @@ use crate::apache::htaccess;
 use std::{
     cell::Cell,
     net::{Ipv4Addr, Ipv6Addr},
+    os::unix::fs::MetadataExt,
+    path::Path,
 };
 
 /// The settings that a section may hold like a site.
@@ -228,8 +230,31 @@ pub(super) struct Section<'a> {
     /// Whether pages may have parts, and whether these pages have them. Both have to be so.
     may_fill: Option<bool>,
     fills: Option<bool>,
+    links: Links,
     lines: Vec<Line>,
     is_used: Cell<bool>,
+}
+
+/// What two options say about links: whether links are followed, and whether only those to files of the same user.
+#[derive(Clone, Copy, Default)]
+struct Links {
+    follows: Option<bool>,
+    of_owner: Option<bool>,
+}
+
+impl Links {
+    fn or(self, other: Self) -> Self {
+        Self { follows: self.follows.or(other.follows), of_owner: self.of_owner.or(other.of_owner) }
+    }
+
+    /// The word of our line `links`. Without any option Apache follows them.
+    fn word(self) -> &'static str {
+        match (self.of_owner, self.follows) {
+            (Some(true), _) => "same-owner",
+            (_, Some(false)) => "off",
+            _ => "on",
+        }
+    }
 }
 
 /// What holds for some addresses after all sections are added up.
@@ -244,6 +269,11 @@ struct State<'a> {
     list: bool,
     may_fill: bool,
     fills: bool,
+    links: Links,
+    /// The folder below which links do not count without more.
+    links_from: String,
+    /// The same as the words of our line. Nothing if all links are followed.
+    links_line: Vec<String>,
     /// The last section with a rule about visitors.
     rule: Option<&'a Line>,
     asks: Option<&'a Line>,
@@ -266,7 +296,8 @@ fn only_one<'a>(lines: &mut dyn Iterator<Item = &'a Line>) -> Option<&'a Line> {
 }
 
 impl<'a> State<'a> {
-    fn add(&mut self, section: &Section<'a>) {
+    /// `folder` is the one on the disk that these addresses lead to.
+    fn add(&mut self, section: &Section<'a>, folder: &str) {
         section.is_used.set(true);
         self.rule = section.new.as_ref().or(section.old.as_ref()).map(|_| section.line).or(self.rule);
         self.asks = section.asks.or(self.asks);
@@ -279,8 +310,33 @@ impl<'a> State<'a> {
         self.list = section.list.unwrap_or(self.list);
         self.may_fill = section.may_fill.unwrap_or(self.may_fill);
         self.fills = section.fills.unwrap_or(self.fills);
+        let before = self.links.word();
+        let links = section.links.or(self.links);
+        let here = folder.trim_end_matches('/').match_indices('/').nth(section.rank.1 / 2).map_or(folder, |(at, _)| &folder[..at]);
+        // A link counts by what is said around it. So no line for a folder behind a link that is not followed opens it. No pattern does
+        // either, because Apache looks at those after the links, and behind a `*` below this folder there may be a link.
+        let is_unknown = section.rank.0 == 1 || folder.trim_end_matches('/').matches('/').count() < section.rank.1 / 2;
+        let is_shut = before != "on" && links.word() != before && (is_unknown || has_link(&self.links_from, here, before));
+        if !is_shut {
+            self.links = links;
+        }
+        // For the same reason the outermost of these folders stays.
+        if before == "on" {
+            self.links_from = here.to_owned();
+        }
         self.lines.retain(|line| !section.lines.iter().any(|new| kind(new) == kind(line)));
         self.lines.extend(section.lines.iter().cloned());
+    }
+
+    /// Writes down which links count. `base` is the folder of the block, and a line without a folder means that one.
+    fn settle_links(&mut self, base: &str) {
+        let word = self.links.word();
+        let from = if self.links_from.is_empty() { "/" } else { &*self.links_from };
+        self.links_line = match word {
+            "on" => Vec::new(),
+            _ if from == base => vec![word.to_owned()],
+            _ => vec![word.to_owned(), "from".to_owned(), crate::value::plain(from)],
+        };
     }
 
     fn who(&self) -> Who {
@@ -353,6 +409,14 @@ fn is_app(lines: &[Line]) -> bool {
     lines.first().is_some_and(|line| line.name() == "app")
 }
 
+/// Whether the way from one folder down to another one leads through a link that this word does not follow.
+fn has_link(from: &str, to: &str, word: &str) -> bool {
+    let steps = Path::new(to).ancestors().take_while(|step| *step != Path::new(if from.is_empty() { "/" } else { from }));
+    steps
+        .filter_map(|step| Some((step, step.symlink_metadata().ok().filter(std::fs::Metadata::is_symlink)?)))
+        .any(|(step, link)| word == "off" || step.metadata().map_or(true, |file| file.uid() != link.uid()))
+}
+
 /// A pattern for the name of a file, as a pattern for its address.
 fn name_pattern(from: &str) -> Option<String> {
     let (any_case, from) = from.strip_prefix("(?i)").map_or(("", from), |rest| ("(?i)", rest));
@@ -406,7 +470,17 @@ impl<'a> Sites<'a> {
             None
         };
         if let Some(lines) = &line.block {
+            if lines.is_empty() {
+                let text = "is empty, so it does not say who gets in, and Apache does not accept it";
+                return refuse(self, text, "Write who gets in between its two lines, such as: Require all granted. Or take the group out");
+            }
             let (is_all, is_none) = (line.name() == "requireall", line.name() == "requirenone");
+            let is_turning =
+                |line: &Line| line.name() == "requirenone" || line.words.get(1).is_some_and(|word| word.text.eq_ignore_ascii_case("not"));
+            if is_all && lines.iter().all(is_turning) {
+                let text = "only says who stays out, so nobody gets in with Apache";
+                return refuse(self, text, "Write who gets in between its two lines as well, such as: Require all granted");
+            }
             let mut who = if is_all { Who::default() } else { Who::nobody() };
             for line in lines {
                 let one = self.require(line, is_all, is_turned != is_none, asker)?;
@@ -559,16 +633,18 @@ impl<'a> Sites<'a> {
         Some(if allow_wins { allow.or(others) } else { allow.and(others) })
     }
 
-    /// Whether folders without a start page show their files, and whether pages may have parts.
-    fn options(&mut self, line: &'a Line) -> [Option<bool>; 2] {
-        let (mut list, mut may_fill) = (None, None);
+    /// Whether folders without a start page show their files, whether pages may have parts, and which links count.
+    fn options(&mut self, line: &'a Line, is_folder: bool) -> ([Option<bool>; 2], Links) {
+        let (mut list, mut may_fill, mut links) = (None, None, Links::default());
         for word in &line.words[1..] {
             let (sign, name) = word.text.split_at(usize::from(word.text.starts_with(['+', '-'])));
             let name = name.to_ascii_lowercase();
             match (&*name, sign) {
                 ("indexes", _) => list = Some(sign != "-"),
                 ("includes" | "includesnoexec", _) => may_fill = Some(sign != "-"),
-                ("all", _) => (list, may_fill) = (Some(sign != "-"), Some(sign != "-")),
+                ("all", _) => (list, may_fill, links.follows) = (Some(sign != "-"), Some(sign != "-"), Some(sign != "-")),
+                ("followsymlinks", _) => links.follows = Some(sign != "-"),
+                ("symlinksifownermatch", _) => links.of_owner = Some(sign != "-"),
                 ("execcgi", "" | "+") => {
                     let text = format!("\"{}\" lets files run as programs, and jetgate does not do that", self.shown(line));
                     let fix = format!("Take {} out if no page needs it, or let an app answer these addresses", word.text);
@@ -578,18 +654,22 @@ impl<'a> Sites<'a> {
                     let text = "MultiViews is left out: /about does not find about.html by itself here".to_owned();
                     self.once(line.at(), text, None);
                 }
-                ("symlinksifownermatch", "" | "+") | ("followsymlinks", "-") => {
-                    let text = format!("\"{}\" limits which links count, and jetgate does not look at who owns a link", self.shown(line));
-                    self.once(line.at(), text, None);
-                }
                 _ => {}
             }
             // Without a sign the line starts anew.
             if sign.is_empty() {
                 (list, may_fill) = (list.or(Some(false)), may_fill.or(Some(false)));
+                links = links.or(Links { follows: Some(false), of_owner: Some(false) });
             }
         }
-        [list, may_fill]
+        let names_links =
+            |word: &Word| is_in(" followsymlinks symlinksifownermatch ", &word.text.trim_start_matches(['+', '-']).to_ascii_lowercase());
+        if !is_folder && links.word() != "on" && line.words[1..].iter().any(names_links) {
+            let text =
+                format!("\"{}\" says nothing about links here. Apache looks for that only in <Directory> and .htaccess", self.shown(line));
+            self.once(line.at(), text, None);
+        }
+        ([list, may_fill], if is_folder { links } else { Links::default() })
     }
 
     /// Notes which pages have parts, if a line says that and another one allows it.
@@ -642,8 +722,8 @@ impl<'a> Sites<'a> {
         for line in lines {
             if within.is_none() && line.name() == "options" {
                 let place = Place::Address(String::new());
-                let [list, may_fill] = self.options(line);
-                all.push(Section { list, may_fill, ..Section::new(line, place, (0, 0)) });
+                let ([list, may_fill], links) = self.options(line, true);
+                all.push(Section { list, may_fill, links, ..Section::new(line, place, (0, 0)) });
             }
             if within.is_none() && php::is_about(line) {
                 let mut section = Section::new(line, Place::Address(String::new()), (0, 0));
@@ -674,9 +754,24 @@ impl<'a> Sites<'a> {
             }
             let is_pattern = line.name().ends_with("match") || line.words.get(1).is_some_and(|word| word.text == "~");
             let Some(about) = line.words.last().filter(|_| line.words.len() > 1) else { continue };
-            let is_wild = !is_pattern && !is_access && about.text.contains(['*', '?', '[']);
-            if is_folder && is_wild && self.is_apart(&about.text) {
-                self.once(line.at(), format!("no address leads to <{}>, so it is left out", self.shown(line)), None);
+            let is_wild = !is_pattern && !is_access && about.text.contains(usual::WILD);
+            if is_folder && !is_pattern && !about.text.starts_with('/') {
+                let base = last(self.main, "serverroot").map_or("/var/www", |root| &*root.text);
+                let whole = usual::clean(&format!("{base}/{}", about.text));
+                let text = format!(
+                    "<{}> does not begin with a slash. Apache then looks for it in the folder in which somebody started it, so it is \
+                     not certain which files these rules are about",
+                    self.shown(line)
+                );
+                self.once(line.at(), text, Some(&format!("Write the whole path, such as <Directory \"{whole}\">")));
+                continue;
+            }
+            let folder = if is_folder && !is_pattern { usual::clean(&about.text) } else { String::new() };
+            let folder = folder.trim_end_matches('/');
+            // Apache takes the name of a file as well.
+            let is_wild = is_wild || !folder.is_empty() && Path::new(folder).is_file();
+            if is_folder && is_wild && self.is_apart(folder) {
+                self.nowhere(line);
                 continue;
             }
             let place = if is_file {
@@ -703,10 +798,10 @@ impl<'a> Sites<'a> {
                 Folders::of(&about.text).filter(|_| !has_names).map(Place::Folders)
             } else if is_folder && is_wild {
                 let has_names = line.block.iter().flatten().any(|line| is_in(" files filesmatch ", line.name()));
-                let pattern = usual::as_pattern(&about.text).filter(|_| !has_names);
-                pattern.and_then(|pattern| Folders::of(&pattern)).map(Place::Folders)
+                let pattern = usual::as_pattern(folder).filter(|_| !has_names);
+                pattern.and_then(|pattern| Folders::with_files(&pattern)).map(Place::Folders)
             } else if is_folder {
-                Some(Place::Folder(about.text.trim_end_matches('/').to_owned()))
+                Some(Place::Folder(folder.to_owned()))
             } else if is_pattern {
                 Some(Place::Pattern(vec![word(about, "~"), word(about, &*about.text)], None))
             } else {
@@ -720,6 +815,8 @@ impl<'a> Sites<'a> {
             let depth = |folder: &str, is_access: bool| 2 * folder.matches('/').count() + usize::from(is_access);
             let rank = match &place {
                 Place::Folder(folder) => (0, depth(folder, is_access)),
+                // Apache takes folders with `*` in their turn, and only real patterns after all of them.
+                Place::Folders(_) if is_wild => (0, depth(folder, false)),
                 Place::Folders(_) => (1, 0),
                 _ if is_file => {
                     let is_inside = around.last().is_some_and(|one| one.name() == htaccess::FILE);
@@ -787,8 +884,9 @@ impl<'a> Sites<'a> {
                     "sslrequiressl" => section.needs_tls = true,
                     name if is_in(logins::NAMES, name) => section.how.push(line),
                     "options" => {
-                        let [list, may_fill] = self.options(line);
+                        let ([list, may_fill], links) = self.options(line, rank.0 == 0);
                         (section.list, section.may_fill) = (list.or(section.list), may_fill.or(section.may_fill));
+                        section.links = links.or(section.links);
                     }
                     "allowoverride" | "allowoverridelist" => {
                         if !logins::is(line, "none") && self.is_new("access files") {
@@ -1079,7 +1177,9 @@ impl<'a> Sites<'a> {
                             below(folder, node.folder.as_deref()?).filter(|rest| !rest.is_empty()).map(|rest| format!("{}{rest}", node.url))
                         })
                         .collect();
-                    found.iter().for_each(|url| add(&mut nodes, url, Some(folder.clone()), false));
+                    // The name may also be that of a file, and the file may come later.
+                    let may_be_file = (section.new.is_some() || section.old.is_some()) && !Path::new(folder).is_dir();
+                    found.iter().for_each(|url| add(&mut nodes, url, Some(folder.clone()), may_be_file));
                 }
                 Place::Address(url) if url.len() > 1 => {
                     let near = nodes[..known]
@@ -1142,7 +1242,8 @@ impl<'a> Sites<'a> {
         };
         let without = without_php(outer);
         let mut state = State::default();
-        held.iter().for_each(|(_, section)| state.add(section));
+        let folder = node.folder.as_deref().unwrap_or_default();
+        held.iter().for_each(|(_, section)| state.add(section, folder));
         // Apache looks at no file for what an application answers.
         let has_no_files = node.folder.is_none() && nodes.iter().any(|one| is_app(&one.lines));
         if has_no_files {
@@ -1160,6 +1261,11 @@ impl<'a> Sites<'a> {
         let near = near.max_by_key(|one| one.url.len()).unwrap_or(&nodes[0]);
         let base = near.folder.as_deref().filter(|_| node.folder.is_some()).map(|folder| (&*near.url, folder));
         self.settled(&mut state.lines, base);
+        let root = near.folder.as_deref().unwrap_or_default();
+        state.settle_links(root);
+        if node.folder.is_none() {
+            state.links_line = outer.links_line.clone();
+        }
         let mut out = node.lines.clone();
         let is_own = at > 0 && php::has_own(&node.lines);
         out.extend(self.difference(&state, if is_own { &without } else { outer }, false, from));
@@ -1176,9 +1282,21 @@ impl<'a> Sites<'a> {
                 _ => continue,
             };
             let mut inner = State::default();
-            held.iter().filter(|(_, one)| one.rank <= section.rank).for_each(|(_, one)| inner.add(one));
-            inner.add(section);
-            held.iter().filter(|(later, _)| *later > number).for_each(|(_, one)| inner.add(one));
+            held.iter().filter(|(_, one)| one.rank <= section.rank).for_each(|(_, one)| inner.add(one, folder));
+            inner.add(section, folder);
+            if section.rank.0 == 0 && section.links.follows == Some(true) && inner.links.word() == "off" {
+                let text = format!(
+                    "links in <{}> are not followed here, because a name with * may be a link itself, and a line around it forbids links. To \
+                     follow them, write a <Directory> with the whole path of each folder",
+                    self.shown(section.line)
+                );
+                self.once(section.line.at(), text, None);
+            }
+            held.iter().filter(|(later, _)| *later > number).for_each(|(_, one)| inner.add(one, folder));
+            inner.settle_links(root);
+            if node.folder.is_none() {
+                inner.links_line = state.links_line.clone();
+            }
             let is_closed = [&section.new, &section.old].into_iter().flatten().any(Who::is_nobody);
             if is_closed && !inner.who().is_nobody() {
                 let text = format!("a later section opens again what <{}> closes. These files stay closed here", self.shown(section.line));
@@ -1194,7 +1312,12 @@ impl<'a> Sites<'a> {
                 if wide != narrow && !closes && !around.is_nobody() && who != everybody {
                     let text =
                         format!("<{}> also fits names of files, and this version cannot tell who may see those", self.shown(section.line));
-                    self.once(section.line.at(), text, Some("End the pattern with a slash, so that it is about folders only"));
+                    let fix = if section.rank.0 == 0 {
+                        "Write one section for each folder, with its whole name"
+                    } else {
+                        "End the pattern with a slash, so that it is about folders only"
+                    };
+                    self.once(section.line.at(), text, Some(fix));
                 }
                 let place = &section.line.words[0];
                 head = vec![word(place, "~"), word(place, if closes { &**wide } else { &**narrow })];
@@ -1310,6 +1433,10 @@ impl<'a> Sites<'a> {
         if state.list != outer.list {
             out.push(make(from, "list", vec![word(&from.words[0], if state.list { "on" } else { "off" })]));
         }
+        if state.links_line != outer.links_line {
+            let words = if state.links_line.is_empty() { &["on".to_owned()][..] } else { &state.links_line };
+            out.push(make(from, "links", words.iter().map(|text| word(&from.words[0], text)).collect()));
+        }
         let (fills, before) = (state.may_fill && state.fills, outer.may_fill && outer.fills);
         // The names around this block may have parts, and here they may not.
         let ends = outer.may_fill && !state.may_fill && parts::is_anywhere(self.main, &parts::fills);
@@ -1372,11 +1499,16 @@ impl<'a> Sites<'a> {
         reason.iter().rev().fold(line, |line, ask| self.only_if(ask, line, from))
     }
 
-    /// Says which sections no address leads to.
+    /// Says which sections no address leads to. The rules in them keep nobody out, and in Apache it is the same: it looks at no link for that.
+    /// The target of a `RewriteRule` is an address here, so nobody sees a folder that only such a line names.
     pub(super) fn unused(&mut self, all: &[Section<'a>]) {
         for section in all.iter().filter(|section| !section.is_used.get()) {
-            self.once(section.line.at(), format!("no address leads to <{}>, so it is left out", self.shown(section.line)), None);
+            self.nowhere(section.line);
         }
+    }
+
+    fn nowhere(&mut self, line: &Line) {
+        self.once(line.at(), format!("no address leads to <{}>, so it is left out", self.shown(line)), None);
     }
 }
 
@@ -1396,6 +1528,7 @@ impl<'a> Section<'a> {
             list: None,
             may_fill: None,
             fills: None,
+            links: Links::default(),
             lines: Vec::new(),
             is_used: Cell::new(false),
         }

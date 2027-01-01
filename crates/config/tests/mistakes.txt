@@ -3854,6 +3854,66 @@ jetgate.conf:2:31: the PROXY protocol names one address, so there is no last one
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== the PROXY protocol has no list with private addresses
+example.com {
+  trust 10.0.0.0/8 from proxy public except 10.0.0.5
+  app 127.0.0.1:3000
+}
+---
+jetgate.conf:2:31: "public" is about the addresses in a header, and the PROXY protocol has none
+  2 |   trust 10.0.0.0/8 from proxy public except 10.0.0.5
+    |                               ^^^^^^
+  Write this instead:
+    |   trust 10.0.0.0/8 from proxy
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== private addresses are an exception, but from nothing
+example.com {
+  trust 192.0.2.0/24 from X-Forwarded-For except 10.0.0.5
+  app 127.0.0.1:3000
+}
+---
+jetgate.conf:2:43: "except" names the servers for which "public" does not hold, and this line has no "public"
+  2 |   trust 192.0.2.0/24 from X-Forwarded-For except 10.0.0.5
+    |                                           ^^^^^^
+  Write this instead:
+    |   trust 192.0.2.0/24 from X-Forwarded-For public except 10.0.0.5
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== nobody is an exception from public addresses
+example.com {
+  trust 192.0.2.0/24 from X-Forwarded-For public except
+  app 127.0.0.1:3000
+}
+---
+jetgate.conf:2:50: "trust" needs the servers that may name private addresses, such as 10.0.0.5
+  2 |   trust 192.0.2.0/24 from X-Forwarded-For public except
+    |                                                  ^^^^^^
+  Write this instead:
+    |   trust 192.0.2.0/24 from X-Forwarded-For public
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== everybody may say that they are somebody else, if it is public
+example.com {
+  trust 0.0.0.0/0 from X-Forwarded-For public
+  app 127.0.0.1:3000
+}
+---
+jetgate.conf:2:3: everybody could say here that they are somebody else, because this line believes every address
+  2 |   trust 0.0.0.0/0 from X-Forwarded-For public
+    |   ^^^^^
+  Write this instead:
+    |   trust 10.0.0.0/8 from x-forwarded-for public
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
 === a header that everybody may write is believed, as a network
 trust 10.0.0.0/8 0.0.0.0/0 from proxy
 example.com app 127.0.0.1:3000
@@ -3875,6 +3935,19 @@ example.com {
 jetgate.conf:2:7: visitors could reach every address of your network through this line, because they choose where it leads
   2 |   app {query.to}
     |       ^^^^^^^^^^
+  Write the addresses into a map, and the value of the map here. Or let the address end with a name of your own, as in {1}.internal:8080.
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== an address that the visitor chooses with one line of a header
+example.com {
+  app {header-lines.x-to}
+}
+---
+jetgate.conf:2:7: visitors could reach every address of your network through this line, because they choose where it leads
+  2 |   app {header-lines.x-to}
+    |       ^^^^^^^^^^^^^^^^^^^
   Write the addresses into a map, and the value of the map here. Or let the address end with a name of your own, as in {1}.internal:8080.
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
@@ -4261,4 +4334,34 @@ Change the lines above, then look again with: jetgate check Caddyfile
 Notes:
   Caddyfile:1: Caddy compresses only with "encode", and jetgate compresses texts by itself unless a site has "compress off"
   Caddyfile:5: Caddy takes /x in large and small letters, and jetgate only as it is written here
+
+=== More words after off and none
+example.org {
+    files /var/www
+    rules off 920170 920171
+    hide none Server
+    /a header none X-Frame-Options
+    /b rules off own.conf
+}
+---
+jetgate.conf:3:15: "rules off" turns the whole firewall off here, not only these rules
+  3 |     rules off 920170 920171
+    |               ^^^^^^
+  Write "SecRuleRemoveById 920170 920171" into a file such as exceptions.conf, and here: rules on exceptions.conf
+
+jetgate.conf:4:15: nothing may follow "none" here
+  4 |     hide none Server
+    |               ^^^^^^
+  Write this instead:
+    |     hide none
+  1 more like this: jetgate.conf:5
+
+jetgate.conf:6:18: nothing may follow "off" here
+  6 |     /b rules off own.conf
+    |                  ^^^^^^^^
+  Write this instead:
+    |     rules off
+
+4 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
 

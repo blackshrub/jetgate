@@ -8,7 +8,10 @@ use config::{
     report::{Checked, Kind, check, check_with},
     tree::{Line, Sources, write},
 };
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// Writes files into a folder of their own, and reads the first one.
 fn folder(name: &str, files: &[(&str, &str)]) -> (PathBuf, Checked) {
@@ -35,6 +38,25 @@ fn names(text: &str) -> Vec<String> {
 fn lines_are_split_like_apache_does() {
     assert_eq!(names("Header SET A \"b \\\"c\\\"; \\\n  d\" # e"), ["header|SET|A|b \"c\";   d|#|e"]);
     assert_eq!(names("# all \\\n of this\n<Files \"a b\">\nRequire all denied\n</FILES>"), ["files|a b"]);
+}
+
+#[test]
+fn an_include_reads_folders_and_subfolders_in_order() {
+    let host =
+        |name: &str| format!("<VirtualHost *:80>\nServerName {name}.example.org\nProxyPass / http://127.0.0.1:3000/\n</VirtualHost>\n");
+    for (n, path) in ["sites", "sites/*", "sites/*/*.conf"].iter().enumerate() {
+        let (_, result) = folder(
+            &format!("include-folders-{n}"),
+            &[
+                ("apache2.conf", &format!("ServerName default.example.org\nListen 80\nInclude {path}\n")),
+                ("sites/b/store.conf", &host("shop")),
+                ("sites/a/news.conf", &host("news")),
+            ],
+        );
+        assert!(result.kind == Kind::Apache && result.problems.is_empty(), "{:?}", result.problems);
+        let text = write(&result.lines);
+        assert!(text.find("news.example.org").unwrap() < text.find("shop.example.org").unwrap(), "{text}");
+    }
 }
 
 const DEBIAN: &[(&str, &str)] = &[
@@ -704,7 +726,8 @@ fn a_folder_is_only_for_some_addresses() {
     );
     let (text, _) = said("addresses", &text);
     let expected = "http://example.com, http://* {\n    files /var/www\n\n    \
-        /office/* {\n        allow 10.1.0.0/16 192.0.2.0/24\n    }\n\n    /old/* {\n        allow 192.0.2.7\n    }\n\n    \
+        /office {\n        allow 10.1.0.0/16 192.0.2.0/24\n    }\n\n    /office/* {\n        allow 10.1.0.0/16 192.0.2.0/24\n    }\n\n    \
+         /old {\n        allow 192.0.2.7\n    }\n\n    /old/* {\n        allow 192.0.2.7\n    }\n\n    \
         /shop {\n        deny 198.51.100.7\n    }\n\n    /shop/* {\n        deny 198.51.100.7\n    }\n}\n";
     assert_eq!(text, expected);
 }
@@ -881,7 +904,7 @@ fn pages_with_parts_stay_what_they_are() {
          /upload/* {\n        includes off\n    }\n\n    \
          ~* (?:\\.shtml|/)$ {\n        includes on\n    }\n}\n\n\
          http://old.example.com {\n    files /var/old\n\n    \
-         /pages/* {\n        ~* (?:\\.(?:html|htm)|/)$ {\n            includes on\n        }\n\n        \
+         /pages/* {\n        links off from /var/old/pages\n\n        ~* (?:\\.(?:html|htm)|/)$ {\n            includes on\n        }\n\n        \
          ~* \\.shtml$ {\n            includes on\n        }\n    }\n}\n"
     );
     assert_eq!(notes, [""; 0]);
@@ -1762,11 +1785,23 @@ fn a_login_is_inherited_line_by_line() {
     let expected = r#"http://example.com, http://* {
     files /var/www
 
+    /staff {
+        login /etc/apache2/users "Staff only"
+    }
+
     /staff/* {
         login /etc/apache2/users "Staff only"
 
+        /staff/admin {
+            login /etc/apache2/users Admins for erin alice bob dave
+        }
+
         /staff/admin/* {
             login /etc/apache2/users Admins for erin alice bob dave
+        }
+
+        /staff/open {
+            login off
         }
 
         /staff/open/* {
@@ -1846,12 +1881,6 @@ fn a_login_that_cannot_be_checked_says_what_to_write() {
             "Require user alice",
             "somebody has to log in here, but no line AuthUserFile names the file with the passwords",
             "Write it beside AuthType, such as: AuthUserFile /etc/apache2/users",
-        ),
-        (
-            "AuthType Basic\nAuthUserFile staff\nRequire valid-user",
-            "AuthUserFile staff",
-            "there is no file /etc/apache2/staff",
-            "Make it with: htpasswd -c /etc/apache2/staff alice",
         ),
         (
             "AuthType Basic\nAuthUserFile users\nRequire group admins",
@@ -1940,6 +1969,69 @@ fn in_www(name: &str, lines: &str) -> String {
         "Listen 80\n<Directory {root}>\nRequire all granted\n{lines}\n</Directory>\n\
          <VirtualHost *:80>\nServerName example.com\nDocumentRoot {root}\n</VirtualHost>\n"
     )
+}
+
+fn put(folder: &Path, files: &[(&str, &[u8])]) {
+    for (path, text) in files {
+        let path = folder.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+}
+
+/// The file with the passwords may lie in the folder of a site. Without it every login stays as it was, and nobody passes it.
+#[test]
+fn a_missing_file_with_passwords_changes_no_rule() {
+    let name = "no-passwords";
+    let folder = place(name);
+    let (root, users) = (folder.join("www").display().to_string(), folder.join("users").display().to_string());
+    let login = format!("AuthType Basic\nAuthName a\nAuthUserFile {users}\nAuthGroupFile {users}-groups\n");
+    let rules = [
+        "Require valid-user",
+        "Require group cooks",
+        "Require user alice\nRequire group cooks",
+        "<RequireAll>\nRequire ip 127.0.0.1\nRequire group cooks\n</RequireAll>",
+        "<RequireAny>\nRequire ip 10.0.0.0/8\nRequire valid-user\n</RequireAny>",
+        "<Limit GET>\nRequire valid-user\n</Limit>",
+    ];
+    for rule in rules {
+        let places = [
+            format!("<Directory {root}/a>\n{login}{rule}\n</Directory>\n"),
+            format!("<Location /a>\n{login}{rule}\n</Location>\n"),
+            format!("<Files x>\n{login}{rule}\n</Files>\n"),
+            format!("<Directory {root}/a>\nRequire all denied\n</Directory>\n<Directory {root}/a/b>\n{login}{rule}\n</Directory>\n"),
+        ];
+        for lines in places {
+            let main = in_www(name, "") + &lines;
+            put(
+                &folder,
+                &[("httpd.conf", main.as_bytes()), ("www/a/b/x", b"a"), ("users", b"alice:{PLAIN}a\n"), ("users-groups", b"cooks: bob")],
+            );
+            let whole = check(&folder);
+            assert!(whole.is_fine() && whole.sources.closed().is_empty(), "{}", whole.report(&folder, true));
+            fs::remove_file(&users).unwrap();
+            let without = check(&folder);
+            assert!(without.is_fine(), "{}", without.report(&folder, true));
+            let (text, closed) = (write(&without.lines), without.sources.closed());
+            assert!(text.contains("login "), "{text}");
+            assert_eq!(text, write(&whole.lines), "{lines}");
+            assert!(closed.len() == 1 && closed[0].contains(&format!("there is no file {users}, so nobody can log in here")), "{closed:?}");
+            fs::remove_dir_all(&folder).unwrap();
+        }
+    }
+}
+
+/// Lines of a file `.htaccess` go by the rules for such files.
+#[test]
+fn a_missing_file_with_passwords_is_named_for_a_file_htaccess() {
+    let name = "no-passwords-htaccess";
+    let folder = place(name);
+    let lines = format!("AuthType Basic\nAuthName a\nAuthUserFile {}\nRequire valid-user\n", folder.join("none").display());
+    put(&folder, &[("httpd.conf", in_www(name, "AllowOverride All").as_bytes()), ("www/a/.htaccess", lines.as_bytes())]);
+    let checked = check(&folder);
+    let report = checked.report(&folder, true);
+    assert!(!checked.is_fine() && checked.sources.closed().is_empty() && report.contains("there is no file "), "{report}");
+    fs::remove_dir_all(&folder).unwrap();
 }
 
 #[test]
@@ -2086,6 +2178,119 @@ fn a_pattern_for_folders_becomes_one_for_addresses() {
         for part in parts {
             rest = rest.split_once(part).unwrap_or_else(|| panic!("{part} is missing:\n{text}")).1;
         }
+    }
+}
+
+/// A site that shows `/var/www/html`, with these lines.
+fn in_html(lines: &str) -> String {
+    format!(
+        "ServerRoot /etc/apache2\nListen 80\n<Directory /var/www/html>\nRequire all granted\n</Directory>\n\
+         <VirtualHost *:80>\nServerName example.com\nDocumentRoot /var/www/html\n{lines}\n</VirtualHost>\n"
+    )
+}
+
+#[test]
+fn a_folder_with_signs_for_other_names_keeps_its_rules() {
+    for (number, (name, pattern)) in [
+        ("*", "^/[^/]*/"),
+        ("adm*", "^/adm[^/]*/"),
+        ("*min", "^/[^/]*min/"),
+        ("?dmin", "^/[^/]dmin/"),
+        ("[a]dmin", "^/[a]dmin/"),
+        ("[!b-z]dmin", "^/[^b-z/]dmin/"),
+        ("*/sub", "^/[^/]*/sub/"),
+        ("admin/*", "^/admin/[^/]*/"),
+        ("*/*", "^/[^/]*/[^/]*/"),
+        ("./adm*/", "^/adm[^/]*/"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (kind, rule) in ["Require all denied", "Order deny,allow\nDeny from all"].into_iter().enumerate() {
+            let section = format!("<Directory \"/var/www/html/{name}\">\n{rule}\n</Directory>");
+            for (place, text) in [in_html(&section), format!("{section}\n{}", in_html(""))].into_iter().enumerate() {
+                let (text, notes) = said(&format!("wild-{number}-{kind}-{place}"), &text);
+                // Apache compares such a name with files too.
+                let pattern = format!("{}(?:/|$)", pattern.trim_end_matches('/'));
+                let inside = text.split_once(&pattern).unwrap_or_else(|| panic!("{pattern} is missing:\n{text}")).1;
+                assert!(inside.split_once('}').unwrap().0.contains("deny all"), "{text}");
+                assert!(!notes.iter().any(|note| note.contains("no address")), "{notes:?}");
+            }
+        }
+    }
+    // What opens the things in a folder does not open the folder itself.
+    let text = in_html(
+        "<Directory /var/www/html/a>\nRequire all denied\n</Directory>\n<Directory /var/www/html/a/*>\nRequire all granted\n</Directory>",
+    );
+    assert!(said("wild-open", &text).0.contains("^/a/[^/]+(?:/|$)"));
+    // Apache goes by the depth of the folder, and not by which section comes last.
+    let text = in_html(
+        "<Directory /var/www/html/a/sub>\nRequire all denied\n</Directory>\n<Directory /var/www/html/*>\nRequire all granted\n</Directory>",
+    );
+    let (text, _) = said("wild-depth", &text);
+    assert!(text.split_once("/a/sub/* {").unwrap().1.trim_start().starts_with("deny all"), "{text}");
+}
+
+#[test]
+fn a_folder_is_the_same_however_its_path_is_written() {
+    let closed = |path: &str| in_html(&format!("<Directory \"{path}\">\nRequire all denied\n</Directory>"));
+    let (expected, _) = said("path-plain", &closed("/var/www/html/admin"));
+    assert!(expected.contains("/admin/* {\n        deny all"), "{expected}");
+    for (number, path) in [
+        "/var/www/html//admin",
+        "/var/www/html/./admin",
+        "/var/www/html/x/../admin",
+        "/var/www/html/admin/.",
+        "/var/www/html/admin//",
+        "//var/www/html/admin",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(said(&format!("path-{number}"), &closed(path)).0, expected, "{path}");
+    }
+    let alias = in_html("Alias /al /var/www/html/../outside\n<Directory /var/www/outside/admin>\nRequire all denied\n</Directory>");
+    let (text, _) = said("path-alias", &alias);
+    assert!(text.contains("/admin/* {") && text.contains("deny all"), "{text}");
+}
+
+#[test]
+fn a_folder_needs_a_whole_path() {
+    for (number, name) in ["www/admin", "www/adm*"].into_iter().enumerate() {
+        let section = format!("<Directory {name}>\nRequire all denied\n</Directory>");
+        let (folder, checked) = folder(&format!("folder-without-slash-{number}"), &[("httpd.conf", &in_html(&section))]);
+        let (report, part) = (checked.report(&folder, true), format!("Write the whole path, such as <Directory \"/etc/apache2/{name}\">"));
+        assert!(!checked.is_fine() && report.contains(&part), "{report}");
+    }
+}
+
+/// Apache does not apply these rules either, so they are no reason to stop the start.
+#[test]
+fn a_folder_that_no_site_shows_is_named() {
+    let names = ["/var/www/old", "/home/*/private", "/usr/share"];
+    for (number, name) in names.into_iter().enumerate() {
+        let section = format!("<Directory {name}>\nRequire all denied\n</Directory>");
+        let (_, notes) = said(&format!("folder-nowhere-{number}"), &in_html(&section));
+        assert!(notes.iter().any(|note| note.contains(&format!("no address leads to <Directory {name}>"))), "{notes:?}");
+    }
+}
+
+#[test]
+fn a_section_for_a_folder_can_name_a_file() {
+    let (name, file) = ("folder-file", place("folder-file").join("www/open.html"));
+    let section = format!("AllowOverride None\n</Directory>\n<Directory {}>\nRequire all denied", file.display());
+    let (text, _) = said_with(name, &[("httpd.conf", &in_www(name, &section)), ("www/open.html", "hello")]);
+    assert!(text.contains("open\\.html(?:/|$)") && text.contains("deny all"), "{text}");
+}
+
+#[test]
+fn allowoverride_counts_in_folders_with_signs_for_other_names() {
+    let rule =
+        |name: &str, what: &str| format!("<Directory \"{}/www/./adm*\">\nAllowOverride {what}\n</Directory>\n", place(name).display());
+    for (name, outside, inside, is_read) in [("wild-none", "All", "None", false), ("wild-all", "None", "All", true)] {
+        let main = in_www(name, &format!("AllowOverride {outside}")) + &rule(name, inside);
+        let files = [("httpd.conf", &*main), ("www/admin/.htaccess", "Require ip 10.0.0.0/8\n")];
+        assert_eq!(said_with(name, &files).0.contains("10.0.0.0/8"), is_read, "{name}");
     }
 }
 
@@ -2704,7 +2909,7 @@ fn servers_in_front_say_who_the_visitor_is() {
     let own =
         "RemoteIPHeader CF-Connecting-IP\nRemoteIPTrustedProxy 173.245.48.0/20 10.1 2400:cb00::/32\nRemoteIPInternalProxy localhost\n";
     let (lines, notes) = inside_one("fronts", own);
-    assert_eq!(lines, "trust 173.245.48.0/20 10.1.0.0/16 2400:cb00::/32 127.0.0.1 ::1 from CF-Connecting-IP\n");
+    assert_eq!(lines, "trust 173.245.48.0/20 10.1.0.0/16 2400:cb00::/32 from CF-Connecting-IP public except 127.0.0.1 ::1\n");
     assert_eq!(notes, [""; 0]);
 
     // A site takes from above what it does not say itself.
@@ -2727,6 +2932,131 @@ fn servers_in_front_say_who_the_visitor_is() {
         folder("fronts-list", &[("httpd.conf", &text), ("conf/proxies.txt", "10.0.0.5 # one\n# none\n10.0.0.6 10.0.0.7\n")]);
     // The folder of the test is not /etc/apache2, so the file is not there.
     assert!(checked.report(&folder, true).contains("/etc/apache2/conf/proxies.txt cannot be read"), "{}", checked.report(&folder, true));
+}
+
+/// What is said about a file that has to be refused. Nothing if it is not.
+fn refusal(name: &str, text: &str) -> String {
+    let (folder, checked) = folder(name, &[("httpd.conf", text)]);
+    if checked.is_fine() { String::new() } else { checked.report(&folder, true) }
+}
+
+#[test]
+fn rules_by_address_need_to_know_the_servers_in_front() {
+    let header = "RemoteIPHeader X-Forwarded-For\n";
+    let within = |rule: &str| format!("DocumentRoot /var/www\n<Directory /var/www/admin>\n{rule}</Directory>\n");
+    let rewrite = |condition: &str| format!("RewriteEngine on\nRewriteCond {condition}\nRewriteRule ^/admin - [F]\n");
+    let rules = [
+        within("Require local\n"),
+        within("Require ip 10.0.0.0/8\n"),
+        within("Require ip 203.0.113.0/24 2001:db8::/32\n"),
+        within("Require ip 172.0.0.0/8\n"),
+        within("Require ip fd00::/8\n"),
+        within("<RequireAll>\nRequire all granted\nRequire not ip 192.0.2.9\n</RequireAll>\n"),
+        within("Order deny,allow\nDeny from all\nAllow from 192.168\n"),
+        within("Order deny,allow\nDeny from all\nAllow from 203.0.113\n"),
+        rewrite("%{REMOTE_ADDR} !^10\\."),
+        rewrite("%{REMOTE_ADDR} !^1"),
+        rewrite("%{REMOTE_ADDR} !^(203\\.0\\.113\\.7|10\\.)"),
+        rewrite("%{REMOTE_ADDR} !^203\\.0\\.113\\.7$"),
+        rewrite("%{REMOTE_ADDR} !=203.0.113.7"),
+        format!("SetEnvIf Remote_Addr ^127\\. near\n{}", within("Require env near\n")),
+    ];
+    for (number, rule) in rules.iter().enumerate() {
+        let report = refusal(&format!("fronts-rule-{number}"), &one_site(&format!("{header}{rule}")));
+        assert!(report.contains("RemoteIPInternalProxy 10.0.0.5"), "{rule}: {report}");
+        // The header above the sites, and the rule in one of them.
+        let report = refusal(&format!("fronts-above-{number}"), &format!("{header}{}", one_site(rule)));
+        assert!(report.contains("RemoteIPInternalProxy 10.0.0.5"), "{rule}: {report}");
+
+        // Apache takes a private address from an internal proxy only.
+        let (text, _) = said(&format!("fronts-trusted-{number}"), &one_site(&format!("{header}RemoteIPTrustedProxy 10.0.0.5\n{rule}")));
+        assert!(text.contains("trust 10.0.0.5 from X-Forwarded-For public\n"), "{text}");
+
+        // What the message offers loads.
+        let (text, _) = said(&format!("fronts-internal-{number}"), &one_site(&format!("{header}RemoteIPInternalProxy 10.0.0.5\n{rule}")));
+        assert!(text.contains("trust 10.0.0.5 from X-Forwarded-For\n"), "{text}");
+    }
+
+    // A site with servers of its own does not need those above the sites. One without them does.
+    let own = one_site(&format!("RemoteIPInternalProxy 10.0.0.5\n{}", rules[0]));
+    assert_eq!(refusal("fronts-own", &format!("{header}{own}")), "");
+    assert_eq!(refusal("fronts-own-trusted", &format!("{header}RemoteIPTrustedProxy 10.0.0.6\n{own}")), "");
+    // Nothing goes by the address here.
+    for (name, lines) in [
+        ("all", within("Require all granted\n")),
+        ("old", within("Order allow,deny\nAllow from all\n")),
+        ("header", "ProxyPass / http://10.0.0.5/\nRequestHeader set X-Real-IP \"expr=%{REMOTE_ADDR}\"\n".to_owned()),
+    ] {
+        let (_, notes) = inside_one(&format!("fronts-no-rule-{name}"), &format!("{header}{lines}"));
+        assert!(notes.iter().any(|note| note.contains("believes none of them")), "{name}: {notes:?}");
+    }
+}
+
+#[test]
+fn private_addresses_count_only_from_internal_servers_in_front() {
+    let header = "RemoteIPHeader X-Forwarded-For\n";
+    for (name, servers, expected) in [
+        ("trusted", "RemoteIPTrustedProxy 203.0.113.0/24\n", "203.0.113.0/24 from X-Forwarded-For public"),
+        ("internal", "RemoteIPInternalProxy 10.0.0.5\n", "10.0.0.5 from X-Forwarded-For"),
+        (
+            "both",
+            "RemoteIPInternalProxy 10.0.0.5\nRemoteIPTrustedProxy 203.0.113.0/24\n",
+            "203.0.113.0/24 from X-Forwarded-For public except 10.0.0.5",
+        ),
+        // In Apache the first line that holds a server decides about it.
+        ("covered", "RemoteIPTrustedProxy 10.0.0.0/8\nRemoteIPInternalProxy 10.0.0.5\n", "10.0.0.0/8 from X-Forwarded-For public"),
+        ("covered-internal", "RemoteIPInternalProxy 10.0.0.0/8\nRemoteIPTrustedProxy 10.0.0.5\n", "10.0.0.0/8 from X-Forwarded-For"),
+        (
+            "smaller",
+            "RemoteIPTrustedProxy 10.0.0.5\nRemoteIPInternalProxy 10.0.0.0/8\n",
+            "10.0.0.5 from X-Forwarded-For public except 10.0.0.0/8",
+        ),
+    ] {
+        let (lines, notes) = inside_one(&format!("fronts-order-{name}"), &format!("{header}{servers}"));
+        assert_eq!((&*lines, &*notes), (&*format!("trust {expected}\n"), &[][..]), "{name}");
+    }
+
+    // The files that Debian installs: conf-enabled/remoteip.conf and mods-enabled/status.conf.
+    let status = "<IfModule mod_status.c>\n<Location /server-status>\nSetHandler server-status\nRequire local\n</Location>\n\
+        ExtendedStatus On\n<IfModule mod_proxy.c>\nProxyStatus On\n</IfModule>\n</IfModule>\n";
+    for (name, servers, line) in [
+        ("trusted", "RemoteIPTrustedProxy 203.0.113.0/24\n", "trust 203.0.113.0/24 from X-Forwarded-For public\n"),
+        (
+            "both",
+            "RemoteIPTrustedProxy 203.0.113.0/24\nRemoteIPInternalProxy 10.0.0.5\n",
+            "trust 203.0.113.0/24 from X-Forwarded-For public except 10.0.0.5\n",
+        ),
+    ] {
+        let text = format!("{status}{header}{servers}{}", one_site("DocumentRoot /var/www\n"));
+        let (lines, _) = said(&format!("fronts-debian-{name}"), &text);
+        assert!(lines.contains(line) && lines.contains("/server-status"), "{lines}");
+    }
+}
+
+#[test]
+fn proxy_with_only_an_order_keeps_everybody_out() {
+    let way = "ProxyPreserveHost On\nProxyPass / http://10.0.0.5/\n";
+    for (name, about) in [("all", "*"), ("one", "http://10.0.0.5/*")] {
+        let section = |lines: &str| format!("<Proxy \"{about}\">\n{lines}</Proxy>\n");
+        let closed = section("Order allow,deny\n");
+        let (lines, _) = inside_one(&format!("proxy-order-{name}"), &format!("{closed}{way}"));
+        assert_eq!(lines, "app http://10.0.0.5\ndeny all\n", "{about}");
+        let (lines, _) = said(&format!("proxy-order-above-{name}"), &format!("{closed}{}", one_site(way)));
+        assert!(lines.contains("deny all\n"), "{about}: {lines}");
+        for (number, open) in ["Order allow,deny\nAllow from all\n", "Order deny,allow\n"].iter().enumerate() {
+            let (lines, _) = inside_one(&format!("proxy-open-{name}-{number}"), &format!("{}{way}", section(open)));
+            assert_eq!(lines, "app http://10.0.0.5\n", "{about}: {open}");
+        }
+    }
+    let group = |more: &str| {
+        one_site(&format!(
+            "ProxyPreserveHost On\n<Proxy balancer://shop>\nBalancerMember http://10.0.0.5:8080\n{more}</Proxy>\nProxyPass / balancer://shop/\n"
+        ))
+    };
+    let (lines, _) = said("proxy-order-balancer", &group("Order allow,deny\n"));
+    assert!(lines.contains("deny all\n"), "{lines}");
+    let (lines, _) = said("proxy-open-balancer", &group("Order allow,deny\nAllow from all\n"));
+    assert!(!lines.contains("deny"), "{lines}");
 }
 
 #[test]
@@ -2905,4 +3235,171 @@ fn what_a_proxy_section_cannot_say_here_is_a_mistake() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The lines `links` of a site, each with the block that it stands in.
+fn links_of(text: &str) -> Vec<(String, String)> {
+    let (mut blocks, mut found) = (Vec::new(), Vec::new());
+    for line in text.lines().map(str::trim) {
+        if let Some(head) = line.strip_suffix(" {") {
+            blocks.push(head.to_owned());
+        } else if line == "}" {
+            blocks.pop();
+        } else if line.starts_with("links ") {
+            found.push((blocks[1..].join(" "), line.to_owned()));
+        }
+    }
+    found
+}
+
+#[test]
+fn options_say_which_links_count() {
+    let folder = |path: &str, lines: &str| format!("<Directory {path}>\n{lines}\n</Directory>\n");
+    let html = |lines: &str| folder("/var/www/html", lines);
+    let up = |lines: &str| folder("/var/www/html/up", lines);
+    let cases = [
+        (html("Options None"), vec![("", "links off")]),
+        (html("Options Indexes"), vec![("", "links off")]),
+        (html("Options -FollowSymLinks"), vec![("", "links off")]),
+        (html("Options -All"), vec![("", "links off")]),
+        (html("Options All"), vec![]),
+        (html("Options FollowSymLinks"), vec![]),
+        // Both together ask for the same user.
+        (html("Options +SymLinksIfOwnerMatch"), vec![("", "links same-owner")]),
+        (html("Options FollowSymLinks SymLinksIfOwnerMatch"), vec![("", "links same-owner")]),
+        (html("Options -FollowSymLinks +SymLinksIfOwnerMatch"), vec![("", "links same-owner")]),
+        // What counts in a folder begins there, and not at the folder of the site.
+        (up("Options -FollowSymLinks"), vec![("/up/*", "links off from /var/www/html/up")]),
+        (html("Options None") + &up("Options +FollowSymLinks"), vec![("", "links off"), ("/up/*", "links on")]),
+        (html("Options None") + &up("Options Indexes"), vec![("", "links off")]),
+        (html("Options None") + &up("Options SymLinksIfOwnerMatch"), vec![("", "links off"), ("/up/*", "links same-owner")]),
+        (folder("/", "Options None"), vec![("", "links off from /")]),
+        (folder("/", "Options None") + &html("Options FollowSymLinks"), vec![]),
+        (folder("/var/*/html", "Options SymLinksIfOwnerMatch"), vec![("", "links same-owner")]),
+        (html("Options None") + "Alias /doc /usr/share/doc", vec![("", "links off"), ("/doc/*", "links on")]),
+        (html("Options None") + "Alias /doc /usr/share/doc\n" + &folder("/usr/share/doc", "Options Indexes"), vec![("", "links off")]),
+        (
+            folder("/usr/share/doc/a", "Options None") + "Alias /doc /usr/share/doc",
+            vec![("/doc/* /doc/a/*", "links off from /usr/share/doc/a")],
+        ),
+    ];
+    for (number, (lines, expected)) in cases.into_iter().enumerate() {
+        let (text, _) = said(&format!("links-{number}"), &in_html(&lines));
+        let mut found = links_of(&text);
+        // A folder that is not there yet may become a file, so its address has the same line.
+        found.retain(|(block, _)| block.is_empty() || block.ends_with("/*"));
+        let expected: Vec<_> = expected.into_iter().map(|(block, line)| (block.to_owned(), line.to_owned())).collect();
+        assert_eq!(found, expected, "{lines}\n{text}");
+    }
+    let (_, notes) = said("links-nowhere", &in_html("<Location /a>\nOptions -FollowSymLinks\n</Location>"));
+    assert!(notes.iter().any(|note| note.contains("says nothing about links here")), "{notes:?}");
+}
+
+/// Apache asks about a link before it reads what is said about the folder behind it.
+#[test]
+fn a_folder_behind_a_link_does_not_open_the_link() {
+    let folder = place("links-behind");
+    let www = folder.join("www").display().to_string();
+    let about = |path: &str, lines: &str| format!("<Directory {www}{path}>\n{lines}\n</Directory>\n");
+    let html = about("", "Options None\nAllowOverride All\nRequire all granted");
+    let cases = [
+        (about("/link", "Options FollowSymLinks"), vec!["links off"]),
+        (about("/link/deep", "Options FollowSymLinks"), vec!["links off"]),
+        (about("/plain", "Options FollowSymLinks"), vec!["links off", "links on"]),
+        (about("/l*", "Options FollowSymLinks"), vec!["links off"]),
+        ("<DirectoryMatch /www/plain>\nOptions FollowSymLinks\n</DirectoryMatch>\n".to_owned(), vec!["links off"]),
+        (format!("Alias /al {www}/link\n{}", about("/link", "Options FollowSymLinks")), vec!["links off", "links off from TOP/www"]),
+    ];
+    for (lines, expected) in cases {
+        let main = format!("Listen 80\n<VirtualHost *:80>\nServerName a.test\nDocumentRoot {www}\n{html}{lines}</VirtualHost>\n");
+        let files = [("www/plain/a.txt", ""), ("out/deep/a.txt", ""), ("out/.htaccess", "Options +FollowSymLinks")];
+        let (text, _) = with_links("links-behind", &main, &files, &[("../out", "www/link")]);
+        let mut found: Vec<_> = links_of(&text).into_iter().map(|(_, line)| line.replace(folder.to_str().unwrap(), "TOP")).collect();
+        found.dedup();
+        assert_eq!(found, expected, "{lines}\n{text}");
+    }
+}
+
+#[test]
+fn links_behind_a_star_stay_closed_and_a_note_says_so() {
+    let folder = |path: &str, lines: &str| format!("<Directory /var/www/html{path}>\n{lines}\n</Directory>\n");
+    let hint = |notes: &[String]| notes.iter().any(|note| note.contains("links in <Directory /var/www/html/l*> are not followed here"));
+    let (text, notes) = said("links-star", &in_html(&(folder("", "Options None") + &folder("/l*", "Options FollowSymLinks"))));
+    assert!(!text.contains("links on") && hint(&notes), "{text}\n{notes:?}");
+    let (text, notes) = said("links-star-open", &in_html(&folder("/l*", "Options FollowSymLinks")));
+    assert!(!text.contains("links ") && !hint(&notes), "{text}\n{notes:?}");
+}
+
+#[test]
+fn a_file_that_comes_later_is_closed_too() {
+    let (text, _) = said("file-later", &in_html("<Directory /var/www/html/open.html>\nRequire all denied\n</Directory>"));
+    assert!(text.contains("/open.html {\n        deny all") && text.contains("/open.html/* {\n        deny all"), "{text}");
+}
+
+#[test]
+fn a_name_that_an_earlier_site_takes_is_taken_from_the_later_one() {
+    let site = |port: &str, names: &str| {
+        let (first, others) = names.split_once(' ').unwrap_or((names, ""));
+        let others = if others.is_empty() { String::new() } else { format!("ServerAlias {others}\n") };
+        format!("<VirtualHost *:{port}>\nServerName {first}\n{others}DocumentRoot /var/www/{}\n</VirtualHost>\n", &first[..1])
+    };
+    let start = "Listen 80\nListen 8080\n<Directory /var/www>\nRequire all granted\n</Directory>\n";
+    let text = |name: &str, sites: &[String]| said(name, &format!("{start}{}", sites.concat()));
+    let (ours, notes) = text("names-taken", &[site("80", "a.test *.test"), site("80", "b.test b.example")]);
+    assert!(!ours.contains("http://b.test") && ours.contains("http://b.example"), "{ours}");
+    assert!(notes.iter().any(|note| note.contains("Apache gives b.test to the site above that has the name *.test")), "{notes:?}");
+    for (name, sites) in [
+        ("names-before", [site("80", "b.test"), site("80", "a.test *.test")]),
+        ("names-port", [site("8080", "a.test *.test"), site("80", "b.test")]),
+        ("names-other", [site("80", "a.test *.example"), site("80", "b.test")]),
+    ] {
+        let (ours, notes) = text(name, &sites);
+        assert!(ours.contains("b.test") && !notes.iter().any(|note| note.contains("Apache gives")), "{name}: {ours}\n{notes:?}");
+    }
+    // `www.*` is a pattern here, and a name such as `*.test` would be asked before it.
+    for (number, (first, later)) in [("www.*", "*.test"), ("?.test", "*.test"), ("b.*", "*.b.test *.test")].into_iter().enumerate() {
+        let (ours, _) =
+            text(&format!("names-both-{number}"), &[site("80", &format!("a.test {first}")), site("80", &format!("c.example {later}"))]);
+        assert!(ours.contains("http://c.example, http://~^.*\\.") && !ours.contains("//*."), "{first} {later}: {ours}");
+    }
+    let (ours, _) = text("names-wild", &[site("80", "a.test *.test"), site("80", "b.example www.*")]);
+    assert!(ours.contains("*.test") && ours.contains("~^www\\..*$"), "{ours}");
+}
+
+#[test]
+fn a_condition_about_the_request_sees_every_slash() {
+    let rule = "RewriteEngine On\nRewriteCond %{THE_REQUEST} /admin\nRewriteRule .* - [F]\n";
+    let slashes = "if {path.raw} ~* %2f {";
+    for (number, (lines, is_there)) in [
+        (rule.to_owned(), true),
+        (format!("AllowEncodedSlashes Off\n{rule}"), true),
+        (format!("AllowEncodedSlashes NoDecode\n{rule}"), true),
+        (format!("AllowEncodedSlashes On\n{rule}"), false),
+        (format!("AllowEncodedSlashes NoDecode\nProxyPass / http://127.0.0.1:3000/\n{rule}"), false),
+        (rule.replace("THE_REQUEST", "REQUEST_URI"), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (text, _) = said(&format!("slashes-{number}"), &in_html(&lines));
+        assert_eq!(text.contains(slashes), is_there, "{lines}\n{text}");
+    }
+    // The application gets such an address, and the files beside it do not.
+    let (text, _) =
+        said("slashes-beside", &in_html(&format!("AllowEncodedSlashes NoDecode\nProxyPass /a.b/ http://127.0.0.1:3000/\n{rule}")));
+    assert!(text.contains("if {path.raw} ~* %2f and {path} !~ ^(?:/a\\.b/) {\n        respond 404"), "{text}");
+}
+
+#[test]
+fn a_group_without_a_rule_stops_the_start() {
+    for group in ["RequireAll", "RequireAny", "RequireNone"] {
+        let lines = format!("<Location /a>\n<{group}>\n</{group}>\n</Location>");
+        let report = refusal(&format!("empty-{group}"), &in_html(&lines));
+        assert!(report.contains("does not say who gets in"), "{group}: {report}");
+    }
+    for lines in ["Require not ip 192.0.2.7", "<RequireNone>\nRequire ip 192.0.2.7\n</RequireNone>\nRequire not ip 192.0.2.8"] {
+        let lines = format!("<Location /a>\n<RequireAll>\n{lines}\n</RequireAll>\n</Location>");
+        let report = refusal("only-not", &in_html(&lines));
+        assert!(report.contains("only says who stays out"), "{report}");
+    }
 }

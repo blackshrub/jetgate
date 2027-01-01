@@ -413,6 +413,7 @@ pub fn run() -> Start {
     let mut found = place.read();
     found.checked.config.iter_mut().for_each(guide::attempt::settle);
     if let Some(live) = found.prepare(false, None) {
+        found.checked.sources.closed().iter().for_each(|text| eprintln!("{text}"));
         let files = Files::of(&found, &live.config.secrets);
         // systemd wants to hear from the process that it has started, and a container ends with its first one.
         let is_watched = systemd::is_there() || process::id() == 1;
@@ -642,6 +643,10 @@ impl Asked {
         }
         let mut servers = Server::all();
         if servers.is_empty() {
+            // That one may be the only one, and it says itself who may command it.
+            servers = Server::of_others();
+        }
+        if servers.is_empty() {
             eprintln!(
                 "No jetgate runs here. Start it with: jetgate\nIf it runs in a container, say it there: docker exec NAME jetgate {word}"
             );
@@ -654,8 +659,19 @@ impl Asked {
             };
             servers.iter().map(one).collect::<String>()
         };
-        let mut fitting: Vec<usize> = (0..servers.len()).filter(|&at| servers[at].path.as_ref() == Ok(&path)).collect();
+        let find = |servers: &[Server]| -> Vec<usize> {
+            (0..servers.len()).filter(|&at| servers[at].path.as_deref().map(Path::new) == Ok(Path::new(&path))).collect()
+        };
+        let mut fitting = find(&servers);
         let is_said = self.file.is_some() || self.folder.is_some() || !self.free.is_empty();
+        if is_said && fitting.is_empty() {
+            // Root may mean the server of another user.
+            let others = Server::of_others();
+            let is_new = |other: &Server| servers.iter().all(|server| server.number() != other.number());
+            let others: Vec<Server> = others.into_iter().filter(is_new).collect();
+            servers.extend(others);
+            fitting = find(&servers);
+        }
         if !is_said && servers.len() == 1 {
             fitting = vec![0];
         }
@@ -1080,8 +1096,12 @@ fn machine() -> String {
     });
     let about = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let model = about.lines().find_map(|line| line.strip_prefix("model name")?.split_once(": ")).map_or("unknown", |(_, name)| name);
+    let commit = match env!("JETGATE_COMMIT") {
+        "" => "",
+        commit => &format!("\nSource: commit {commit}"),
+    };
     format!(
-        "\nTLS: rustls {} with aws-lc-rs {}\nInput and output: {ways}\nProcessor: {model} ({}), {} for jetgate",
+        "{commit}\nTLS: rustls {} with aws-lc-rs {}\nInput and output: {ways}\nProcessor: {model} ({}), {} for jetgate",
         version("rustls"),
         version("aws-lc-rs"),
         std::env::consts::ARCH,

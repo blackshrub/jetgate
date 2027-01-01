@@ -73,8 +73,13 @@ impl Default for Source {
 impl Source {
     /// The newest release, if it is newer than the version in use. A new major version is not taken: it may need other settings.
     pub fn newest(&self, client: &Client, used: Version) -> Result<Option<Version>, String> {
-        let address = client.leads_to(&format!("{}/latest", self.releases))?;
+        let releases = &self.releases;
+        let address = client.leads_to(&format!("{releases}/latest"))?;
         let version: Version = address.rsplit_once("/v").map_or("", |(_, version)| version).parse()?;
+        // Whoever answers for the project could hold a server at rules with a known gap.
+        if version.0[0] == used.0[0] && version < used {
+            return Err(format!("{releases}/latest names {version} as the newest version, which is older than {used}."));
+        }
         Ok(Some(version).filter(|version| version.0[0] == used.0[0] && *version > used))
     }
 
@@ -102,7 +107,8 @@ impl Rules {
         new.push(".new");
         let new = PathBuf::from(new);
         let failed = |error: io::Error| vec![format!("The rules cannot be written to {}: {error}.", folder.display())];
-        let load = || program::load(&new.join(START)).map_err(|errors| errors.iter().map(ToString::to_string).collect());
+        // The signature says who has made them. Rules that start programs or read other files are refused all the same.
+        let load = || program::load_foreign(&new.join(START)).map_err(|errors| errors.iter().map(ToString::to_string).collect());
         let stored = self
             .write(&new)
             .map_err(failed)

@@ -12,12 +12,15 @@ use crate::{
 };
 use config::{
     model::{Answer, App, Area, Ask, Beside, CopyTo, To},
+    pattern,
     value::Value,
 };
 use std::{
     cell::Cell,
     io::{self, ErrorKind, Write},
-    mem, ptr,
+    mem,
+    pin::pin,
+    ptr,
     rc::Rc,
     sync::Arc,
 };
@@ -143,7 +146,7 @@ pub async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, question: &'s
     let mut aside = Aside::default();
     let mut listener = if question.is_short { Client::Nobody } else { Client::Aside(&mut aside) };
     let result = answer(&mut listener, &mut asked).await;
-    asked.conclude();
+    asked.conclude().await;
     let (known, asked) = (&mut plan.known, &mut asked.known);
     known.learn(asked);
     for (slot, text) in &question.sets {
@@ -234,6 +237,44 @@ impl Drop for Room {
     }
 }
 
+const FULL: &str = "its body is larger than 64 MB. To send copies without bodies, write: without body";
+const BUSY: &str = "too many others are still on their way, so the second application does not keep up";
+
+/// One body shared by all copies of a streamed upload. Its reservation ends with the request even if the upload stops early.
+pub struct Pending<'s> {
+    copies: &'s [CopyTo],
+    body: Vec<u8>,
+    room: Room,
+}
+
+/// Keeps the bytes before the framing for the first application is added.
+pub fn collect(plan: &mut Plan<'_>, part: &[u8]) {
+    let Some(pending) = &mut plan.copying else { return };
+    if part.is_empty() && matches!(plan.body, Body::Length(_)) {
+        // A body of known length would have been sent on its last byte.
+        plan.copying = None;
+        return;
+    }
+    let (copies, all) = TAKEN.get();
+    let result = if pending.body.len() + part.len() > MOST_BYTES {
+        Err(FULL)
+    } else if all + part.len() > MOST_BYTES {
+        Err(BUSY)
+    } else {
+        TAKEN.set((copies, all + part.len()));
+        pending.room.0 += part.len();
+        pending.body.extend_from_slice(part);
+        if !part.is_empty() && plan.body != Body::Length(pending.body.len() as u64) {
+            return;
+        }
+        Ok(Some(Rc::new(mem::take(&mut pending.body))))
+    };
+    let to = pending.copies;
+    // Give back the reservation before counting each outgoing copy.
+    plan.copying = None;
+    dispatch(&plan.known, to.iter().filter(|copy| copy.with_body), result);
+}
+
 /// Where a copy goes.
 enum Whom {
     Path(Vec<u8>, Option<Vec<u8>>),
@@ -242,50 +283,57 @@ enum Whom {
 
 /// Sends copies of a request to all who want one. Nobody waits for them. Returns what is to be done instead if the request is not as it
 /// should be.
-pub async fn copy<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, copies: &'s [CopyTo]) -> io::Result<Option<Next<'s>>> {
-    let has_body = plan.body != Body::NONE && !plan.known.gets;
+pub async fn copy<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, copies: &'s [CopyTo], most: u64) -> io::Result<Option<Next<'s>>> {
+    if plan.body == Body::NONE || plan.known.gets || !copies.iter().any(|copy| copy.with_body) {
+        dispatch(&plan.known, copies.iter(), Ok(None));
+        return Ok(None);
+    }
     let is_here = |plan: &Plan<'_>| plan.filed.is_none() && plan.body == Body::Length(plan.has_come());
-    let is_small = !matches!(plan.body, Body::Length(length) if length > MOST_HELD);
-    if has_body && !is_here(plan) && is_small && copies.iter().any(|copy| copy.with_body) {
-        let hold = Hold { most: MOST_HELD, memory: MOST_HELD, otherwise: MOST_HELD, packed: None };
+    let most = most.min(MOST_HELD);
+    if !is_here(plan) && most > 0 && !matches!(plan.body, Body::Length(length) if length > most) {
+        let hold = Hold { most, memory: MOST_HELD, otherwise: most, packed: None };
         if let Err(status) = Reused::room().fill(hold_body(client, plan, hold)).await? {
             return Ok(Some(Next::Refuse(status)));
         }
     }
-    let is_whole = is_here(plan);
-    let known = &plan.known;
-    let body: Option<Rc<Vec<u8>>> = (has_body && is_whole).then(|| {
+    let body = if plan.has_come() > MOST_HELD || matches!(plan.body, Body::Length(length) if length > MOST_HELD) {
+        Err(FULL)
+    } else if is_here(plan) {
         let mut body = Vec::with_capacity(plan.has_come() as usize);
         body.extend_from_slice(&plan.held);
         plan.more.iter().for_each(|piece| body.extend_from_slice(piece));
-        Rc::new(body)
-    });
+        Ok(Some(Rc::new(body)))
+    } else if let Some(room) = Room::take(0) {
+        plan.copying = Some(Box::new(Pending { copies, body: Vec::new(), room }));
+        dispatch(&plan.known, copies.iter().filter(|copy| !copy.with_body), Ok(None));
+        return Ok(None);
+    } else {
+        Err(BUSY)
+    };
+    dispatch(&plan.known, copies.iter(), body);
+    Ok(None)
+}
+
+fn dispatch<'a>(known: &Known, copies: impl Iterator<Item = &'a CopyTo>, body: Result<Option<Rc<Vec<u8>>>, &'static str>) {
     let site = known.setup.config().sites.iter().position(|site| ptr::eq(site, known.site)).unwrap_or(0);
     for copy in copies {
-        let body = if copy.with_body { body.clone() } else { None };
-        let room = Room::take(body.as_ref().map_or(0, |body| body.len()));
-        let why = match &room {
-            _ if copy.with_body && has_body && !is_whole => {
-                Some("its body is larger than 64 MB. To send copies without bodies, write: without body")
+        let body = if copy.with_body { body.clone() } else { Ok(None) };
+        let ready = body.and_then(|body| Room::take(body.as_ref().map_or(0, |body| body.len())).map(|room| (body, room)).ok_or(BUSY));
+        match ready {
+            Ok((body, room)) => {
+                let head = like(known, known.method(), |name| has(&ABOUT_BODIES, name));
+                let whom = match &copy.who {
+                    Beside::Path(path) => {
+                        let (path, query) = known.way(path, None, false);
+                        Whom::Path(path, query)
+                    }
+                    Beside::App(area) => Whom::App(area.clone()),
+                };
+                here().spawn(send(known.setup.clone(), known.visitor.clone(), site, head, known.carried(), whom, body, room));
             }
-            None => Some("too many others are still on their way, so the second application does not keep up"),
-            Some(_) => None,
-        };
-        if let (Some(room), None) = (room, why) {
-            let head = like(known, known.method(), |name| has(&ABOUT_BODIES, name));
-            let whom = match &copy.who {
-                Beside::Path(path) => {
-                    let (path, query) = known.way(path, None, false);
-                    Whom::Path(path, query)
-                }
-                Beside::App(area) => Whom::App(area.clone()),
-            };
-            here().spawn(send(known.setup.clone(), known.visitor.clone(), site, head, known.carried(), whom, body, room));
-        } else if let Some(why) = why {
-            fault::say_of_copy(format!("{}: a copy for it was left out: {why}", name(known, &copy.who)), known);
+            Err(why) => fault::say_of_copy(format!("{}: a copy for it was left out: {why}", name(known, &copy.who)), known),
         }
     }
-    Ok(None)
 }
 
 /// The path or the address as it was written.
@@ -332,7 +380,7 @@ async fn send(
         Whom::App(area) => application(&mut plan.known, area),
     };
     // What goes wrong with the second application is in the log already, and nobody else is told.
-    let _ = answer(&mut Client::Nobody, &mut plan).await;
-    plan.conclude();
+    let _ = pattern::alone(pin!(answer(&mut Client::Nobody, &mut plan))).await;
+    plan.conclude().await;
     mem::drop(plan);
 }

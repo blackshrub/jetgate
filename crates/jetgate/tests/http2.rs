@@ -609,10 +609,12 @@ fn uploads_arrive_whole() {
     }
     assert!(application.saw("\r\ntransfer-encoding: chunked\r\n"));
     // It is told to go on before it sends the body.
-    let stream = client.ask("POST", "/echo", &[("content-length", "5"), ("expect", "100-continue")], false);
+    let stream = client.ask("POST", "/echo", &[("content-length", "5"), ("expect", "100-continue"), ("trailer", "x-sum")], false);
     client.until(|client| client.answers[&stream].interim == ["100"]);
     client.data(stream, b"hello", true);
     assert_eq!(client.answer(stream).body, b"hello");
+    // The application does not hear of it: one that answers without it would take the body for the next request.
+    assert!(!application.saw("\r\nexpect:") && !application.saw("\r\ntrailer:"));
     // An application may answer before it has the whole body.
     let stream = client.ask("POST", "/early", &[], false);
     client.data(stream, b"only the start", false);
@@ -737,6 +739,22 @@ fn websockets_open_over_http2() {
     assert_eq!(client.answer(stream).body, b"HI THERE, BYE");
     assert!(application.saw("GET /upgrade HTTP/1.1\r\n") && application.saw("\r\nupgrade: websocket\r\n"));
     assert!(application.saw("\r\nsec-websocket-key: "));
+}
+
+/// The application would take the start of the next request, which is somebody else's, for the body.
+#[test]
+fn a_websocket_over_http2_has_no_body() {
+    let (application, server) = start(Some(RULES));
+    let mut client = Client::new(&server);
+    let fields = [(":method", "CONNECT"), (":protocol", "websocket"), (":scheme", "http"), (":authority", "example.org")];
+    for length in ["0", "28"] {
+        let stream = client.start(&[&fields[..], &[(":path", "/upgrade"), ("content-length", length)]].concat(), false);
+        // PROTOCOL_ERROR
+        assert_eq!(client.answer(stream).reset, Some(1), "{length}");
+    }
+    let other = client.get("/bytes/20");
+    assert!(client.answer(other).body == body(20));
+    assert!(!application.saw("/upgrade"));
 }
 
 /// A client can ask for something else in the same way. No application may take that for a question over HTTP.
@@ -1181,6 +1199,25 @@ fn a_browser_hears_early_what_a_page_needs() {
     }
     let stream = client.ask("HEAD", "/a", &OPENS, true);
     assert_eq!(client.answer(stream).interim, [""; 0]);
+}
+
+/// What is said before the answer waits for a client that does not read, so an application cannot say as much as it likes.
+#[test]
+fn an_application_that_hints_for_ever_is_not_passed_on_for_ever() {
+    let origin = Origin::new(|_, _, stream| {
+        // Each one is new, because HTTP/2 writes a line that it has just sent in a few bytes.
+        let hint = |n| format!("HTTP/1.1 103 Early Hints\r\nLink: </{n}{}.css>; rel=preload; as=style\r\n\r\n", "a".repeat(1000));
+        let _ = stream.write_all((0..2000).map(hint).collect::<String>().as_bytes());
+        let _ = stream.write_all(b"HTTP/1.1 200 Fine\r\nContent-Type: text/html\r\nContent-Length: 5\r\n\r\nhello");
+    });
+    let server = Server::answering(&format!("app {}", origin.address), None);
+    let mut client = Client::new(&server);
+    for _ in 0..2 {
+        let stream = client.ask("GET", "/", &OPENS, true);
+        let answer = client.answer(stream);
+        assert_eq!((answer.status(), &answer.body[..]), ("200", &b"hello"[..]));
+        assert!((10..=40).contains(&answer.interim.len()), "{} hints", answer.interim.len());
+    }
 }
 
 /// Visitors who wait for a page that somebody else has asked for hear it too, and a page out of the store says it itself.

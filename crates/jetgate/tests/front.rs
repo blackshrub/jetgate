@@ -204,6 +204,56 @@ fn nobody_in_a_trusted_network_chooses_another_address() {
     }
 }
 
+/// A server that is trusted for public addresses only cannot make a visitor look like one from inside. The client is then the server that
+/// has named the address.
+#[test]
+fn private_addresses_do_not_count_where_only_public_ones_are_trusted() {
+    let says = "respond 200 {client}.";
+    let inner = format!("/inside/* {{\ntrust 127.0.0.0/8 from X-Forwarded-For\n{says}\n}}");
+    let start = |line: &str| Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{line}\n{says}\n{inner}\n}}"), &[]);
+    let check = |line: &str, all: &[(&str, &str)]| {
+        let server = start(line);
+        for (said, client) in all {
+            let answer = ask(&server, "/", &format!("X-Forwarded-For: {said}\r\n"));
+            has(&answer, &["200 ", &format!("\r\n\r\n{client}.")]);
+        }
+        // Another line in a block inside has the word there.
+        has(&ask(&server, "/inside/", "X-Forwarded-For: 10.1.2.3\r\n"), &["200 ", "\r\n\r\n10.1.2.3."]);
+    };
+    let all = [
+        ("192.0.2.7", "192.0.2.7"),
+        ("172.32.0.1", "172.32.0.1"),
+        ("2001:db8::7", "2001:db8::7"),
+        ("10.1.2.3", "127.0.0.1"),
+        ("127.0.0.1", "127.0.0.1"),
+        ("169.254.169.254", "127.0.0.1"),
+        ("172.16.0.1", "127.0.0.1"),
+        ("192.168.1.1", "127.0.0.1"),
+        ("::1", "127.0.0.1"),
+        ("fd00::7", "127.0.0.1"),
+        ("fe80::7", "127.0.0.1"),
+        ("::ffff:10.1.2.3", "127.0.0.1"),
+        ("192.0.2.7, 10.1.2.3", "127.0.0.1"),
+        ("10.1.2.3, 192.0.2.7", "192.0.2.7"),
+    ];
+    check("trust 127.0.0.0/8 from X-Forwarded-For public", &all);
+    check("trust 127.0.0.0/8 from X-Forwarded-For last public", &all);
+    // The own load balancer may name visitors from inside, and the servers outside may not.
+    let both = [
+        ("10.1.2.3", "10.1.2.3"),
+        ("10.1.2.3, 203.0.113.9", "203.0.113.9"),
+        ("192.0.2.7, 203.0.113.9", "192.0.2.7"),
+        ("192.0.2.7, 10.1.2.3", "10.1.2.3"),
+    ];
+    check("trust 203.0.113.0/24 from X-Forwarded-For public except 127.0.0.1", &both);
+    // Whom a server outside has named may be invented, so the exception does not hold for it.
+    let second = [("10.1.2.3, 198.51.100.5", "10.1.2.3"), ("10.1.2.3, 198.51.100.5, 203.0.113.9", "198.51.100.5")];
+    check("trust 203.0.113.0/24 from X-Forwarded-For public except 127.0.0.1 198.51.100.5", &second);
+    // The smaller network decides.
+    check("trust 127.0.0.0/8 203.0.113.0/24 from X-Forwarded-For public except 127.0.0.1", &both);
+    check("trust 127.0.0.1 from X-Forwarded-For public except 127.0.0.0/8 203.0.113.0/24", &all);
+}
+
 #[test]
 fn a_trusted_server_says_which_protocol_the_visitor_uses() {
     let application = Application::start();

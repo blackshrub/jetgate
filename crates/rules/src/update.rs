@@ -2,7 +2,7 @@
 use crate::{
     Source, Version,
     state::{self, DAY, State},
-    trial,
+    trial::{self, No},
 };
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use certificates::Client;
@@ -200,7 +200,9 @@ impl Updates {
                 state.said = None;
                 match &result {
                     Ok(()) => state.begin_trial(version, today),
-                    Err(_) => state.refused.push(version),
+                    Err(No::Wrong(_)) => state.refused.push(version),
+                    // The next question tries them again.
+                    Err(No::Slow(_)) => {}
                 }
                 if !self.keep(&state, now, say) {
                     return false;
@@ -209,7 +211,8 @@ impl Updates {
                     Ok(()) => format!(
                         "The OWASP rules {version} are on trial from now on: for at least a day and at most a week the rules before them have the last word."
                     ),
-                    Err(why) => format!("The OWASP rules {version} are not used, because {why}"),
+                    Err(No::Wrong(why)) => format!("The OWASP rules {version} are not used, because {why}"),
+                    Err(No::Slow(why)) => format!("The OWASP rules {version} are not used yet, because {why}. The next try is in a day."),
                 });
                 result.is_ok()
             }

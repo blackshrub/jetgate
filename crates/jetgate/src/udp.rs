@@ -512,6 +512,10 @@ impl Session {
                 let Some((result, flags)) = next.await else { return self.has_ended() };
                 let buffer = received(result, flags);
                 if let Some(batch) = datagram::read(&buffer) {
+                    // The reply can arrive before the next round that closes silent sessions.
+                    if self.is_silent() {
+                        return Some(Ended::Idle);
+                    }
                     if mem::replace(&mut is_first, false) {
                         self.kept.take();
                         member.health.has_spoken(here().now());

@@ -37,7 +37,7 @@ pub struct Draft {
     pieces: Vec<Arc<[u8]>>,
     // Used only if unusually small pieces exhaust the space for their bookkeeping.
     pending: Vec<u8>,
-    body: Room,
+    body: Arc<Room>,
     length: u64,
     /// What the application said.
     expected: Option<u64>,
@@ -131,6 +131,11 @@ impl Fill {
         kept
     }
 
+    /// For the visitor who gets the pieces while they come in. The limit counts them until this is gone.
+    pub fn room(&self) -> Option<Arc<Room>> {
+        Some(self.job.as_ref()?.draft.as_ref()?.body.clone())
+    }
+
     /// The answer is complete. None: it is not in the store, for example because it was shorter than announced.
     pub fn commit(mut self, now: u64) -> Option<Arc<Stored>> {
         let job = self.job.as_mut()?;
@@ -139,7 +144,7 @@ impl Fill {
         if draft.expected.is_some_and(|length| length != draft.length) {
             return None;
         }
-        let Draft { mut front, form, room, pieces, mut body, length, growing, .. } = job.draft.take()?;
+        let Draft { mut front, form, room, pieces, body, length, growing, .. } = job.draft.take()?;
         body.shrink(length + PIECE * pieces.len() as u64);
         front.finish(length);
         let job = self.job.take()?;
@@ -158,7 +163,12 @@ impl Fill {
 
     /// The application answered 304: the old page is still right, with these lines in place of its old ones.
     /// Gives the page to send. None: there was no old page.
-    pub fn refresh(mut self, lines: &[u8], now: u64) -> Option<Arc<Stored>> {
+    pub fn refresh(self, lines: &[u8], now: u64) -> Option<Arc<Stored>> {
+        self.refresh_if(lines, now, |_, _| true)
+    }
+
+    /// Like `refresh`, but the operator can leave the new answer out of the store after seeing its status and combined headers.
+    pub fn refresh_if(mut self, lines: &[u8], now: u64, may_keep: impl FnOnce(u16, &[u8]) -> bool) -> Option<Arc<Stored>> {
         let job = self.job.as_ref()?;
         let (old, errand) = (job.old.clone()?, &job.errand);
         let lines = old.front.renewed(lines);
@@ -167,11 +177,13 @@ impl Fill {
         let form = errand.store.numbered(front.form(&errand.head));
         let bytes = PAGE + front.bytes() + (errand.key.len() + form.text.len()) as u64;
         // A disk read can serve the current request even when its body did not fit in memory.
-        let room = if keep && old.body.room.is_some() { errand.store.make_room(bytes, now) } else { None };
+        let left_out = keep && !may_keep(old.status(), &lines);
+        let room = if keep && !left_out && old.body.room.is_some() { errand.store.make_room(bytes, now) } else { None };
         let keep = room.is_some();
         let stored = Arc::new(Stored { front, body: old.body.clone(), room });
         match self.job.take_if(|_| keep) {
             Some(job) => _ = job.keep(stored.clone(), form, now),
+            None if left_out => self.leave_out(),
             None => self.end(End::NotKept),
         }
         Some(stored)
@@ -247,8 +259,8 @@ impl Job {
         if bytes.checked_add(all)? > store.page_limit() {
             return None;
         }
-        let (room, body) = (store.make_room(bytes, now)?, store.make_room(all, now)?);
-        let growing = expected.map(|length| Growing::new(front.clone(), form.clone(), length));
+        let (room, body) = (store.make_room(bytes, now)?, Arc::new(store.make_room(all, now)?));
+        let growing = expected.map(|length| Growing::new(front.clone(), form.clone(), length, body.clone()));
         Some(Draft { front, form, room, pieces: Vec::new(), pending: Vec::new(), body, length: 0, expected, growing })
     }
 

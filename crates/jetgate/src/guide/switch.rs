@@ -7,10 +7,11 @@ use super::{
     check, fail,
     found::{self, One, Source},
     give_up, go, inside, running,
-    screen::{Row, Screen, Tick},
+    screen::{Row, Screen, Tick, put},
+    signals,
 };
 use crate::{
-    USUAL, certificates,
+    USUAL,
     http::{self, Head},
     rights,
 };
@@ -25,6 +26,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tokens::json::quote;
+
+/// What a move keeps for the way back. Root acts on it, so it does not lie with the state of the server: that folder belongs to the user
+/// `jetgate` if systemd starts the server as this one.
+pub const KEPT: &str = "/var/lib/jetgate-switch";
 
 /// How long the new server has until each site answers as before.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -435,6 +440,7 @@ fn move_them(screen: &Screen, sources: &[Source], chosen: &[(usize, usize)], is_
             return false;
         }
     }
+    signals::during_a_move();
     let mut record = Record::read();
     let mut changes = Changes::default();
     let written = write(&sites, &mut changes);
@@ -464,6 +470,7 @@ fn move_them(screen: &Screen, sources: &[Source], chosen: &[(usize, usize)], is_
         }
         record.beside.extend(made.iter().map(Beside::service));
         record.write(&Record::path(), &mut changes)?;
+        go_on()?;
         Ok(files)
     });
     let files = match ready {
@@ -478,14 +485,23 @@ fn move_them(screen: &Screen, sources: &[Source], chosen: &[(usize, usize)], is_
 
     let stopped: Vec<&String> = fates.iter().filter_map(Fate::stops).collect();
     let was_running = running().is_some();
-    let done =
-        stopped.iter().try_for_each(|service| care.stop(service)).and_then(|()| made.iter().try_for_each(|beside| beside.start(care)));
-    let done = done.and_then(|()| if go(screen, care) { Ok(()) } else { Err("jetgate has not taken the sites over".to_owned()) });
-    let done = done.and_then(|()| {
+    let take_over = || {
+        for service in &stopped {
+            care.stop(service)?;
+            go_on()?;
+        }
+        for beside in &made {
+            beside.start(care)?;
+            go_on()?;
+        }
+        if !go(screen, care) {
+            return Err("jetgate has not taken the sites over".to_owned());
+        }
         let worse = worse(&asked);
-        if worse.is_empty() { Ok(()) } else { Err(worse.join("\n")) }
-    });
-    if let Err(why) = done {
+        if signals::is_settled() { if worse.is_empty() { Ok(()) } else { Err(worse.join("\n")) } } else { go_on() }
+    };
+    if let Err(why) = take_over() {
+        signals::during_the_way_back();
         screen.warn(why);
         changes.undo();
         made.into_iter().for_each(Beside::undo);
@@ -520,16 +536,21 @@ fn move_them(screen: &Screen, sources: &[Source], chosen: &[(usize, usize)], is_
             }
         }
     }
-    println!("\n  {} jetgate now.\n", screen.strong(format_args!("{} on", count(sites.len(), "site"))));
+    put(&format!("\n  {} jetgate now.\n\n", screen.strong(format_args!("{} on", count(sites.len(), "site")))));
     for (what, how) in [
         ("Go back", "jetgate switch back"),
         ("Look at them", "jetgate status, jetgate certificates"),
         ("Firewall", "jetgate why. Take out \"rules watch\" when it lists nobody who is welcome"),
     ] {
-        println!("  {}{how}", screen.quiet(format_args!("{what:<14}")));
+        put(&format!("  {}{how}\n", screen.quiet(format_args!("{what:<14}"))));
     }
-    println!("  {}{DOCS}switching/\n", screen.quiet(format_args!("{:<14}", "Read more")));
+    put(&format!("  {}{DOCS}switching/\n\n", screen.quiet(format_args!("{:<14}", "Read more"))));
     true
+}
+
+/// Each step of a move looks whether somebody has stopped it meanwhile.
+fn go_on() -> Result<(), String> {
+    if signals::is_stopped() { Err("The move was stopped before it was complete.".to_owned()) } else { Ok(()) }
 }
 
 /// Says what is about to happen.
@@ -741,7 +762,7 @@ fn worse(asked: &[Asked]) -> Vec<String> {
             let now = now.map_or_else(|| "not at all".to_owned(), |now| format!("with {now}"));
             (!is_fine).then(|| format!("{} answers {now} on port {}, and with {before} from {}.", one.site, one.port, one.server))
         };
-        let worse: Vec<String> = asked.iter().filter_map(compare).collect();
+        let worse: Vec<String> = asked.iter().take_while(|_| !signals::is_stopped()).filter_map(compare).collect();
         if worse.is_empty() || start.elapsed() > PATIENCE {
             return worse;
         }
@@ -761,7 +782,7 @@ pub struct Record {
 
 impl Record {
     fn path() -> PathBuf {
-        certificates::state().join("switched")
+        Path::new(KEPT).join("moved")
     }
 
     /// Whether a site of this service has moved, also when it has got one more name since then.
@@ -814,6 +835,9 @@ impl Record {
                 _ => return Err(incomplete(number + 1)),
             }
         }
+        // A move can recreate a site file that was removed after an earlier move.
+        record.made.sort_unstable();
+        record.made.dedup();
         Ok(record)
     }
 
@@ -869,6 +893,7 @@ fn back(screen: &Screen, is_agreed: bool) -> bool {
         return false;
     }
     println!();
+    signals::during_the_way_back();
     if let Err(why) = keep_sites(&made, &kept()) {
         screen
             .warn(format_args!("{why}\nThe sites are still in place. Check the files and free space, then run jetgate switch back again."));
@@ -908,13 +933,13 @@ fn back(screen: &Screen, is_agreed: bool) -> bool {
             screen.warn(format_args!("The previous servers are back. Remove the old record {} by hand: {why}", Record::path().display()));
             return false;
         }
-        println!("\n  To move them once more: jetgate switch\n");
+        put("\n  To move them once more: jetgate switch\n\n");
     }
     is_fine
 }
 
 fn kept() -> PathBuf {
-    certificates::state().join("switched-back")
+    Path::new(KEPT).join("sites")
 }
 
 /// Save every site before stopping the server or removing any of its files.
@@ -923,11 +948,28 @@ fn keep_sites(made: &[&PathBuf], keep: &Path) -> Result<(), String> {
         return Ok(());
     }
     fs::create_dir_all(keep).map_err(|why| format!("Cannot create {}: {why}", keep.display()))?;
-    for path in made {
-        let to = keep.join(path.file_name().unwrap_or_default());
-        fs::copy(path, &to).map_err(|why| format!("Cannot save {} in {}: {why}", path.display(), to.display()))?;
-    }
-    Ok(())
+    // A failed copy, for instance on a full disk, must leave the previous copies intact.
+    let pending = keep.join(format!(".saving-{}", std::process::id()));
+    fs::create_dir(&pending).map_err(|why| format!("Cannot create {}: {why}", pending.display()))?;
+    let save = || {
+        for path in made {
+            let name = path.file_name().unwrap_or_default();
+            let to = keep.join(name);
+            if to.is_dir() {
+                return Err(format!("Cannot save {}. Move the directory {} out of the way.", path.display(), to.display()));
+            }
+            fs::copy(path, pending.join(name)).map_err(|why| format!("Cannot save {} in {}: {why}", path.display(), to.display()))?;
+        }
+        for path in made {
+            let name = path.file_name().unwrap_or_default();
+            let to = keep.join(name);
+            fs::rename(pending.join(name), &to).map_err(|why| format!("Cannot save {} in {}: {why}", path.display(), to.display()))?;
+        }
+        Ok(())
+    };
+    let result = save();
+    let _ = fs::remove_dir_all(&pending);
+    result
 }
 
 #[cfg(test)]
@@ -1155,17 +1197,34 @@ mod tests {
     }
 
     #[test]
+    fn a_recreated_site_file_is_moved_back_only_once() {
+        let file = std::env::temp_dir().join(format!("jetgate-switch-again-{}", std::process::id()));
+        fs::write(&file, "made /sites/a.conf\nmade /sites/b.conf\nmade /sites/a.conf\n").unwrap();
+        let record = Record::load(&file).unwrap();
+        fs::remove_file(file).unwrap();
+        assert_eq!(record.made, [PathBuf::from("/sites/a.conf"), PathBuf::from("/sites/b.conf")]);
+    }
+
+    #[test]
     fn a_failed_backup_leaves_all_sites_in_place() {
         let folder = std::env::temp_dir().join(format!("jetgate-switch-sites-{}", std::process::id()));
         let keep = folder.join("kept");
         let first = folder.join("first.conf");
         let second = folder.join("second.conf");
         fs::create_dir_all(keep.join("second.conf")).unwrap();
+        let previous = keep.join("first.conf");
+        fs::write(&previous, "previous").unwrap();
         fs::write(&first, "one").unwrap();
         fs::write(&second, "two").unwrap();
         let why = keep_sites(&[&first, &second], &keep).unwrap_err();
         assert!(why.contains("second.conf"), "{why}");
+        assert_eq!(fs::read_to_string(&previous).unwrap(), "previous");
         fs::remove_dir(keep.join("second.conf")).unwrap();
+        fs::remove_file(&second).unwrap();
+        assert!(keep_sites(&[&first, &second], &keep).is_err());
+        assert_eq!(fs::read_to_string(&previous).unwrap(), "previous");
+        assert_eq!(fs::read_dir(&keep).unwrap().count(), 1);
+        fs::write(&second, "two").unwrap();
         keep_sites(&[&first, &second], &keep).unwrap();
         assert_eq!(fs::read_to_string(keep.join("first.conf")).unwrap(), "one");
         assert_eq!(fs::read_to_string(keep.join("second.conf")).unwrap(), "two");

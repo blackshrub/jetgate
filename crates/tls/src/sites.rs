@@ -6,6 +6,7 @@ use rustls::compress::CompressionCache;
 use rustls::crypto::aws_lc_rs::{ALL_CIPHER_SUITES, default_provider, kx_group};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
+use rustls::server::danger::ClientCertVerifier;
 use rustls::server::{ClientHello, NoServerSessionStorage, ResolvesServerCert, ServerConfig, VerifierBuilderError, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::version::{TLS12, TLS13};
@@ -58,6 +59,36 @@ pub enum Clients {
     /// A visitor may come without one. A wrong one still ends the handshake.
     Optional(Vec<CertificateDer<'static>>),
     Required(Vec<CertificateDer<'static>>),
+}
+
+impl Clients {
+    /// Whether these authorities and the lists of what they have taken back can be used.
+    pub fn check(&self, revoked: &[CertificateRevocationListDer<'static>]) -> Result<(), Problem> {
+        self.judge(revoked, Arc::new(default_provider())).map(|_| ())
+    }
+
+    fn judge(
+        &self,
+        revoked: &[CertificateRevocationListDer<'static>],
+        provider: Arc<CryptoProvider>,
+    ) -> Result<Arc<dyn ClientCertVerifier>, Problem> {
+        let (Self::Optional(roots) | Self::Required(roots)) = self else { return Ok(WebPkiClientVerifier::no_client_auth()) };
+        let mut store = RootCertStore::empty();
+        store.add_parsable_certificates(roots.iter().cloned());
+        let mut builder = WebPkiClientVerifier::builder_with_provider(Arc::new(store), provider);
+        // Nobody knows what has been taken back since a list ended, so it lets nobody in.
+        builder = builder.with_crls(revoked.iter().cloned()).enforce_revocation_expiration();
+        if matches!(self, Self::Optional(_)) {
+            builder = builder.allow_unauthenticated();
+        }
+        builder.build().map_err(|error| match error {
+            VerifierBuilderError::InvalidCrl(why) => unusable(&why),
+            _ => {
+                let cure = "Give the file with the certificates of the authorities that issue them";
+                Problem::new("No authority for the certificates of visitors can be read", cure)
+            }
+        })
+    }
 }
 
 /// What may differ from site to site besides the certificate.
@@ -202,26 +233,7 @@ fn build(rules: &Rules, resolver: Arc<dyn ResolvesServerCert>, compressed: &Arc<
         }
     };
     let internal = |error: rustls::Error| Problem::new(format!("TLS cannot start: {error}"), "Report this as a fault of the server");
-    let verifier = match &rules.clients {
-        Clients::NotAsked => WebPkiClientVerifier::no_client_auth(),
-        Clients::Optional(roots) | Clients::Required(roots) => {
-            let mut store = RootCertStore::empty();
-            store.add_parsable_certificates(roots.iter().cloned());
-            let mut builder = WebPkiClientVerifier::builder_with_provider(Arc::new(store), provider.clone());
-            // Nobody knows what has been taken back since a list ended, so it lets nobody in.
-            builder = builder.with_crls(rules.revoked.iter().cloned()).enforce_revocation_expiration();
-            if matches!(rules.clients, Clients::Optional(_)) {
-                builder = builder.allow_unauthenticated();
-            }
-            builder.build().map_err(|error| match error {
-                VerifierBuilderError::InvalidCrl(why) => unusable(&why),
-                _ => {
-                    let cure = "Give the file with the certificates of the authorities that issue them";
-                    Problem::new("No authority for the certificates of visitors can be read", cure)
-                }
-            })?
-        }
-    };
+    let verifier = rules.clients.judge(&rules.revoked, provider.clone())?;
     let builder = ServerConfig::builder_with_provider(provider).with_protocol_versions(versions).map_err(internal)?;
     let mut config = builder.with_client_cert_verifier(verifier).with_cert_resolver(resolver);
     config.alpn_protocols = rules.protocols.iter().map(|protocol| protocol.clone().into_bytes()).collect();

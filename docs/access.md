@@ -247,8 +247,12 @@ htpasswd -B /etc/jetgate/users bob
   `{PLAIN}`. Use bcrypt for new passwords. A line with another hash admits nobody, and `jetgate -t` states the number of the line and the
   command for a new hash.
 - **Changes:** a new, changed or removed password takes effect within a second, without a reload.
+- **File:** it must be a regular file with at most 4 MB and 50,000 lines. A named pipe or a device is not read. With more names, ask the
+  application for the login with [`ask`](#authentication-by-your-own-application).
 - **Responses:** a missing or wrong password is answered with status 401. If the file cannot be read, the status is 403 and the log states
-  the reason. An unknown name is rejected after the same time as a wrong password, so the time does not reveal which names exist.
+  the reason. An unknown name is rejected after the same time as a wrong password, so the time does not reveal which names exist. If the
+  hashes of a file differ in cost, each unknown name takes the time of one of them. This time stays the same after a restart and on every
+  server with the same file.
 - **Load:** the check of a bcrypt hash with cost 10 takes about 100 milliseconds, and each step more doubles the time. Separate threads do
   this work, on at most half of the cores, and requests of other clients do not wait for it. A correct password is not checked again for
   five minutes. During this time, jetgate stores a keyed hash of it in memory, and never the password. If more than 256 checks are waiting,
@@ -412,8 +416,12 @@ provider supports [RP-Initiated Logout](https://openid.net/specs/openid-connect-
 <form method="post" action="/.jetgate/logout"><button>Sign out</button></form>
 ```
 
-After sign-out, jetgate also rejects copies of the session cookie. Each server remembers which sessions ended on that server until it
-restarts.
+After sign-out, jetgate also rejects copies of the session cookie until the session would have expired. This remains so after a restart or
+a crash, because jetgate writes each sign-out to the file `sessions.ended` beside its certificates. In an
+[Act-as-One Cluster](cluster.md), a sign-out applies to all servers within a second. A server that was switched off receives the missed
+sign-outs when it is back.
+
+jetgate remembers up to 100,000 sign-outs at a time. If there are more, it first forgets those of the accounts with the most sign-outs.
 
 Some providers keep a separate list of permitted addresses for this purpose. Enter the same return address there. If another website links
 to this path, the visitor is asked before the session ends.
@@ -526,11 +534,14 @@ example.com {
   `/xmlrpc.php limit 10/m per client` instead.
 - **Successful logins** are not counted, regardless of how many users share an address. `per client` refers to the address: while one user
   of a shared address is over the limit, the others have to wait as well.
-- **Parallel attempts:** a request with a method other than `GET`, `HEAD` or `OPTIONS` reserves one attempt until its response is known.
-  When all attempts are reserved, further requests wait until one is released or the limit is reached. One thousand simultaneous attempts
-  are therefore limited to five. A client that disconnects before the response does not avoid the count.
-- **`GET` requests** do not wait. If many of them end with a listed status code at the same time, all are counted, and the client stays over
-  the limit until the rate has compensated for them, for one hour at most. A limit for a whole site, such as
+- **Parallel attempts:** a request with a method other than `GET`, `HEAD` or `OPTIONS` reserves one attempt until the status code of its
+  response is known. When all attempts are reserved, further requests wait until one is released or the limit is reached. One thousand
+  simultaneous attempts are therefore limited to five. A client that disconnects before the response does not avoid the count.
+- **Passwords in the `Authorization` header:** a `GET` request with `Authorization: Basic` reserves an attempt as well if the limit counts 401
+  or 403. All requests with the same password share one reservation, so the browser of a user still loads all files of a page at once.
+- **Other `GET` requests** do not wait. If many of them end with a listed status code at the same time, all are counted, and the client stays
+  over the limit until the rate has compensated for them. This takes one hour at most, or for a slower limit the time for two attempts:
+  with `10/d` about five hours. A limit for a whole site, such as
   `limit 20/m per client for 404`, therefore does not delay any page.
 - **Ranges** such as `for 400-499` are supported.
 - **Refusals by the firewall** count as well: `limit 5/m per client for 403` also turns away a client whose attacks were refused five times.
@@ -596,11 +607,14 @@ conditions about `{path}` that contain such a line.
 | Treat a path with and without a slash at the end alike | `/admin/users/` |
 | Run a script and pass on what follows its name | `/xmlrpc.php/x` runs `/xmlrpc.php` |
 
-The application receives the path as it was sent. Three consequences are visible to visitors:
+The application receives the path as it was sent. Four consequences are visible to visitors:
 
 - `/admin/*` applies to `/admin` too if an application responds there.
 - A request receives 400 if one part leads upwards for some applications only, as in `/open/..;/admin`, or if the path is still encoded after
   three rounds.
+- If only the slash at the end differs, the block for the other form counts if the path leads to it because of the slash. With
+  `location ~ ^/status$` for an application above `location / { deny all; }`, `/status` stays open, because `location /` applies to both
+  forms and the file prefers the first block. With `location /status/ { deny all; }`, `/status` is closed.
 - If two applications in one site differ only by capital letters, as `/Team/*` and `/team/*`, each one keeps its own rules.
 
 A block for exactly one path settles the question for this path. In this example, everybody may open `/team`, and the pages below it
@@ -641,6 +655,10 @@ http://10.0.0.1:2375 {
 | `{path} ~ ^/shop/` | the value matches the regular expression; `~*` does not distinguish between upper and lower case |
 | `file {file} exists` | this file exists; `folder` and `program` look for a folder and for an executable file, `exists {file}` for any of them |
 | `{cookie.session}` | the value is neither empty nor `0`; `{cookie.wp_*}` stands for any cookie whose name begins so |
+
+An expression with look-around or a backreference, such as `^/(?!api/)`, has 5 ms for each value. Ordinary values need a fraction of that. If a
+visitor sends one that takes longer, the response is 500 and the log says so: otherwise a `deny` in this block would be skipped. All other
+expressions read a value only once and have no such limit.
 
 `not` reverses a condition, for example `{method} is not POST` or `not file {file} exists`. `and` joins conditions that all have to be met.
 Paths are compared after their escapes and parts such as `..` have been resolved, so `/containers/json/../create` does not pass this filter.
@@ -848,6 +866,13 @@ keys or configuration files that every user of the machine can read or change.
 jetgate refuses to start if your configuration uses `trust` for every address, takes an `app` address from the request, uses `files`
 for a system folder such as `/etc`, or stores a password file in the site folder. When reading another server's configuration, jetgate
 reports these settings in a note.
+
+### Files of the configuration
+
+Visitors never get the files that jetgate reads as its configuration, in any language and with all files that they include. jetgate answers
+404 for them, also when a symbolic link leads there, and leaves them out of lists of folders. This holds with `guard-files off` too. A
+[drive](drive.md) does not show them, writes nothing over them, and does not move or delete a folder that contains one. It also refuses new
+files where an `include` with `*` would read them.
 
 ## Symbolic links
 

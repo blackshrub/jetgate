@@ -113,6 +113,15 @@ fn may_need_slash(pattern: &str) -> bool {
     !is_sign
 }
 
+/// Whether a pattern that looks at the end holds for any folder, like `/$`, and not for this one by its name. `path` ends with a slash that the server
+/// has added. Such a rule is about the slash, so it says nothing about a path without one.
+pub fn is_about_slash(pattern: &Pattern, path: &[u8]) -> bool {
+    let Some(before) = path.strip_suffix(b"/").and_then(|path| path.iter().rposition(|&sign| sign == b'/')) else { return false };
+    // No rule names a folder like this.
+    let is_match = |other: &str| pattern.is_match(&[&path[..=before], other.as_bytes()].concat());
+    looks_at_end(pattern.text()) && is_match("zqxj/") && is_match("zqxj/zqxj/")
+}
+
 /// Another way in which a path may be written, to be compared with the names of the blocks.
 pub struct Spelling<'a> {
     pub path: &'a [u8],
@@ -120,12 +129,15 @@ pub struct Spelling<'a> {
     pub small: &'a [u8],
     /// Capitals do not count for patterns either. Otherwise a pattern has to match one of the two as it is written.
     pub is_loose: bool,
+    /// The server has added the slash at the end.
+    pub is_added: bool,
 }
 
 impl Spelling<'_> {
     pub fn is_matched(&self, pattern: &Pattern) -> bool {
         let has_small = self.path != self.small;
-        let is_match = |pattern: &Pattern| pattern.is_match(self.path) || has_small && pattern.is_match(self.small);
+        let holds = |pattern: &Pattern, path: &[u8]| pattern.is_match(path) && !(self.is_added && is_about_slash(pattern, path));
+        let is_match = |pattern: &Pattern| holds(pattern, self.path) || has_small && holds(pattern, self.small);
         is_match(pattern) || self.is_loose && pattern.any_case().is_some_and(is_match)
     }
 }
@@ -133,6 +145,23 @@ impl Spelling<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rule_for_any_folder_is_about_the_slash() {
+        for (pattern, path, is_about) in [
+            ("/$", "/a.jpg/", true),
+            ("/$", "/", false),
+            ("^/files/.*/$", "/files/a.jpg/", true),
+            ("^/files/.*/$", "/files/2026/a.jpg/", true),
+            ("^/files/(.*/)?$", "/files/", false),
+            ("^/files/", "/files/", false),
+            ("^/admin(/|$)", "/admin/", false),
+            ("^/users/[^/]+/$", "/users/5/", false),
+            ("^/private/.+/", "/private/a/", false),
+        ] {
+            assert_eq!(is_about_slash(&Pattern::new(pattern, false).unwrap(), path.as_bytes()), is_about, "{pattern} for {path}");
+        }
+    }
 
     #[test]
     fn a_pattern_says_whether_a_slash_at_the_end_counts() {

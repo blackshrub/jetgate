@@ -7,6 +7,8 @@ use crate::pattern::Pattern;
 /// The pattern of `<DirectoryMatch>`.
 pub(super) struct Folders {
     any_case: bool,
+    /// Whether it is also about files with such a name.
+    has_files: bool,
     /// Each one starts at the root of the disk.
     ways: BTreeSet<String>,
 }
@@ -150,7 +152,12 @@ impl Folders {
             Some(way) => way.to_owned(),
             None => format!(".*{}", from_anywhere(way).unwrap_or(way)),
         };
-        (end == pattern.len()).then(|| Self { any_case, ways: ways.into_iter().map(one).collect() })
+        (end == pattern.len()).then(|| Self { any_case, has_files: false, ways: ways.into_iter().map(one).collect() })
+    }
+
+    /// For a folder with `*` in its name, which Apache compares with the names of files too.
+    pub(super) fn with_files(pattern: &str) -> Option<Self> {
+        Some(Self { has_files: true, ..Self::of(pattern)? })
     }
 
     /// Whether a sign or a class fits this sign.
@@ -223,6 +230,14 @@ impl Folders {
                 Some(rest) if known.contains(&way) => rest.to_owned(),
                 _ => format!("^{}{way}", firewall::pattern::literal(url)),
             };
+            if self.has_files {
+                let name = one.trim_end_matches('/');
+                // The start page of a folder is a file in it, so what closes all of them closes the address of the folder too.
+                let inside = name.strip_suffix("/[^/]*").map_or_else(|| name.to_owned(), |around| format!("{around}/[^/]+"));
+                narrow.push(format!("{inside}(?:/|$)"));
+                wide.push(format!("{name}(?:/|$)"));
+                continue;
+            }
             narrow.push(if one.ends_with('/') { one.clone() } else { format!("{one}.*/") });
             wide.push(one);
         }

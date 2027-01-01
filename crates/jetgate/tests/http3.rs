@@ -299,10 +299,12 @@ fn everything_works_over_http3_too() {
             assert!(client.answer(stream).body == sent);
         }
         // It is told to go on before it sends the body.
-        let stream = client.ask("POST", "/app/echo", &[("content-length", "5"), ("expect", "100-continue")], false);
+        let stream = client.ask("POST", "/app/echo", &[("content-length", "5"), ("expect", "100-continue"), ("trailer", "x-sum")], false);
         client.until(|client| client.answers[&stream].interim == ["100"]);
         client.data(stream, b"hello", true);
         assert_eq!(client.answer(stream).body, b"hello");
+        // The application does not hear of it: one that answers without it would take the body for the next request.
+        assert!(!application.saw("\r\nexpect:") && !application.saw("\r\ntrailer:"));
         // An application may answer before it has the whole body.
         let stream = client.ask("POST", "/app/early", &[], false);
         client.data(stream, b"only the start", false);
@@ -658,6 +660,23 @@ fn websockets_open_over_http3() {
         assert_eq!(client.answer(stream).body, b"HI THERE, BYE");
         assert!(application.saw("GET /upgrade HTTP/1.1\r\n") && application.saw("\r\nupgrade: websocket\r\n"));
     }
+}
+
+/// The application would take the start of the next request, which is somebody else's, for the body.
+#[test]
+fn a_websocket_over_http3_has_no_body() {
+    let application = Application::start();
+    let server = two_sites(&format!("app http://{}", application.address), "respond 200", &[], true);
+    let mut client = Client::new(&server);
+    let fields = [(":method", "CONNECT"), (":protocol", "websocket"), (":scheme", "https"), (":authority", "site.test")];
+    for length in ["0", "28"] {
+        let stream = client.start(&[&fields[..], &[(":path", "/upgrade"), ("content-length", length)]].concat(), false);
+        // H3_MESSAGE_ERROR
+        assert_eq!(client.answer(stream).reset, Some(0x10e), "{length}");
+    }
+    let other = client.get("/bytes/20");
+    assert!(client.answer(other).body == body(20));
+    assert!(!application.saw("/upgrade"));
 }
 
 #[test]

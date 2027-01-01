@@ -4,14 +4,19 @@ use crate::{
     disk::Rights,
     hash,
     record::{Entry, Node, Nodes},
+    text_of,
 };
+use aws_lc_rs::digest::{Context, SHA256};
 use std::{
     collections::BTreeSet,
     fs::{self, DirBuilder},
-    io::{ErrorKind, Result as IoResult},
+    io::{Error as IoError, ErrorKind, Read, Result as IoResult},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
 };
+
+/// Nobody has more in a file of a configuration. One with passwords may lie in a folder of somebody else.
+const MEGABYTES: u64 = 64;
 
 /// A file that is not there is no mistake here.
 fn there<T>(result: IoResult<T>, path: &Path) -> Result<Option<T>> {
@@ -40,9 +45,13 @@ pub fn look(source: &Source) -> Result<Option<(Entry, Option<Vec<u8>>)>> {
     if !found.is_file() {
         return Err(Error::NoFile(path));
     }
+    if source.is_secret && source.contents.is_none() {
+        let Some((hash, size)) = there(hash_of(&place), &path)? else { return Ok(None) };
+        return Ok(Some((Entry { path, place, link, hash, size, rights: None }, None)));
+    }
     let contents = match source.contents {
         Some(contents) => contents.to_vec(),
-        None => match there(fs::read(&place), &path)? {
+        None => match there(plain::read(&place, MEGABYTES), &path)? {
             Some(contents) => contents,
             None => return Ok(None),
         },
@@ -51,6 +60,24 @@ pub fn look(source: &Source) -> Result<Option<(Entry, Option<Vec<u8>>)>> {
     let rights = (!is_secret).then(|| Rights::of(&found));
     let entry = Entry { path, place, link, hash: hash(&contents), size: contents.len() as u64, rights };
     Ok(Some((entry, (!is_secret).then_some(contents))))
+}
+
+/// The hash and the size of a file whose contents nobody keeps. So there is never more than a part of it in memory.
+fn hash_of(place: &Path) -> IoResult<(String, u64)> {
+    let mut file = plain::open(place)?.take((MEGABYTES << 20) + 1);
+    let (mut all, mut part, mut size) = (Context::new(&SHA256), vec![0; 64 * 1024], 0);
+    loop {
+        let length = file.read(&mut part)?;
+        if length == 0 {
+            break;
+        }
+        all.update(&part[..length]);
+        size += length as u64;
+    }
+    if size > MEGABYTES << 20 {
+        return Err(IoError::new(ErrorKind::FileTooLarge, format!("it has more than {MEGABYTES} MB")));
+    }
+    Ok((text_of(all.finish()), size))
 }
 
 /// A private key, or a file with passwords, also when nobody said so.
@@ -73,7 +100,7 @@ pub fn state(place: &Path) -> Result<Option<Node>> {
     if !found.is_file() {
         return Err(Error::NoFile(place.to_owned()));
     }
-    Ok(there(fs::read(place), place)?.map(|contents| Node::File(hash(&contents), Rights::of(&found))))
+    Ok(there(plain::read(place, MEGABYTES), place)?.map(|contents| Node::File(hash(&contents), Rights::of(&found))))
 }
 
 /// The name that the new file has until it takes its place.

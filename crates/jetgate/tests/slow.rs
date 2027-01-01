@@ -4,13 +4,17 @@ mod common;
 use common::{authority::*, forms::open, origin::*, *};
 use rustls::{ClientConnection, StreamOwned};
 use std::{
+    env,
+    ffi::CString,
     fs,
     io::{BufRead, BufReader, Read, Write},
+    mem::MaybeUninit,
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     os::{fd::FromRawFd, unix::fs::PermissionsExt},
+    process::{Command, Stdio},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// A visitor who has asked for something, and does not read yet.
@@ -192,6 +196,83 @@ fn without_a_folder_it_goes_on_as_the_visitor_wants() {
     }
 }
 
+/// Runs a test again with a disk of its own for 80 MB, whose folder it returns in there. Nothing happens if nobody may have one here.
+fn small_disk(test: &str) -> Option<String> {
+    if let Ok(folder) = env::var("SMALL_DISK") {
+        return Some(folder);
+    }
+    let works =
+        |flag: &&str| Command::new("unshare").args([flag, "true"]).stderr(Stdio::null()).status().is_ok_and(|status| status.success());
+    let flag = ["-m", "-rm"].into_iter().find(works)?;
+    let folder = format!("{}/{test}-{}", env!("CARGO_TARGET_TMPDIR"), std::process::id());
+    fs::create_dir_all(&folder).unwrap();
+    let script = format!("mount -t tmpfs -o size=80m,mode=1777 none \"$SMALL_DISK\" && exec \"$0\" --exact {test}");
+    let again =
+        Command::new("unshare").args([flag, "sh", "-c", &script]).arg(env::current_exe().unwrap()).env("SMALL_DISK", &folder).output();
+    let again = again.unwrap();
+    fs::remove_dir(&folder).unwrap();
+    assert!(again.status.success(), "{}{}", String::from_utf8_lossy(&again.stdout), String::from_utf8_lossy(&again.stderr));
+    None
+}
+
+/// How many bytes are free on the disk of this folder, and how many it has.
+fn room(folder: &str) -> (u64, u64) {
+    let (folder, mut about) = (CString::new(folder).unwrap(), MaybeUninit::<libc::statvfs>::uninit());
+    // SAFETY: the name ends with a zero, and the kernel fills in the rest if it says so.
+    let about = unsafe {
+        assert_eq!(libc::statvfs(folder.as_ptr(), about.as_mut_ptr()), 0);
+        about.assume_init()
+    };
+    (about.f_bavail * about.f_frsize, about.f_blocks * about.f_frsize)
+}
+
+#[test]
+fn many_slow_visitors_leave_a_tenth_of_the_disk_free() {
+    let Some(folder) = small_disk("many_slow_visitors_leave_a_tenth_of_the_disk_free") else { return };
+    for is_upload in [false, true] {
+        let (origin, notes) = large_answers();
+        let lines = format!("app {}\nbuffer answers 100MB\nbuffer requests 100MB", origin.address);
+        let server = Server::with(&format!("temporary-files {folder}\nexample.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}"), &[]);
+        let upload = "POST / HTTP/1.1\r\nHost: example.org\r\nContent-Type: a/b\r\nContent-Length: 50000000\r\n\r\n";
+        let ask = |number| {
+            if !is_upload {
+                return visitor(&server, &format!("/length/{number}"), "");
+            }
+            let mut stream = server.connect();
+            stream.write_all(upload.as_bytes()).unwrap();
+            stream
+        };
+        let visitors: Vec<TcpStream> = (0..40).map(ask).collect();
+        // Each of them has less than the disk is looked at for, and together they have four times as much as there is. An upload that
+        // finds no room goes on to the application, and its file goes too. So what counts is the moment when the least is free.
+        let all = room(&folder).1;
+        let least = thread::scope(|scope| {
+            for mut stream in visitors.iter().filter(|_| is_upload) {
+                stream.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+                scope.spawn(move || stream.write_all(&body(7_500_000)));
+            }
+            let (start, mut least) = (Instant::now(), all);
+            while start.elapsed() < Duration::from_secs(4) {
+                least = least.min(room(&folder).0);
+                thread::sleep(Duration::from_millis(1));
+            }
+            least
+        });
+        assert!(least < all / 2, "the disk is not full, {least} of {all} bytes are free, uploads: {is_upload}");
+        assert!(least >= all / 10, "only {least} of {all} bytes are free, uploads: {is_upload}");
+        // Nobody keeps the room of those who have gone.
+        drop(visitors);
+        let start = Instant::now();
+        while room(&folder).0 < all / 10 * 9 {
+            assert!(start.elapsed() < Duration::from_secs(20), "{:?}", room(&folder));
+            thread::sleep(Duration::from_millis(50));
+        }
+        let stream = visitor(&server, "/length/last", "");
+        notes.wait("/length/last is done");
+        drop(stream);
+    }
+}
+
 /// A connection on which little is on its way at any time, as over a slow line.
 fn narrow(server: &Server) -> TcpStream {
     // SAFETY: the calls only read what is passed, and nobody else has this socket.
@@ -295,6 +376,61 @@ fn upload(server: &Server, target: &str, size: usize, has_length: bool, between:
     between();
     stream.write_all(second).unwrap();
     String::from_utf8(rest(stream)).unwrap()
+}
+
+#[test]
+fn a_copy_does_not_hold_up_a_streamed_upload() {
+    let (address, notes) = listener();
+    let (got, received) = mpsc::channel();
+    let second = Origin::new(move |head, _, stream| {
+        got.send(target(head).to_owned()).unwrap();
+        reply(stream, 200, "", b"");
+    });
+    let server = Server::answering(&format!("app {address}\nbuffer requests off\ncopy {}", second.address), None);
+    for has_length in [true, false] {
+        let target = format!("/copy/{has_length}");
+        let size = 150_000;
+        let answer = upload(&server, &target, size, has_length, || {
+            notes.wait(&format!("{target} has begun"));
+            assert_eq!(second.count(&target), 0);
+        });
+        let kind = if has_length { "with a length" } else { "chunked" };
+        assert_eq!(answer, format!("{size} bytes {kind}, true"));
+        assert_eq!(received.recv_timeout(PATIENCE).unwrap(), target);
+        let copies = second.asked(&target);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].split_once("\r\n\r\n").unwrap().1, String::from_utf8_lossy(&body(size)));
+    }
+}
+
+#[test]
+fn an_upload_that_waits_for_its_end_is_not_held_in_memory_for_its_copy() {
+    let (address, _) = listener();
+    let (got, received) = mpsc::channel();
+    let second = Origin::new(move |head, _, stream| {
+        got.send(target(head).to_owned()).unwrap();
+        reply(stream, 200, "", b"");
+    });
+    let server = Server::answering(&format!("upload 100MB\napp {address}\nbuffer requests 100MB\ncopy {}", second.address), None);
+    assert_eq!(upload(&server, "/first", 1000, true, || ()), "1000 bytes with a length, true");
+    assert_eq!(received.recv_timeout(PATIENCE).unwrap(), "/first");
+    let before = server.memory();
+    for has_length in [true, false] {
+        let target = format!("/copy/{has_length}");
+        let size = 32 << 20;
+        let answer = upload(&server, &target, size, has_length, || {
+            for _ in 0..50 {
+                let held = server.memory().saturating_sub(before);
+                assert!(held < 8 << 10, "{held} KB for the first half of an upload of {size} bytes");
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        // It is whole before the application gets it, so its length is known.
+        assert_eq!(answer, format!("{size} bytes with a length, true"));
+        assert_eq!(received.recv_timeout(PATIENCE).unwrap(), target);
+        let copies = second.asked(&target);
+        assert!(copies.len() == 1 && copies[0].split_once("\r\n\r\n").unwrap().1 == String::from_utf8_lossy(&body(size)), "another body");
+    }
 }
 
 #[test]

@@ -95,7 +95,9 @@ pub struct Shard {
 impl Page {
     /// Somebody is sending it. To take it out would not free its memory.
     fn busy(&self) -> bool {
-        Arc::strong_count(&self.stored) > 1 || Arc::strong_count(&self.stored.body) > 1
+        let body = &self.stored.body;
+        let has_readers = body.room.as_ref().is_some_and(|room| Arc::strong_count(room) > 1);
+        has_readers || Arc::strong_count(&self.stored) > 1 || Arc::strong_count(body) > 1
     }
 
     pub fn is_idle(&self, now: u64, idle: u64) -> bool {

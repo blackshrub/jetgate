@@ -7,7 +7,7 @@ const COSTS: std::ops::RangeInclusive<u32> = 4..=17;
 const LETTERS: &[u8; 64] = b"./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
 pub struct Bcrypt {
-    cost: u32,
+    pub cost: u32,
     salt: Vec<u8>,
     pub sum: Vec<u8>,
 }

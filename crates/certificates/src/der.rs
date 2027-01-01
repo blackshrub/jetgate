@@ -32,6 +32,9 @@ const ECDSA: &[u8] = &[LIST, 10, IDENTIFIER, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x
 const P256: &[u8] =
     &[LIST, 19, IDENTIFIER, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, IDENTIFIER, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 
+/// The length of a point on this curve, with the byte in front that says how it is written.
+const POINT: usize = 65;
+
 /// The key of one certificate.
 pub struct Key {
     pair: EcdsaKeyPair,
@@ -53,7 +56,7 @@ impl Key {
     }
 
     pub fn public(&self) -> Vec<u8> {
-        element(LIST, &[P256, &element(BITS, &[&[0], self.pair.public_key().as_ref()])])
+        public(self.pair.public_key().as_ref())
     }
 
     /// The content with its signature behind it.
@@ -88,19 +91,7 @@ impl Key {
         rand::fill(&mut serial).map_err(|_| "The system gave no random numbers for a certificate.")?;
         // Positive, and without a zero in front.
         serial[0] = serial[0] & 0x3f | 0x40;
-        self.sign(&element(
-            LIST,
-            &[
-                &[0xa0, 3, INTEGER, 1, 2],
-                &element(INTEGER, &[&serial]),
-                ECDSA,
-                issuer,
-                &element(LIST, &[&time(from), &time(until)]),
-                subject,
-                public,
-                &element(0xa3, &[&element(LIST, extensions)]),
-            ],
-        ))
+        self.sign(&content(&serial, [issuer, subject], public, [from, until], extensions))
     }
 
     /// The certificate that proves to the issuer over TLS that this server is the one of the name (RFC 8737).
@@ -108,6 +99,49 @@ impl Key {
         let digest = element(BYTES, &[digest(&SHA256, authorization.as_bytes()).as_ref()]);
         self.sign_itself(name, &extension(ACME_IDENTIFIER, true, &digest), now)
     }
+}
+
+/// A public key on the curve P-256.
+fn public(point: &[u8]) -> Vec<u8> {
+    element(LIST, &[P256, &element(BITS, &[&[0], point])])
+}
+
+/// All of a certificate that is signed.
+fn content(serial: &[u8], [issuer, subject]: [&[u8]; 2], public: &[u8], [from, until]: [u64; 2], extensions: &[&[u8]]) -> Vec<u8> {
+    element(
+        LIST,
+        &[
+            &[0xa0, 3, INTEGER, 1, 2],
+            &element(INTEGER, &[serial]),
+            ECDSA,
+            issuer,
+            &element(LIST, &[&time(from), &time(until)]),
+            subject,
+            public,
+            &element(0xa3, &[&element(LIST, extensions)]),
+        ],
+    )
+}
+
+/// Whether this is, byte for byte, what a key of ours writes about itself with this name and these extensions, which may depend on the
+/// key. A certificate in any other form may mean something else to another program than to the reader in this file.
+pub fn is_vouched<const N: usize>(der: &[u8], name: &[u8], extensions: impl Fn(&[u8]) -> [Vec<u8>; N]) -> bool {
+    let again = || {
+        let about = Certificate::read(der)?;
+        let mut whole = Reader(Reader(der).take(LIST)?);
+        let mut signed = Reader(whole.take(LIST)?);
+        whole.take(LIST)?;
+        signed.take(0xa0)?;
+        signed.take(INTEGER)?;
+        // The way of signing, the authority, the dates and the owner.
+        (0..4).try_for_each(|_| signed.take(LIST).map(drop))?;
+        let key = signed.take(LIST)?;
+        let key = public(&key[key.len().checked_sub(POINT)?..]);
+        let extensions = extensions(&key);
+        let content = content(&about.serial, [name, name], &key, [about.from, about.until], &extensions.each_ref().map(|one| &**one));
+        Some(element(LIST, &[&content, ECDSA, &element(BITS, &[whole.take(BITS)?])]))
+    };
+    again().is_some_and(|again| again == der)
 }
 
 /// The name of an authority or of the owner of a certificate, with nothing but the common name.
