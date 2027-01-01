@@ -26,6 +26,7 @@ use config::{
 use firewall::{engine::Purpose, memory::network, transform::url_decode};
 use std::{
     cell::{Cell, OnceCell, RefCell},
+    collections::VecDeque,
     hash::{BuildHasher, Hasher, RandomState},
     io::Write,
     mem,
@@ -569,13 +570,20 @@ pub fn host(name: &[u8]) -> Vec<u8> {
     bare(name).to_ascii_lowercase()
 }
 
+/// Limits shared by the whole page, including parts that ask for other parts.
+pub struct Parts {
+    /// So many more parts may be fetched for this visitor.
+    pub left: Cell<u32>,
+    /// Tasks fetching a part or waiting to do so, in order of arrival.
+    pub order: RefCell<VecDeque<u32>>,
+}
+
 /// What a part of a page knows of the pages around it.
 #[derive(Clone)]
 pub struct Within {
     /// So many pages are around it.
     pub deep: u8,
-    /// So many parts may still be fetched for the visitor, for all these pages together.
-    pub left: Rc<Cell<u32>>,
+    pub parts: Rc<Parts>,
     /// A local file shares its variables with the page even when its output is captured.
     pub variables: Option<Rc<RefCell<includes::Variables>>>,
 }

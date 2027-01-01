@@ -667,6 +667,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Reliability and HTTP
 
+- [Includes](docs/applications.md#includes) now fetch at most eight parts at once for the whole page. A replacement block or an
+  application response that included more parts could take the total above eight.
 - The [alerts library](docs/metrics.md#recommended-alerts) used to shorten a command after 300 characters. A command such as
   `tail` with a long file name now appears in full if it fits in the message. Email carries even a long list of commands without
   exceeding the line limit of SMTP.

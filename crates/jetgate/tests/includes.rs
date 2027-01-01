@@ -147,6 +147,42 @@ fn a_page_that_waits_for_a_part_sees_what_the_fallback_sets() {
 }
 
 #[test]
+fn a_nested_page_and_a_fallback_share_the_limit_of_eight_parts() {
+    use std::sync::{Condvar, Mutex};
+    let cards: String = (1..=8).map(|n| format!(r#"<!--#include virtual="/card/{n}" -->"#)).collect();
+    let fallback = format!(r#"<!--#block name="alt" -->{cards}<!--#endblock --><!--#include virtual="/empty" stub="alt" -->"#);
+    let last = r#"<!--#include virtual="/card/9" -->"#;
+    let wait = r#"<!--#include virtual="/card/9" wait="yes" -->"#;
+    for text in [format!(r#"<!--#include virtual="/catalog" -->{last}"#), format!("{fallback}{last}"), format!("{fallback}{wait}")] {
+        let list = cards.clone();
+        let catalog = Origin::new(move |head, _, stream| {
+            reply(stream, 200, HTML, if target(head) == "/empty" { b"" } else { list.as_bytes() });
+        });
+        // The first eight start together. A ninth concurrent request would have to go to the backup.
+        let (arrivals, ready) = (Mutex::new(0), Condvar::new());
+        let primary = Origin::new(move |head, _, stream| {
+            let mut count = arrivals.lock().unwrap();
+            *count += 1;
+            ready.notify_all();
+            let (count, _) = ready.wait_timeout_while(count, PATIENCE, |n| *n < 8).unwrap();
+            assert!(*count >= 8);
+            drop(count);
+            reply(stream, 200, HTML, target(head).strip_prefix("/card/").unwrap().as_bytes());
+        });
+        let backup = Origin::new(|_, _, stream| reply(stream, 200, HTML, b"X"));
+        let config = format!(
+            "example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles www\nincludes on\n\
+             /catalog {{\napp {0}\nincludes responses on\n}}\n/empty {{ app {0} }}\n/card/* {{ app cards }}\n}}\n\
+             group cards {{\n{1} limit 8\n{2} backup\n}}\n",
+            catalog.address, primary.address, backup.address
+        );
+        let server = Server::with(&config, &[("www/index.html", &text)]);
+        assert_eq!(page(&server, "/index.html", ""), "123456789", "{text}");
+        assert!(backup.seen.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn parts_of_applications_are_fetched_together_and_keep_their_order() {
     let origin = application();
     let parts: String = (0..6).map(|n| format!("{n}<!--#include virtual=\"/app/slow?{n}\" -->")).collect();

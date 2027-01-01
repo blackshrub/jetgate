@@ -462,8 +462,8 @@ encode `<` in the text of their users, because a comment in such a text would be
   `DOCUMENT_NAME` and `de` for `arg_lang`. The outer page still reads `index.html` and `en`.
 - An application response reads the variables in effect at the instruction that included it. A later change on the outer page does
   not affect the response. Changes in the response stay local to it.
-- jetgate fetches up to eight parts from applications at the same time and sends them in the order of the page. What stands before the first
-  of them reaches the browser at once.
+- jetgate fetches up to eight parts from applications at the same time for one request. Parts inside another response and parts in a
+  replacement block share that limit. The browser receives the parts in page order and gets the text before the first part at once.
 - A page shows its visitor only what the visitor may open: `deny`, `login` and `ask` also apply to included addresses. A path with
   `internal` can be included and not be opened.
 - If a part is unavailable, the log names the page, the part and the reason. Without a `stub` or an error message, the part leaves a gap.

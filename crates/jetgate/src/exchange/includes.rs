@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     clock, http,
-    known::{Carried, Known, Visitor, Within},
+    known::{Carried, Known, Parts, Visitor, Within},
     part::Text,
     route::{self, Next},
     runtime::{Bell, here},
@@ -67,10 +67,17 @@ pub async fn send(client: &mut Client<'_>, known: &mut Known<'_>, text: &[u8], m
     }
     // Nobody knows how long it gets, and what the visitor wanted of it has been decided.
     (sender.range, sender.at) = (0..u64::MAX, 0);
-    let within = known.within.clone().unwrap_or_else(|| Within { deep: 0, left: Rc::new(Cell::new(MOST)), variables: None });
+    let within = match known.within.clone() {
+        Some(within) => {
+            // The complete response is here. Leave room for the parts it asks for.
+            within.parts.finish(here().current());
+            within
+        }
+        None => Within { deep: 0, parts: Rc::new(Parts { left: Cell::new(MOST), order: RefCell::default() }), variables: None },
+    };
     let (path, deep) = (known.path().to_vec(), within.deep);
     let mut walk =
-        Walk { client, known, sender, left: within.left, ready: Vec::new(), pieces: VecDeque::new(), head: None, compared: Cell::new(0) };
+        Walk { client, known, sender, parts: within.parts, ready: Vec::new(), pieces: VecDeque::new(), head: None, compared: Cell::new(0) };
     let variables = within.variables.as_deref().map(RefCell::take).unwrap_or_default();
     let variables = walk.page(Source { file: None, text, path: &path, modified, deep }, variables).await?;
     if let Some(shared) = within.variables {
@@ -129,6 +136,48 @@ struct Stub<'s> {
     deep: u8,
 }
 
+/// The first eight tasks may fetch their parts. The others wait in the same line, even in
+/// a fallback block or in a page that an application has sent.
+struct Place {
+    task: u32,
+    parts: Rc<Parts>,
+}
+
+impl Place {
+    async fn enter(&self, errand: &Errand) -> bool {
+        self.parts.order.borrow_mut().push_back(self.task);
+        std::future::poll_fn(|_| {
+            if errand.is_unwanted.get() {
+                Poll::Ready(false)
+            } else if self.parts.order.borrow().iter().take(AT_ONCE).any(|&task| task == self.task) {
+                Poll::Ready(true)
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
+
+impl Parts {
+    fn finish(&self, task: u32) {
+        let mut order = self.order.borrow_mut();
+        let Some(at) = order.iter().position(|&id| id == task) else { return };
+        order.remove(at);
+        if at < AT_ONCE
+            && let Some(&next) = order.get(AT_ONCE - 1)
+        {
+            here().wake(next);
+        }
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.parts.finish(self.task);
+    }
+}
+
 /// A part that another task fetches.
 #[derive(Default)]
 struct Errand {
@@ -170,7 +219,7 @@ struct Walk<'a, 'c, 's> {
     client: &'a mut Client<'c>,
     known: &'a mut Known<'s>,
     sender: Sender,
-    left: Rc<Cell<u32>>,
+    parts: Rc<Parts>,
     /// Is sent next.
     ready: Vec<u8>,
     pieces: VecDeque<Piece<'s>>,
@@ -218,7 +267,7 @@ impl<'s> Walk<'_, '_, 's> {
     }
 
     async fn include(&mut self, page: &mut Page<'_>, own: &Source<'_, 's>, wish: Wish) -> io::Result<()> {
-        let left = self.left.get();
+        let left = self.parts.left.get();
         let limit = match () {
             () if own.deep >= DEEPEST => Some("pages include each other more than 10 deep, as when a page includes itself"),
             () if left == 0 => Some("one request led to more than 500 parts, and the rest is left out"),
@@ -228,12 +277,12 @@ impl<'s> Walk<'_, '_, 's> {
             self.fail(own.path, why, page.mistake());
             return Ok(());
         }
-        self.left.set(left.saturating_sub(1));
+        self.parts.left.set(left.saturating_sub(1));
         let target = address(own.path, &wish.target);
         let known = &*self.known;
         let head = self.head.get_or_insert_with(|| Rc::new(beside::for_part(known))).clone();
         let mut asked = Known::nothing(known.setup, known.visitor, known.site);
-        let within = Within { deep: own.deep + 1, left: self.left.clone(), variables: None };
+        let within = Within { deep: own.deep + 1, parts: self.parts.clone(), variables: None };
         let next = begin(&mut asked, &head, known.carried(), within.clone(), &target);
 
         // What lies here is read at once, and in the order of the page.
@@ -413,6 +462,10 @@ async fn fetch(
     target: Vec<u8>,
     errand: Rc<Errand>,
 ) {
+    let place = Place { task: here().current(), parts: within.parts.clone() };
+    if !place.enter(&errand).await {
+        return;
+    }
     let mut plan = Plan::new(&setup, &visitor, &setup.config().sites[site], Next::Drop);
     plan.next = begin(&mut plan.known, &head, carried, within, &target);
     let mut aside = Aside::for_page(LONGEST_PART);
