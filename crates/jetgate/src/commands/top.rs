@@ -123,7 +123,7 @@ pub fn top(asked: &mut Asked) -> bool {
             thread::sleep(FIRST);
         }
         if is_due {
-            samples.push_back(Sample::of(&server)?);
+            Sample::of(&server)?.record(&mut samples);
         }
         while samples.len() > 2 && samples[1].at.elapsed() >= WINDOW {
             samples.pop_front();
@@ -134,7 +134,47 @@ pub fn top(asked: &mut Asked) -> bool {
     true
 }
 
+impl Site {
+    fn restarted(&self, before: &Self) -> bool {
+        // A site removed and added again starts all of its counters at zero. Busy is a gauge.
+        self.answers < before.answers
+            || self.failed < before.failed
+            || self.refused < before.refused
+            || self.sent < before.sent
+            || self.time < before.time
+            || self.steps.iter().zip(&before.steps).any(|(new, old)| new < old)
+    }
+}
+
+impl Service {
+    const COUNTERS: [fn(&Service) -> u64; 5] = [|one| one.all, |one| one.failed, |one| one.refused, |one| one.received, |one| one.sent];
+
+    fn restarted(&self, before: &Self) -> bool {
+        Self::COUNTERS.iter().any(|of| of(self) < of(before))
+    }
+}
+
 impl Sample {
+    /// Forget the earlier counters as soon as a site or service starts over. By the end of the ten seconds
+    /// the new count may have caught up with the old one.
+    fn record(self, samples: &mut VecDeque<Self>) {
+        for (name, site) in &self.sites {
+            if samples.back().and_then(|last| last.sites.get(name)).is_none_or(|old| site.restarted(old)) {
+                for earlier in samples.iter_mut() {
+                    earlier.sites.remove(name);
+                }
+            }
+        }
+        for (name, service) in &self.services {
+            if samples.back().and_then(|last| last.services.get(name)).is_none_or(|old| service.restarted(old)) {
+                for earlier in samples.iter_mut() {
+                    earlier.services.remove(name);
+                }
+            }
+        }
+        samples.push_back(self);
+    }
+
     fn of(server: &Server) -> Result<Self, String> {
         let text = server.ask("top").map_err(|e| format!("The server has ended or does not answer: {e}"))??;
         let at = Instant::now();
@@ -184,15 +224,8 @@ impl Sample {
 
 impl<'s> Row<'s> {
     fn new(name: &'s str, before: &Site, now: &Site, seconds: f64) -> Self {
-        // A site removed and added again starts all of its counters at zero. Busy is a gauge.
-        let reset = now.answers < before.answers
-            || now.failed < before.failed
-            || now.refused < before.refused
-            || now.sent < before.sent
-            || now.time < before.time
-            || now.steps.iter().zip(&before.steps).any(|(new, old)| new < old);
         let empty = Site::default();
-        let before = if reset { &empty } else { before };
+        let before = if now.restarted(before) { &empty } else { before };
         let more = |of: fn(&Site) -> u64| of(now).saturating_sub(of(before));
         let earlier = before.steps.iter().chain(std::iter::repeat(&0));
         let steps: Vec<u64> = now.steps.iter().zip(earlier).map(|(now, before)| now.saturating_sub(*before)).collect();
@@ -219,10 +252,8 @@ impl<'s> Row<'s> {
 
 impl<'s> Flow<'s> {
     fn new(name: &'s str, before: &Service, now: &Service, seconds: f64) -> Self {
-        let counters: [fn(&Service) -> u64; 5] = [|one| one.all, |one| one.failed, |one| one.refused, |one| one.received, |one| one.sent];
-        // One that was removed and added again starts at zero.
-        let is_reset = counters.iter().any(|of| of(now) < of(before));
-        let [new, failed, refused, received, sent] = counters.map(|of| of(now) - if is_reset { 0 } else { of(before) });
+        let is_reset = now.restarted(before);
+        let [new, failed, refused, received, sent] = Service::COUNTERS.map(|of| of(now) - if is_reset { 0 } else { of(before) });
         let each = |number: u64| number as f64 / seconds;
         Self { name, open: now.open, new, failed, refused, rate: each(new), received: each(received), sent: each(sent) }
     }
@@ -594,6 +625,35 @@ fn a_service_counts_what_has_come_since_the_first_look() {
     // It was removed and added again.
     let flow = Flow::new("tcp://:3306", &now, &before, 2.0);
     assert_eq!((flow.new, flow.failed, flow.received), (10, 1, 2000.0));
+}
+
+#[test]
+fn top_remembers_a_restart_even_after_the_new_count_catches_up() {
+    let mut samples = VecDeque::new();
+    let start = Instant::now();
+    for (second, count) in [(0, 10), (1, 0), (2, 1), (10, 12)] {
+        // The site is absent from one sample. The service starts again with its counters at zero.
+        let mut sites = BTreeMap::new();
+        sites.insert("other".to_owned(), Site { answers: 20 + second, ..Site::default() });
+        if second != 1 {
+            sites.insert("shop".to_owned(), Site { answers: count, ..Site::default() });
+        }
+        Sample {
+            at: start + Duration::from_secs(second),
+            connections: 0,
+            is_accepted: true,
+            certificates: Vec::new(),
+            applications: Vec::new(),
+            sites,
+            services: BTreeMap::from([("db".to_owned(), Service { all: count, ..Service::default() })]),
+            refusals: String::new(),
+        }
+        .record(&mut samples);
+    }
+    let picture = Picture::new(&samples[0], &samples[3]);
+    assert_eq!((picture.rows[0].name, picture.rows[0].answers, picture.rows[0].rate), ("shop", 12, 1.2));
+    assert_eq!((picture.rows[1].name, picture.rows[1].answers), ("other", 10));
+    assert_eq!((picture.flows[0].new, picture.flows[0].rate), (12, 1.2));
 }
 
 #[test]

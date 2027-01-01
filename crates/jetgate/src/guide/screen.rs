@@ -72,6 +72,29 @@ enum Key {
     Other,
 }
 
+/// A read may end in the middle of an arrow key or contain the next key as well.
+#[derive(Default)]
+enum Prefix {
+    #[default]
+    None,
+    Escape,
+    Sequence,
+}
+
+impl Prefix {
+    fn quit(&mut self, keys: &[u8]) -> bool {
+        for &key in keys {
+            *self = match (&*self, key) {
+                (_, 3 | 4) | (Self::None, b'q') => return true,
+                (_, 0x1b) => Self::Escape,
+                (Self::Escape, b'[' | b'O') | (Self::Sequence, b' '..=b'?') => Self::Sequence,
+                _ => Self::None,
+            };
+        }
+        keys.is_empty()
+    }
+}
+
 /// A terminal that gives each key at once. It gets its old state back at the end.
 struct Raw(RawFd, libc::termios);
 
@@ -549,6 +572,7 @@ impl Screen {
         let held = Held::new();
         let _raw = Raw::new(keys);
         let _whole = Whole::new();
+        let mut prefix = Prefix::default();
         let (mut next, mut shown) = (Instant::now(), (0, 0));
         while !held.has_come() {
             let (size, is_due) = (self.size(), Instant::now() >= next);
@@ -568,8 +592,7 @@ impl Screen {
             if unsafe { libc::poll(&raw mut poll, 1, time) } > 0 {
                 let mut bytes = [0; 32];
                 let length = keys.read(&mut bytes).unwrap_or(0);
-                // An arrow or another key with a name begins with this sign.
-                if length == 0 || bytes[0] != 0x1b && bytes[..length].iter().any(|byte| matches!(byte, 3 | 4 | b'q')) {
+                if prefix.quit(&bytes[..length]) {
                     break;
                 }
             }
@@ -647,6 +670,19 @@ mod tests {
         assert!(rows.iter().all(|row| row.tick == Tick::Off));
         pick(&mut rows, b"a\n", twins);
         assert!(rows[0].tick == Tick::On && rows[1].tick == Tick::Off && rows[2].tick == Tick::On);
+    }
+
+    #[test]
+    fn quit_after_an_arrow_works_in_the_same_read_and_across_reads() {
+        for keys in [b"\x1b[Aq".as_slice(), b"\x1b[B\x03", b"\x1b[1;2C\x04"] {
+            for at in 1..keys.len() {
+                let mut prefix = Prefix::default();
+                assert!(!prefix.quit(&keys[..at]));
+                assert!(prefix.quit(&keys[at..]));
+            }
+            assert!(Prefix::default().quit(keys));
+        }
+        assert!(!Prefix::default().quit(b"\x1bOq"));
     }
 
     #[test]

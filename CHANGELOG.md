@@ -547,6 +547,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - [`jetgate top`](docs/running.md#all-sites-at-a-glance) shows current problems, errors and response times for the busiest sites,
   and the most recent rejected requests. TCP and UDP services appear with their open connections, new connections per second and traffic.
   The error message reports how many connections failed to reach an application, even when no new connections opened.
+  When a site or service starts over, the display keeps its new count even if it passes the old count within ten seconds.
+  Pressing `q` or Ctrl+C just after an arrow key now closes the display.
 
 ### When somebody is refused
 

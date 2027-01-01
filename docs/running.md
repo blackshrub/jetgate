@@ -27,7 +27,9 @@ sites with errors and certificate issues. Below that, you can see requests per s
 The "Errors" column counts connections that failed to reach an application during the interval, even if they opened earlier.
 "Refused" counts clients that an access rule kept out.
 Each recent refusal includes a reference number for `jetgate why`. The display covers the last 10 seconds and refreshes every second.
-Press `q` to quit.
+If a refresh shows that a site or service has disappeared or its counters have started over, `top` counts only the new
+requests or connections for it.
+Press `q` or Ctrl+C to quit.
 
 No configuration is required. jetgate counts the requests of sites only while you monitor it. Use `jetgate top --once` for a single snapshot
 or `--json` for the same data in JSON. Both return exit code 0 when all checks pass and 1 otherwise.
