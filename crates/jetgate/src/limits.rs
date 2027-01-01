@@ -1,12 +1,15 @@
 //! Counts requests and connections, for all workers together. The servers of a cluster count requests together as well.
 use cluster::Secret;
-use config::model;
+use config::model::{self, Rate};
 use std::{
     cmp::Reverse,
     collections::{HashMap, hash_map::Entry},
     hash::{BuildHasher, RandomState},
     mem,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
     time::Duration,
 };
 
@@ -15,7 +18,7 @@ const SHARDS: usize = 64;
 const MANY: usize = 2048;
 /// No more than this many stay after that, which makes half a million for a counter.
 const MOST: usize = 8192;
-/// Whoever had many bad ends at once pays for all of them, but not longer than this many seconds.
+/// Whoever had many bad ends at once pays for all of them, but not longer than this many seconds if the limit then lets somebody through.
 const LONGEST: u64 = 3600;
 /// This bit of [`Seen::fresh`] says that the key is on the list of its shard.
 const LISTED: u32 = 1 << 31;
@@ -61,8 +64,10 @@ struct Shard {
 pub struct Counter {
     shards: Vec<Mutex<Shard>>,
     keys: RandomState,
-    /// Thousandths of a request in a second. Zero: it counts connections.
-    rate: u64,
+    /// None: it counts connections.
+    rate: Option<Rate>,
+    /// The largest burst of the lines that use it now.
+    burst: AtomicU32,
     /// With this, a key has the same number on every server of the cluster.
     shared: Option<Secret>,
 }
@@ -140,13 +145,18 @@ impl Drop for Attempt<'_> {
 }
 
 impl Counter {
-    pub fn new(rate: u64) -> Self {
+    pub fn new(rate: Option<Rate>, burst: u32) -> Self {
         let shard = |_| Mutex::new(Shard { seen: HashMap::new(), tried: HashMap::new(), many: MANY, tell: Vec::new() });
-        Self { shards: (0..SHARDS).map(shard).collect(), keys: RandomState::new(), rate, shared: None }
+        Self { shards: (0..SHARDS).map(shard).collect(), keys: RandomState::new(), rate, burst: burst.into(), shared: None }
     }
 
     pub fn counts_connections(&self) -> bool {
-        self.rate == 0
+        self.rate.is_none()
+    }
+
+    /// It goes on with a new configuration.
+    pub fn allow(&self, burst: u32) {
+        self.burst.store(burst, Relaxed);
     }
 
     /// Whether anybody is in it.
@@ -168,7 +178,7 @@ impl Counter {
 
     /// So much of a count is forgiven by now.
     fn forgiven(&self, seen: &Seen, now: u64) -> u64 {
-        now.saturating_sub(seen.last) * self.rate / 1000
+        self.rate.map_or(0, |rate| rate.forgives(now.saturating_sub(seen.last)))
     }
 
     /// Forgets old keys if there are many. One on the list stays until the other servers have heard of it. One with less than that is not
@@ -197,8 +207,9 @@ impl Counter {
     /// So many more count that came at this time.
     fn raise(&self, known: &mut Seen, by: u32, came: u64) {
         let left = known.count.saturating_sub(self.forgiven(known, came));
-        // With a large burst more may be left already than an hour makes up for, and that is never lowered.
-        let most = (self.rate * LONGEST).max(1000).max(left);
+        // A slow rate makes up for less in an hour than a limit lets through. One more than that is what nobody gets past.
+        let enough = (u64::from(self.burst.load(Relaxed)) + 1) * 1000;
+        let most = self.rate.map_or(0, |rate| rate.forgives(LONGEST * 1000)).max(enough).max(left);
         (known.last, known.count) = (known.last.max(came), (left + u64::from(by) * 1000).min(most));
     }
 
@@ -219,7 +230,7 @@ impl Counter {
         }
         match before.saturating_sub(u64::from(burst - waiting.min(burst)) * 1000) {
             0 => Verdict::Pass,
-            over => Verdict::Wait(Duration::from_millis(over * 1000 / self.rate)),
+            over => Verdict::Wait(Duration::from_millis(self.rate.map_or(0, |rate| rate.takes(over)))),
         }
     }
 
@@ -310,8 +321,8 @@ impl Counter {
 
 /// What the servers of a cluster tell each other. Connections are not among it: each server counts its own.
 impl Counter {
-    pub fn shared(rate: u64, secret: Secret) -> Self {
-        Self { shared: Some(secret), ..Self::new(rate) }
+    pub fn shared(rate: Option<Rate>, burst: u32, secret: Secret) -> Self {
+        Self { shared: Some(secret), ..Self::new(rate, burst) }
     }
 
     /// Takes out what the other servers have to hear: the number of each key, and how many more were counted here. This has to be called
@@ -385,9 +396,49 @@ mod tests {
         }
     }
 
+    fn of(requests: u32, seconds: u32, burst: u32) -> Counter {
+        Counter::new(Rate::new(requests, seconds), burst)
+    }
+
+    /// One in an hour is less than a thousandth in a second.
+    #[test]
+    fn a_slow_rate_is_kept_exactly() {
+        for (requests, seconds) in [(3, 86400), (1, 3600), (10, 86400), (7, 86400), (100, 86400), (5, 60)] {
+            let counter = of(requests, seconds, requests);
+            // Somebody who asks all the time, for thirty days.
+            let asked = (0..30 * 86400).step_by(10).map(|second| counter.request(b"a", requests, 0, second * 1000));
+            let passed = asked.filter(|one| *one == Verdict::Pass).count() as f64;
+            let wanted = f64::from(requests) * (1.0 + 30.0 * 86400.0 / f64::from(seconds));
+            assert!((wanted * 0.99..=wanted + 1.0).contains(&passed), "{requests} in {seconds} s: {passed} of {wanted}");
+        }
+    }
+
+    #[test]
+    fn a_limit_gets_to_its_burst_however_slow_it_is() {
+        for (requests, seconds, burst) in [(10, 86400, 10), (500, 86400, 500), (1, 3600, 5), (10, 3600, 50), (1, 86400, 1)] {
+            let counter = of(requests, seconds, burst);
+            let key = counter.number(b"a");
+            let guesses = |now| {
+                let is_let_in = |_: &i32| counter.attempt(key, burst, Claim::Place, now) == Verdict::Pass;
+                (0..1000).take_while(is_let_in).inspect(|_| counter.end(key, true, Claim::Place, now)).count()
+            };
+            assert_eq!(guesses(0), burst as usize, "{requests} in {seconds} s");
+            let each = u64::from(seconds) * 1000 / u64::from(requests);
+            let later = [each - each / 100, each * 2 + each / 100].map(guesses);
+            assert_eq!(later, [0, 2.min(burst as usize)], "{requests} in {seconds} s");
+            // In a cluster the others hear of it, with the same result.
+            let [first, second] = both(requests, seconds, burst);
+            (0..burst).for_each(|_| first.end(key, true, Claim::Nothing, 0));
+            tell(&first, &second, 0);
+            assert_eq!(second.attempt(key, burst, Claim::Place, 0), Verdict::Refuse, "{requests} in {seconds} s");
+            second.add(second.number(b"b"), burst + 1, 0);
+            assert_eq!(second.request(b"b", burst, 0, 0), Verdict::Refuse, "{requests} in {seconds} s");
+        }
+    }
+
     #[test]
     fn keeps_a_rate() {
-        let counter = Counter::new(10_000);
+        let counter = of(10, 1, 3);
         // Two over the rate pass at once, one waits, and one is too much.
         let all: Vec<Verdict> = (0..5).map(|_| counter.request(b"a", 3, 1, 1000)).collect();
         assert_eq!(all, [Verdict::Pass, Verdict::Pass, Verdict::Pass, Verdict::Wait(Duration::from_millis(100)), Verdict::Refuse]);
@@ -397,7 +448,7 @@ mod tests {
 
     #[test]
     fn requests_with_the_same_password_share_a_place() {
-        let counter = Counter::new(84);
+        let counter = of(5, 60, 5);
         let (key, passwords) = (counter.number(b"a"), [&b"1"[..], b"2", b"3"].map(|password| counter.password(&[password])));
         let attempt = |hold| counter.attempt(key, 2, hold, 0);
         // A page with many pictures needs one place, however many of them come at once.
@@ -417,7 +468,7 @@ mod tests {
 
     #[test]
     fn counts_bad_ends() {
-        let (counter, minute) = (Counter::new(84), 60_000);
+        let (counter, minute) = (of(5, 60, 5), 60_000);
         let key = counter.number(b"a");
         // Good ones cost nothing, however many there are.
         for _ in 0..100 {
@@ -442,7 +493,7 @@ mod tests {
 
     #[test]
     fn counts_connections() {
-        let counter = Counter::new(0);
+        let counter = Counter::new(None, 2);
         let first = counter.enter(b"a", 2);
         assert!(first.is_some() && counter.enter(b"a", 2).is_some() && counter.enter(b"a", 2).is_none());
         counter.leave(first.unwrap());
@@ -452,7 +503,7 @@ mod tests {
     #[test]
     fn forgets_old_keys() {
         // With a burst of 100 nobody hears of a single request, and that is no reason to keep it.
-        for (counter, burst) in [(Counter::new(1000), 5), (Counter::shared(1000, secret("a", 1)), 100)] {
+        for (counter, burst) in [(of(1, 1, 5), 5), (Counter::shared(Rate::new(1, 1), 100, secret("a", 1)), 100)] {
             for n in 0..1_000_000u32 {
                 counter.request(&n.to_le_bytes(), burst, 0, u64::from(n));
             }
@@ -460,7 +511,7 @@ mod tests {
             assert!(kept < SHARDS * MANY * 2, "{kept}");
         }
         // Those that the other servers have to hear of wait for it.
-        let (counter, mut told) = (Counter::shared(1000, secret("a", 1)), Vec::new());
+        let (counter, mut told) = (Counter::shared(Rate::new(1, 1), 5, secret("a", 1)), Vec::new());
         for n in 0..200_000u32 {
             counter.request(&n.to_le_bytes(), 5, 0, u64::from(n));
         }
@@ -472,7 +523,7 @@ mod tests {
     #[test]
     fn invented_keys_take_only_so_much_memory() {
         // One in a minute, so that nothing is forgiven while they come.
-        let counter = Counter::new(17);
+        let counter = of(1, 60, 4);
         let known = || counter.request(b"known", 4, 0, 0);
         assert_eq!([(); 6].map(|()| known()).last(), Some(&Verdict::Refuse));
         for n in 0..2_000_000u32 {
@@ -488,8 +539,8 @@ mod tests {
     }
 
     /// The same counter on two servers.
-    fn both(rate: u64) -> [Counter; 2] {
-        [1, 2].map(|own| Counter::shared(rate, secret("a", own)))
+    fn both(requests: u32, seconds: u32, burst: u32) -> [Counter; 2] {
+        [1, 2].map(|own| Counter::shared(Rate::new(requests, seconds), burst, secret("a", own)))
     }
 
     /// Returns how many the one has told the other for each key.
@@ -502,14 +553,14 @@ mod tests {
 
     #[test]
     fn a_key_has_one_number_in_a_cluster() {
-        let [first, second] = both(1000);
+        let [first, second] = both(1, 1, 5);
         assert_eq!(first.number(b"a"), second.number(b"a"));
-        assert_ne!(first.number(b"a"), Counter::shared(1000, secret("b", 1)).number(b"a"));
+        assert_ne!(first.number(b"a"), Counter::shared(Rate::new(1, 1), 1, secret("b", 1)).number(b"a"));
     }
 
     #[test]
     fn two_servers_count_like_one() {
-        let ([first, second], alone, mut now) = (both(1000), Counter::new(1000), 0);
+        let ([first, second], alone, mut now) = (both(1, 1, 9), of(1, 1, 9), 0);
         for n in 0..10_000u64 {
             // More than the rate allows, and all is forgiven in the pauses.
             now += if n % 500 == 0 { 60_000 } else { n * 7919 % 1500 };
@@ -521,7 +572,7 @@ mod tests {
 
     #[test]
     fn a_tenth_of_the_burst_is_told_at_a_time() {
-        let [first, second] = both(1000);
+        let [first, second] = both(1, 1, 5);
         let mut passed = 0;
         for _ in 0..100 {
             for (here, there) in [(&first, &second), (&second, &first)] {
@@ -540,7 +591,7 @@ mod tests {
 
     #[test]
     fn bad_ends_count_on_all_servers() {
-        let [first, second] = both(84);
+        let [first, second] = both(5, 60, 5);
         let key = first.number(b"a");
         for _ in 0..5 {
             assert_eq!(second.attempt(key, 5, Claim::Nothing, 0), Verdict::Pass);
@@ -553,7 +604,7 @@ mod tests {
 
     #[test]
     fn a_busy_shard_can_use_the_space_of_an_idle_one_on_reconnection() {
-        let [counter, other] = both(1000);
+        let [counter, other] = both(1, 1, 5);
         for (key, count) in [(0, 8), (64, 7), (128, 6), (192, 5), (1, 1)] {
             counter.add(key, count, 1000);
         }
@@ -571,7 +622,7 @@ mod tests {
 
     #[test]
     fn who_was_away_learns_what_is_left() {
-        let [first, second] = both(1000);
+        let [first, second] = both(1, 1, 5);
         let key = first.number(b"a");
         // The second one has missed five bad ends, and has counted two of its own.
         (0..5).for_each(|_| first.end(key, true, Claim::Nothing, 0));
@@ -598,7 +649,7 @@ mod tests {
 
     #[test]
     fn what_others_have_counted_is_forgiven_too() {
-        let [counter, _] = both(1000);
+        let [counter, _] = both(1, 1, 5);
         let key = counter.number(b"a");
         counter.add(key, 10, 0);
         assert_eq!([0, 4999, 5000].map(|now| counter.request(b"a", 5, 0, now)), [Verdict::Refuse, Verdict::Refuse, Verdict::Pass]);

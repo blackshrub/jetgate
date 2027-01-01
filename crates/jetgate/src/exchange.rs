@@ -397,7 +397,7 @@ fn turn_away<'s>(plan: &mut Plan<'s>, limit: &Limit) -> Next<'s> {
     let counter = &plan.known.setup.config().counters[limit.counter];
     let burst = limit.burst;
     let what = match counter.rate {
-        0 => format!("more than {burst} connections at the same time"),
+        None => format!("more than {burst} connections at the same time"),
         _ if limit.statuses.is_empty() => format!("more requests than the rate and a burst of {burst} allow"),
         _ => format!("more than {burst} attempts that ended badly"),
     };

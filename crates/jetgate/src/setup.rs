@@ -709,7 +709,7 @@ fn stream_name(stream: &model::Stream) -> &str {
 fn same_counter(config: &Config, number: usize, before: &Config) -> Option<usize> {
     let wanted = &config.counters[number];
     if !wanted.name.starts_with("line ") {
-        return before.counters.iter().position(|old| old == wanted);
+        return before.counters.iter().position(|old| old.is_like(wanted));
     }
     let fits = |other: &model::Counter| other.name.starts_with("line ") && (&other.key, other.rate) == (&wanted.key, wanted.rate);
     let place = config.counters[..number].iter().filter(|other| fits(other)).count();
@@ -770,13 +770,13 @@ impl Live {
         // With another key every visitor has another number, and what was counted under the old one says nothing.
         let same_key = before.filter(|before| mates::have_same_key(before.mates.as_ref(), mates.as_ref()));
         let counters = config.counters.iter().enumerate().map(|(number, counter)| {
-            let before = if counter.rate == 0 { before } else { same_key };
+            let before = if counter.rate.is_none() { before } else { same_key };
             let same = before.and_then(|before| Some(before.counters[same_counter(&config, number, &before.config)?].clone()));
             let new = || match &mates {
-                Some(mates) if counter.rate > 0 => Counter::shared(counter.rate, mates.secret),
-                _ => Counter::new(counter.rate),
+                Some(mates) if counter.rate.is_some() => Counter::shared(counter.rate, counter.burst, mates.secret),
+                _ => Counter::new(counter.rate, counter.burst),
             };
-            same.unwrap_or_else(|| Arc::new(new()))
+            same.inspect(|same| same.allow(counter.burst)).unwrap_or_else(|| Arc::new(new()))
         });
         let stores = config.caches.iter().map(|store| {
             let same = before.and_then(|before| Some(&before.stores[before.config.caches.iter().position(|old| old.name == store.name)?]));

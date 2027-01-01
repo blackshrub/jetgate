@@ -34,6 +34,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   `session ` with a space, or `access.token` beside `access_token`, reached the application with both, although many applications read
   these names as the same. An application that left the signature to jetgate could believe a forged token. Such a request now
   [receives status 400](docs/access.md#json-web-tokens).
+- **Slow limits for failed logins:** `limit 10/d per client for 401` never refused anybody, and neither did any other limit with `for` that allows
+  more attempts at once than its rate gives back in an hour, such as `1/h burst 5`. Rates below 3.6 requests an hour were also rounded up:
+  `3/d` gave back 86 attempts a day. Every limit now takes effect at the number in its line. See
+  [brute-force protection](docs/access.md#brute-force-protection).
 - **Limits for failed logins:** `limit ... for 401` did not hold back `GET` requests that were sent at the same time. A client could have
   several hundred passwords checked at once before the limit refused it. Each password now takes one of the permitted attempts first. See
   [Brute-force protection](docs/access.md#brute-force-protection).

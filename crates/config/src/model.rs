@@ -1031,8 +1031,49 @@ pub struct LogFile {
 pub struct Counter {
     pub name: String,
     pub key: Text,
-    /// Requests in a second, in thousandths. Zero: it counts connections.
-    pub rate: u64,
+    /// None: it counts connections.
+    pub rate: Option<Rate>,
+    /// The largest burst of the lines that use it.
+    pub burst: u32,
+}
+
+impl Counter {
+    /// Whether it counts the same. What was counted stays when only the burst is another one.
+    pub fn is_like(&self, other: &Self) -> bool {
+        (&self.name, &self.key, self.rate) == (&other.name, &other.key, other.rate)
+    }
+}
+
+/// So many requests in so many seconds, in the smallest numbers that say it. Neither is zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rate {
+    requests: u32,
+    seconds: u32,
+}
+
+impl Rate {
+    pub fn new(requests: u32, seconds: u32) -> Option<Self> {
+        let (mut common, mut rest) = (requests, seconds);
+        while rest > 0 {
+            (common, rest) = (rest, common % rest);
+        }
+        (requests > 0 && seconds > 0).then(|| Self { requests: requests / common, seconds: seconds / common })
+    }
+
+    /// What it makes up for in so many thousandths of a second, in thousandths of a request.
+    pub fn forgives(self, time: u64) -> u64 {
+        time.saturating_mul(self.requests.into()) / u64::from(self.seconds)
+    }
+
+    /// How many thousandths of a second it takes for so many thousandths of a request.
+    pub fn takes(self, count: u64) -> u64 {
+        count.saturating_mul(self.seconds.into()) / u64::from(self.requests)
+    }
+
+    /// In a second, in thousandths and rounded up. Servers of a cluster with version 1.0.0 know it like this.
+    pub fn rounded(self) -> u64 {
+        (u64::from(self.requests) * 1000).div_ceil(self.seconds.into())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

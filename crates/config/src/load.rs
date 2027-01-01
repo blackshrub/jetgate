@@ -76,8 +76,8 @@ fn time_of_day(text: &str) -> Option<u32> {
     parts.next().is_none().then_some(hour * 3600 + minute * 60 + second)
 }
 
-/// Reads how often something may happen, in thousandths for a second: `20/s`, `5/m`. Also how many that are in its own time.
-pub fn rate(text: &str) -> Option<(u64, u32)> {
+/// Reads how often something may happen: `20/s`, `5/m`. Also how many that are in its own time.
+pub fn rate(text: &str) -> Option<(Rate, u32)> {
     let (number, unit) = text.split_once('/')?;
     let number: u32 = number.trim_end_matches('r').parse().ok().filter(|&number| number > 0)?;
     let seconds = match unit {
@@ -87,7 +87,7 @@ pub fn rate(text: &str) -> Option<(u64, u32)> {
         "d" | "day" => 86400,
         _ => return None,
     };
-    Some(((u64::from(number) * 1000).div_ceil(seconds), number))
+    Some((Rate::new(number, seconds)?, number))
 }
 
 pub fn net(text: &str) -> Option<Net> {
@@ -4109,8 +4109,8 @@ impl Loader<'_> {
         let what = words.first().and_then(|word| rate(&word.text));
         let many = words.first().and_then(|word| word.text.parse::<u32>().ok());
         let (rate, burst, mut at) = match (what, many, words.get(1).map(|word| &*word.text)) {
-            (Some((rate, burst)), ..) => (rate, burst, 1),
-            (None, Some(many), Some("connections" | "connection")) => (0, many, 2),
+            (Some((rate, burst)), ..) => (Some(rate), burst, 1),
+            (None, Some(many), Some("connections" | "connection")) => (None, many, 2),
             _ => return self.needs(line, words.first(), "how often, like 20/s, or how many connections").unwrap_or_default(),
         };
         let mut limit = Limit { counter: 0, burst, waiting: 0, statuses: Vec::new(), at: Written(line.at()) };
@@ -4133,10 +4133,10 @@ impl Loader<'_> {
                         return self.wrong(next.at, text, Fix::Do("Write a line of its own for each field.".to_owned()));
                     }
                 }
-                ("burst", _, Some(number)) if rate > 0 => limit.burst = number,
-                ("wait", _, Some(number)) if rate > 0 => (limit.waiting, waits) = (number, Some(at - 2)),
+                ("burst", _, Some(number)) if rate.is_some() => limit.burst = number,
+                ("wait", _, Some(number)) if rate.is_some() => (limit.waiting, waits) = (number, Some(at - 2)),
                 ("as", Some(next), _) => name = Some(next.text.clone()),
-                ("for", ..) if rate > 0 => {
+                ("for", ..) if rate.is_some() => {
                     at -= 1;
                     let before = limit.statuses.len();
                     while let Some(range) = words.get(at).and_then(|word| statuses(&word.text)) {
@@ -4148,7 +4148,7 @@ impl Loader<'_> {
                         return self.needs(line, Some(next.unwrap_or(word)), what).unwrap_or_default();
                     }
                 }
-                _ if rate > 0 => return self.needs(line, Some(word), "per, for, burst, wait or as").unwrap_or_default(),
+                _ if rate.is_some() => return self.needs(line, Some(word), "per, for, burst, wait or as").unwrap_or_default(),
                 _ => return self.needs(line, Some(word), "per or as, because it counts connections").unwrap_or_default(),
             }
         }
@@ -4162,12 +4162,12 @@ impl Loader<'_> {
         limit.waiting = limit.waiting.min(limit.burst);
         let At { file, line: number, column, .. } = line.at();
         let name = name.unwrap_or_else(|| format!("line {file}:{number}:{column}"));
-        let counter = Counter { name, key, rate };
+        let counter = Counter { name, key, rate, burst: limit.burst };
         let next = self.config.counters.len();
         limit.counter = self.config.counters.iter().position(|known| known.name == counter.name).unwrap_or(next);
         if limit.counter == next {
             self.config.counters.push(counter);
-        } else if self.config.counters[limit.counter] != counter {
+        } else if !self.config.counters[limit.counter].is_like(&counter) {
             let mut words = line.words.clone();
             if let Some(name) = words.last_mut() {
                 name.text.push_str("-2");
@@ -4175,6 +4175,8 @@ impl Loader<'_> {
             let text = format!("another limit is called \"{}\" and counts something else", counter.name);
             return self.wrong(line.at(), text, Fix::Line(as_written(&words, false)));
         }
+        let known = &mut self.config.counters[limit.counter];
+        known.burst = known.burst.max(limit.burst);
         settings.limits.push(limit);
     }
 
@@ -6316,7 +6318,10 @@ mod tests {
             b.test { cache 200 301 10m any 1m; cache-stale updating failure 502; app :1; limit 3 connections per client }",
         );
         assert_eq!(config.counters.len(), 3);
-        assert_eq!((config.counters[0].rate, config.counters[1].rate, config.counters[2].rate), (100_000, 84, 0));
+        assert_eq!(
+            config.counters.iter().map(|counter| (counter.rate, counter.burst)).collect::<Vec<_>>(),
+            [(Rate::new(100, 1), 100), (Rate::new(1, 12), 10), (None, 3)]
+        );
         let x = config.sites[0].find(b"/x");
         assert_eq!(x.settings.limits.iter().map(|limit| (limit.burst, limit.waiting)).collect::<Vec<_>>(), [(100, 0), (10, 5)]);
         let cache = &config.sites[1].area.settings.cache;
@@ -6341,7 +6346,7 @@ mod tests {
             (time("1h30m"), time("500ms"), time("5"), time("x")),
             (Some(Duration::from_secs(5400)), Some(Duration::from_millis(500)), Some(Duration::from_secs(5)), None)
         );
-        assert_eq!((rate("20/s"), rate("10r/m"), rate("0/s")), (Some((20_000, 20)), Some((167, 10)), None));
+        assert_eq!((rate("20/s"), rate("10r/m"), rate("0/s")), (Rate::new(20, 1).zip(Some(20)), Rate::new(1, 6).zip(Some(10)), None));
         assert!(net("10.0.0.0/8").is_some_and(|net| net.holds(IpAddr::from([10, 1, 2, 3])) && !net.holds(IpAddr::from([11, 0, 0, 0]))));
         assert!(net("10.0.0.0/33").is_none() && net("::1").is_some());
     }

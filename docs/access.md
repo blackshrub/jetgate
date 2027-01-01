@@ -533,7 +533,8 @@ example.com {
 - **Passwords in the `Authorization` header:** a `GET` request with `Authorization: Basic` reserves an attempt as well if the limit counts 401
   or 403. All requests with the same password share one reservation, so the browser of a user still loads all files of a page at once.
 - **Other `GET` requests** do not wait. If many of them end with a listed status code at the same time, all are counted, and the client stays
-  over the limit until the rate has compensated for them, for one hour at most. A limit for a whole site, such as
+  over the limit until the rate has compensated for them. This takes one hour at most, or for a slower limit the time for two attempts:
+  with `10/d` about five hours. A limit for a whole site, such as
   `limit 20/m per client for 404`, therefore does not delay any page.
 - **Ranges** such as `for 400-499` are supported.
 - **Refusals by the firewall** count as well: `limit 5/m per client for 403` also turns away a client whose attacks were refused five times.

@@ -23,7 +23,7 @@ use cache::Store;
 use certificates::Answers;
 use cluster::{Cluster, Due, EVERY_STORE, LONGEST, LONGEST_KEY, Message, Pending, Received, Secret};
 use config::{
-    model::{self, Address},
+    model::{self, Address, Rate},
     tree::At,
 };
 
@@ -640,7 +640,7 @@ fn hear(socket: &UdpSocket, next: Instant, others: &[(u32, SocketAddr)], refused
 fn shared(live: &Live, secret: &Secret) -> Shared {
     let lines = &live.config.counters;
     let all = numbers(lines, secret).into_iter().zip(&live.counters).zip(lines);
-    let counters = all.filter(|(_, line)| line.rate > 0).map(|((number, counter), _)| (number, counter.clone())).collect();
+    let counters = all.filter(|(_, line)| line.rate.is_some()).map(|((number, counter), _)| (number, counter.clone())).collect();
     let names = live.config.caches.iter().map(|line| secret.hash_of(line.name.as_bytes()));
     Shared { counters, stores: names.zip(live.stores.iter().cloned()).collect(), answers: live.ports.answers.clone() }
 }
@@ -650,7 +650,7 @@ fn numbers(counters: &[model::Counter], secret: &Secret) -> Vec<u64> {
     let mut seen: HashMap<String, usize> = HashMap::new();
     let number = |counter: &model::Counter| {
         let name = if counter.name.starts_with("line ") { "" } else { &counter.name };
-        let about = format!("{name}\n{}\n{:?}", counter.rate, counter.key);
+        let about = format!("{name}\n{}\n{:?}", counter.rate.map_or(0, Rate::rounded), counter.key);
         let place = seen.entry(about.clone()).and_modify(|place| *place += 1).or_default();
         secret.hash_of(format!("{about}\n{place}").as_bytes())
     };
@@ -786,7 +786,10 @@ mod tests {
     #[test]
     fn calls_a_counter_the_same_wherever_it_stands() {
         let secret = mates(&["10.0.0.1", "10.0.0.2"], KEY, 0o600).ok().unwrap().secret;
-        let counter = |name: &str, key: &str, rate| model::Counter { name: name.into(), key: Text(vec![Piece::Fixed(key.into())]), rate };
+        let counter = |name: &str, key: &str, rate| {
+            let key = Text(vec![Piece::Fixed(key.into())]);
+            model::Counter { name: name.into(), key, rate: Rate::new(rate, 1), burst: 1 }
+        };
         let all =
             numbers(&[counter("line 3", "a", 1), counter("line 4", "b", 1), counter("line 5", "a", 1), counter("own", "a", 1)], &secret);
         let moved =

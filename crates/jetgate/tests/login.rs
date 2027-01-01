@@ -118,6 +118,22 @@ fn nobody_guesses_faster_than_the_limit() {
     }
 }
 
+/// Also where the limit lets more through at once than it gives back in an hour.
+#[test]
+fn a_limit_for_a_day_stops_guesses_too() {
+    let limits = [("10/d", 10), ("30/d", 30), ("1/h burst 5", 5), ("10/h burst 20", 20)];
+    let block =
+        |(number, (limit, _)): (usize, &(&str, u32))| format!("/{number}/* {{ limit {limit} per client for 401; respond 200 in }}\n");
+    let blocks: String = limits.iter().enumerate().map(block).collect();
+    let config = format!("workers 1\nexample.org {{\nlisten 127.0.0.1:0\nrules off\nlogin ./users\n{blocks}}}\n");
+    let server = Server::with(&config, &[("users", USERS)]);
+    for (number, (limit, most)) in limits.iter().enumerate() {
+        let guess = |n: &u32| get(&server, &format!("/{number}/"), &format!("alice:wrong{n}")).0;
+        let all: Vec<_> = (0..most + 3).map(|n| guess(&n)).collect();
+        assert_eq!(all.iter().position(|status| *status == 429), Some(*most as usize), "{limit}: {all:?}");
+    }
+}
+
 #[test]
 fn many_guesses_at_once_are_no_way_around_the_limit() {
     let lines = "listen 127.0.0.1:0\nrules off\nlogin ./users\nlimit 3/h per client for 401\nrespond 200 in";
