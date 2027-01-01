@@ -1098,8 +1098,12 @@ fn machine() -> String {
     });
     let about = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let model = about.lines().find_map(|line| line.strip_prefix("model name")?.split_once(": ")).map_or("unknown", |(_, name)| name);
+    let commit = match env!("JETGATE_COMMIT") {
+        "" => "",
+        commit => &format!("\nSource: commit {commit}"),
+    };
     format!(
-        "\nTLS: rustls {} with aws-lc-rs {}\nInput and output: {ways}\nProcessor: {model} ({}), {} for jetgate",
+        "{commit}\nTLS: rustls {} with aws-lc-rs {}\nInput and output: {ways}\nProcessor: {model} ({}), {} for jetgate",
         version("rustls"),
         version("aws-lc-rs"),
         std::env::consts::ARCH,

@@ -11,11 +11,13 @@
 #   PROFILE  only counts.profdata of it, if the programs are to use the C library of the system
 #   OUT      the folder for the results
 #   WEB      the folder behind https://jetgate.io/packages/. The versions in it stay.
+#   READY    for publishing: the program that gets version and commit, and fails if a proof for this release is missing
+#   BRANCH   the branch that the release belongs to. Without it, it is main.
 set -eu
 cd "$(dirname "$0")/.."
 root=$(pwd)
 export OUT="${OUT:-$root/target/packages}" KEYS="${KEYS:?The folder of packaging/key.sh}"
-image=ghcr.io/blackshrub/jetgate
+image=ghcr.io/blackshrub/jetgate branch=${BRANCH:-main}
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 stop() { echo "$*" >&2; exit 1; }
 say() { echo "==> $*"; }
@@ -34,6 +36,8 @@ notes=$(awk -v version="## $version" '$0 == version { found = 1; next } /^## / {
 if [ "${1:-}" = publish ]; then
   [ -z "$(git status --porcelain)" ] || stop "Commit first. A release is made of a commit."
   [ -d "${WEB:?The folder behind https://jetgate.io/packages/}" ] || stop "$WEB is not there."
+  # A release without all of its proofs does not start, whoever asks for it.
+  "${READY:?The program that checks the proofs of a release}" "$version" "$(git rev-parse HEAD)" || stop "Proofs are missing."
   ! gh release view "v$version" --repo blackshrub/jetgate >/dev/null 2>&1 || stop "The release v$version is there already."
 fi
 find "$OUT/files" -type f -delete 2>/dev/null || true
@@ -58,6 +62,16 @@ else
   together "packaging/build.sh programs x86_64-gnu" "packaging/build.sh programs aarch64-gnu" \
     "packaging/build.sh programs x86_64-musl" "packaging/build.sh programs aarch64-musl"
 fi
+
+# The program says itself what it is made of. Another commit, or a change that nobody has committed, ends here.
+commit=$(git rev-parse HEAD)
+for one in x86_64-gnu x86_64-musl; do
+  "$OUT/programs/$one/jetgate" -V 2>&1 | grep -qxF "Source: commit $commit" || stop "$OUT/programs/$one/jetgate is not made of commit $commit."
+done
+for one in aarch64-gnu aarch64-musl; do
+  ! grep -aqF "$commit with changes" "$OUT/programs/$one/jetgate" && grep -aqF "$commit" "$OUT/programs/$one/jetgate" ||
+    stop "$OUT/programs/$one/jetgate is not made of commit $commit."
+done
 
 say "The packages, and what is in them"
 packaging/build.sh packages
@@ -92,10 +106,11 @@ packaging/container/build.sh publish
 docker logout ghcr.io >/dev/null
 
 say "The commit and the release on GitHub"
-git push origin HEAD:main
+git tag -s -m "jetgate $version" "v$version"
+git push origin "HEAD:$branch" "v$version"
 # On the page of the release, a link has to be whole.
-echo "$notes" | sed 's#](docs/#](https://github.com/blackshrub/jetgate/blob/main/docs/#g' >"$OUT/notes.md"
-gh release create "v$version" "$OUT"/files/* --repo blackshrub/jetgate --target "$(git rev-parse HEAD)" --title "jetgate $version" --notes-file "$OUT/notes.md"
+echo "$notes" | sed "s#](docs/#](https://github.com/blackshrub/jetgate/blob/v$version/docs/#g" >"$OUT/notes.md"
+gh release create "v$version" "$OUT"/files/* --repo blackshrub/jetgate --verify-tag --title "jetgate $version" --notes-file "$OUT/notes.md"
 
 say "Again, as somebody who has nothing but the instructions"
 packaging/try-repository.sh https://jetgate.io/packages

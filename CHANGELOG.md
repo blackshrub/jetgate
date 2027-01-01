@@ -361,6 +361,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Building from source
 
+- [`jetgate -V`](docs/install.md#build-from-source) now names the commit that a release build was made of, so a security advisory can be
+  compared with the program in use. A build with changes that are not committed says so.
 - The [profile training client](docs/install.md#build-from-source) builds with `--locked` again. Its lockfile now includes
   the local HTTP/3 and handshake dependencies, so Cargo can also prepare the source archive.
 - The [lockfile in `fuzz`](docs/install.md#build-from-source) now includes the shared `lookaround` crate.
