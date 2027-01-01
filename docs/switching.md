@@ -152,6 +152,9 @@ You can also name the file of a server that is currently stopped. Relative paths
 jetgate reads the selected configurations again before writing files. If the list has changed or cannot be read, correct the files
 and run `jetgate switch` again.
 
+In new site file names, `+` stands for a wildcard. For example, `*.shop.example.com` goes into `+.shop.example.com.conf`
+and `any.shop.example.com` goes into `any.shop.example.com.conf`. The names inside the files stay unchanged.
+
 To keep the file of the previous server in use instead:
 
 1. Correct the lines that `jetgate check` reports as mistakes.

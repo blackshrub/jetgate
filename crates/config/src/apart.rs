@@ -177,8 +177,17 @@ impl Piece {
 
     /// How its file is called, without the ending.
     pub fn file(&self) -> String {
-        let name = self.name.replace('*', "any");
-        let name: String = name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-') { c } else { '_' }).collect();
+        // A wildcard and a host actually named "any" can be two sites in the same configuration.
+        let name: String = self
+            .name
+            .chars()
+            .map(|c| match c {
+                '*' => '+',
+                '.' | '-' => c,
+                c if c.is_alphanumeric() => c,
+                _ => '_',
+            })
+            .collect();
         let name = name.trim_matches(['.', '_']);
         if name.is_empty() { "default".to_owned() } else { name.to_owned() }
     }

@@ -49,6 +49,20 @@ fn the_sites_of_nginx_come_apart() {
 }
 
 #[test]
+fn a_wildcard_and_a_host_called_any_get_their_own_files() {
+    let text = "events {}\nhttp {\nserver { listen 80; server_name *.shop.test; root /page; }\n\
+                server { listen 80; server_name any.shop.test; root /more; }\n}\n";
+    let folder = folder("wildcard", &[("nginx.conf", text)]);
+    let checked = config::report::check(&folder.join("nginx.conf"));
+    assert!(checked.is_fine(), "{}", checked.report(&folder, true));
+    let pieces = checked.pieces(&folder).map_err(|problems| problems[0].text.clone()).unwrap();
+    fs::remove_dir_all(folder).unwrap();
+    let mut files: Vec<_> = pieces.sites.iter().map(|piece| piece.file()).collect();
+    files.sort_unstable();
+    assert_eq!(files, ["+.shop.test", "any.shop.test"]);
+}
+
+#[test]
 fn long_site_names_stay_distinct_and_keep_their_aliases() {
     let first = "warehouse-public-distribution-north-region.one.test";
     let second = "warehouse-public-distribution-north-region.two.test";
