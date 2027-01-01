@@ -501,6 +501,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Messages:** if the headers of an application contradict each other, or are longer than 64 KB, the log says so. It used to advise
   another protocol for the address.
 - A [group](docs/applications.md#server-groups) takes several addresses on one line, with a comma between them.
+- jetgate recognizes a file of nginx, Angie or OpenResty even when its first line holds several instructions, such as
+  `user www; events {} http {`. Previously, `jetgate check` read it as a file in its own format and reported mistakes.
 - **Downloads:** if an application [leads to a path with `X-Accel-Redirect`](docs/configuration.md#named-blocks-and-internal-paths) and
   another application answers this path, the cookies of the first one and its `Cache-Control`, `Expires` and `Content-Disposition` now reach the
   visitor. They were lost.

@@ -2,7 +2,7 @@
 use config::{
     load::load,
     model::{Certificate, Pair},
-    report::{check, check_text, explain},
+    report::{Kind, check, check_text, explain},
     tree::{Sources, parse},
 };
 use std::path::Path;
@@ -117,6 +117,34 @@ fn a_group_takes_its_addresses_on_one_line_too() {
     let wanted = [("127.0.0.1:1".to_owned(), 2), ("127.0.0.1:2".to_owned(), 1)];
     assert_eq!(members("127.0.0.1:1 weight 2, 127.0.0.1:2"), wanted);
     assert_eq!(members("127.0.0.1:1 weight 2; 127.0.0.1:2"), wanted);
+}
+
+/// nginx does not care where a line ends.
+#[test]
+fn a_file_of_nginx_is_known_however_its_lines_are_broken() {
+    let folder = std::env::temp_dir().join(format!("jetgate-{}-lines", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("site.conf");
+    let server = "server { listen 80; server_name a.test; return 204; }";
+    let long = "server {\nlisten 80;\nserver_name a.test;\nreturn 204;\n}\n}\n";
+    for text in [
+        format!("worker_processes 1; pid x; events {{}} http {{\n{long}"),
+        format!("user www; events {{ worker_connections 9; }} http {{ {server} }}"),
+        format!("map $uri $x {{ default 1; }} {server}"),
+        format!("map $uri $x {{ default 1; }} server\n{{\n{}", &long[9..long.len() - 2]),
+        "location ~ \"^/a;b{2}$\" { return 204; }".to_owned(),
+    ] {
+        std::fs::write(&file, &text).unwrap();
+        assert_eq!(check(&file).kind, Kind::Nginx, "{text}");
+    }
+    for text in
+        ["header X-Test \"a; server {\"\na.test {\nrespond 204\n}\n", "group all { 127.0.0.1:1; 127.0.0.1:2 }\na.test {\napp all\n}\n"]
+    {
+        std::fs::write(&file, text).unwrap();
+        let checked = check(&file);
+        assert!(checked.kind == Kind::Own && checked.problems.is_empty(), "{text}");
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 /// A site of nginx on port 80 alone is one without HTTPS, and its name may be a pattern.

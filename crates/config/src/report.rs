@@ -120,18 +120,26 @@ fn is_apache(text: &str) -> bool {
     })
 }
 
-/// nginx puts its sites into blocks named "server", and ends its lines with a semicolon.
+/// nginx puts its sites into blocks named "server", and ends its lines with a semicolon. Several of its lines may stand on one.
 fn is_nginx(text: &str) -> bool {
     let (mut depth, mut semicolons, mut others) = (0, 0, 0);
     for line in text.lines().map(|line| line.split('#').next().unwrap_or("").trim()).filter(|line| !line.is_empty()) {
-        let first = line.split([' ', '\t', '{', ';']).next().unwrap_or("");
         if depth == 0 {
-            let is_block = line == first || line.contains('{');
+            semicolons += i32::from(line.ends_with(';'));
+            others += i32::from(!line.ends_with([';', '{', '}']));
+        }
+        let (mut inside, mut is_quoted) = (depth, false);
+        let is_end = |c| {
+            is_quoted ^= c == '"';
+            !is_quoted && matches!(c, ';' | '{' | '}')
+        };
+        for part in line.split_inclusive(is_end).map(str::trim) {
+            let first = part.split([' ', '\t', '{', ';']).next().unwrap_or("");
+            let is_block = inside == 0 && (part == first || part.ends_with('{'));
             if is_block && matches!(first, "server" | "http" | "events" | "stream" | "mail" | "upstream" | "location" | "geo" | "types") {
                 return true;
             }
-            semicolons += i32::from(line.ends_with(';'));
-            others += i32::from(!line.ends_with([';', '{', '}']));
+            inside += i32::from(part.ends_with('{')) - i32::from(part.ends_with('}'));
         }
         depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
     }
