@@ -2443,9 +2443,18 @@ fn without(head: &mut Vec<u8>, name: &[u8]) {
 /// Where a redirect of an application leads for somebody who only knows this server. Nothing if it is right as it is.
 fn seen_from_outside(known: &Known, app: &App, to: &[u8]) -> Option<Vec<u8>> {
     let settings = &known.area.settings;
+    let here = |new: &config::value::Text, rest: &[u8]| {
+        let mut address = [&known.address(new), rest].concat();
+        known.stay_here(Some(new), &mut address);
+        address
+    };
     let other = settings.redirects.iter().find_map(|(old, new)| match old {
-        Fits::Text(old) => to.strip_prefix(&known.filled(old)[..]).map(|rest| [&known.address(new), rest].concat()),
-        Fits::Pattern(old) => known.with_found(old, to, |known| known.address(new)),
+        Fits::Text(old) => to.strip_prefix(&known.filled(old)[..]).map(|rest| here(new, rest)),
+        Fits::Pattern(old) => known.with_found(old, to, |known| {
+            let mut address = known.address(new);
+            known.stay_here(Some(new), &mut address);
+            address
+        }),
     });
     if other.is_some() {
         return other;
@@ -2470,16 +2479,18 @@ fn seen_from_outside(known: &Known, app: &App, to: &[u8]) -> Option<Vec<u8>> {
     let rest = member.or_else(group).or_else(others)?;
     // A missing path means "/", even when a query or fragment follows the name.
     let missing = !rest.starts_with(b"/");
-    match &app.path {
+    let mut address = match &app.path {
         Some(NewPath::Start { skip, by }) => {
             let start = known.path().get(..*skip)?;
             let tail = if missing && by == "/" { rest } else { rest.strip_prefix(by.as_bytes())? };
-            Some([start, tail].concat())
+            [start, tail].concat()
         }
-        Some(NewPath::Whole(_)) => None,
-        None if missing => Some([b"/", rest].concat()),
-        None => Some(rest.to_vec()),
-    }
+        Some(NewPath::Whole(_)) => return None,
+        None if missing => [b"/", rest].concat(),
+        None => rest.to_vec(),
+    };
+    known.stay_here(None, &mut address);
+    Some(address)
 }
 
 /// Finds the end of an answer's body.

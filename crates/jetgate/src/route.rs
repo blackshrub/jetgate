@@ -679,6 +679,7 @@ fn in_order<'s>(known: &mut Known<'s>, block: &'s Area, all: &'s [Step], changed
                     None => {}
                 }
                 if is_moved || is_address {
+                    known.stay_here(Some(text), &mut to);
                     if let Some(query) = query.as_deref().or(known.query()).filter(|query| !query.is_empty()) {
                         to.push(b'?');
                         to.extend_from_slice(query);
@@ -1378,12 +1379,7 @@ fn say<'s>(known: &mut Known<'s>, respond: &'s Respond) -> Next<'s> {
         (444, _) => Next::Drop,
         (status @ (301 | 302 | 303 | 307 | 308), to) => {
             let mut address = to.as_ref().map(|to| known.address(to)).unwrap_or_default();
-            // A redirect to the request path must keep the current authority even with repeated leading slashes.
-            if matches!(to.as_ref().and_then(|text| text.0.first()), Some(Piece::Value(Value::RawPath | Value::Uri)))
-                && matches!(address.as_slice(), [b'/', b'/' | b'\\', ..])
-            {
-                address.splice(..0, *b"/.");
-            }
+            known.stay_here(to.as_ref(), &mut address);
             Next::Move(status, address)
         }
         (status @ 300.., None) => Next::Refuse(status),
@@ -1457,7 +1453,9 @@ pub fn page<'s>(known: &mut Known<'s>, status: u16) -> Option<Next<'s>> {
         Some(b'/') => Some(known.way(&page.to, None, false)),
         _ => {
             let status = known.page_status.take().filter(|status| matches!(status, 301 | 303 | 307 | 308)).unwrap_or(302);
-            return Some(Next::Move(status, known.address(&page.to)));
+            let mut address = known.address(&page.to);
+            known.stay_here(Some(&page.to), &mut address);
+            return Some(Next::Move(status, address));
         }
     };
     known.is_fixed_page = page.to.values().all(|value| *value == Value::Status);

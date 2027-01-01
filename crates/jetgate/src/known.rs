@@ -1213,6 +1213,32 @@ impl<'s> Known<'s> {
         out
     }
 
+    /// Keeps the visitor on this site. To a browser `//` at the start of an address is another host, and `/\` is too. Only the configuration
+    /// may name one like that, never a part of the request or of an answer.
+    pub fn stay_here(&self, text: Option<&Text>, address: &mut Vec<u8>) {
+        // Browsers leave these signs out before they read an address.
+        let second = address.iter().skip(1).find(|c| !matches!(c, b'\t' | b'\r' | b'\n'));
+        if address.first() != Some(&b'/') || !matches!(second, Some(b'/' | b'\\')) {
+            return;
+        }
+        let mut start = Vec::new();
+        if let Some(text) = text {
+            self.fill_start(text, &mut start);
+        }
+        if !start.starts_with(b"//") {
+            address.splice(..0, *b"/.");
+        }
+    }
+
+    /// What the configuration itself says before the first value.
+    fn fill_start(&self, text: &Text, out: &mut Vec<u8>) {
+        match text.0.first() {
+            Some(Piece::Fixed(text)) => out.extend_from_slice(text.as_bytes()),
+            Some(Piece::Value(Value::Map(number))) => self.map(*number, out, Self::fill_start),
+            _ => {}
+        }
+    }
+
     fn fill_address(&self, text: &Text, out: &mut Vec<u8>) {
         for piece in &text.0 {
             match piece {

@@ -847,6 +847,45 @@ fn redirects_to_the_root_of_an_application() {
     }
 }
 
+/// For a browser, `//name` and `/\name` are addresses of another host.
+#[test]
+fn a_redirect_leaves_the_site_only_if_the_configuration_says_so() {
+    let origin = Origin::new(|head, _, stream| {
+        let to = format!("http://{}{}/", stream.local_addr().unwrap(), target(head));
+        reply(stream, 301, &format!("Location: {to}\r\n"), b"");
+    });
+    let at = origin.address;
+    let config = format!(
+        "map {{new}} from {{path}} {{\n/map //cdn.example/x\n/map2 /{{path}}\nelse /\n}}
+        example.org {{\nlisten 127.0.0.1:0\nrules off\napp http://{at}
+        /rule/* {{ app http://{at}; app-redirect http://{at}/rule / }}
+        /pattern/* {{ app http://{at}; app-redirect ~ ^http://[^/]+/pattern(/.*) {{1}} }}
+        /cdn/* {{ app http://{at}; app-redirect http://{at}/cdn/ //cdn.example/ }}
+        /value {{ redirect /{{query.to}} }}\n/whole {{ redirect {{query.to}} }}\n/fixed {{ redirect //cdn.example/x }}
+        /map* {{ redirect {{new}} }}\n}}"
+    );
+    let server = Server::with(&config, &[]);
+    for (path, expected) in [
+        ("/shop", "/shop/"),
+        ("//evil.example", "/.//evil.example/"),
+        ("/\\evil.example", "/./\\evil.example/"),
+        ("/rule/a", "/.//a/"),
+        ("/rule//evil.example", "/.///evil.example/"),
+        ("/pattern//evil.example", "/.//evil.example/"),
+        ("/pattern/a", "/a/"),
+        ("/cdn/a", "//cdn.example/a/"),
+        ("/value?to=/evil.example", "/.//evil.example"),
+        ("/value?to=a", "/a"),
+        ("/whole?to=//evil.example", "/.//evil.example"),
+        ("/fixed", "//cdn.example/x"),
+        ("/map", "//cdn.example/x"),
+        ("/map2", "/.//map2"),
+    ] {
+        let answer = ask(&server, path, "");
+        assert_eq!(field(&answer, "location"), Some(expected), "{path}: {answer}");
+    }
+}
+
 /// An application that lets another one answer has said something to the visitor too.
 #[test]
 fn headers_stay_when_an_application_leads_to_another_answer() {

@@ -468,6 +468,10 @@ example.com {
 - `~` before the first text makes it a pattern, and `~*` a pattern that ignores case: `app-cookie path ~ ^/v[0-9]+(/.*) {1}`. The new text
   then replaces the whole value. This also works in `app-redirect`.
 - The lines of a path block replace those of the site. `app-cookie off` disables them.
+- A redirect stays on the site unless the configuration names another host. If an application redirects to `http://10.0.0.5:8080//example.net/`,
+  the browser receives `/.//example.net/`, which is the same path on the same host. Without `/.`, it would open `example.net`. The same
+  applies to `redirect /{query.to}`. An address that the configuration itself begins with `//`, such as `redirect //cdn.example.com/x`,
+  leads to the other host.
 
 ## Applications behind HTTPS
 

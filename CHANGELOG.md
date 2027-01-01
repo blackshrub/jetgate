@@ -258,6 +258,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   websites, and websites that may read the response, still receive it compressed.
 - **Compression:** each part of a streamed response now has a random length of its own. Before, only the first part had one, and its shortest
   and longest lengths were as frequent as all others, which made averages easier.
+- **Redirects to another host:** an application that redirects to its own internal address could lead visitors off the site. For
+  `GET //evil.example`, jetgate turned `http://10.0.0.5:3000//evil.example/` into `//evil.example/`, which is another host to a browser.
+  Redirects of the configuration with a part of the request behind a slash, such as `return 302 /$1`, did the same. Now
+  [only an address that the configuration itself begins with `//`](docs/applications.md#redirects-and-cookies) leads to another host.
 
 ### Building from source
 
