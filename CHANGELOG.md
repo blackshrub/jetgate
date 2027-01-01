@@ -404,6 +404,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Measurements
 
+- A [memory check for slow clients](docs/numbers.md#test-method) could report zero just after a successful request.
+  The integration tests now read the server's resident anonymous pages directly. The benchmark results are unchanged.
 - [`bench/accuracy`](bench/accuracy/README.md) measures how many attacks a firewall blocks and how many ordinary requests it refuses. It
   sends the public data of the WAF Comparison Project with that project's own tool to jetgate, ModSecurity, Coraza and open-appsec. The
   folder holds the program and the settings of each firewall, and no results yet. Two more tests send

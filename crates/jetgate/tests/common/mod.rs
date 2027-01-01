@@ -523,14 +523,14 @@ impl Server {
         parts(&self.send(&request(target, "Connection: close\r\n")))
     }
 
-    /// What its processes hold in memory of their own, in KB.
+    /// The resident anonymous memory of the running server in KiB. The per-CPU
+    /// count in status can still be zero after the first request.
     pub fn memory(&self) -> u64 {
-        let folder = self.folder.to_str().unwrap();
-        let all = fs::read_dir("/proc").unwrap().filter_map(|entry| Some(entry.ok()?.path()));
-        let own = all.filter(|path| fs::read(path.join("cmdline")).is_ok_and(|line| String::from_utf8_lossy(&line).contains(folder)));
-        let of =
-            |status: String| status.lines().find_map(|line| line.strip_prefix("RssAnon:")?.trim().strip_suffix(" kB")?.parse::<u64>().ok());
-        own.filter_map(|path| of(fs::read_to_string(path.join("status")).ok()?)).sum()
+        let pages = fs::read_to_string(format!("/proc/{}/smaps_rollup", self.number)).unwrap();
+        pages
+            .lines()
+            .find_map(|line| line.strip_prefix("Anonymous:")?.trim().strip_suffix(" kB")?.parse().ok())
+            .expect("the server's anonymous pages in smaps_rollup")
     }
 
     pub fn logged(&self, text: &str) -> bool {

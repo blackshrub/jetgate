@@ -391,6 +391,10 @@ OWASP measurement.
   The full tables show the peak even if the server sent fewer responses than there were connections.
   The charts exclude such a series from memory comparisons. If it supplies a memory figure for the main comparison,
   `bench/publish.py` asks you to repeat the affected load before updating the table.
+- **Memory in integration tests.** To check how much memory a slow client holds, the tests compare the running server's
+  anonymous pages before and during a request. They read `Anonymous` in `/proc/<pid>/smaps_rollup` for the server process,
+  including all its worker threads. The `RssAnon` counter in `/proc/<pid>/status` can still read zero after the first request.
+  These checks are separate from the peak memory comparison above.
 - **Attacks.** Before each test with a firewall every server has to answer four attacks with 403, over HTTPS too.
 - **Servers that give no answer.** A server without a single response in a sample gets a second one with four times the time. If there is none
   again, the tables in `bench/results/field` say so.
