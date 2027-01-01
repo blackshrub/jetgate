@@ -125,6 +125,24 @@ pub fn socket(address: &Address) -> io::Result<OwnedFd> {
     Ok(socket)
 }
 
+/// A connection to whoever listens behind a name without a file, at once or not at all. If its waiting line is full, this is `WouldBlock`: the
+/// kernel itself would wait without an end.
+pub fn connect_by_name(name: &str) -> io::Result<UnixStream> {
+    // SAFETY: zeros are an address without a name.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    address.sun_family = libc::AF_UNIX as u16;
+    // The zero in front says that there is no file.
+    let room = address.sun_path.get_mut(1..=name.len()).ok_or(io::ErrorKind::InvalidInput)?;
+    room.iter_mut().zip(name.bytes()).for_each(|(to, from)| *to = from as libc::c_char);
+    let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + 1 + name.len();
+    let socket = open(libc::AF_UNIX, libc::SOCK_STREAM)?;
+    // SAFETY: the address lives until the call returns, and has at least this length.
+    checked(unsafe { libc::connect(socket.as_raw_fd(), (&raw const address).cast(), length as u32) })?;
+    let stream = UnixStream::from(socket);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
 fn set(socket: &impl AsRawFd, level: i32, name: i32, value: i32) -> io::Result<()> {
     // SAFETY: the value has the size that is passed.
     checked(unsafe { libc::setsockopt(socket.as_raw_fd(), level, name, (&raw const value).cast(), 4) }).map(|_| ())

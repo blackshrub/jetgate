@@ -252,6 +252,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   between your servers changes the address of the sender, exclude them from it.
 - **Cluster:** when a server hands on the proof for a certificate, the others name it in their logs. The documentation now says what somebody
   [who controls one server](docs/cluster.md#security) can do to the others.
+- **Commands for a running server:** every user of the machine could prevent `jetgate reload` and other commands from finding the server, for
+  example the reload after a new certificate. The command then reported several servers or none, or it waited without end. Commands now look
+  for [servers of root and of the user who runs them](docs/running.md#fail-safe-configuration) first. The server itself was not affected.
 - **Compression:** if another website makes a browser request something in the background, and the browser sends the cookies or the password of
   its user with the request, the response is no longer compressed. This stops the usual form of the
   [BREACH attack](https://en.wikipedia.org/wiki/BREACH), which guesses a secret in a page by the length of the responses. Links from other

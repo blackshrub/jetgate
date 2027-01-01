@@ -46,6 +46,10 @@ For a file named `check`, use `jetgate check check` or `jetgate -t -c check`. Ad
 
 Changes to the lines `workers` and `user` take effect with the next `jetgate restart`. The command reports when one of them has changed.
 
+If several servers run on the machine, name the one you mean by its process ID or its configuration: `jetgate reload 4200` or
+`jetgate reload /etc/jetgate`. All commands for a running server look for servers of root and of the user who runs the command. They address
+the server of another user only if there is no other, or if you name it.
+
 ## Returning to an Earlier Configuration
 
 `jetgate changes` lists saved configurations with the time, user and files that changed. Use `jetgate back` to restore a configuration

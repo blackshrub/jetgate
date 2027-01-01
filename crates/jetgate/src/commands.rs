@@ -654,9 +654,19 @@ impl Asked {
             };
             servers.iter().map(one).collect::<String>()
         };
-        let mut fitting: Vec<usize> =
-            (0..servers.len()).filter(|&at| servers[at].path.as_deref().map(Path::new) == Ok(Path::new(&path))).collect();
+        let find = |servers: &[Server]| -> Vec<usize> {
+            (0..servers.len()).filter(|&at| servers[at].path.as_deref().map(Path::new) == Ok(Path::new(&path))).collect()
+        };
+        let mut fitting = find(&servers);
         let is_said = self.file.is_some() || self.folder.is_some() || !self.free.is_empty();
+        if is_said && fitting.is_empty() {
+            // Root may mean the server of another user.
+            let others = Server::of_others();
+            let is_new = |other: &Server| servers.iter().all(|server| server.number() != other.number());
+            let others: Vec<Server> = others.into_iter().filter(is_new).collect();
+            servers.extend(others);
+            fitting = find(&servers);
+        }
         if !is_said && servers.len() == 1 {
             fitting = vec![0];
         }
