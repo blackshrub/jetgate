@@ -282,6 +282,34 @@ fn a_page_that_an_application_has_sent_somebody_to_is_not_for_all() {
     }
 }
 
+/// A path may hold the end of a line, and behind it the line that the key of a page for somebody else has.
+#[test]
+fn a_path_cannot_write_a_line_into_a_key() {
+    let origin = Origin::new(|head, _, stream| match (target(head), field(head, "cookie")) {
+        ("/report", Some("role=admin")) => reply(stream, 200, "Cache-Control: no-store\r\nX-Accel-Redirect: /hidden\r\n", b""),
+        ("/hidden", _) => reply(stream, 200, PUBLIC, b"numbers"),
+        ("/page", _) => reply(stream, 200, PUBLIC, format!("for {}", field(head, "x-role").unwrap_or("-")).as_bytes()),
+        _ => reply(stream, 200, PUBLIC, b"nothing here"),
+    });
+    for key in ["{host}{path}", "{path}", "{scheme}{host}{path}"] {
+        let lines = format!("cache-key {key}\n/hidden internal\n/page app-header X-Role {{cookie.role}}");
+        for is_first in [true, false] {
+            let server = site(&origin, &lines);
+            let others = || {
+                for target in ["/hidden%0a/hidden", "/page%0aX-Role:%20admin"] {
+                    has(&ask(&server, target, ""), &["HTTP/1.1 200 ", "\r\n\r\nnothing here"]);
+                }
+            };
+            if is_first {
+                others();
+            }
+            has(&ask(&server, "/report", ADMIN), &["HTTP/1.1 200 ", "\r\n\r\nnumbers"]);
+            has(&ask(&server, "/page", ADMIN), &["HTTP/1.1 200 ", "\r\n\r\nfor admin"]);
+            others();
+        }
+    }
+}
+
 /// A condition sends some visitors to another path or block, and the key that the configuration gives does not say so.
 #[test]
 fn a_condition_that_chooses_the_path_chooses_the_page() {

@@ -218,6 +218,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   `cache-key {host}{uri}{ask.remote-user}`, user 5 received the stored page `/account` of user 15 at the address `/account1`. With
   `{host}{uri}{cookie.theme}`, a client without an account could replace the page `/login` for everybody. The key now also contains
   [the length of each value](docs/cache.md#which-requests-share-a-response).
+- **Cache keys with `{path}`:** a path may contain an encoded line break. In programs built from the source code of 31 December 2026 or later,
+  the path `/hidden%0a/hidden` could name the stored page of a block that is closed to this client, with a key such as
+  `cache-key {host}{path}`. Version 1.0.0 is not affected. The key of such a path now contains
+  [the length of each value](docs/cache.md#which-requests-share-a-response) too.
 - **Cache and names that applications read differently:** a cookie such as `user.id`, which PHP reads as `user_id`, was not noticed by
   `cache-private {cookie.user_id}` or by a key with this cookie. The page made for it was stored for clients without the cookie. The same
   applied to a cookie that was sent twice or without a value, and to query parameters such as `l%61ng`. jetgate no longer stores

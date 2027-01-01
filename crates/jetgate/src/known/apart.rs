@@ -16,7 +16,13 @@ impl Known<'_> {
     /// Fills in the key of a page. If the text does not show itself where each of its values ends, a line follows that says how long they are.
     pub fn fill_key(&self, text: &Text, out: &mut Vec<u8>) {
         if text.is_clear() {
-            return self.fill(text, out);
+            let from = out.len();
+            self.fill(text, out);
+            // A path may hold the end of a line, and what follows it there would look like a line that this server adds to a key.
+            if !out[from..].contains(&b'\n') {
+                return;
+            }
+            out.truncate(from);
         }
         let mut parts = Parts { text: out, lengths: Vec::with_capacity(32) };
         self.fill_parts(text, &mut parts);
