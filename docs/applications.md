@@ -94,6 +94,25 @@ immediately and for all workers.
 - `check grpc shop.Cart every 2s` asks a [gRPC application](#grpc) for the health of a service.
 - If no server in the group is healthy, jetgate still forwards requests to one of them instead of rejecting them.
 
+A single page that never responds, or that ends the application, can put every server of a group out of use for 10 seconds, because jetgate
+tries the next server and counts a failure for each. The `backup` server then receives all requests. `failures 0` leaves the decision to the
+checks alone:
+
+```jetgate
+group shop {
+  10.0.0.5:8080 failures 0
+  10.0.0.6:8080 failures 0
+  10.0.0.7:8080 backup
+  check /health every 2s
+}
+
+shop.example.com {
+  app shop
+}
+```
+
+Without checks, `failures 3` has a similar effect: a server is put out of use only after three consecutive requests without a response.
+
 ## Connection limits and request queue
 
 Applications can slow down as they handle more requests at once. Use `limit` to cap the number of concurrent requests per server and

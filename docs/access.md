@@ -96,6 +96,10 @@ With [`cache`](cache.md), jetgate stores no page for users that the application 
 alone. With `cache-key {host}{uri}{ask.remote-user}`, each user has stored pages of their own. With a role in the key instead, all users
 with this role share the pages, even if the application knows their names. Without `pass`, all admitted clients share the stored pages.
 
+Behind `ask`, jetgate does not add a `Cache-Control` header to responses. If a CDN or another cache in front of jetgate stores responses without
+this header, it can give them to clients that the authentication service would refuse. Have the application send `Cache-Control: private`, or
+add `header Cache-Control private` to the block.
+
 For a service on another machine, prefix its address with `https://` so jetgate verifies its certificate. For a service on two
 servers, use the name of a [server group](applications.md#server-groups) in place of the address. If one server fails, jetgate
 contacts the other.
