@@ -468,6 +468,7 @@ fn compare<'a>(source: &Source, site: &'a One, beside: Result<&Beside, &String>,
 /// These belong to the server and the connection, or are written differently by each server.
 const OF_THE_SERVER: &[&str] = &[
     "server",
+    "x-powered-by",
     "date",
     "connection",
     "keep-alive",

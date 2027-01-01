@@ -20,6 +20,9 @@ meant in version 1.0.0.
 - **Metrics:** `jetgate_rules_info`, `jetgate_rules_trial_refusals`, `jetgate_rules_asked_timestamp_seconds` and `jetgate_rules_trouble` have
   the additional label `set`, because the engine and the OWASP rules are updated separately. Check queries and alerts that compare or add
   up these metrics.
+- **Name in the headers:** responses now contain `Server: jetgate` and `X-Powered-By: jetgate`, without the version. Two
+  [lines in the configuration](docs/headers.md#headers-removed-by-default) leave them out.
+- **PHP:** `SERVER_SOFTWARE` is now `jetgate`. It contained the version, which a page with `phpinfo()` shows to everybody.
 
 ### Security
 

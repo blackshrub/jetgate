@@ -34,7 +34,16 @@ example.com {
 }
 ```
 
-jetgate does not disclose its own name either.
+jetgate sends its own name instead, in `Server: jetgate` and `X-Powered-By: jetgate`. It never sends its version. To leave out these two
+headers:
+
+```jetgate
+example.com {
+  app 127.0.0.1:3000
+  header -Server
+  header -X-Powered-By
+}
+```
 
 ## Content types that a browser may not change
 

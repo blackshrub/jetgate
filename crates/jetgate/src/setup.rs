@@ -338,6 +338,14 @@ impl Lines {
             ["expires", "cache-control"].into_iter().for_each(|name| ready.dropped.add(name, false));
         }
         settings.hidden.iter().for_each(|name| ready.dropped.add(name.clone(), true));
+        // The name alone: a version would tell an attacker which known holes to try. Where a line lets the application say what it is, or
+        // sets or removes one of these headers, that line decides.
+        for ours in ["server", "x-powered-by"] {
+            let is_ours = |name: &str| name.eq_ignore_ascii_case(ours);
+            if settings.hidden.iter().any(|name| is_ours(name)) && !settings.headers.iter().any(|line| is_ours(&line.name)) {
+                write_field(ours.as_bytes(), b"jetgate", &mut ready.every);
+            }
+        }
         // What an application says about its own ports would lead visitors past this server.
         if site.tls.http3 {
             ready.dropped.add("alt-svc", true);

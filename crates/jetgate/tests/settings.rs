@@ -664,6 +664,37 @@ fn headers_and_paths_are_translated() {
 }
 
 #[test]
+fn an_answer_names_jetgate_without_its_version() {
+    let application = Application::start();
+    let at = application.address;
+    let config = format!(
+        "example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles www\n/app/* app http://{at}/\n/to redirect /a.txt
+        /shown/* {{ app http://{at}/; hide -Server -X-Powered-By }}\n/own/* {{ app http://{at}/; header Server shop; header X-Powered-By shop }}
+        /silent/* {{ app http://{at}/; header -Server; header -X-Powered-By }}\n}}"
+    );
+    let server = Server::with(&config, &[("www/a.txt", "a file")]);
+    let named = |path: &str| -> Vec<String> {
+        let answer = ask(&server, path, "").to_ascii_lowercase();
+        let (head, _) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(!head.contains(env!("CARGO_PKG_VERSION")), "{head}");
+        let mut lines: Vec<_> =
+            head.lines().filter(|line| ["server: ", "x-powered-by: "].iter().any(|name| line.starts_with(name))).collect();
+        lines.sort_unstable();
+        lines.into_iter().map(str::to_owned).collect()
+    };
+    for path in
+        ["/a.txt", "/missing", "/to", "/app/says/200", "/app/says/200?Server:%20other/1.2", "/app/says/200?X-Powered-By:%20other/1.2"]
+    {
+        assert_eq!(named(path), ["server: jetgate", "x-powered-by: jetgate"], "{path}");
+    }
+    for (name, line) in [("Server", "server: "), ("X-Powered-By", "x-powered-by: ")] {
+        assert_eq!(named(&format!("/shown/says/200?{name}:%20other")), [format!("{line}other")]);
+        assert_eq!(named(&format!("/own/says/200?{name}:%20other")), ["server: shop", "x-powered-by: shop"]);
+        assert!(named(&format!("/silent/says/200?{name}:%20other")).is_empty());
+    }
+}
+
+#[test]
 fn an_application_leads_inside_only_where_it_may() {
     const TO: [&str; 7] = [
         "/files/a.txt",

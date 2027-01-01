@@ -69,7 +69,7 @@ pub fn params(fcgi: &Fcgi, replaced: &mut Names) -> Vec<Param> {
         ("SERVER_PORT", is(Value::FrontPort), false),
         ("SERVER_NAME", is(Value::Host), false),
         ("SERVER_PROTOCOL", is(Value::Protocol), false),
-        ("SERVER_SOFTWARE", fixed(concat!("jetgate/", env!("CARGO_PKG_VERSION"))), false),
+        ("SERVER_SOFTWARE", fixed("jetgate"), false),
         ("GATEWAY_INTERFACE", fixed("CGI/1.1"), false),
         ("REQUEST_SCHEME", is(Value::Scheme), false),
         ("HTTPS", is(Value::Https), true),
