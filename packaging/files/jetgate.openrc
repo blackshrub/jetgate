@@ -12,6 +12,8 @@ pidfile=/run/jetgate.pid
 output_log=/var/log/jetgate/messages.log
 error_log=/var/log/jetgate/messages.log
 rc_ulimit="-n 1048576"
+# Visitors get five seconds to finish. Without this line OpenRC waits just as long, and then says that jetgate has failed to stop.
+retry="TERM/60/KILL/5"
 
 depend() {
 	need net

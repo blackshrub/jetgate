@@ -21,7 +21,8 @@ fi
 
 try() {
   image=$1 install=$2 remove=$3
-  box=$(docker run --detach --rm --volume "$out/files:/first:ro" --volume "$next/files:/next:ro" "$image" sleep 900)
+  # --init: somebody has to clear away the processes that have ended, as on every real system. OpenRC waits for that.
+  box=$(docker run --detach --rm --init --volume "$out/files:/first:ro" --volume "$next/files:/next:ro" "$image" sleep 900)
   address=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$box")
   within "$install /first/$4"
   within 'jetgate check /etc/jetgate'
@@ -75,6 +76,13 @@ try() {
 waiting=''
 while read -r image pattern install remove; do
   [ $# = 0 ] || case " $* " in *" $image "*) ;; *) continue ;; esac
+  # The list names the packages for x86_64. A machine with aarch64 tries its own, and Arch Linux has no container for it.
+  case $(uname -m) in
+    aarch64 | arm64)
+      [ "$image" != archlinux:latest ] || continue
+      pattern=$(echo "$pattern" | sed 's/amd64/arm64/; s/x86_64/aarch64/')
+      ;;
+  esac
   # shellcheck disable=SC2086
   ls $out/files/$pattern >/dev/null 2>&1 || { echo "$image: left out, there is no package" >&2; continue; }
   (
