@@ -809,6 +809,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   also offer `-q` after `jetgate check`.
 - [`jetgate setup` and `jetgate switch`](docs/install.md) check that the configuration loads every new site file.
   If it leaves one out, the command undoes its changes and shows how to include the file.
+- [`jetgate setup` and `jetgate switch`](docs/install.md) now reach an application on `127.0.0.2` or one listening on all IPv6
+  addresses without trying `127.0.0.1` instead.
 - The [setup test](docs/install.md#check-a-package) checks the message after a final 'No'. Its terminal now sends UTF-8
   text as typed, leaves the last line as it was and stops a command that exceeds the two-minute limit.
 - [Package builds and checks](docs/install.md#check-a-package) reject unknown targets and images before starting work.

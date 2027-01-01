@@ -212,14 +212,7 @@ fn ask_what(screen: &Screen, all: &[Listener], name: Option<&str>) -> What {
     choices.push(Choice { what: "Another application".to_owned(), more: "a port, or an address like 10.0.0.5:8080".to_owned() });
     let at = screen.choose("Shows", "What should it show?", &choices);
     if let Some(one) = found.get(at) {
-        // One that listens everywhere is also here.
-        let address = if one.address.is_loopback() || one.address.is_unspecified() {
-            "127.0.0.1".parse().unwrap_or(one.address)
-        } else {
-            one.address
-        };
-        let address = if one.address.is_loopback() && one.address.is_ipv6() { one.address } else { address };
-        return What::App(std::net::SocketAddr::new(address, one.port).to_string());
+        return What::App(one.destination().to_string());
     }
     if at == found.len() {
         let usual = format!("/var/www/{}", name.unwrap_or("html"));

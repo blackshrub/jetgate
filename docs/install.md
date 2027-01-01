@@ -38,6 +38,10 @@ The script installs the package for your Linux distribution and starts an intera
 Setup automatically detects applications listening on this machine, PHP-FPM and existing installations of nginx, Apache, HAProxy or Caddy.
 It asks for confirmation before writing anything. To add another site, run `sudo jetgate setup`.
 
+When you choose an application from the list, `setup` keeps the address it listens on, such as `127.0.0.2:3000`.
+For an application that listens on all IPv4 or all IPv6 addresses, jetgate uses `127.0.0.1` or `[::1]` respectively.
+When comparing a site, `switch` follows the same rule.
+
 Both `setup` and `switch` check that jetgate reads every new site file. If a file is left out, the command undoes its changes.
 For example, if `/etc/jetgate/jetgate.conf` loads only `sites/shop.conf`, replace that line with `include sites/*.conf` and try again.
 

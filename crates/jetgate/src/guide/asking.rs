@@ -3,7 +3,7 @@ use super::around::Listener;
 use crate::http::{self, Body, Chunks, Fields, Head};
 use std::{
     io::{Read, Write as _},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpStream},
     time::{Duration, Instant},
 };
 
@@ -14,13 +14,11 @@ const LONGEST: usize = 8 * 1024 * 1024;
 
 /// Where somebody on this machine reaches a port: a server may only listen on one of its addresses.
 pub fn reached(all: &[Listener], port: u16) -> SocketAddr {
-    let own = |one: &&Listener| one.port == port;
-    let is_local = |one: &Listener| one.address.is_unspecified() || one.address == IpAddr::V4(Ipv4Addr::LOCALHOST);
-    let address = match all.iter().filter(own).any(is_local) {
-        true => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        false => all.iter().find(own).map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |one| one.address),
-    };
-    SocketAddr::new(address, port)
+    all.iter()
+        .filter(|one| one.port == port)
+        .map(Listener::destination)
+        .min_by_key(|to| !to.ip().is_loopback())
+        .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
 }
 
 /// Sends the request, over TLS if there is a name for it, and gives `take` all that has come so far until that is enough. Its second
@@ -148,10 +146,13 @@ mod tests {
     #[test]
     fn a_server_on_one_address_is_asked_there() {
         let one = |address: &str, port| Listener { address: address.parse().unwrap(), port, process: 1, program: "nginx".to_owned() };
-        let all = [one("192.0.2.7", 443), one("0.0.0.0", 80), one("192.0.2.7", 80), one("::", 8080)];
+        let all =
+            [one("192.0.2.7", 443), one("0.0.0.0", 80), one("192.0.2.7", 80), one("::", 8080), one("127.0.0.2", 3000), one("::1", 3001)];
         assert_eq!(reached(&all, 443), "192.0.2.7:443".parse().unwrap());
         assert_eq!(reached(&all, 80), "127.0.0.1:80".parse().unwrap());
-        assert_eq!(reached(&all, 8080), "127.0.0.1:8080".parse().unwrap());
+        assert_eq!(reached(&all, 8080), "[::1]:8080".parse().unwrap());
+        assert_eq!(reached(&all, 3000), "127.0.0.2:3000".parse().unwrap());
+        assert_eq!(reached(&all, 3001), "[::1]:3001".parse().unwrap());
         assert_eq!(reached(&all, 9), "127.0.0.1:9".parse().unwrap());
     }
 }

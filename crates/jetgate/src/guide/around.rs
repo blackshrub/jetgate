@@ -3,7 +3,7 @@ use super::inside::{self, Container};
 use std::{
     collections::{BTreeMap, HashMap},
     fs, io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::Command,
@@ -16,6 +16,18 @@ pub struct Listener {
     pub port: u16,
     pub process: u32,
     pub program: String,
+}
+
+impl Listener {
+    /// A listener on every address also accepts connections on the loopback address of the same family.
+    pub fn destination(&self) -> SocketAddr {
+        let address = match self.address {
+            IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            address => address,
+        };
+        SocketAddr::new(address, self.port)
+    }
 }
 
 /// Programs that wait for something else than HTTP, and those that are part of a system.
