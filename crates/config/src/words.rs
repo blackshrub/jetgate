@@ -456,7 +456,7 @@ lines! {
     ("dns", Top, "dns 1.1.1.1", "Where names are looked up."),
     // Connections that are sent on without looking into them.
     ("answers", Stream, "answers 1", "After so many answers to one datagram, its way back is over. Only for sites with udp://."),
-    ("idle", Stream, "idle 1h", "Ends a connection on which nothing moves for so long. Only for sites with tcp:// or tls://."),
+    ("idle", Stream, "idle 1h", "Closes a silent connection, even if one side has finished writing. With udp://, forgets the way back to the visitor."),
     (
         "group",
         Top,

@@ -97,6 +97,7 @@ fn a_site_says_how_its_connections_go_on() {
     let [first, second] = &config.streams[..] else { panic!("{}", config.streams.len()) };
     assert_eq!((first.app_proxy, second.app_proxy), (Some(ProxyProtocol::V2), Some(ProxyProtocol::V1)));
     assert_eq!((first.idle, second.idle), (Duration::from_secs(8 * 3600), Duration::from_secs(3600)));
+    assert_eq!((first.idle_after_fin, second.idle_after_fin), (first.idle, Duration::from_secs(30)));
     assert_eq!((first.connect, second.connect), (Duration::from_secs(1), Duration::from_secs(3)));
     assert_eq!((first.app, first.logs.len(), second.logs.len()), (second.app, 1, 0));
     let trusted = [first, second].map(|stream| stream.trust_front.as_ref().map(Vec::len));
@@ -182,7 +183,7 @@ tcp://:3306 app 10.0.0.5:3306, 10.0.0.6:3306",
   site      tcp://turn.example.com:443  (jetgate.conf:2)
   answer    goes on to 127.0.0.1:5349 as it came
   visitor   the application is told who it is, with version 2 of the PROXY protocol
-  idle      ends when nothing has moved for 3600s
+  idle      ends when nothing has moved for 3600s, or 30s once one side has finished writing
   access    7 rules for addresses
 ";
     assert_eq!(explain(&checked, "tcp://turn.example.com").unwrap(), wanted);

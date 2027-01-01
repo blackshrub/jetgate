@@ -39,8 +39,8 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 
 /// The protocol of those who look for the proof that a name belongs to this server.
 const PROOF: &[u8] = b"acme-tls/1";
-/// Once one side is done, the connection ends when the other one is silent for so long.
-const AFTER: Duration = Duration::from_secs(30);
+/// How long to wait for the last bytes to arrive when the other side broke off.
+const DRAIN: Duration = Duration::from_secs(30);
 /// The longest record of TLS, with what its encryption may add.
 const RECORD: usize = (16 + 2) * 1024;
 
@@ -364,6 +364,7 @@ pub fn complain(stream: &Stream, application: &str, why: &str) {
 struct Both {
     /// It ends when nothing has moved for so long.
     silence: Cell<Duration>,
+    after_fin: Duration,
     ended: Cell<Option<Ended>>,
 }
 
@@ -382,7 +383,7 @@ async fn join(socket: &Socket, link: &Socket, stream: &Stream, told: &Told, came
         (false, true) => link.send(Text::from(head).into(), false).await,
         (false, false) => link.send_both(Text::from(head), came, false).await,
     };
-    let both = Both { silence: Cell::new(stream.idle), ended: Cell::new(None) };
+    let both = Both { silence: Cell::new(stream.idle), after_fin: stream.idle_after_fin, ended: Cell::new(None) };
     let visitor = (socket, Ended::Visitor, Ended::VisitorLost);
     let application = (link, Ended::Application, Ended::ApplicationLost);
     let mut there = pin!(pass_on(visitor, application, |length| count(0, length), &both));
@@ -423,7 +424,7 @@ async fn pass_on(from: (&Socket, Ended, Ended), to: (&Socket, Ended, Ended), cou
         both.ended.set(Some(ended));
     }
     if ended != Ended::Idle {
-        both.silence.set(both.silence.get().min(AFTER));
+        both.silence.set(if ended == lost { both.silence.get().min(DRAIN) } else { both.after_fin });
         here().limit(both.silence.get());
         if ended == lost {
             // What breaks off must not look complete to the other side either.

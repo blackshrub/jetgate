@@ -280,6 +280,8 @@ pub struct Stream {
     pub connect: Duration,
     /// A connection on which nothing has moved for so long is ended, and so is the way back of a visitor's datagrams.
     pub idle: Duration,
+    /// For TCP and TLS, the time without traffic once either side has finished writing.
+    pub idle_after_fin: Duration,
     pub access: Access,
     /// The files that get a line for every connection.
     pub logs: Vec<PathBuf>,

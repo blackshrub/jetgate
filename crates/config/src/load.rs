@@ -2142,6 +2142,7 @@ impl Loader<'_> {
             trust_front: base.settings.trust_front.clone(),
             connect: base.settings.times.connect,
             idle: Duration::from_secs(3600),
+            idle_after_fin: Duration::from_secs(30),
             access: Access::new(),
             logs: Vec::new(),
         };
@@ -2257,7 +2258,10 @@ impl Loader<'_> {
             None => stream.access = base.settings.access.clone(),
             Some(_) => close(&mut stream.access, rules()),
         }
-        stream.idle = idle.unwrap_or(stream.idle);
+        if let Some(idle) = idle {
+            stream.idle = idle;
+            stream.idle_after_fin = idle;
+        }
         self.look_at_front(line.at(), &draft.listens, stream.trust_front.as_ref());
         // A block may have both kinds of names, such as the port of an application with TLS and the one without.
         for tls in [false, true] {

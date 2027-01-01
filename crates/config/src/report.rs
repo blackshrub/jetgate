@@ -808,7 +808,11 @@ fn explain_stream(checked: &Checked, config: &Config, stream: &crate::model::Str
     }
     let idle = stream.idle;
     let time = if idle.subsec_millis() == 0 { format!("{}s", idle.as_secs()) } else { format!("{}ms", idle.as_millis()) };
-    line("idle", format!("ends when nothing has moved for {time}"));
+    let mut end = format!("ends when nothing has moved for {time}");
+    if stream.udp.is_none() && stream.idle_after_fin != idle {
+        let _ = write!(end, ", or {}s once one side has finished writing", stream.idle_after_fin.as_secs());
+    }
+    line("idle", end);
     if !stream.access.is_empty() {
         line("access", format!("{} for addresses", count(stream.access.len(), "rule")));
     }

@@ -479,6 +479,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   `down` and `ok`.
 - In a [quoted argument](docs/configuration.md#how-a-line-is-written), `jetgate check` marks and corrects the value at its original
   position, including after escaped quotes, backslashes and line breaks.
+- An explicit [TCP idle timeout](docs/tcp.md#directives) also applies while a client that has finished sending waits for the reply.
+  Previously, a silent application had at most 30 seconds to answer, even with `idle 1m`.
 - `jetgate explain` preserves milliseconds in the [idle timeout](docs/tcp.md#directives). It used to show `500ms` as `0s`.
 - **Attempts on one account from many addresses:** a limit can count by a field of the login form or of a JSON document, for example
   `limit 30/h per {form.email} for 401`. All spellings that applications take for the same account
