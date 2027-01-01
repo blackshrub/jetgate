@@ -21,6 +21,9 @@ Use [When something is wrong](help.md) to trace a problem from the symptoms visi
 
 ## All sites at a glance
 
+Site and service names in `jetgate top` and the lists in `jetgate setup` align by terminal columns. For example, `東京` and
+`shop` each use four columns.
+
 Run `jetgate top` to see server health within a second. The display lists problems first, including unavailable application servers,
 sites with errors and certificate issues. Below that, you can see requests per second, errors and response times for the busiest sites.
 [TCP](tcp.md) and [UDP](udp.md) services have a table of their own with open connections, new connections per second and traffic.

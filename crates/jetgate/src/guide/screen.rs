@@ -9,6 +9,30 @@ use std::{
     process, ptr, thread,
     time::{Duration, Instant},
 };
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// Keep the text within this many terminal columns, including the optional ending.
+pub fn clipped(text: &str, columns: usize, ending: &str) -> String {
+    if text.width() <= columns {
+        return text.to_owned();
+    }
+    let ending = if ending.width() <= columns { ending } else { "" };
+    let mut remaining = columns - ending.width();
+    for (at, letter) in text.char_indices() {
+        let Some(left) = remaining.checked_sub(letter.width().unwrap_or(0)) else {
+            return text[..at].to_owned() + ending;
+        };
+        remaining = left;
+    }
+    text.to_owned()
+}
+
+/// Align the next column even when one letter takes two cells or shares a cell with the previous one.
+pub fn column(text: &str, columns: usize, ending: &str) -> String {
+    let mut shown = clipped(text, columns, ending);
+    shown.extend(std::iter::repeat_n(' ', columns.saturating_sub(shown.width())));
+    shown
+}
 
 /// How wide the names in front of answers are.
 const NAMES: usize = 13;
@@ -266,7 +290,7 @@ impl Screen {
             let _ = io::stdout().flush();
             let line = self.line();
             let said = if line.trim().is_empty() { usual } else { line.trim() };
-            rows += self.rows(&line, 5 + if usual.is_empty() { 0 } else { usual.chars().count() + 3 });
+            rows += self.rows(&line, 4 + if usual.is_empty() { 0 } else { usual.width() + 3 });
             match check(said) {
                 Ok((value, shown)) => {
                     self.forget(rows);
@@ -304,16 +328,17 @@ impl Screen {
     }
 
     fn pick(&self, mut keys: &File, all: &[Choice]) -> Option<usize> {
-        let width = all.iter().map(|one| one.what.chars().count()).max().unwrap_or(0);
-        let (mut at, columns) = (0, self.columns());
+        let room = self.columns().saturating_sub(5);
+        let width = all.iter().map(|one| one.what.width()).max().unwrap_or(0).min(room);
+        let mut at = 0;
         loop {
             for (number, Choice { what, more }) in all.iter().enumerate() {
                 // A line that goes on in the next one would be in the way later.
-                let line: String = format!("{what:<width$}   {more}").chars().take(columns.saturating_sub(5)).collect();
-                let (what, more) = line.split_at(line.char_indices().nth(width).map_or(line.len(), |(at, _)| at));
+                let what = column(what, width, "");
+                let more = clipped(&format!("   {more}"), room - width, "");
                 let (sign, what) = match number == at {
                     true => (self.strong(self.signs.here), self.strong(what)),
-                    false => (" ".to_owned(), what.to_owned()),
+                    false => (" ".to_owned(), what),
                 };
                 println!("  {sign} {what}{}", self.quiet(more));
             }
@@ -353,42 +378,43 @@ impl Screen {
     }
 
     fn pick_many(&self, mut keys: &File, rows: &mut [Row], twins: impl Fn(usize) -> Vec<usize>) -> bool {
-        let longest = rows.iter().filter(|row| row.tick != Tick::Title).map(|row| row.what.chars().count()).max().unwrap_or(0).min(44);
+        let longest = rows.iter().filter(|row| row.tick != Tick::Title).map(|row| row.what.width()).max().unwrap_or(0).min(44);
         let can = |row: &Row| matches!(row.tick, Tick::On | Tick::Off);
         let (mut at, mut top) = (rows.iter().position(can).unwrap_or(0), 0);
         loop {
             // A list that is longer than the terminal moves with the cursor.
             let (columns, lines) = self.size();
-            let width = longest.min((columns / 2).max(1));
+            let width = longest.min(columns / 2).min(columns.saturating_sub(11));
             let height = lines.saturating_sub(7).clamp(3, rows.len().max(3));
             top = if at < top + 2 { at.saturating_sub(2) } else { top.max((at + 2).saturating_sub(height)) }
                 .min(rows.len().saturating_sub(height));
             for (number, row) in rows.iter().enumerate().skip(top).take(height) {
-                let what: String = match row.what.chars().count() > width && row.tick != Tick::Title {
-                    true => row.what.chars().take(width - 1).chain(['…']).collect(),
-                    false => row.what.clone(),
+                let (what, room) = if row.tick == Tick::Title {
+                    let title = clipped(&row.what, columns.saturating_sub(6), "…");
+                    let room = columns.saturating_sub(6 + title.width());
+                    (title, room)
+                } else {
+                    (column(&row.what, width, "…"), columns.saturating_sub(11 + width))
                 };
-                let room = columns.saturating_sub(match row.tick {
-                    Tick::Title => 5 + what.chars().count(),
-                    _ => 11 + width,
-                });
-                let more: String = row.more.chars().take(room).collect();
+                let more = clipped(&row.more, room, "");
                 let sign = if number == at { self.strong(self.signs.here) } else { " ".to_owned() };
                 match row.tick {
                     Tick::Title => println!("    {}  {}", self.bold(&what), self.quiet(more)),
                     Tick::On if number == at => {
-                        println!("  {sign} {} {}   {}", self.strong("[x]"), self.strong(format!("{what:<width$}")), self.quiet(more))
+                        println!("  {sign} {} {}   {}", self.strong("[x]"), self.strong(what), self.quiet(more))
                     }
-                    Tick::On => println!("  {sign} {} {what:<width$}   {}", self.strong("[x]"), self.quiet(more)),
-                    Tick::Off if number == at => println!("  {sign} [ ] {}   {}", self.strong(format!("{what:<width$}")), self.quiet(more)),
-                    Tick::Off => println!("  {sign} [ ] {what:<width$}   {}", self.quiet(more)),
-                    Tick::Never => println!("     -  {}   {}", self.quiet(format!("{what:<width$}")), self.quiet(more)),
+                    Tick::On => println!("  {sign} {} {what}   {}", self.strong("[x]"), self.quiet(more)),
+                    Tick::Off if number == at => println!("  {sign} [ ] {}   {}", self.strong(what), self.quiet(more)),
+                    Tick::Off => println!("  {sign} [ ] {what}   {}", self.quiet(more)),
+                    Tick::Never => println!("     -  {}   {}", self.quiet(what), self.quiet(more)),
                 }
             }
             let (on, all) = (rows.iter().filter(|row| row.tick == Tick::On).count(), rows.iter().filter(|row| can(row)).count());
             let below = rows.len().saturating_sub(top + height);
             let hidden = if below > 0 { format!(", {below} more below") } else { String::new() };
-            println!("\n    {on} of {all} ticked{hidden}");
+            let summary = format!("    {on} of {all} ticked{hidden}");
+            println!("\n{summary}");
+            let printed = rows.len().min(height) + 1 + summary.width().div_ceil(columns);
             let _ = io::stdout().flush();
             let step = |from: usize, is_down: bool| {
                 let count = rows.len();
@@ -415,13 +441,13 @@ impl Screen {
                     }
                 }
                 Key::Enter => {
-                    self.forget(rows.len().min(height) + 2);
+                    self.forget(printed);
                     return true;
                 }
                 Key::End => return false,
                 Key::Number(_) | Key::Other => {}
             }
-            self.forget(rows.len().min(height) + 2);
+            self.forget(printed);
         }
     }
 
@@ -540,7 +566,7 @@ impl Screen {
 
     /// How many lines of the terminal a text takes that begins this far from the left.
     fn rows(&self, text: &str, from: usize) -> usize {
-        (text.chars().count() + from).max(1).div_ceil(self.columns())
+        (text.width() + from).max(1).div_ceil(self.columns())
     }
 
     fn columns(&self) -> usize {
@@ -643,6 +669,20 @@ fn key(keys: &mut &File) -> Key {
 mod tests {
     use super::*;
     use std::os::fd::OwnedFd;
+
+    #[test]
+    fn names_and_rows_use_terminal_columns() {
+        let screen = Screen { keys: None, has_colors: false, is_able: false, signs: &FEW };
+        let last = screen.columns() - 1;
+        assert_eq!(screen.rows("e\u{301}", last), 1);
+        assert_eq!(screen.rows("茶", last), 2);
+        assert_eq!(column("東京", 4, "…"), "東京");
+        assert_eq!(column("cafe\u{301}", 5, "…"), "cafe\u{301} ");
+        assert_eq!(column("東京駅", 4, "…"), "東… ");
+        assert_eq!(clipped("e\u{301}té", 1, ""), "e\u{301}");
+        assert_eq!(clipped("東京", 1, ""), "");
+        assert_eq!(clipped("東京", 0, "…"), "");
+    }
 
     fn row(what: &str, tick: Tick) -> Row {
         Row { what: what.to_owned(), more: String::new(), tick }

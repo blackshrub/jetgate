@@ -1,6 +1,10 @@
 //! What `jetgate top` shows: whether all is well, and what each site does at this moment.
 use super::{Asked, Server, fail, tell, why};
-use crate::{clock, guide::screen::Screen, numbers::STEPS};
+use crate::{
+    clock,
+    guide::screen::{Screen, clipped, column},
+    numbers::STEPS,
+};
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt::Write as _,
@@ -8,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokens::json::quote;
+use unicode_width::UnicodeWidthStr;
 
 /// Between two pictures.
 const EVERY: Duration = Duration::from_secs(1);
@@ -339,7 +344,7 @@ impl<'s> Picture<'s> {
         // The empty line, the heads of the columns, and the line for those that do not fit.
         let room = height.saturating_sub(lines.len() + last + 3).max(1);
         let names = self.rows.iter().map(|row| row.name).chain(self.flows.iter().map(|flow| flow.name));
-        let table = Table { screen, width, longest: names.map(|name| name.chars().count()).max().unwrap_or(0) };
+        let table = Table { screen, width, longest: names.map(|name| name.width()).max().unwrap_or(0) };
         let has_sites = !self.rows.is_empty() || self.flows.is_empty();
         if has_sites {
             let room = fit(self.rows.len(), room.saturating_sub(below).max(1));
@@ -395,7 +400,7 @@ impl<'s> Picture<'s> {
             let line = lines.last_mut().expect("there is one");
             if line.is_empty() {
                 *line = cut(&part, width);
-            } else if line.chars().count() + part.chars().count() + 3 <= width {
+            } else if line.width() + part.width() + 3 <= width {
                 let _ = write!(line, "   {part}");
             } else {
                 lines.push(cut(&part, width));
@@ -540,7 +545,7 @@ impl Table<'_> {
         let beside = self.width.saturating_sub(columns.iter().map(|(_, wide, _)| wide).sum());
         let names = self.longest.max(T::HEAD.len()).min(beside).max(4);
         let line = |name: &str, cell: &dyn Fn(&Column<T>) -> String| {
-            let mut line = format!("{:<names$}", cut(name, names));
+            let mut line = column(name, names, "...");
             columns.iter().for_each(|column| _ = write!(line, "{:>1$}", cell(column), column.1));
             cut(&line, self.width)
         };
@@ -559,11 +564,7 @@ impl Table<'_> {
 
 /// The text, or its beginning if it is longer than this.
 fn cut(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
-        return text.to_owned();
-    }
-    let dots = ".".repeat(width.min(3));
-    text.chars().take(width - dots.len()).collect::<String>() + &dots
+    clipped(text, width, &"..."[..width.min(3)])
 }
 
 fn many(number: u64, what: &str) -> String {

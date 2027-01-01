@@ -561,6 +561,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### All sites at a glance
 
+- [`jetgate top` and `jetgate setup`](docs/running.md#all-sites-at-a-glance) now line up names with wide letters and accents.
+
 - [`jetgate top`](docs/running.md#all-sites-at-a-glance) shows current problems, errors and response times for the busiest sites,
   and the most recent rejected requests. TCP and UDP services appear with their open connections, new connections per second and traffic.
   The error message reports how many connections failed to reach an application, even when no new connections opened.
