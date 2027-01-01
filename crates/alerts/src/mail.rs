@@ -229,7 +229,7 @@ pub(crate) fn header(value: &str) -> String {
         if parts.last().is_some_and(|part| part.len() + letter.len_utf8() > 45) {
             parts.push(String::new());
         }
-        parts.last_mut().unwrap().push(letter);
+        parts.last_mut().expect("it begins with one").push(letter);
     }
     parts.iter().map(|part| format!("=?utf-8?B?{}?=", base64(part.as_bytes()))).collect::<Vec<_>>().join("\r\n ")
 }

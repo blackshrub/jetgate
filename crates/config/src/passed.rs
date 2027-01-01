@@ -95,7 +95,7 @@ fn may_meet(pattern: &Pattern, start: &[u8]) -> bool {
     let mut signs = rest.bytes().peekable();
     while let Some(sign) = signs.next() {
         let sign = match sign {
-            b'\\' if signs.peek().is_some_and(u8::is_ascii_punctuation) => signs.next().unwrap(),
+            b'\\' if signs.peek().is_some_and(u8::is_ascii_punctuation) => signs.next().expect("peek has shown it"),
             b'\\' | b'.' | b'[' | b'(' | b')' | b'$' | b'^' => break,
             b'*' | b'?' | b'{' => {
                 own.pop();

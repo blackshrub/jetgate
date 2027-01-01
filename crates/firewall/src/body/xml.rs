@@ -53,7 +53,7 @@ impl Arguments {
     }
 
     fn end(&mut self, emit: &mut Emit) -> Result {
-        let (path, from, has_child) = self.stack.pop().unwrap();
+        let (path, from, has_child) = self.stack.pop().expect("each end has its start");
         let value = &self.own[from..];
         if !has_child || !value.iter().all(|b| is_space(*b)) {
             argument(&mut self.left, &self.path, value, emit)?;

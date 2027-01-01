@@ -58,12 +58,12 @@ impl<T> Index<u32> for Slab<T> {
     type Output = T;
 
     fn index(&self, i: u32) -> &T {
-        self.items[i as usize].as_ref().unwrap()
+        self.items[i as usize].as_ref().expect("this number is taken")
     }
 }
 
 impl<T> IndexMut<u32> for Slab<T> {
     fn index_mut(&mut self, i: u32) -> &mut T {
-        self.items[i as usize].as_mut().unwrap()
+        self.items[i as usize].as_mut().expect("this number is taken")
     }
 }

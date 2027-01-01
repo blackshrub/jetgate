@@ -3,6 +3,7 @@
 //!
 //! It does no input or output and has no clock: every call gets `now`, in milliseconds since 1970.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 mod behind;
 pub mod carry;
 mod coming;

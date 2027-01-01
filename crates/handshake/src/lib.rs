@@ -4,6 +4,7 @@
 //! [`Server::read`] takes the messages of the client. [`Server::step`] gives what follows from them, step by step, so that the first
 //! answer is on its way before the signature is made, which takes the longest.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod certificate;
 mod exchange;

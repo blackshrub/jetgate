@@ -10,6 +10,7 @@
 //! A visitor can name one site in the handshake and another in the request. For a site that asks for a certificate, the
 //! server has to compare the site of each request with [`Connection::site`].
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod certificate;
 mod client;

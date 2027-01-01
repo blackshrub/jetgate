@@ -1326,8 +1326,8 @@ impl Call {
 /// Takes over the buffer that came with a result.
 pub fn received(result: i32, flags: u32) -> Part {
     match cqueue::buffer_select(flags) {
-        // SAFETY: the kernel has just said so, and results are taken once.
         Some(id) if result > 0 => {
+            // SAFETY: the kernel has just said so, and results are taken once.
             let lent: Lent = unsafe { here().buffers.borrow().lent(id, result as usize) };
             Part::lent(lent, result as usize)
         }

@@ -896,7 +896,7 @@ mod tests {
             "/.env",
             "/php5/php.ini",
             "\\apache\\logs\\access_log",
-            "/Program Files\\Apache Group\\Apache\\conf\\httpd.conf ",
+            "/Program Files\\Apache Group\\Apache\\conf\\httpd.conf\0",
             "/var/mail/www-data",
             "/var/spool/cron/crontabs/root",
             "/tmp/sess_a",

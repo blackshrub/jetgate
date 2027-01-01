@@ -5,6 +5,7 @@
 //! bodies, and nothing of connections. Specification: PROTOCOL-WEB.md of the project grpc/grpc.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 use std::fmt;
 

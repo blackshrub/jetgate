@@ -1,0 +1,9 @@
+# Places that the rules find and that are right as they are: rule, file, the line, and the reason after " ## ".
+# A place that is gone has to leave this list, and a changed line is looked at anew.
+header-line-by-hand crates/cache/src/heads.rs for part in [name, b": ", value, b"\r\n"] { ## the values come from a checked response
+header-line-by-hand crates/grpcweb/src/lib.rs frame.extend_from_slice(b": "); ## name and value are checked two lines above
+header-line-by-hand crates/jetgate/src/exchange/cached.rs key.extend_from_slice(b": "); ## a key of the cache, which is never sent
+memory-for-a-foreign-number crates/cache/src/carry.rs let mut fields = Vec::with_capacity(length as usize); ## refused above LONGEST_LABEL
+memory-for-a-foreign-number crates/http/src/http2/connection.rs HEADER_TABLE_SIZE => encoder.resize(value as usize), ## the encoder keeps to its own limit
+memory-for-a-foreign-number crates/jetgate/src/keeper/pages.rs self.piece.resize(length as usize, 0); ## refused above four pieces
+file-opened-for-a-request crates/jetgate/src/files.rs let file = opened.map_or_else(|| File::open(Path::new(OsStr::from_bytes(path))), Ok)?; ## the path has been through links.rs

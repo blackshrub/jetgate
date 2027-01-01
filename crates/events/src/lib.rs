@@ -3,6 +3,7 @@
 //!
 //! Reporting an event never waits for the disk. One thread writes, and the oldest file goes when a limit is reached.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod entry;
 mod files;

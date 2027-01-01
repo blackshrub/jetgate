@@ -3,6 +3,7 @@
 //! The format is public: <https://maxmind.github.io/MaxMind-DB/>. It does no input or output: the file is handed in.
 //! It may be damaged, or made by somebody who means harm, so every place and every length in it is checked.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 use std::borrow::Cow;
 use std::net::IpAddr;

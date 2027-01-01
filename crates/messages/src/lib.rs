@@ -3,6 +3,7 @@
 //! It says what the messages are and up to which byte everything may go on. It changes no byte and never
 //! waits.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod extensions;
 mod frames;

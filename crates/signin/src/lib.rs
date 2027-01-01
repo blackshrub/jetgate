@@ -5,6 +5,7 @@
 //! An [`Attempt`] leads the visitor to the [`Provider`]. The [`Exchange`] makes an ID token of the code that comes back, and the
 //! [`Session`] is what remains of the token. [`Seal`] closes attempt and session for their cookies.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod attempt;
 mod encode;

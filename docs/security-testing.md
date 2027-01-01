@@ -104,6 +104,29 @@ Read the [custom rule limits](firewall.md#custom-rule-limits) before moving an e
 | A gRPC call went silent | The other call completed and the idle connection closed. |
 | A local certificate authority issued test certificates | All 14 Pebble tests passed, including renewal, adoption of existing certificates and restart. |
 
+## Source code
+
+| Check | What it refuses |
+| --- | --- |
+| Clippy | `unwrap` outside tests, and an `unsafe` block in the server without the reason why it is sound. Only `crates/jetgate` and `crates/lookaround` may use `unsafe`. |
+| [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) 0.22.3 with [`deny.toml`](../deny.toml) | A library with a license that is not on the list, two versions of one library, and every source other than crates.io |
+| [Opengrep](https://github.com/opengrep/opengrep) 2.3.0 with [three rules for jetgate](../checks/rules.yaml) | A header line written without the check of its value, memory for a number that a client has sent, and a file opened for a request past the check of its folder |
+| [Loom](https://github.com/tokio-rs/loom) 0.7 with [three models](../models/tests/threads.rs) | A mistake between threads that share something without a lock: the smaller forms of a page, the pages that come in during an update, and the proof for a new certificate. Loom tries the orders in which the steps of the threads can happen. |
+| Assertions | The tests run with overflow checks and debug assertions. A header value that could begin a line of its own ends the test. Rust's standard library then also checks the calls of its `unsafe` functions, as far as it can. |
+
+On 1 January 2027, the three rules found seven places in the source code. All seven are right as they are, and
+[`checks/read.txt`](../checks/read.txt) gives the reason for each. Every other place that a rule finds has to be read first.
+
+We have also broken the code behind the models in five ways, for example by leaving out the signal to a thread that waits. The models reported
+all five.
+
+```sh
+cargo clippy --workspace --all-targets
+cargo deny check bans licenses sources
+python3 checks/run.py opengrep
+(cd models && cargo test)
+```
+
 ## Fuzzing
 
 A fuzzer changes inputs at random and keeps those that reach new code. The folder [`fuzz/`](../fuzz) contains 21 targets for

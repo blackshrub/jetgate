@@ -22,3 +22,5 @@ codegen-units = 16
 incremental = true
 # A number that becomes too large or too small is a mistake, and a test shows it.
 overflow-checks = true
+# What the code takes for granted is checked in each test, and costs nothing in the release.
+debug-assertions = true

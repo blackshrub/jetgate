@@ -1,0 +1,18 @@
+# Loom runs the parts of jetgate that several threads share without a lock, in every order that their steps can have:
+#     cd models && cargo test
+[package]
+name = "jetgate-models"
+version = "0.0.0"
+edition = "2024"
+license = "LGPL-3.0-only"
+publish = false
+
+[dependencies]
+loom = "0.7"
+
+# There are many orders to try.
+[profile.dev]
+opt-level = 2
+
+# A workspace of its own, so that the lock file and the checks of the server do not change.
+[workspace]

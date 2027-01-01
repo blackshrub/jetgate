@@ -2,6 +2,7 @@
 //!
 //! It does no input or output: the key, random bytes, the time and the datagrams are handed in.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod message;
 mod pending;

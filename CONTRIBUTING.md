@@ -89,6 +89,8 @@ target/quick/jetgate example.conf
 | `crates/alerts` | Notifications when a problem starts or ends |
 | `docs` | The documentation, which [jetgate.io](https://jetgate.io/docs/) shows as well |
 | `fuzz` | [Fuzz targets](docs/security-testing.md#fuzzing) for everything that reads what strangers send |
+| `checks` | [Rules](docs/security-testing.md#source-code) for places in the code that need a second look |
+| `models` | [Models for Loom](docs/security-testing.md#source-code) of what threads share without a lock |
 | `packaging` | Packages for the Linux distributions |
 | `bench` | The benchmarks |
 
@@ -114,7 +116,11 @@ cargo clippy --workspace --all-targets
 cargo test --profile quick
 ```
 
-Clippy should not print a single warning.
+Clippy should not print a single warning. Outside tests it refuses `unwrap`: write `expect` with the reason why the value is there, or
+handle the case. In the server, each `unsafe` block needs a `SAFETY` comment that says why it is sound.
+
+If you change a dependency, also run `cargo deny check bans licenses sources` with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny).
+[`deny.toml`](deny.toml) lists the accepted licenses, and refuses two versions of one library and every source other than crates.io.
 
 GitHub runs no automatic checks for this project. A maintainer reads your change and runs the whole set of tests before merging it, together
 with the official test suites of the OWASP Core Rule Set and of ModSecurity.

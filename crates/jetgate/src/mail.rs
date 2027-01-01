@@ -23,6 +23,7 @@ impl Mailbox {
     pub fn new() -> io::Result<Self> {
         // SAFETY: the call takes no pointer, and what it opens belongs to nobody else.
         let bell = match unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) } {
+            // SAFETY: it was just opened, and nobody else has it.
             bell @ 0.. => unsafe { File::from_raw_fd(bell) },
             _ => return Err(io::Error::last_os_error()),
         };

@@ -1,5 +1,6 @@
 //! The newest rules of the firewall: found, fetched, checked, unpacked and tried out. What their project has not signed never reaches the disk.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod archive;
 mod key;

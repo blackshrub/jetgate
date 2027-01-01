@@ -506,6 +506,7 @@ pub fn expect_connections(count: usize) {
         && let copy @ 0.. = unsafe { libc::fcntl(any.as_raw_fd(), libc::F_DUPFD_CLOEXEC, last) }
     {
         // The room stays.
+        // SAFETY: it was just opened, and nobody else has it.
         drop(unsafe { OwnedFd::from_raw_fd(copy) });
     }
 }

@@ -1,5 +1,6 @@
 //! A web application firewall that reads ModSecurity rules and is cheap enough to leave on.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 pub mod audit;
 pub mod bits;
 pub mod body;

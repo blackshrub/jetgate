@@ -98,9 +98,10 @@ impl Script {
                 if args.len() != 2 {
                     return Ok(Value::Nil);
                 }
-                let (Some(key), Some(value)) =
-                    (lua.coerce_string(args.pop_front().unwrap())?, lua.coerce_string(args.pop_front().unwrap())?)
-                else {
+                let (Some(key), Some(value)) = (
+                    lua.coerce_string(args.pop_front().expect("there are two"))?,
+                    lua.coerce_string(args.pop_front().expect("there are two"))?,
+                ) else {
                     return Ok(Value::Nil);
                 };
                 let key = key.to_str()?;

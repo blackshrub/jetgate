@@ -5,6 +5,7 @@
 //! synced and only then renamed, so a crash leaves a change whole or not at all. `return` is there while files are put back:
 //! `finish` completes that work after a crash. Of keys and passwords only path, size and hash are known.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 mod diff;
 mod disk;
 mod place;

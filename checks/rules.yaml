@@ -1,0 +1,52 @@
+# What may not be written in jetgate without a look at it. To run them: checks/run.py OPENGREP
+rules:
+  - id: header-line-by-hand
+    languages: [rust]
+    severity: ERROR
+    message: A header line is written with write_field, write_count or header_line. These are the places where a value is checked.
+    pattern-either:
+      - pattern: '$OUT.extend_from_slice(b": ")'
+      - pattern: '[..., b": ", ...]'
+    paths: {exclude: ['**/jetgate/src/http.rs', '**/jetgate/src/known.rs', '**/jetgate/src/cached.rs']}
+  - id: memory-for-a-foreign-number
+    languages: [rust]
+    severity: ERROR
+    message: A number from outside decides how much memory is taken. Compare it with a limit first.
+    mode: taint
+    pattern-sources:
+      - pattern: '$TEXT.parse::<$T>()'
+      - pattern: 'http::number(...)'
+      - pattern: 'u32::from_be_bytes(...)'
+      - pattern: 'u64::from_be_bytes(...)'
+      - pattern: 'u32::from_le_bytes(...)'
+      - pattern: 'u64::from_le_bytes(...)'
+    pattern-sanitizers:
+      - pattern: '$N.min(...)'
+      - pattern: '$N.clamp(...)'
+      # As long as something that is there already.
+      - pattern: '$X.len()'
+    pattern-sinks:
+      - patterns:
+          - pattern-either: [{pattern: 'Vec::with_capacity($SIZE)'}, {pattern: '$V.reserve($SIZE)'}, {pattern: '$V.resize($SIZE, ...)'}]
+          - focus-metavariable: $SIZE
+  - id: file-opened-for-a-request
+    languages: [rust]
+    severity: ERROR
+    message: While a request is answered, files are opened through links.rs or drive.rs, which keep to the folder of the site.
+    pattern-either:
+      - pattern: 'File::open(...)'
+      - pattern: 'fs::File::open(...)'
+      - pattern: 'fs::read(...)'
+      - pattern: 'fs::read_to_string(...)'
+      - pattern: 'OpenOptions::new()'
+    paths:
+      include:
+        - '**/jetgate/src/exchange.rs'
+        - '**/jetgate/src/exchange/*.rs'
+        - '**/jetgate/src/route.rs'
+        - '**/jetgate/src/known.rs'
+        - '**/jetgate/src/files.rs'
+        - '**/jetgate/src/http1.rs'
+        - '**/jetgate/src/http2.rs'
+        - '**/jetgate/src/http3.rs'
+        - '**/checks/examples/*.rs'

@@ -304,7 +304,9 @@ unsafe extern "C" fn memcmp(one: *const u8, other: *const u8, count: usize) -> i
     // The first byte in memory counts most, so two numbers compare like the bytes that they are made of.
     // SAFETY: as above, and each of these begins and ends among them.
     let eight = |from: *const u8, at: usize| u64::from_be(unsafe { from.add(at).cast::<u64>().read_unaligned() });
+    // SAFETY: as for `eight`.
     let four = |from: *const u8, at: usize| u64::from(u32::from_be(unsafe { from.add(at).cast::<u32>().read_unaligned() }));
+    // SAFETY: as for `eight`.
     let single = |from: *const u8, at: usize| u64::from(unsafe { *from.add(at) });
     let (mine, its) = match count {
         0 => return 0,

@@ -1,5 +1,6 @@
 //! The server side of QUIC, RFC 9000, 9001 and 9002, without any I/O.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod acks;
 mod address;

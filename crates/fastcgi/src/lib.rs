@@ -4,6 +4,7 @@
 //! with the others. An answer from FastCGI goes through a [`Reader`]. The others send it plainly until the connection
 //! ends. All three answer like a CGI program, with a [`head`] in front of the content.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod head;
 mod reader;

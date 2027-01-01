@@ -2,6 +2,7 @@
 //!
 //! It does no input or output: key set, token and time are handed in.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod base64url;
 pub mod issuer;

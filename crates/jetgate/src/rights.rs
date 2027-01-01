@@ -322,6 +322,7 @@ mod tests {
 
     #[test]
     fn only_one_thread_gives_up_its_rights() {
+        // SAFETY: this call only reads the effective user ID.
         if unsafe { libc::geteuid() } != 0 {
             return;
         }
@@ -378,6 +379,7 @@ mod tests {
 
     #[test]
     fn says_which_folder_is_closed() {
+        // SAFETY: this call only reads the effective user ID.
         if unsafe { libc::geteuid() } != 0 {
             return;
         }
@@ -398,6 +400,7 @@ mod tests {
         assert_eq!(user("no such user here"), None);
         assert_eq!(group("0"), Some(0));
         let config = |name: &str| Config { user: Some((name.to_owned(), None)), ..Config::default() };
+        // SAFETY: this call only reads the effective user ID.
         if unsafe { libc::geteuid() } == 0 {
             assert_eq!(Rights::find(&config("root")), Ok(None));
             assert!(Rights::find(&config("no-such-user")).is_err_and(|why| why.contains("no user \"no-such-user\"")));

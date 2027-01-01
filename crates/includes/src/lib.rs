@@ -3,6 +3,7 @@
 //! It does no input or output. [`Page::next`] goes through a page in steps, and the server carries them out: it fetches what
 //! a page includes, and limits how deep pages include each other.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod words;
 

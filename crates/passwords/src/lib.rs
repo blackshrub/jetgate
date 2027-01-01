@@ -1,5 +1,6 @@
 //! Checks passwords with the hashes in a file, which has a line `name:hash` for everybody. `htpasswd` makes such files.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 mod bcrypt;
 mod crypt;
 

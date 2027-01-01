@@ -178,7 +178,7 @@ impl Drop for Place<'_> {
     fn drop(&mut self) {
         let mut line = self.queue.line();
         let Some(place) = line.iter().position(|waiting| waiting.number == self.number) else { return };
-        let gone = line.remove(place).unwrap();
+        let gone = line.remove(place).expect("it was found there");
         self.queue.length.store(line.len(), SeqCst);
         if place == line.len() {
             return;

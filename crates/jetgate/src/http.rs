@@ -133,7 +133,9 @@ fn is<const N: usize>(name: &[u8], small: &[u8; N]) -> bool {
     name.len() == N && name.iter().zip(small).fold(0, |differs, (&c, &s)| differs | (c | 0x20) ^ s) == 0
 }
 
+/// Whoever calls it has checked the value: what a visitor or an application has sent must not begin a header line of its own.
 pub fn write_field(name: &[u8], value: &[u8], out: &mut Vec<u8>) {
+    debug_assert!(is_value(value), "{}", value.escape_ascii());
     [name, b": ", value, b"\r\n"].iter().for_each(|part| out.extend_from_slice(part));
 }
 

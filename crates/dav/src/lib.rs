@@ -3,6 +3,7 @@
 //!
 //! It touches no file and no socket. The time and random numbers are handed in.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod answer;
 mod asked;

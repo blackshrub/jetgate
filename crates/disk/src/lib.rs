@@ -4,6 +4,7 @@
 //! opening reads the tables and not the bodies. Several servers may use one folder at the same time: each of them
 //! writes only into segments that it has made itself.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod segment;
 mod sum;

@@ -1,5 +1,6 @@
 //! Reads the configuration of the server: its own language, and the files of other web servers.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod allowed;
 pub mod apache;

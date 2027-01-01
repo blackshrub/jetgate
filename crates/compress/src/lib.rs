@@ -2,6 +2,7 @@
 //!
 //! It does no input or output: every call gets a piece of text and adds what comes out of it to a buffer.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod brotli;
 mod choice;

@@ -2,6 +2,8 @@
 //!
 //! PCRE2 counts its steps anew for each place at which a match may begin, and does not count the signs that a step goes over. So a limit on
 //! steps alone lets one value take minutes. Here a search goes over the beginnings in groups and looks at the time after each.
+#![deny(clippy::undocumented_unsafe_blocks)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 use pcre2_sys::{
     PCRE2_ANCHORED, PCRE2_CASELESS, PCRE2_DOTALL, PCRE2_ERROR_DEPTHLIMIT, PCRE2_ERROR_HEAPLIMIT, PCRE2_ERROR_MATCHLIMIT,
     PCRE2_ERROR_NOMATCH, PCRE2_INFO_ALLOPTIONS, PCRE2_INFO_FIRSTBITMAP, PCRE2_INFO_FIRSTCODETYPE, PCRE2_INFO_FIRSTCODEUNIT,

@@ -13,11 +13,11 @@ pub struct Head {
 }
 
 pub fn u64_at(bytes: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+    u64::from_le_bytes(bytes[at..at + 8].try_into().expect("these are eight"))
 }
 
 pub fn u32_at(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("these are four"))
 }
 
 /// Adds an event. The checksum stays empty until `seal`, so that whoever reports an event does not compute it.

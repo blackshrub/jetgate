@@ -449,6 +449,7 @@ impl Said {
     fn new() -> io::Result<Self> {
         // SAFETY: the name ends with a zero, and the descriptor belongs to nobody else.
         match unsafe { libc::memfd_create(c"jetgate".as_ptr(), libc::MFD_CLOEXEC) } {
+            // SAFETY: it was just opened, and nobody else has it.
             descriptor @ 0.. => Ok(Self(unsafe { File::from_raw_fd(descriptor) })),
             _ => Err(io::Error::last_os_error()),
         }

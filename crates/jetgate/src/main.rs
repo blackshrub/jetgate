@@ -4,6 +4,8 @@
 //!
 //! FILE is a configuration, and FOLDER one with configurations in it, or with files to show on http://localhost:8080.
 //! For everything else: jetgate help
+#![deny(clippy::undocumented_unsafe_blocks)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 mod account;
 mod application;
 mod atlas;

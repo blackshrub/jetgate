@@ -563,7 +563,7 @@ fn a_bomb_takes_neither_memory_nor_time() {
         });
         let (time, memory) = (begin.elapsed(), MEMORY.get().1 - before);
         println!("{time:?}, {memory} bytes of memory");
-        assert!(cfg!(debug_assertions) || time < Duration::from_secs(1), "{time:?}");
+        assert!(time < Duration::from_secs(1), "{time:?}");
         assert!(memory <= (MOST + 64 * 1024) as isize, "{memory}");
         if packed == KEEPS {
             assert_eq!((found, next.may_go, next.wrong.map(|wrong| wrong.code)), (None, 0, Some(1009)));

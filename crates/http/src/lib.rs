@@ -1,6 +1,7 @@
 //! The server side of HTTP/2 and HTTP/3 without any I/O. Both carry many requests at once in one connection, and share how they
 //! write fields and what a request has to look like.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod fields;
 pub mod http2;
