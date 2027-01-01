@@ -463,6 +463,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### When somebody is refused
 
+- [`jetgate why`](docs/help.md#a-visitor-is-refused) could show a refusal twice after a restart if a shorter name like `1.log` was in the same folder.
 - The page of a refused visitor shows a reference number. [`jetgate why`](docs/help.md#a-visitor-is-refused) names the reason, the line of
   the configuration, and what to write if that was a mistake.
 - [`jetgate allow`](docs/help.md#the-firewall-was-wrong) lets a request through that the firewall refused by mistake: this rule, this field,

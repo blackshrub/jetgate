@@ -156,8 +156,13 @@ impl Files {
         let limits = Limits { bytes: limits.bytes.max(1 << 20), ..limits };
         let mut firsts: Vec<u64> = vec![];
         for file in fs::read_dir(path_)? {
-            let name = file?.file_name();
-            firsts.extend(name.to_str().and_then(|name| name.strip_suffix(".log")?.parse::<u64>().ok()));
+            let file = file?;
+            let name = file.file_name();
+            if let Some(first) = name.to_str().and_then(|name| name.strip_suffix(".log")?.parse().ok())
+                && file.path() == path(path_, first, "log")
+            {
+                firsts.push(first);
+            }
         }
         firsts.sort_unstable();
         let newest = firsts.last().copied();

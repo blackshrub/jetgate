@@ -96,6 +96,28 @@ fn open_files(place: &Place, limits: Limits) -> Files {
 }
 
 #[test]
+fn other_numbered_logs_do_not_repeat_or_renumber_events() {
+    let place = Place::new();
+    let store = Store::open(place.store(), LARGE).unwrap();
+    note(&store, 1..2);
+    written(&store);
+    close(store);
+    let extra = ["1.log", "001.log", "90.log"];
+    for name in extra {
+        fs::write(place.store().join(name), "other").unwrap();
+    }
+    let store = Store::open(place.store(), LARGE).unwrap();
+    note(&store, 2..3);
+    written(&store);
+    let numbers = store.between(0, u64::MAX, 10).into_iter().map(|event| event.number).collect::<Vec<_>>();
+    assert_eq!(numbers, [2, 1]);
+    close(store);
+    for name in extra {
+        assert_eq!(fs::read(place.store().join(name)).unwrap(), b"other");
+    }
+}
+
+#[test]
 fn finds_events_at_once_and_after_a_restart() {
     let place = Place::new();
     let start = now();
