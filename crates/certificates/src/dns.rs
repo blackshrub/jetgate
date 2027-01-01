@@ -343,10 +343,14 @@ mod tests {
         let api = format!("http://{}/client/v4", listener.local_addr().unwrap());
         let asked = thread::spawn(move || {
             let answer = |(status, body): &(&str, &str)| {
-                let (mut socket, mut request) = (BufReader::new(listener.accept().unwrap().0), String::new());
-                while !request.ends_with("\r\n\r\n") {
-                    assert!(socket.read_line(&mut request).unwrap() > 0);
-                }
+                // Some machines have a program that asks every new port for its front page, and then the next one is meant.
+                let (mut socket, request) = loop {
+                    let (mut socket, mut request) = (BufReader::new(listener.accept().unwrap().0), String::new());
+                    while !request.ends_with("\r\n\r\n") && socket.read_line(&mut request).is_ok_and(|length| length > 0) {}
+                    if request.contains(" /client/v4") {
+                        break (socket, request);
+                    }
+                };
                 assert!(request.contains("\r\nAuthorization: Bearer top-secret\r\n"), "{request}");
                 let length = request.split_once("Content-Length: ").unwrap().1.split_once("\r\n").unwrap().0.parse().unwrap();
                 let mut json = vec![0; length];

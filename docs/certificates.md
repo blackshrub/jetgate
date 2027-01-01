@@ -111,6 +111,15 @@ A `location` for `/.well-known/acme-challenge/` is kept if it leads to another p
 comes from a folder that jetgate does not recognize. The other program then obtains the certificate and receives the requests of the
 certificate authority. jetgate answers only for certificates that it has ordered itself.
 
+## Sites behind a CDN
+
+When a CDN such as Cloudflare answers for your host name, the certificate authority reaches the CDN and not this server. jetgate can still
+renew the certificate if the CDN passes on all requests for `/.well-known/acme-challenge/`. It may send them over `http://` or `https://`, or
+redirect them to another host name that leads to this server. Exclude this path from the cache and from pages that check the visitor.
+
+The first certificate needs a CDN that connects to port 80, because this server cannot answer over `https://` yet. If yours only
+uses `https://`, or if you do not want to depend on its settings, use [DNS](#certificates-through-dns).
+
 ## Certificates through DNS
 
 Use a DNS TXT record to prove control of your domain when you need a wildcard certificate or when neither port 80 nor port 443 is

@@ -376,7 +376,7 @@ fn prepare_as<'s>(setup: &'s Rc<Setup>, visitor: &'s Visitor, r: &http::Request,
         // Until the certificate is there, the site itself answers.
         _ => (target.to_https && ports.covers(target.site, bare(r.host()))).then_some(443),
     };
-    if let Some(answer) = challenge(setup, visitor, r) {
+    if let Some(answer) = challenge(setup, r) {
         plan.next = Next::Say(200, "application/octet-stream", answer);
         return plan;
     }
@@ -417,9 +417,10 @@ fn give_up<'s>(plan: &mut Plan<'s>) -> Option<Next<'s>> {
     Some(Next::Refuse(500))
 }
 
-/// What an issuer of certificates wants to read when it checks one of our names. Others may do the same behind this server.
-fn challenge(setup: &Setup, visitor: &Visitor, r: &http::Request) -> Option<Vec<u8>> {
-    let token = r.target.strip_prefix(b"/.well-known/acme-challenge/").filter(|_| visitor.secure.is_none())?;
+/// What an issuer of certificates wants to read when it checks one of our names. Others may do the same behind this server. It asks over HTTP,
+/// but a CDN in front may come here over HTTPS, and a redirect may lead here too.
+fn challenge(setup: &Setup, r: &http::Request) -> Option<Vec<u8>> {
+    let token = r.target.strip_prefix(b"/.well-known/acme-challenge/")?;
     setup.live.ports.answers.token(std::str::from_utf8(token).ok()?).map(String::into_bytes)
 }
 

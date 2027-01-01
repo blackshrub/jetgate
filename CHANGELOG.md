@@ -330,6 +330,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Cluster:** messages from an address that is not in the line `cluster` are now discarded before they are decrypted, as the documentation
   already said. Before, a stranger who could reach the port was able to keep the servers from hearing each other. If an address translation
   between your servers changes the address of the sender, exclude them from it.
+- **Certificates behind a CDN:** a CDN such as Cloudflare can ask this server over `https://` for the proof that a certificate authority
+  wants to see over `http://`. jetgate did not answer there, so the certificate was not renewed. It now
+  [answers on both ways](docs/certificates.md#sites-behind-a-cdn).
 - **Cluster:** when a server hands on the proof for a certificate, the others name it in their logs. The documentation now says what somebody
   [who controls one server](docs/cluster.md#security) can do to the others.
 - **Commands for a running server:** every user of the machine could prevent `jetgate reload` and other commands from finding the server, for

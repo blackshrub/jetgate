@@ -406,17 +406,22 @@ struct Lab {
 impl Lab {
     /// The certificates are good for so many seconds. Without `http`, the issuer finds nobody at the port for HTTP.
     fn new(http: bool, seconds: u32) -> Self {
+        Self::asked_at(seconds, |plain, tls, nobody| [if http { plain } else { nobody }, tls])
+    }
+
+    /// The same with the ports where the issuer looks for proofs, from those of the server and one where nobody is.
+    fn asked_at(seconds: u32, ports: impl FnOnce(u16, u16, u16) -> [u16; 2]) -> Self {
         let programs = PathBuf::from(env::var_os("PEBBLE").expect("PEBBLE is not set. The top of this file says where to read on."));
         let [issuer, pebble, dns, questions, plain, tls, nobody] = std::array::from_fn(|_| port());
         let folder = env::temp_dir().join(format!("jetgate-lab-{issuer}"));
         fs::create_dir(&folder).unwrap();
+        let [at_http, at_tls] = ports(plain, tls, nobody);
         let [certificate, key, root] = ["cert.pem", "key.pem", "pebble.minica.pem"].map(|name| programs.join(name));
         let settings = format!(
             r#"{{"pebble": {{"listenAddress": "{HOME}:{issuer}", "managementListenAddress": "{HOME}:{pebble}",
-            "certificate": {certificate:?}, "privateKey": {key:?}, "httpPort": {}, "tlsPort": {tls},
+            "certificate": {certificate:?}, "privateKey": {key:?}, "httpPort": {at_http}, "tlsPort": {at_tls},
             "retryAfter": {{"authz": 1, "order": 1}},
-            "profiles": {{"default": {{"description": "Usual", "validityPeriod": {seconds}}}}}}}}}"#,
-            if http { plain } else { nobody }
+            "profiles": {{"default": {{"description": "Usual", "validityPeriod": {seconds}}}}}}}}}"#
         );
         fs::write(folder.join("pebble.json"), settings).unwrap();
         // The renewal test can wait 100 seconds on an open connection, longer than the usual idle minute.
@@ -514,6 +519,30 @@ fn a_certificate_comes_stays_over_a_restart_and_is_renewed() {
     assert_eq!(ask(&mut stream, "a.example.com"), (200, b"home".to_vec()));
 }
 
+/// A CDN in front asks over HTTPS for what the issuer wanted over HTTP. Here a redirect does the same.
+#[test]
+#[ignore = "needs Pebble"]
+fn a_proof_is_shown_over_https_too() {
+    let front = TcpListener::bind((HOME, 0)).unwrap();
+    let mut lab = Lab::asked_at(7_776_000, |_, _, nobody| [front.local_addr().unwrap().port(), nobody]);
+    let tls = lab.tls;
+    thread::spawn(move || {
+        for mut socket in front.incoming().flatten() {
+            let head: Vec<_> = BufReader::new(&socket).lines().map_while(Result::ok).take_while(|line| !line.is_empty()).collect();
+            let path = head.first().and_then(|line| line.split(' ').nth(1)).unwrap_or_default();
+            let to = format!("https://b.example.com:{tls}{path}");
+            let _ = write!(socket, "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    let [chain, key] = ["b.pem", "b.key"].map(|name| lab.folder.join(name).display().to_string());
+    let mut make = Command::new("openssl");
+    make.args("req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 -subj /CN=b.example.com".split(' '));
+    said(make.args(["-addext", "subjectAltName=DNS:b.example.com", "-keyout", &key, "-out", &chain]));
+    lab.config.push_str(&format!("b.example.com {{\n listen {HOME}:{tls} tls\n certificate {chain} {key}\n respond 200\n}}\n"));
+    let _server = lab.server();
+    lab.wait(None, 30);
+}
+
 #[test]
 #[ignore = "needs Pebble"]
 fn a_certificate_comes_without_the_port_for_http() {
@@ -594,7 +623,7 @@ fn connections_that_are_sent_on_get_their_certificate_over_their_own_port() {
     while !server.logged("b.example.com: the certificate is here") {
         assert!(Instant::now() < end, "There is no certificate for the second one.");
     }
-    let log = server.written("streams.log", " end=closed");
+    let log = server.written("streams.log", " end=application");
     assert!(!log.contains("b.example.com") && visits.load(Ordering::Relaxed) == 1, "{log}");
 }
 
