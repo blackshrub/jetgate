@@ -108,7 +108,7 @@ const SOON: Duration = Duration::from_millis(2);
 /// How long a connection that no longer speaks HTTP may at least be silent, as long as neither side is done.
 const SILENCE: Duration = Duration::from_secs(300);
 /// An application that names a file for us to send says with these headers how it is to be sent.
-const WITH_A_FILE: [&[u8]; 5] = [b"content-type", b"content-disposition", b"set-cookie", b"cache-control", b"expires"];
+const WITH_A_FILE: [&[u8]; 4] = [b"content-type", b"content-disposition", b"cache-control", b"expires"];
 /// The type of an answer in which one event after the other comes. How long it lasts says nothing about how fast anybody is.
 const EVENTS: &[u8] = b"text/event-stream";
 
@@ -1571,7 +1571,8 @@ fn is_good(status: u16) -> bool {
 /// Tells the caches on the way that what an application has answered is for one visitor. The application may not know that only some people
 /// get this, or that a cache on the way does not see which method it has gone by.
 fn mark_private(known: &Known, lines: &mut Vec<u8>) {
-    if known.may_do_more() || known.signed_in.is_some() && http::values(lines, b"cache-control").next().is_none() {
+    let says = |is_it: fn(&[u8]) -> bool| http::values(lines, b"cache-control").any(is_it);
+    if known.may_do_more() && !says(|how| how.eq_ignore_ascii_case(b"private")) || known.signed_in.is_some() && !says(|_| true) {
         write_field(b"cache-control", b"private", lines);
     }
 }
@@ -1588,6 +1589,14 @@ fn add_lines(known: &mut Known, status: u16, is_own: bool, head: &mut Vec<u8>) {
         head.extend_from_slice(&known.extra);
         setup.write_date(head);
     } else {
+        if is_good && !known.extra.is_empty() {
+            // Another application has led here with headers of its own. They stand unless this answer says the same itself.
+            for name in WITH_A_FILE {
+                if !ready.dropped.has(name) && http::values(head, name).next().is_none() {
+                    http::values(&known.extra, name).for_each(|value| write_field(name, value, head));
+                }
+            }
+        }
         mark_private(known, head);
     }
     head.extend_from_slice(&known.cookies);
@@ -2210,10 +2219,15 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], retry_since:
             fault::climbs(&plan.known);
             return Read::Stop(Next::Refuse(404), is_whole);
         }
-        let is_wanted = |h: &&http::Field| WITH_A_FILE.iter().any(|name| h.0.eq_ignore_ascii_case(name));
         let mut lines = mem::take(&mut plan.known.extra);
         lines.clear();
-        r.headers.iter().filter(is_wanted).for_each(|(name, value)| write_field(name, value, &mut lines));
+        for (name, value) in r.headers.iter() {
+            if name.eq_ignore_ascii_case(b"set-cookie") {
+                write_field(name, value, &mut plan.known.cookies);
+            } else if WITH_A_FILE.iter().any(|wanted| name.eq_ignore_ascii_case(wanted)) {
+                write_field(name, value, &mut lines);
+            }
+        }
         mark_private(&plan.known, &mut lines);
         plan.known.extra = lines;
         return Read::Stop(Next::Inside(to.to_vec()), is_whole);

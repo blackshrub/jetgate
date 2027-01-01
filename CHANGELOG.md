@@ -489,6 +489,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Messages:** if the headers of an application contradict each other, or are longer than 64 KB, the log says so. It used to advise
   another protocol for the address.
 - A [group](docs/applications.md#server-groups) takes several addresses on one line, with a comma between them.
+- **Downloads:** if an application [leads to a path with `X-Accel-Redirect`](docs/configuration.md#named-blocks-and-internal-paths) and
+  another application answers this path, the cookies of the first one and its `Cache-Control`, `Expires` and `Content-Disposition` now reach the
+  visitor. They were lost.
 - [Folder listings](docs/access.md#folder-listings) and [built-in errors](docs/errors.md#default-responses) now respect the weights in
   `Accept`. A client that prefers JSON to HTML receives JSON even when it lists HTML first.
 - A [cluster server](docs/cluster.md#failures) now remembers a purge that arrives before the first count from its sender.

@@ -816,6 +816,44 @@ fn a_value_of_the_request_leads_only_where_the_address_says() {
     fs::remove_dir_all(folder).unwrap();
 }
 
+/// An application that lets another one answer has said something to the visitor too.
+#[test]
+fn headers_stay_when_an_application_leads_to_another_answer() {
+    let inner = Origin::new(|head, _, stream| {
+        let own = if target(head) == "/own" { "Cache-Control: max-age=5\r\nSet-Cookie: inner=1\r\n" } else { "" };
+        reply(stream, if target(head) == "/none" { 404 } else { 200 }, own, b"inside")
+    });
+    let outer = Origin::new(|head, _, stream| {
+        let said = "Set-Cookie: a=1\r\nSet-Cookie: b=2\r\nCache-Control: no-store\r\nContent-Disposition: attachment\r\nX-Other: yes\r\n";
+        reply(stream, 200, &format!("{said}X-Accel-Redirect: {}\r\n", target(head).strip_prefix("/to").unwrap()), b"");
+    });
+    let (to, app) = (outer.address, inner.address);
+    let server = Server::with(
+        &format!(
+            "example.org {{\nlisten 127.0.0.1:0\nrules off\n/to/* app {to}\n/inner/* {{ internal; app http://{app}/ }}
+            /files/* {{ internal; files files }}\n}}"
+        ),
+        &[("files/a.txt", "a file")],
+    );
+    let lines = |target: &str| -> Vec<String> {
+        let answer = ask(&server, target, "");
+        let wanted = ["set-cookie:", "cache-control:", "content-disposition:", "x-other:"];
+        let mut lines: Vec<_> = answer.lines().map(str::to_ascii_lowercase).collect();
+        lines.retain(|line| wanted.iter().any(|name| line.starts_with(name)));
+        lines.sort();
+        lines
+    };
+    let cookies = ["set-cookie: a=1", "set-cookie: b=2"];
+    for target in ["/to/inner/a", "/to/files/a.txt"] {
+        assert_eq!(lines(target), [&["cache-control: no-store", "content-disposition: attachment"][..], &cookies].concat(), "{target}");
+    }
+    // What the second one says itself counts, and a cookie of it comes beside the others.
+    let own = ["cache-control: max-age=5", "content-disposition: attachment", cookies[0], cookies[1], "set-cookie: inner=1"];
+    assert_eq!(lines("/to/inner/own"), own);
+    // An error is no download.
+    assert_eq!(lines("/to/inner/none"), cookies);
+}
+
 /// Who shares fonts writes these two lines, into the site or into a section for the files.
 #[test]
 fn a_header_of_apache_names_the_site_that_asked() {
