@@ -87,7 +87,7 @@ impl Lab {
             command.args(["--reuid=65534", "--regid=65534", "--clear-groups"]);
         }
         command.arg(self.programs.join(program)).args(arguments).stdin(Stdio::null());
-        command.env_clear().envs([("PEBBLE_VA_NOSLEEP", "1"), ("PEBBLE_WFE_NONCEREJECT", "20"), ("PEBBLE_AUTHZREUSE", "0")]);
+        command.env_clear().envs([("PEBBLE_VA_NOSLEEP", "1"), ("PEBBLE_WFE_NONCEREJECT", "5"), ("PEBBLE_AUTHZREUSE", "0")]);
         self.running.push(command.stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
     }
 
