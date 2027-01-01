@@ -589,6 +589,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Reliability and HTTP
 
+- When a [request names the application](docs/applications.md#an-address-that-depends-on-the-request), jetgate now checks its DNS again even if it keeps using the same
+  connection. New requests could stay on the former address after the application moved.
 - After the clock moves back, a new [alert](docs/metrics.md#recommended-alerts) can now leave when the ten-minute limit allows. It used
   to wait until the clock reached the time the alert was created.
 - Workers now release idle static files after about a minute even with [access logging](docs/running.md#access-log) off.

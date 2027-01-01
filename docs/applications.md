@@ -290,8 +290,11 @@ shop.example.com {
 }
 ```
 
-jetgate looks up such a name when the first request needs it, and again when a request comes more than 10 seconds later. Only the
-requests for this name wait for the DNS, and no longer than `timeout connect`. Up to 64 new names are looked up at the same time. A request
+jetgate looks up such a name when the first request needs it. After 10 seconds the next request starts another lookup, even when a
+connection is already open. When the addresses change, new requests go to the new addresses. Requests in progress can finish on the
+old connection. If the lookup fails, jetgate keeps the last answer.
+
+Only requests for this name wait for the DNS, and no longer than `timeout connect`. Up to 64 new names are looked up at the same time. A request
 for one more name receives status 502, while names that had an address before keep working.
 
 If a value contains `/` or another character that would change the host, the port or the folder, the client receives status 502 and the log

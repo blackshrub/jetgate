@@ -592,9 +592,13 @@ impl Member {
 
     /// Which addresses a new connection would use.
     pub fn revision(&self) -> u64 {
+        self.current_revision(true)
+    }
+
+    fn current_revision(&self, for_request: bool) -> u64 {
         match &self.place {
             Place::Named(found) => found.revision.load(Relaxed),
-            Place::Sought(name) => name.revision(),
+            Place::Sought(name) => name.revision(for_request),
             Place::Fixed(_) => 0,
         }
     }
@@ -751,7 +755,8 @@ impl Member {
     fn sweep(&self) {
         let mut idle = self.idle.borrow_mut();
         let (now, mut surplus) = (clock::now(), idle.len().saturating_sub(self.keep));
-        let revision = self.revision();
+        // Idle connections alone must not keep a name in use.
+        let revision = self.current_revision(false);
         idle.retain(|(link, since)| {
             let time = if surplus > 0 { self.keep_time.min(MOMENT) } else { self.keep_time };
             let stays = link.revision == revision && !link.is_disturbed() && now < since + time;

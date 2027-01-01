@@ -4,7 +4,7 @@
 //! on that worker would wait too.
 use crate::{containers, net, runtime, server};
 use std::{
-    cell::{Ref, RefCell},
+    cell::{Cell, Ref, RefCell},
     io::{self, ErrorKind},
     mem,
     net::{SocketAddr, ToSocketAddrs},
@@ -31,6 +31,8 @@ pub struct Sought {
     port: u16,
     known: Arc<Mutex<Known>>,
     inside: RefCell<Inside>,
+    /// The worker can use a fresh answer without taking the lock.
+    dns: Cell<(Option<Instant>, u64)>,
 }
 
 /// A busy name need not take the lock of the container list for every request.
@@ -46,6 +48,8 @@ struct Known {
     addresses: Vec<SocketAddr>,
     since: Option<Instant>,
     is_under_way: bool,
+    retired: bool,
+    revision: u64,
     /// Calls those who wait for the first addresses.
     waiting: Vec<Box<dyn FnOnce() + Send>>,
 }
@@ -73,11 +77,25 @@ impl Known {
     fn is_younger_than(&self, time: Duration) -> bool {
         self.since.is_some_and(|since| since.elapsed() < time)
     }
+
+    fn answered(&mut self, mut found: Vec<SocketAddr>) {
+        // While nobody answers, the old addresses are the best guess.
+        if !found.is_empty() {
+            found.sort();
+            found.dedup();
+            // The very first connection is already waiting with the current revision.
+            if !self.retired && !self.addresses.is_empty() && self.addresses != found {
+                self.revision = self.revision.wrapping_add(1);
+            }
+            self.addresses = found;
+        }
+        (self.since, self.is_under_way, self.retired) = (Some(Instant::now()), false, false);
+    }
 }
 
 impl Sought {
     pub fn new(name: &str, port: u16) -> Self {
-        Self { name: name.to_owned(), port, known: Arc::default(), inside: RefCell::default() }
+        Self { name: name.to_owned(), port, known: Arc::default(), inside: RefCell::default(), dns: Cell::default() }
     }
 
     fn inside(&self) -> Ref<'_, Inside> {
@@ -94,9 +112,31 @@ impl Sought {
         self.inside.borrow()
     }
 
-    /// When the containers of this name last changed.
-    pub fn revision(&self) -> u64 {
-        self.inside().changed
+    /// A request may use the same connection for hours without asking for addresses again.
+    pub fn revision(&self, for_request: bool) -> u64 {
+        let inside = self.inside();
+        let (since, mut revision) = self.dns.get();
+        if for_request && inside.addresses.is_empty() && since.is_none_or(|at| at.elapsed() >= FRESH) {
+            let mut known = lock(&self.known);
+            if !known.addresses.is_empty() {
+                self.refresh(&mut known);
+            }
+            revision = known.revision;
+            self.dns.set((known.since, revision));
+        }
+        inside.changed.wrapping_add(revision)
+    }
+
+    /// The name had an address before. Without room for a lookup, that address still serves.
+    fn refresh(&self, known: &mut Known) {
+        if !known.is_under_way && !known.is_younger_than(FRESH) {
+            let _ = self.look_up(known);
+        }
+        if known.is_under_way && !known.retired && !known.is_younger_than(USABLE) {
+            // New connections now wait for the answer. Put them all in the next revision, just once.
+            known.revision = known.revision.wrapping_add(1);
+            known.retired = true;
+        }
     }
 
     /// Whether it has led somewhere.
@@ -114,12 +154,12 @@ impl Sought {
         }
         let call = {
             let mut known = lock(&self.known);
-            if !known.is_under_way && !known.is_younger_than(FRESH) {
-                let has_begun = self.look_up(&mut known);
-                // Without room for it, those from before are the best guess.
-                has_begun.or_else(|e| if known.addresses.is_empty() { Err(e) } else { Ok(()) })?;
+            if !known.addresses.is_empty() {
+                self.refresh(&mut known);
+            } else if !known.is_under_way && !known.is_younger_than(FRESH) {
+                self.look_up(&mut known)?;
             }
-            if !known.is_under_way || !known.addresses.is_empty() && known.is_younger_than(USABLE) {
+            if !known.is_under_way || !known.addresses.is_empty() && !known.retired {
                 return Ok(known.addresses.clone());
             }
             let (worker, shared) = server::place().ok_or(ErrorKind::NotFound)?;
@@ -141,13 +181,7 @@ impl Sought {
             net::stay_on(net::cores());
             let found = (&*name, port).to_socket_addrs().map(Vec::from_iter).unwrap_or_default();
             let mut known = lock(&theirs);
-            // While nobody answers, the old addresses are the best guess.
-            if !found.is_empty() {
-                known.addresses = found;
-                known.addresses.sort();
-                known.addresses.dedup();
-            }
-            (known.since, known.is_under_way) = (Some(Instant::now()), false);
+            known.answered(found);
             let waiting = mem::take(&mut known.waiting);
             drop(known);
             waiting.into_iter().for_each(|call| call());
@@ -155,5 +189,54 @@ impl Sought {
         thread::Builder::new().name("names".to_owned()).spawn(work)?;
         known.is_under_way = true;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_request_checks_the_name_even_with_an_open_connection() {
+        // A numeric name lets the system answer locally.
+        let name = Sought::new("127.0.0.1", 8077);
+        let (done, wait) = std::sync::mpsc::channel();
+        {
+            let mut known = lock(&name.known);
+            known.answered(vec!["127.0.0.2:8077".parse().unwrap()]);
+            known.since = Some(Instant::now() - FRESH);
+            known.waiting.push(Box::new(move || done.send(()).unwrap()));
+        }
+        let old = name.revision(false);
+        assert!(!lock(&name.known).is_under_way);
+        assert_eq!(name.revision(true), old);
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(name.revision(true), old);
+        assert_eq!(lock(&name.known).addresses, ["127.0.0.1:8077".parse::<SocketAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn only_a_change_or_a_long_wait_retires_connections() {
+        let (a, b) = ("127.0.0.1:80".parse().unwrap(), "127.0.0.2:80".parse().unwrap());
+        let name = Sought::new("shop.example", 80);
+        let mut known = lock(&name.known);
+        let first = known.revision;
+        known.answered(vec![a, b]);
+        known.answered(vec![b, a, b]);
+        known.answered(Vec::new());
+        assert_eq!(known.addresses, [a, b]);
+        assert_eq!(known.revision, first);
+
+        known.is_under_way = true;
+        known.since = Some(Instant::now() - USABLE);
+        name.refresh(&mut known);
+        let waiting = known.revision;
+        assert_ne!(waiting, first);
+        assert!(known.retired);
+        name.refresh(&mut known);
+        known.answered(vec![a]);
+        assert!(!known.retired);
+        assert_eq!(known.revision, waiting);
+        assert_eq!(known.addresses, [a]);
     }
 }
