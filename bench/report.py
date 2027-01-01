@@ -206,10 +206,12 @@ FIELDS = {
 }
 
 
-def field_round(path, cores, field, clock, topology, reserved):
+def field_round(path, cores, field, clock, topology, reserved, *, rules=None):
     """Check CPU placement and separate clean readings, missing responses and disturbed attempts for each load."""
     with path.open() as source:
         head = json.loads(next(source))
+        if head.get("jetgate_rules") != rules:
+            raise ValueError("check the rule set of the two firewall runs")
         cpus = head["cpus"]
         roles = ("server", "application", "wrk")
         physical = [topology[c] for role in roles for c in cpus[role]]
@@ -224,6 +226,8 @@ def field_round(path, cores, field, clock, topology, reserved):
         for line in source:
             row = json.loads(line)
             key = case, name = row["case"], row["failed"] if "failed" in row else row["server"]
+            if "engine" in row or row.get("jetgate_rules") != (rules if name == OURS else None) or (rules == "on" and name != OURS):
+                raise ValueError(f"unexpected rule set for {key}")
             if case not in expected or name not in names:
                 raise ValueError(f"unexpected load or server for {field} on {cores} cores: {key}")
             if key in samples or key in overloaded or ("failed" in row and "server" in row):
@@ -282,7 +286,8 @@ def field_round(path, cores, field, clock, topology, reserved):
         raise ValueError(f"missing clean {OURS} measurements for {field} on {cores} cores. Check the run log for {missing}")
     if guarded(field) and field != "guardedcurve":
         said = path.with_suffix(".txt").read_text().splitlines()
-        who = [f"all {len(FIREWALLS) + 1} servers"] if field == "with" else {name for _, name in samples}
+        count = 1 if rules == "on" else len(FIREWALLS) + 1
+        who = [f"all {count} servers"] if field == "with" else {name for _, name in samples}
         if not all(f"{name} answered 403 to the {len(ATTACKS)} attacks" in said for name in who):
             raise ValueError("missing firewall check")
     return samples, overloaded, set(pending)
@@ -297,7 +302,10 @@ def field_tables(cores, field, samples, overloaded):
         if len(settings) != 1:
             raise ValueError(f"inconsistent load for {case}, {name}")
         connections, streams, threads = settings.pop()
-        tables[case, connections, streams, threads][name] = rows
+        entries = tables[case, connections, streams, threads]
+        entries[name] = rows
+        if name == OURS and "engine" in rows[0]:
+            entries["jetgate (own engine)"] = [row["engine"] for row in rows]
     title = f"## {cores} cores · {FIELDS[field]} · firewall {'on' if guarded(field) else 'off'}"
     out = [title]
     for (case, connections, streams, threads), entries in sorted(tables.items(), key=lambda pair: pair[0][1:]):
@@ -320,6 +328,8 @@ def field_tables(cores, field, samples, overloaded):
             cells = [(max if k == "pss_mb" else median)(r[k] for r in rows) for k in metrics]
             usage = min(r["busy"] for r in rows)
             helper = max(max(r["wrk_busy"], r["application_busy"]) for r in rows)
+            if name == OURS and "engine" in rows[0]:
+                name = "jetgate (OWASP)"
             body.append([name, *(f"{x:,.3f}" for x in cells), f"{usage:.1%}", f"{helper:.1%}"])
         out.append(table([":Server", *metrics.values(), "Min server CPU", "Max helper CPU"], body))
         if silent:
@@ -350,6 +360,19 @@ def check_participants(field, cores, attempted):
             raise ValueError(f"unexpected results for {', '.join(sorted(extra))} at {case}. Check which servers ran.")
 
 
+def pair_rules(path, current, cores, field, clock, topology, reserved):
+    """Keep the second result with its OWASP sample. It is never an opponent or a replacement for it."""
+    other = path.parents[1] / "engine" / path.parent.name / path.name
+    with path.open() as first, other.open() as second:
+        if json.loads(next(first))["cpus"] != json.loads(next(second))["cpus"]:
+            raise ValueError(f"the two rule sets did not run on the same cores in {other}")
+    engine, _, _ = field_round(other, cores, field, clock, topology, reserved, rules="on")
+    for key, row in engine.items():
+        if any(row.get(name) != current[key].get(name) for name in ("connections", "threads", "streams")):
+            raise ValueError(f"the two rule sets did not get the same load for {key}")
+        current[key]["engine"] = row
+
+
 def field_samples(root, *, publishing=False):
     """The checked passes of a field run: how many, the clock in MHz, and the samples and the servers without an answer by cores and workload."""
     path = root / "failed.txt"
@@ -357,6 +380,9 @@ def field_samples(root, *, publishing=False):
         # The samples themselves show which attempts were disturbed, and field_round() decides about them. Any other failure needs a new run.
         if path.exists() and any(not line.endswith(": all attempts disturbed") for line in path.read_text().splitlines()):
             raise ValueError("resolve the failed runs before reporting")
+        paired = (root / "engine").is_dir()
+        if paired and (root / "engine/failed.txt").exists():
+            raise ValueError("repeat the failed runs of jetgate with its own engine")
         path = root / "calm.txt"
         calm = path.read_text()
         speed = re.search(r"^clock: (\d+) (\d+) kHz$", calm, re.M)
@@ -384,6 +410,11 @@ def field_samples(root, *, publishing=False):
             files[int(path.parent.name), field][int(number)] = path
         if not files:
             raise ValueError("no numbered field runs")
+        if paired:
+            needed = {root / "engine" / path.relative_to(root) for (_, field), item in files.items() if guarded(field) for path in item.values()}
+            actual = set(root.glob("engine/*/*.jsonl"))
+            if needed != actual:
+                raise ValueError(f"check the list of firewall runs, starting with {min(needed ^ actual)}")
         # One test may be ahead of the others, then on every number of cores.
         most = {test: max(max(paths) for (_, field), paths in files.items() if field == test) for _, test in files}
         passes = min(most.values())
@@ -400,7 +431,10 @@ def field_samples(root, *, publishing=False):
                     raise ValueError(f"check the pass numbers for {field} on {cores} cores")
                 samples, overloaded, tested = defaultdict(list), Counter(), None
                 for number, path in sorted(paths.items()):
-                    current, silent, disturbed = field_round(path, cores, field, clock, topology, reserved)
+                    rules = "owasp" if paired and guarded(field) else None
+                    current, silent, disturbed = field_round(path, cores, field, clock, topology, reserved, rules=rules)
+                    if rules:
+                        pair_rules(path, current, cores, field, clock, topology, reserved)
                     attempted = current.keys() | silent | disturbed
                     if publishing:
                         check_participants(field, cores, attempted)
@@ -410,6 +444,8 @@ def field_samples(root, *, publishing=False):
                     overloaded.update(silent)
                     for key, row in current.items():
                         row["pass"] = number
+                        if "engine" in row:
+                            row["engine"]["pass"] = number
                         samples[key].append(row)
                 measured[cores, field] = samples, overloaded
         return passes, clock, measured

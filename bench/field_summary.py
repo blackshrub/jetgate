@@ -9,7 +9,7 @@ from common import TRIES
 def summarize(folder):
     """Keep earlier job failures. A competitor can lack a result only after the full set of attempts."""
     found = 0
-    for file in sorted(folder.glob("*/*.jsonl")):
+    for file in sorted([*folder.glob("*/*.jsonl"), *folder.glob("engine/*/*.jsonl")]):
         pending = Counter()
         for row in map(json.loads, file.read_text().splitlines()):
             if "failed" in row:

@@ -2,17 +2,21 @@
 # The whole test: every server, 2 to 32 cores, 1 to 10,240 connections, without and with a firewall, files, cache, HTTPS, HTTP/2,
 # HTTP/3 and a steady load. It is what the numbers in docs/numbers.md come from.
 #
-# usage: IMAGES=FOLDER bench/calm.sh bench/field.sh JETGATE        (as root, on a machine that has nothing else to do)
+# usage: IMAGES=FOLDER bench/calm.sh bench/field.sh [--v1] JETGATE        (as root, on a dedicated machine)
+# The firewall tests use the built-in OWASP rules and the jetgate engine in separate runs. Use --v1 for the 1.0.0 field with external rules.
 # FOLDER is what images.sh, firewalls.sh, sources.sh and loads.sh made. JETGATE is the binary to test. The results go to ./results.
 # Every server starts afresh in each round, a sample takes one second or more (lanes.py), and the median of the rounds counts. CORES="2 16" and
 # ROUNDS=3 make it shorter, FROM=4 adds rounds to those that are there. A machine with 96 cores is enough for a server with 32.
 set -euo pipefail
-jetgate=$(realpath "${1:?the binary of jetgate}")
+modes=(--both-rules)
+if [[ ${1:-} == --v1 ]]; then modes=(); shift; fi
+[[ $# == 1 ]] || { echo "Run bench/field.sh [--v1] JETGATE with the path to one program." >&2; exit 1; }
+jetgate=$(realpath "$1")
 bench=$(dirname "$(realpath "$0")")
 started=$SECONDS
 # Two at once would share the cores, and every number of both would be wrong. A run that was started by a service outlives that service.
 exec 9> /run/lock/jetgate-field
-flock --nonblock 9 || { echo "This test runs already. Stop it with: systemctl stop bench.slice" >&2; exit 1; }
+flock --nonblock 9 || { echo "Another benchmark is running. Wait for it to finish before starting this one." >&2; exit 1; }
 rounds=${ROUNDS:-5}
 export BENCH_ROUNDS=1
 read -ra order <<<"${CORES:-32 2 16 4 8}"
@@ -60,7 +64,7 @@ PY
   echo "timers: $(systemctl list-timers --no-legend | wc -l)"; echo "kernel work: $(cat /sys/devices/virtual/workqueue/cpumask)"
   echo "too hot, times: $(cat /sys/devices/system/cpu/cpu*/thermal_throttle/package_throttle_count | sort -n | tail -1)"; } > results/calm.txt
 rm -f results/failed.txt results/overloaded.txt results/disturbed.txt
-python3 "$bench/lanes.py" "$jetgate" "${FROM:-1}" "$rounds" "${order[@]}"
+python3 "$bench/lanes.py" "${modes[@]}" "$jetgate" "${FROM:-1}" "$rounds" "${order[@]}"
 
 # Every sample in which the server did not use at least 95% of its cores.
 python3 "$bench/field_summary.py" | tee results/not-the-limit.txt

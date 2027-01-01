@@ -114,6 +114,15 @@ def short(value):
     return float(f"{value:.5g}") if value < 10000 else round(value)
 
 
+def series(field, rows):
+    values = [
+        [short(row[key]) for row in rows] if compared(field, one) and all(key in row and held(row, one) for row in rows) else []
+        for one, key, *_ in MEASURES
+    ]
+    values.append([round(100 * min(row["busy"] for row in rows)), round(100 * max(max(row["application_busy"], row["wrk_busy"]) for row in rows))])
+    return values
+
+
 def evidence(measured):
     """{"sizes", "groups"} out of what report.py has checked. `measured` is {(cores, workload): (samples, servers without an answer)}."""
     sizes = sorted({cores for cores, _ in measured})
@@ -128,14 +137,14 @@ def evidence(measured):
                 servers = {}
                 for (which, server), rows in samples.items():
                     if which == real:
-                        servers[server] = [
-                            [short(row[key]) for row in rows] if compared(field, one) and all(key in row and held(row, one) for row in rows) else []
-                            for one, key, *_ in MEASURES
-                        ]
-                        servers[server].append([round(100 * min(row["busy"] for row in rows)), round(100 * max(max(row["application_busy"], row["wrk_busy"]) for row in rows))])
+                        servers[server] = series(field, rows)
                 if servers:
                     counts = {row["connections"] for (which, _), rows in samples.items() if which == real for row in rows}
                     cell = {"connections": max(counts), "servers": servers, "silent": sorted(server for which, server in silent if which == real and server not in servers)}
+                    # No engine sample may be picked as a rival, even if it ranks second.
+                    own = samples[real, OURS]
+                    if "engine" in own[0]:
+                        cell["engine"] = series(field, [row["engine"] for row in own])
                     cells[cores] = cell | {"said": {measure: [best, float(f"{times:.4g}"), how] for measure, *_ in MEASURES for best, times, how in [verdict(cell, measure) or ("", 0, "")] if best}}
             if cells:
                 found.append({"id": re.sub(r"[^a-z0-9]+", "-", f"{field} {case}".lower()).strip("-"), "title": name, "field": field, "case": case, "guarded": guarded(field), "absent": not_there(field), "cells": cells})
@@ -171,7 +180,9 @@ def every_sample(measured, out):
     for (cores, field), (samples, _) in sorted(measured.items()):
         for (case, server), rows in sorted(samples.items()):
             for row in rows:
-                lines.writerow([cores, "on" if guarded(field) else "off", field, case, server, row["pass"], *(row.get(key, "") for key in keys)])
+                rows_to_write = [("jetgate (OWASP)", row), ("jetgate (own engine)", row["engine"])] if "engine" in row else [(server, row)]
+                for name, sample in rows_to_write:
+                    lines.writerow([cores, "on" if guarded(field) else "off", field, case, name, sample["pass"], *(sample.get(key, "") for key in keys)])
 
 
 def shown(value, measure):

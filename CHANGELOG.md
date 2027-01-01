@@ -225,6 +225,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   [6,801 forms, JSON and XML bodies of unusual shape](bench/accuracy/shapes/README.md) that five common frameworks read.
   [`padding.py` and `gotestwaf.py`](bench/accuracy/README.md#more-tests) hide attacks behind up to 8 MB of ordinary text and
   run GoTestWAF by Wallarm.
+- The [field benchmark](docs/numbers.md#test-method) records separate results for the OWASP rules and the jetgate engine on the
+  same cores. The [version comparison](docs/numbers.md#comparing-two-versions) can select the rules for each program and rejects
+  samples taken on different CPUs in the same pass.
 - The [cache benchmark](docs/numbers.md#test-method) now gives HAProxy room for a 64 KiB body and its headers in one buffer.
   The [repeat with all eight servers](bench/results/cache-1.0.0/README.md) includes every sample and the original HAProxy rates.
 

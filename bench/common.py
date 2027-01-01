@@ -178,7 +178,7 @@ def content(sizes):
 
 
 def guarded(test):
-    """Whether this test of lanes.py runs the servers with the OWASP rules."""
+    """Whether this test of lanes.py uses a firewall."""
     return test == "with" or test.startswith("guarded")
 
 
@@ -227,6 +227,10 @@ def application(port, www, workers, head=""):
 
 def ours(server, port, backend, workers=1, rules=None, tls=None, cache=False, files=None):
     """The command that runs jetgate. The options are those of setup(). `files` is the folder for /files/."""
+    if selected := os.getenv("BENCH_JETGATE_RULES"):
+        if selected not in ("owasp", "on") or not rules:
+            sys.exit("Choose owasp or on for a test with the firewall. Leave BENCH_JETGATE_RULES unset otherwise.")
+        rules = f"{selected}\nrules update off"
     folder = setup("jetgate", port, backend, None, workers).folder
     site = [f"listen 127.0.0.1:{port}{' tls' if tls else ''}"]
     if tls:
@@ -280,7 +284,10 @@ def save_samples(rows):
     """Set BENCH_SAMPLES to a JSON Lines file to append the CPU selection and each round behind a table."""
     if path := os.getenv("BENCH_SAMPLES"):
         with open(path, "a") as output:
+            selected = os.getenv("BENCH_JETGATE_RULES")
             for row in rows:
+                if selected and ("case" not in row or row.get("server", row.get("failed")) == "jetgate"):
+                    row = row | {"jetgate_rules": selected}
                 print(json.dumps(row), file=output)
 
 

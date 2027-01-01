@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Runs the tests of field.sh one after the other, each on cores of its own.
 
-usage: bench/lanes.py JETGATE FIRST_ROUND LAST_ROUND CORES...
+usage: bench/lanes.py [--both-rules] JETGATE FIRST_ROUND LAST_ROUND CORES...
+
+With --both-rules each workload with a firewall runs twice. One run compares all servers on OWASP rules. Another runs jetgate
+alone with its own engine, on the same cores. They change places on each pass, and never share the same running program.
 
 Cores that share a cache stay together, and the server shares its cache with nobody. LANES=4 runs up to four tests side by side
 where the machine has room. That is for a quick look only: on 96 cores the neighbours took up to 18% from some servers and nothing
@@ -61,7 +64,7 @@ def workloads(order):
     return [(test, cores) for cores in order for test in only if not test.endswith("handshakes") or cores <= 8]
 
 
-def run(jetgate, first, last, tests, folder=Path("results"), *, jetgate_only=False):
+def run(jetgate, first, last, tests, folder=Path("results"), *, jetgate_only=False, rules=None):
     if not APART:
         sys.exit("Start the benchmark with bench/calm.sh on a dedicated machine.")
     threads = topology()
@@ -71,7 +74,8 @@ def run(jetgate, first, last, tests, folder=Path("results"), *, jetgate_only=Fal
     size, most = len(groups[0]), 1 if jetgate_only else int(os.getenv("LANES", "1"))
     if most < 1:
         sys.exit("Set LANES to 1 or more.")
-    extra = [JETGATE_ONLY] if jetgate_only else []
+    if rules == "both" and most != 1 and any(guarded(test) for test, _ in tests):
+        sys.exit("Use LANES=1 for a comparison of both rule sets on the same cores.")
 
     def room(test, cores):
         """How many groups of cores a test takes: for the server, and for the application and the load."""
@@ -86,6 +90,11 @@ def run(jetgate, first, last, tests, folder=Path("results"), *, jetgate_only=Fal
         jobs = tests.copy()
         # First the tests with a firewall, which matter most. Of the rest the large ones first and alone. The next round uses the cores the other way round, so nobody always has the same neighbour.
         jobs.sort(key=lambda job: (not guarded(job[0]), -sum(room(*job)), -TESTS[job[0]][2]))
+        # Run the two rule sets back to back. The second one gets exactly the same lane, with a fresh server.
+        modes = ("owasp", "on") if rules == "both" else (rules,)
+        if number % 2 == 0:
+            modes = modes[::-1]
+        jobs = [(test, cores, mode) for test, cores in jobs for mode in (modes if guarded(test) else (None,))]
         free, running = [*groups][:: 1 if number % 2 else -1], []
         sockets = {}
         if most == 1:
@@ -93,10 +102,10 @@ def run(jetgate, first, last, tests, folder=Path("results"), *, jetgate_only=Fal
                 sockets.setdefault(threads[group[0]][0], []).append(group)
         while jobs or running:
             for job in [*jobs]:
-                test, cores = job
+                test, cores, mode = job
                 server, helpers = room(test, cores)
                 if len(running) >= most or server + helpers > len(free):
-                    if sum(room(*job)) > len(groups) // 2:
+                    if server + helpers > len(groups) // 2:
                         break
                     continue
                 mine, free = free[: server + helpers], free[server + helpers :]
@@ -111,35 +120,45 @@ def run(jetgate, first, last, tests, folder=Path("results"), *, jetgate_only=Fal
                 if len(mine) == len(groups):
                     lane += spare
                 script, seconds, _ = TESTS[test]
-                to = folder / str(cores)
+                engine = rules == "both" and mode == "on"
+                extra = [JETGATE_ONLY] if jetgate_only or engine else []
+                to = (folder / "engine" if engine else folder) / str(cores)
                 to.mkdir(parents=True, exist_ok=True)
                 files = [to / f"{test}-{number}.{kind}" for kind in ("jsonl", "txt", "err")]
                 files[0].unlink(missing_ok=True)
                 seconds = os.getenv("BENCH_SECONDS") or str(seconds)
                 settings = os.environ | {"BENCH_CORES": str(cores), "BENCH_SAMPLES": str(files[0]), "BENCH_LANE": ",".join(lane), "BENCH_SECONDS": seconds}
+                settings.pop("BENCH_JETGATE_RULES", None)
+                if mode:
+                    settings["BENCH_JETGATE_RULES"] = mode
                 with files[1].open("w") as out, files[2].open("w") as err:
                     process = subprocess.Popen([sys.executable, BENCH / script[0], *script[1:], jetgate, *extra], env=settings, stdout=out, stderr=err)
                 running.append((process, job, mine, files[2], time.monotonic()))
                 jobs.remove(job)
             time.sleep(0.2)
             for one in [*running]:
-                process, (test, cores), mine, errors, since = one
+                process, (test, cores, mode), mine, errors, since = one
                 if process.poll() is None:
                     continue
                 running.remove(one)
                 free = mine + free
-                print(f"round {number}, {cores} cores, {test}: {time.monotonic() - since:.0f} seconds", flush=True)
+                label = f"{test} (rules {mode})" if mode else test
+                print(f"round {number}, {cores} cores, {label}: {time.monotonic() - since:.0f} seconds", flush=True)
                 # One failure must not end the rented time of all others.
                 if process.returncode:
                     why = (errors.read_text().splitlines() or [f"exit status {process.returncode}"])[-1]
-                    print(line := f"FAILED: {test}, {cores} cores, round {number}: {why}", flush=True)
+                    print(line := f"FAILED: {label}, {cores} cores, round {number}: {why}", flush=True)
                     with (folder / "failed.txt").open("a") as log:
                         print(line, file=log)
         print(f"round {number} done: {time.monotonic() - begun:.0f} seconds", flush=True)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 5:
+    args = sys.argv[1:]
+    paired = args[:1] == ["--both-rules"]
+    if paired:
+        args.pop(0)
+    if len(args) < 4:
         sys.exit(__doc__)
-    first, last, *order = map(int, sys.argv[2:])
-    run(sys.argv[1], first, last, workloads(order))
+    first, last, *order = map(int, args[1:])
+    run(args[0], first, last, workloads(order), rules="both" if paired else None)

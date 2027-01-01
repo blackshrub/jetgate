@@ -45,6 +45,31 @@ class Comparison(unittest.TestCase):
         self.write("new", requests_s=96)
         self.assertEqual(self.compare(), {(2, "with")})
 
+    def test_cpu_assignments_match_within_a_pass(self):
+        self.header["cpus"]["wrk"] = ["4", "5"]
+        self.write("new")
+        with self.assertRaisesRegex(SystemExit, "CPU assignments"):
+            self.compare()
+
+    def test_both_settings_must_match_the_comparison_plan(self):
+        plan = self.root / "rules.txt"
+        plan.write_text("on owasp\n")
+        with self.assertRaisesRegex(SystemExit, "rule set"):
+            self.compare()
+        for name, mode in (("old", "on"), ("new", "owasp")):
+            self.header["jetgate_rules"] = self.row["jetgate_rules"] = mode
+            self.write(name)
+        self.assertFalse(self.compare())
+        self.write("new", jetgate_rules="on")
+        with self.assertRaisesRegex(SystemExit, "rule set"):
+            self.compare()
+        plan.unlink()
+        with self.assertRaisesRegex(SystemExit, "rule set"):
+            self.compare()
+        for modes in ([], ["off", "on"], ["on"], ["on", "owasp", "on"]):
+            with self.assertRaisesRegex(SystemExit, "Choose"):
+                against.selection(modes)
+
     def test_only_a_clean_retry_counts(self):
         retry = self.row | {"case": "same request", "disturbed": True, "requests_s": 2}
         self.write("new", retry)

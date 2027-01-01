@@ -277,8 +277,16 @@ To repeat the tests, use a machine with no other workloads.
 
 1. Install the servers with `bench/images.sh`, `bench/sources.sh` and `bench/loads.sh`.
 2. Install the firewalls with `bench/firewalls.sh`.
-3. Set `IMAGES` to the folder from steps 1 and 2 and run `IMAGES=/path/to/images bench/calm.sh bench/field.sh JETGATE`.
+3. Set `IMAGES` to the folder from steps 1 and 2. To repeat the 1.0.0 measurements on this page with the current scripts, run
+   `IMAGES=/path/to/images bench/calm.sh bench/field.sh --v1 JETGATE`. Use the path to the 1.0.0 program for `JETGATE`.
    See [`bench/servers.py`](../bench/servers.py) for each server’s configuration.
+
+For a build with both firewall settings, omit `--v1`. Each firewall workload runs twice on the same cores, in reverse order on
+alternate passes. One run compares jetgate using `rules owasp` with the other servers using OWASP. The second measures jetgate alone
+with its own engine (`rules on`). Only the first run counts towards the comparison with other servers. The two measurements have
+separate rows in `python3 bench/report.py --field results` and in `all.csv`. The raw engine samples are in `results/engine/`.
+The report checks the rule settings, loads and CPU assignments before it pairs the samples. The 1.0.0 results contain only the
+OWASP measurement.
 
 - **The tested program.** This is the released version 1.0.0 for x86-64 (SHA-256 `60968c46c826abe9…`). It was built with
   [`bench/learn.py`](../bench/learn.py), which builds it twice and lets the compiler learn from a run of the server in between
@@ -361,13 +369,18 @@ On a dedicated test machine with the same tools and images, run
 `bench/calm.sh` stops timers and changes CPU settings on the machine. Each workload checks that it has its own network
 and mount namespaces before it changes TCP settings or mounts temporary storage.
 
+By default, both versions read the same external OWASP files. To compare their built-in rules, add `--rules` and the two settings
+before the program paths. For example, `--rules on owasp OLD NEW` selects OWASP in both 1.0.0 and 2.0.0. To compare their respective
+defaults, use `--rules on on OLD NEW`. In that comparison 1.0.0 uses OWASP and 2.0.0 uses the jetgate engine. Run each comparison
+in a separate folder. Tests without a firewall stay the same.
+
 The programs alternate starting order over three rounds on 2, 8 and 32 cores. We compare throughput, p99 and p99.9 latency,
 CPU time per request and memory. We omit the fixed request rate at steady load and the response timers that start after a handshake.
 If the median gets more than 3% worse and every new reading is worse than every old one, the tool repeats that workload.
 The same rule across all six rounds determines whether the change blocks the release.
 
 Run `python3 bench/against.py --read against` to review the saved results. A failed or missing pass, a missing measurement
-or different loads stop the comparison. Check the logs in `against/old/results` and `against/new/results` before starting a new run.
+or a difference in load, CPU assignments or the planned rule settings stops the comparison. Check the logs in `against/old/results` and `against/new/results` before starting a new run.
 
 ### HTTP/3 in version 2.0
 

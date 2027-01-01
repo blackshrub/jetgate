@@ -2,7 +2,11 @@
 """Check a new version of jetgate for performance regressions before release.
 
 usage: IMAGES=FOLDER bench/calm.sh python3 bench/against.py OLD NEW          (as root, on a machine that has nothing else to do)
+       IMAGES=FOLDER bench/calm.sh python3 bench/against.py --rules on owasp OLD NEW
        python3 bench/against.py --read FOLDER                  (reads the results of such a run again)
+
+By default both versions use the same external OWASP files. With --rules, select the built-in rules for OLD and NEW in that order.
+Use on owasp to compare the OWASP rules of 1.0.0 and 2.0.0, and on on for the two defaults. Runs without a firewall stay the same.
 
 Both programs do every test of field.sh, by themselves and in turn. The results go to ./against. A value counts as worse when the median of
 the new version is more than 3% behind and all of its rounds are behind all rounds of the old one. Among hundreds of values this also
@@ -26,7 +30,7 @@ from report import check_load
 LEVEL = 0.03
 
 
-def measure(programs, folder, numbers, tests):
+def measure(programs, folder, numbers, tests, rules):
     # Save the plan first. Even when both runs stop at the same point, --read must see what is missing.
     with (folder / "runs.txt").open("a") as plan:
         for number in numbers:
@@ -35,16 +39,18 @@ def measure(programs, folder, numbers, tests):
     for number in numbers:
         for name in ("old", "new") if number % 2 else ("new", "old"):
             print(f"{name}:", flush=True)
-            lanes.run(programs[name], number, number, tests, folder / name / "results", jetgate_only=True)
+            lanes.run(programs[name], number, number, tests, folder / name / "results", jetgate_only=True, rules=rules.get(name))
 
 
-def samples(path, cores, test):
+def samples(path, cores, test, rules):
     """One clean reading for each expected load, including retries after interference."""
     missing = cases_for(test, cores)
     with path.open() as source:
         head = json.loads(source.readline())
         if head["cores"] != cores or not missing:
             raise ValueError("unexpected workload or core count")
+        if head.get("jetgate_rules") != rules:
+            raise ValueError("the rule set differs from the comparison plan")
         cpus = head["cpus"]
         if len(cpus["server"]) != cores or not cpus["wrk"]:
             raise ValueError("check the CPU assignments")
@@ -53,6 +59,8 @@ def samples(path, cores, test):
                 raise ValueError(f"jetgate failed on {row['case']}: {row['reason']}")
             if row.get("server") != "jetgate":
                 continue
+            if row.get("jetgate_rules") != rules:
+                raise ValueError("the sample uses a different rule set")
             case = row["case"]
             if case not in missing or row["round"] != 1 or row["cores"] != cores or row["cpus"] != cpus["server"]:
                 raise ValueError(f"duplicate or misplaced reading for {case}")
@@ -64,12 +72,12 @@ def samples(path, cores, test):
                 raise ValueError(f"invalid count or too few responses for {case}")
             # Handshakes use sibling threads as well, which the core list does not include.
             check_load(row, cores, test, row["threads"] if test.endswith("handshakes") else len(cpus["wrk"]))
-            yield case, (*counts, row.get("second_try_s")), row
+            yield case, (*counts, row.get("second_try_s"), cpus), row
     if missing:
         raise ValueError(f"no clean reading for {sorted(missing)}")
 
 
-def results(place, expected):
+def results(place, expected, rules=None):
     """Keep pass numbers and actual load alongside the values so neither can silently change."""
     if (failed := place / "failed.txt").exists():
         sys.exit(f"Check the failed runs in {failed} and repeat the comparison.\n{failed.read_text()}")
@@ -86,7 +94,7 @@ def results(place, expected):
             if cores < 1 or str(cores) != relative.parent.name or int(number) < 1 or str(int(number)) != number:
                 raise ValueError("invalid core count or pass number")
             passes[cores, test].add(int(number))
-            for case, counts, row in samples(path, cores, test):
+            for case, counts, row in samples(path, cores, test, rules if lanes.guarded(test) else None):
                 loads[cores, test, case, number] = counts
                 for short, key, *_ in MEASURES:
                     if compared(test, short):
@@ -102,13 +110,23 @@ def results(place, expected):
     return loads, found
 
 
+def selection(modes):
+    if len(modes) != 2 or any(mode not in ("owasp", "on") for mode in modes):
+        sys.exit("Choose on or owasp for each version. For example, use --rules on owasp OLD NEW.")
+    return dict(zip(("old", "new"), modes, strict=True))
+
+
 def judge(folder):
     plan = folder / "runs.txt"
     expected = set(map(Path, plan.read_text().splitlines())) if plan.exists() else None
-    first, old = results(folder / "old/results", expected)
-    second, new = results(folder / "new/results", expected)
+    source = folder / "rules.txt"
+    rules = selection(source.read_text().split()) if source.exists() else {}
+    if rules:
+        print(f"Firewall settings for the old and new versions: rules {rules['old']} and rules {rules['new']}")
+    first, old = results(folder / "old/results", expected, rules.get("old"))
+    second, new = results(folder / "new/results", expected, rules.get("new"))
     if first != second:
-        sys.exit("The versions used different loads or passes. Repeat the comparison with the same settings.")
+        sys.exit("The versions used different loads, CPU assignments or passes. Repeat the comparison with the same settings.")
     measures = {key: (label, more) for _, key, label, _, more in MEASURES}
     worse, better = [], []
     for key in sorted(old):
@@ -133,14 +151,18 @@ def judge(folder):
 
 
 def main():
-    if len(sys.argv) != 3:
+    args = sys.argv[1:]
+    if len(args) == 2 and args[0] == "--read":
+        sys.exit(bool(judge(Path(args[1]).resolve())))
+    rules = {}
+    if args[:1] == ["--rules"]:
+        rules, args = selection(args[1:3]), args[3:]
+    if len(args) != 2:
         sys.exit(__doc__)
-    if sys.argv[1] == "--read":
-        sys.exit(bool(judge(Path(sys.argv[2]).resolve())))
     folder = Path("against").resolve()
     if folder.exists():
         sys.exit(f"{folder} is there already. Move it away first.")
-    programs = {"old": Path(sys.argv[1]).resolve(), "new": Path(sys.argv[2]).resolve()}
+    programs = {"old": Path(args[0]).resolve(), "new": Path(args[1]).resolve()}
     if not os.getenv("IMAGES") or not lanes.APART:
         sys.exit("Use IMAGES=FOLDER bench/calm.sh python3 bench/against.py OLD NEW on a dedicated machine.")
     try:
@@ -162,12 +184,14 @@ def main():
         except BlockingIOError:
             sys.exit("Another benchmark is running. Wait for it to finish before comparing versions.")
         folder.mkdir()
-        measure(programs, folder, range(1, rounds + 1), tests)
+        if rules:
+            (folder / "rules.txt").write_text(f"{rules['old']} {rules['new']}\n")
+        measure(programs, folder, range(1, rounds + 1), tests, rules)
         again = judge(folder)
         if again:
             repeat = [(test, count) for count, test in sorted(again)]
             print(f"Testing again: {repeat}", flush=True)
-            measure(programs, folder, range(rounds + 1, 2 * rounds + 1), repeat)
+            measure(programs, folder, range(rounds + 1, 2 * rounds + 1), repeat, rules)
             sys.exit(bool(judge(folder)))
 
 
