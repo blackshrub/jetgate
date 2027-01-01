@@ -48,6 +48,20 @@ fn seen(found: &Found, now: u64) -> String {
 }
 
 #[test]
+fn time_in_transit_still_counts_after_a_move() {
+    for delay in [0, 900] {
+        let (one, other) = (Site::new(1 << 20, |_| {}), Site::new(1 << 20, |_| {}));
+        let lines = "Cache-Control: max-age=60\r\nAge: 20\r\n";
+        complete(one.fetch("/", "", NOW), 200, lines, b"body", NOW + delay).unwrap();
+        let now = NOW + 1000;
+        assert_eq!(unpack(&packed(&one.store), &other.store, now), [1, 0]);
+        let Found::Fresh(page) = other.ask("/", "", now) else { panic!() };
+        assert_eq!(page.age(now), 21);
+        assert!(!page.is_fresh(NOW + 40_000));
+    }
+}
+
+#[test]
 fn another_store_says_the_same_about_every_page() {
     let mut dice = Dice(0x5eed_1234_9876_4321);
     for _ in 0..60 {

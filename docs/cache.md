@@ -54,7 +54,8 @@ To determine how long a response stays fresh, jetgate uses the first available s
 4. the `cache` line: `cache 10m` applies to status 200, 301 and 302, and `cache 200 10m 404 1m any 10s` sets the time for each status
 
 For `s-maxage`, `max-age` and `Expires`, jetgate accounts for the age of a response when it arrives. For example, a response with
-`max-age=60` that is already 20 seconds old stays fresh for 40 more seconds. The `Age` header includes the time spent in earlier caches.
+`max-age=60` and `Age: 20` that takes 900 milliseconds to arrive stays fresh for at most 39.1 more seconds. The `Age` header reports
+whole seconds. jetgate keeps fractions of a second when it saves a page to disk or sends it to another server.
 
 `stale-while-revalidate` and `stale-if-error` extend what `cache-stale` permits. With `must-revalidate`, `proxy-revalidate` or `s-maxage`,
 jetgate must validate an expired response with the application server before using it again.

@@ -25,8 +25,8 @@ pub struct Stored {
 pub(crate) struct Front {
     came: u64,
     life: Life,
-    /// Seconds it had spent in other caches before it came here.
-    older: u64,
+    /// Initial age in milliseconds, including the time it took to get here.
+    pub older: u64,
     status: u16,
     head: Vec<u8>,
     names: Option<Arc<[u8]>>,
@@ -162,7 +162,7 @@ impl Front {
     }
 
     pub fn age(&self, now: u64) -> u64 {
-        self.older.saturating_add(self.since(now) / 1000)
+        self.older.saturating_add(self.since(now)) / 1000
     }
 
     fn since(&self, now: u64) -> u64 {
@@ -202,7 +202,7 @@ impl Front {
     /// Writes all of it down for `from_fields`.
     pub fn write(&self, out: &mut Vec<u8>) {
         let Life { fresh, while_renewing, after_trouble, strict } = self.life;
-        for number in [self.status.into(), self.came, self.older, fresh, while_renewing, after_trouble, strict.into()] {
+        for number in [self.status.into(), self.came, self.older / 1000, fresh, while_renewing, after_trouble, strict.into()] {
             push(out, number);
         }
         for text in [Some(&self.head[..]), self.names.as_deref(), self.accel.as_deref()] {
@@ -212,7 +212,7 @@ impl Front {
 
     pub fn from_fields(fields: &mut Fields) -> Option<Self> {
         let status = u16::try_from(fields.number()?).ok()?;
-        let (came, older) = (fields.number()?, fields.number()?);
+        let (came, older) = (fields.number()?, fields.number()?.saturating_mul(1000));
         let (fresh, while_renewing, after_trouble) = (fields.number()?, fields.number()?, fields.number()?);
         let life = Life { fresh, while_renewing, after_trouble, strict: fields.number()? != 0 };
         let head = fields.text()?.to_vec();

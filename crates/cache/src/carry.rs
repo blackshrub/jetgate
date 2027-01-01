@@ -166,6 +166,11 @@ impl Leaving {
             push(&mut label, 2 * which.kind as u64 + u64::from(which.is_better));
             push(&mut label, bytes.len() as u64);
         }
+        // Keep whole seconds in their old place. Older readers skip the end of the label.
+        let fraction = self.stored.front.older % 1000;
+        if fraction != 0 {
+            push(&mut label, fraction);
+        }
         label
     }
 }
@@ -179,7 +184,7 @@ impl Arrived {
         let mut read = || {
             let (key, text) = (fields.text()?.into(), fields.text()?.to_vec());
             let (used, regular) = (fields.number()?, fields.number()? != 0);
-            let front = Front::from_fields(&mut fields)?;
+            let mut front = Front::from_fields(&mut fields)?;
             let form = Form { names: front.names(), text, number: 0 };
             let length = fields.number()?;
             let mut forms = Vec::new();
@@ -187,6 +192,10 @@ impl Arrived {
                 let (which, length) = (fields.number()?, fields.number()?);
                 let kind = usize::try_from(which / 2).ok().filter(|kind| *kind < KINDS)?;
                 forms.push((Which { kind, is_better: which % 2 == 1 }, length));
+            }
+            if !fields.0.is_empty() {
+                let fraction = fields.number().filter(|&part| part < 1000)?;
+                front.older = front.older.saturating_add(fraction);
             }
             Some((key, form, used, regular, front, length, forms))
         };

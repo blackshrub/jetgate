@@ -77,6 +77,34 @@ fn age_counts_once_and_a_validation_starts_a_new_clock() {
 }
 
 #[test]
+fn fractions_of_a_second_count_up_to_the_end_of_freshness() {
+    let now = NOW + 20_900;
+    let expires = "Expires: Fri, 15 Jan 2027 08:01:00 GMT\r\n";
+    let dated = format!("Date: Fri, 15 Jan 2027 08:00:00 GMT\r\nAge: 20\r\n{expires}");
+    let allowed = "Cache-Control: max-age=60\r\nAge: 20\r\n";
+    for (sent, lines, left, age) in
+        [(now, dated.as_str(), 39_100, 60), (now, expires, 39_100, 39), (NOW + 20_000, allowed, 39_100, 60), (now, allowed, 40_000, 59)]
+    {
+        let site = Site::new(1 << 20, |_| {});
+        let page = complete(site.fetch("/", "", sent), 200, lines, b"body", now).unwrap();
+        assert_eq!(page.fresh_for(), left, "{lines}");
+        assert!(page.is_fresh(now + left - 1));
+        assert!(!page.is_fresh(now + left));
+        assert_eq!(page.age(NOW + 60_000), age);
+    }
+}
+
+#[test]
+fn a_fraction_counts_against_the_remaining_stale_time() {
+    let site = Site::new(1 << 20, |settings| settings.stale.clear());
+    let lines = "Cache-Control: max-age=60, stale-while-revalidate=10\r\nAge: 65\r\n";
+    complete(site.fetch("/", "", NOW), 200, lines, b"body", NOW + 900).unwrap();
+    let first = site.ask("/", "", NOW + 4999);
+    assert_eq!(kind(&first), "renew, usable");
+    assert_eq!(kind(&site.ask("/", "", NOW + 5000)), "wait");
+}
+
+#[test]
 fn the_operator_says_how_long_if_the_answer_does_not() {
     let times = |settings: &mut Settings| {
         let seconds = Duration::from_secs;

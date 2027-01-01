@@ -12,13 +12,14 @@ pub struct Life {
     pub strict: bool,
 }
 
-/// Initial age in seconds and the time left from receipt. Date and Age count the same time, so take the greater.
+/// Initial age in milliseconds and the time left from receipt. Date and Age count the same time, so take the greater.
 pub fn timing(status: u16, request: &[u8], answer: &[u8], settings: &Settings, sent: u64, now: u64) -> (u64, Option<Life>) {
     let value = |name| if settings.heeds(name) { heads::value(answer, name) } else { None };
-    let received = now / 1000;
-    let date = value("date").and_then(|text| dates::parse(text, received)).unwrap_or(received);
-    let delay = now.saturating_sub(sent) / 1000;
-    let age = (heads::value(answer, "age").map_or(0, seconds) + delay).max(received.saturating_sub(date));
+    let moment = |text: &[u8]| dates::parse(text, now / 1000).map(|time| time.saturating_mul(1000));
+    let date = value("date").and_then(moment).unwrap_or(now);
+    let delay = now.saturating_sub(sent);
+    let earlier = heads::value(answer, "age").map_or(0, seconds) * 1000;
+    let age = earlier.saturating_add(delay).max(now.saturating_sub(date));
     let control = if settings.heeds("cache-control") { Control::read(answer) } else { Control::default() };
     // What stands for a page in parts lives like the page.
     let (partial, status) = (status < 200 || status == 304, if status == IN_PARTS { 200 } else { status });
@@ -31,11 +32,11 @@ pub fn timing(status: u16, request: &[u8], answer: &[u8], settings: &Settings, s
     if own == Some(0) || (own.is_none() && control.not_kept) {
         return (age, None);
     }
-    let expires = || value("expires").map(|end| dates::parse(end, received).map_or(0, |end| end.saturating_sub(date)).min(1 << 31));
+    let expires = || value("expires").map(|end| moment(end).map_or(0, |end| end.saturating_sub(date)).min((1 << 31) * 1000));
     let (fresh, stale) = if let Some(time) = own {
         (time, 0)
-    } else if let Some(time) = control.shared.or(control.most).or_else(expires) {
-        (time.saturating_sub(age) * 1000, age.saturating_sub(time))
+    } else if let Some(time) = control.shared.or(control.most).map(|time| time * 1000).or_else(expires) {
+        (time.saturating_sub(age), age.saturating_sub(time))
     } else if let Some(time) = settings.time_for(status) {
         (time, 0)
     } else {
@@ -43,8 +44,8 @@ pub fn timing(status: u16, request: &[u8], answer: &[u8], settings: &Settings, s
     };
     let life = Life {
         fresh,
-        while_renewing: control.while_renewing.saturating_sub(stale) * 1000,
-        after_trouble: control.after_trouble.saturating_sub(stale) * 1000,
+        while_renewing: (control.while_renewing * 1000).saturating_sub(stale),
+        after_trouble: (control.after_trouble * 1000).saturating_sub(stale),
         strict: control.strict || control.shared.is_some(),
     };
     (age, (fresh > 0 || life.while_renewing > 0 || life.after_trouble > 0).then_some(life))

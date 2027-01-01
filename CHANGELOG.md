@@ -758,6 +758,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   already specifies one with a capital letter, as in `Charset=koi8-r`.
 - The [cache](docs/cache.md#time-to-live) accounts for time already spent in other caches and respects the revalidation required by
   `s-maxage`. A successful revalidation starts a new age calculation.
+- The [cache](docs/cache.md#time-to-live) now counts fractions of a second when a response arrives.
+  An entry could stay fresh for almost a second after its expiration time.
 - `respond` omits content for 204, 205 and 304. The configuration check rejects an interim status as a final response.
 - Enabling health checks during a failure no longer keeps a recovered application out of service.
 - When a place opens after the [queue timeout](docs/applications.md#connection-limits-and-request-queue), a request that has
