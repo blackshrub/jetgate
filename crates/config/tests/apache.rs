@@ -80,6 +80,95 @@ fn an_include_reads_folders_and_subfolders_in_order() {
 }
 
 #[test]
+fn a_site_on_one_line_beside_an_include_is_a_jetgate_site() {
+    for name in ["httpd.conf", "apache2.conf"] {
+        for (form, site) in [("block", "shop.example.org { files shop }"), ("short", "shop.example.org files shop")] {
+            let (_, result) = folder(
+                &format!("compact-{form}-{name}"),
+                &[(name, &format!("include news.conf\n{site}\n")), ("news.conf", "news.example.org { files news }\n")],
+            );
+            assert_eq!(result.kind, Kind::Own, "{form}");
+            assert!(result.problems.is_empty(), "{:?}", result.problems);
+            let sites = write(&result.lines);
+            assert!(sites.contains("news.example.org") && sites.contains("shop.example.org"));
+        }
+    }
+}
+
+#[test]
+fn a_site_in_a_continued_apache_comment_does_not_count() {
+    let (_, result) = folder(
+        "continued-brace",
+        &[
+            ("apache2.conf", "# Example site \\\n  shop.example.org { files shop }\nListen 80\nInclude news.conf\n"),
+            ("news.conf", "<VirtualHost *:80>\nServerName news.example.org\nDocumentRoot /var/www/news\n</VirtualHost>\n"),
+        ],
+    );
+    assert_eq!(result.kind, Kind::Apache);
+    assert!(result.problems.is_empty(), "{:?}", result.problems);
+    assert!(write(&result.lines).contains("news.example.org"));
+}
+
+#[test]
+fn a_health_check_expression_does_not_start_a_site() {
+    let (_, result) = folder(
+        "health-expression",
+        &[
+            ("httpd.conf", "Listen 80\nProxyHCExpr ok { %{REQUEST_STATUS} =~ /^[24]/ }\nInclude news.conf\n"),
+            ("news.conf", "<VirtualHost *:80>\nServerName news.example.org\nDocumentRoot /var/www/news\n</VirtualHost>\n"),
+        ],
+    );
+    assert_eq!(result.kind, Kind::Apache);
+    assert!(result.config.is_some());
+}
+
+#[test]
+fn a_backslash_at_the_end_of_a_jetgate_comment_does_not_hide_the_site_below() {
+    let (_, result) = folder(
+        "old-path",
+        &[
+            ("httpd.conf", "include news.conf\n# Previous root C:\\\nshop.example.org {\n files shop\n}\n"),
+            ("news.conf", "news.example.org { files news }\n"),
+        ],
+    );
+    assert_eq!(result.kind, Kind::Own);
+    assert_eq!(result.config.unwrap().sites.len(), 2);
+}
+
+#[test]
+fn the_included_site_can_tell_the_two_languages_apart() {
+    for (case, main, sites) in [
+        ("one", "include sites/news.conf\n", 1),
+        ("all", "include sites/*.conf\n", 1),
+        ("continued", "include sites/news.conf\n# Previous root C:\\\nshop.example.org { files shop }\n", 2),
+    ] {
+        for (kind, news, expected) in [
+            (Kind::Own, "news.example.org { files news }\n", sites),
+            (Kind::Apache, "<VirtualHost *:80>\nServerName news.example.org\nDocumentRoot /var/www/news\n</VirtualHost>\n", 1),
+        ] {
+            let (_, result) = folder(&format!("alone-{case}-{kind:?}"), &[("httpd.conf", main), ("sites/news.conf", news)]);
+            assert_eq!(result.kind, kind, "{case}");
+            assert!(result.problems.is_empty(), "{:?}", result.problems);
+            assert_eq!(result.config.unwrap().sites.len(), expected, "{case}");
+        }
+    }
+}
+
+#[test]
+fn an_included_filename_can_have_a_brace() {
+    let (_, result) = folder(
+        "quoted-brace",
+        &[
+            ("httpd.conf", "Listen 80\nInclude \"sites { archive/news.conf\"\n# notes { for later }\n"),
+            ("sites { archive/news.conf", "<VirtualHost *:80>\nServerName news.example.org\nDocumentRoot /var/www/news\n</VirtualHost>\n"),
+        ],
+    );
+    assert_eq!(result.kind, Kind::Apache);
+    assert!(result.problems.is_empty(), "{:?}", result.problems);
+    assert!(write(&result.lines).contains("news.example.org"));
+}
+
+#[test]
 fn several_paths_on_one_include_are_a_jetgate_line() {
     for name in ["httpd.conf", "apache2.conf"] {
         let (_, result) = folder(

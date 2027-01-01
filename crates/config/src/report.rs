@@ -113,10 +113,19 @@ pub(crate) fn first_file(path: &Path) -> PathBuf {
 
 /// Apache has sections in angle brackets, and names that no other server has.
 fn is_apache(path: &Path, text: &str) -> bool {
+    // Apache joins continued lines before it reads even a comment.
+    let joined;
+    let text = if text.contains("\\\n") || text.contains("\\\r\n") {
+        joined = text.replace("\\\r\n", "").replace("\\\n", "");
+        &joined
+    } else {
+        text
+    };
     // A main file that only listens and includes the sites need have no section of its own.
     let main = apache::MAINS.iter().any(|name| path.ends_with(name))
-        && !text.lines().any(|line| line.split('#').next().unwrap_or("").trim_end().ends_with([';', '{']));
-    let names = " serverroot servername serveralias documentroot rewriteengine loadmodule virtualhost directoryindex proxypass customlog includeoptional ";
+        && !text.lines().any(|line| line.split('#').next().unwrap_or("").trim_end().ends_with(';'))
+        && !(text.contains(['{', '}']) && tree::has_block(text));
+    let names = " serverroot servername serveralias documentroot rewriteengine loadmodule virtualhost directoryindex proxypass proxyhcexpr customlog includeoptional ";
     text.lines().map(str::trim).filter(|line| !line.starts_with('#') && !line.ends_with([';', '{'])).any(|line| {
         let first = line.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
         main && (first == "listen" || first == "include" && apache::has_one_path(line))
@@ -252,7 +261,11 @@ pub(crate) fn check_without(path: &Path, given: &str, without: &[At]) -> Checked
             Err(problem) => new.problems.push(problem),
         }
         new.notes.extend(new.sources.left_out());
-    } else {
+        if new.kind == Kind::Apache && includes_our_sites(&new) {
+            new = Checked::nothing();
+        }
+    }
+    if new.kind == Kind::Own {
         for file in files {
             let number = match new.sources.read(&file) {
                 Ok(number) => number,
@@ -289,6 +302,34 @@ pub(crate) fn check_without(path: &Path, given: &str, without: &[At]) -> Checked
         }
     }
     new
+}
+
+/// A main file with `include` can be either language. If Apache could not read it,
+/// look for a site without braces in the main file or a site in an included file.
+fn includes_our_sites(checked: &Checked) -> bool {
+    if checked.problems.is_empty() {
+        return false;
+    }
+    let sources = &checked.sources;
+    let Ok(lines) = apache::parse(sources, 0) else { return false };
+    if lines.iter().any(|line| line.block.is_some()) || !lines.iter().any(|line| line.name() == "include") {
+        return false;
+    }
+    if !load::names_of_sites(&lines).is_empty() {
+        return true;
+    }
+    if !checked.problems.iter().any(|p| p.at.file != 0) || lines.iter().any(|line| line.name() != "include") {
+        return false;
+    }
+    let mut found = false;
+    for (number, path) in sources.paths().enumerate().skip(1) {
+        let file = number as u32;
+        if is_apache(path, sources.text(file)) {
+            return false;
+        }
+        found = found || tree::parse(sources, file).is_ok_and(|lines| !load::names_of_sites(&lines).is_empty());
+    }
+    found
 }
 
 /// Who has a file of another server open cannot write a line of ours there.

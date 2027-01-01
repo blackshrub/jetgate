@@ -673,6 +673,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   `limit 30/h per {form.email} for 401`. All spellings that applications take for the same account
   [count as one](docs/access.md#attempts-on-one-account-from-many-addresses). Next to `login`, `limit 30/h per {user} for 401` now counts the
   name that a client tries. Before, such a line did not count failed attempts.
+- A jetgate file named `httpd.conf` or `apache2.conf` with an `include` and a site on one line could be read as
+  [Apache configuration](docs/switching.md#apache). jetgate now recognises that site. If the main file contains only
+  `include`, jetgate can recognise sites in the included files too.
 - [Apache imports](docs/switching.md#apache) recognise a main file with just `Listen` and `Include`, read included folders
   recursively and report an unmatched pattern unless the line is `IncludeOptional`.
 - An Apache configuration with `RemoteIPHeader` and a rule by address has to

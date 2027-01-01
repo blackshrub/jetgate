@@ -273,6 +273,11 @@ on the same line. The comment sign inside the quotation marks is part of the nam
 jetgate reads virtual hosts, folders, access rules, logins, redirects, headers, expiry times, error pages and `.htaccess` files. The
 `.htaccess` files are read together with the configuration, so a change to one of them takes effect with `jetgate reload`.
 
+An `httpd.conf` or `apache2.conf` with only `Listen` and `Include` can point to Apache sites in other files.
+If you keep the file name when you switch to jetgate syntax, a site such as `shop.example.org { files shop }`
+or `shop.example.org files shop` identifies the new format even when it fits on one line. A file with just
+`include sites/*.conf` can also point to jetgate sites in those files.
+
 `Include sites` reads all files in that folder and its subfolders in name order. To read only files ending in `.conf` in that
 folder, use `Include sites/*.conf`. If the pattern matches nothing, the check stops at that line. Use `IncludeOptional sites/*.conf`
 if the folder can be empty. Keep a path that contains spaces in quotes, as in `IncludeOptional "Extra Sites/*.conf"`.

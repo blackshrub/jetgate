@@ -332,9 +332,22 @@ fn floor(line: &str, mut at: usize) -> usize {
     at
 }
 
+/// A block can fit on one line. A continued Apache comment may hide its opening brace.
+/// Skip braces inside quotes, variables and comments.
+pub(crate) fn has_block(text: &str) -> bool {
+    let mut reader = Reader::new(text, 0);
+    loop {
+        match reader.next() {
+            Ok(Token::Open | Token::Close) => return true,
+            Ok(Token::End) | Err(_) => return false,
+            _ => {}
+        }
+    }
+}
+
 /// Reads our own language.
 pub fn parse(sources: &Sources, file: u32) -> Result<Vec<Line>, Problem> {
-    let mut reader = Reader { text: sources.text(file), at: 0, line: 1, line_start: 0, file, token_at: At::default() };
+    let mut reader = Reader::new(sources.text(file), file);
     // The lines of each open block, and the line that opened it.
     let mut open: Vec<(Vec<Line>, Line)> = Vec::new();
     let mut lines = Vec::new();
@@ -425,7 +438,11 @@ struct Reader<'a> {
     token_at: At,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    fn new(text: &'a str, file: u32) -> Self {
+        Self { text, at: 0, line: 1, line_start: 0, file, token_at: At::default() }
+    }
+
     fn next(&mut self) -> Result<Token, Problem> {
         let bytes = self.text.as_bytes();
         while let Some(&byte) = bytes.get(self.at) {
