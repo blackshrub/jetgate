@@ -162,6 +162,10 @@ and run `jetgate switch` again.
 
 In new site file names, `+` stands for a wildcard. For example, `*.shop.example.com` goes into `+.shop.example.com.conf`
 and `any.shop.example.com` goes into `any.shop.example.com.conf`. The names inside the files stay unchanged.
+If a site uses a regular expression for a name or alias, or its file name would exceed 255 bytes, `switch` writes
+each of its blocks separately. The file name starts with the line number in the converted configuration, for
+example `~0000000012-z.example.conf`.
+When two expressions match the same host and port, the first still wins. A long name may be shorter in the file name only.
 
 To keep the file of the previous server in use instead:
 

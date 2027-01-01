@@ -963,6 +963,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   could make `switch` say that two servers had the same site.
 - [`jetgate check -q`](docs/running.md#fail-safe-configuration) now stays quiet on success, just like `jetgate -tq`. Bash, Zsh and Fish
   also offer `-q` after `jetgate check`.
+- [`jetgate switch`](docs/switching.md#change-over) keeps regular expressions for site names in their original order,
+  including patterns from Apache `ServerAlias`. File names could otherwise decide which site answered.
+  A long host name also fits in a folder that allows 255 bytes per file name.
 - [`jetgate setup` and `jetgate switch`](docs/install.md) check that the configuration loads every new site file.
   If it leaves one out, the command undoes its changes and shows how to include the file.
 - [`jetgate setup` and `jetgate switch`](docs/install.md) now reach an application on `127.0.0.2` or one listening on all IPv6

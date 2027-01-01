@@ -616,6 +616,38 @@ fn is_said(word: &str, but: &Path) -> bool {
     files.filter_map(|path| fs::read_to_string(path).ok()).any(has)
 }
 
+/// A glob reads files by name. Two blocks of the same site can straddle another site with a matching pattern.
+fn site_files(piece: &config::apart::Piece) -> Vec<(String, String)> {
+    let stem = piece.file();
+    if stem.len() <= 250 && !names(&piece.names).any(|name| name.starts_with('~')) {
+        return vec![(format!("{stem}.conf"), piece.text())];
+    }
+    // The lines come from the single converted file, before blocks were grouped by site.
+    // Leave room in 255 bytes for the position and the ending.
+    let stem = if stem.len() > 238 {
+        // The sites of two servers may start on the same line and differ only in the part we leave out.
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        stem.hash(&mut hash);
+        let mut end = 238 - 17;
+        while !stem.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}-{:016x}", &stem[..end], hash.finish())
+    } else {
+        stem
+    };
+    piece
+        .lines
+        .iter()
+        .map(|line| {
+            let file = format!("~{:010}-{stem}.conf", line.at().line);
+            let text = format!("# From {}\n{}", piece.at, tree::write(std::slice::from_ref(line)));
+            (file, text)
+        })
+        .collect()
+}
+
 /// Writes a file for each site, and one for what several of them use.
 fn write(sites: &[(&Source, &One)], changes: &mut Changes) -> Result<Vec<PathBuf>, String> {
     changes.main(true)?;
@@ -635,13 +667,15 @@ fn write(sites: &[(&Source, &One)], changes: &mut Changes) -> Result<Vec<PathBuf
             changes.write(&shared, &format!("# What several sites of {} use, from {}\n{text}", source.name, source.place()))?;
             files.push(shared);
         }
-        let file = folder.join(format!("{}.conf", piece.file()));
-        if file.exists() {
-            return Err(format!("{} is there already. Take its site out of this move, or rename the file.", file.display()));
+        for (file, text) in site_files(piece) {
+            let file = folder.join(file);
+            if file.exists() {
+                return Err(format!("{} is there already. Take its site out of this move, or rename the file.", file.display()));
+            }
+            let text = with_files(source, text, changes)?;
+            changes.file(&file, &text)?;
+            files.push(file);
         }
-        let text = with_files(source, piece.text(), changes)?;
-        changes.file(&file, &text)?;
-        files.push(file);
     }
     Ok(files)
 }
@@ -1090,6 +1124,37 @@ mod tests {
         server.trouble = Some("file is not readable".to_owned());
         let why = listed(&[source("nginx")], &server).unwrap_err();
         assert!(why.contains("not readable") && why.contains("sites.conf"), "{why}");
+    }
+
+    #[test]
+    fn an_alias_that_is_a_pattern_keeps_the_order_in_the_original_file() {
+        let mut z = on("http").piece.unwrap();
+        let mut a = on("http").piece.unwrap();
+        assert_eq!(site_files(&a)[0].0, "shop.test.conf");
+        let mut sources = tree::Sources::default();
+        let number =
+            sources.add(Path::new("jetgate.conf"), "first { respond 201 }\nsecond { respond 202 }\nthird { respond 203 }\n".into());
+        let mut blocks = tree::parse(&sources, number).unwrap();
+        a.name = "a".repeat(251);
+        a.lines = vec![blocks[0].clone()];
+        let long_name = site_files(&a)[0].0.clone();
+        assert!(long_name.len() <= 255);
+        a.name.replace_range(250.., "b");
+        assert_ne!(site_files(&a)[0].0, long_name);
+        z.name = "z".repeat(245);
+        z.names = r"z.example, ~^.*\.shop\.test$".into();
+        a.name = "a.example".into();
+        a.names = r"a.example, ~^www\..*$".into();
+        a.lines = vec![blocks.remove(1)];
+        z.lines = blocks;
+        let mut files = site_files(&z);
+        files.extend(site_files(&a));
+        files.sort();
+        assert_eq!(files.len(), 3);
+        for ((name, text), status) in files.iter().zip(["201", "202", "203"]) {
+            assert!(name.len() <= 255);
+            assert!(text.contains(status), "{name}: {text}");
+        }
     }
 
     #[test]
