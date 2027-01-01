@@ -11,6 +11,8 @@ const HARMLESS: &str = include_str!("trial/harmless.txt");
 const ATTACKS: &str = include_str!("trial/attacks.txt");
 /// The least time of so many runs counts, because others work on the same machine.
 const RUNS: usize = 5;
+/// Rules that seem slow get more runs, up to this number. Five take only some milliseconds, and a busy moment can last longer.
+const MOST_RUNS: usize = 200;
 /// What every browser sends.
 const BROWSER: [(&str, &str); 5] = [
     ("Host", "www.example.org"),
@@ -115,8 +117,8 @@ pub fn check(new: &Path, used: &Path) -> Result<(), No> {
         let what = if sample.is_harmless { "refuse a harmless request" } else { "let an attack pass" };
         return Err(No::Wrong(format!("they {what}: {}", sample.line)));
     }
-    let mut least = [Duration::MAX; 2];
-    for _ in 0..RUNS {
+    let (mut least, mut times) = ([Duration::MAX; 2], f64::MAX);
+    for run in 1..=MOST_RUNS {
         // Work in turns and count only this thread's time. Either run may be interrupted.
         for (judge, least) in both.iter_mut().zip(&mut least) {
             let start = clock_gettime(ClockId::ThreadCPUTime);
@@ -127,9 +129,12 @@ pub fn check(new: &Path, used: &Path) -> Result<(), No> {
                 .ok_or_else(|| No::Slow("the processor clock did not advance during the test".to_owned()))?;
             *least = elapsed.min(*least);
         }
+        times = least[0].as_secs_f64() / least[1].as_secs_f64();
+        if run >= RUNS && times <= 1.5 {
+            return Ok(());
+        }
     }
-    let times = least[0].as_secs_f64() / least[1].as_secs_f64();
-    if times > 1.5 { Err(No::Slow(format!("they took {times:.1} times as long as the rules in use"))) } else { Ok(()) }
+    Err(No::Slow(format!("they took {times:.1} times as long as the rules in use")))
 }
 
 #[cfg(test)]

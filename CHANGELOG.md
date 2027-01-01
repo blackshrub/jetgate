@@ -385,6 +385,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Updates of the engine:** servers [install new versions of its rules and its model](docs/firewall.md#self-updating-protection) by themselves,
   after a trial next to the version in use. Each version has two signatures, Ed25519 and ML-DSA-87, and both have to be valid. `jetgate rules`
   shows and controls the updates of the engine and of the OWASP rules, and the metrics `jetgate_rules_*` have a new label `set`.
+- **Updates on a busy server:** other programs on the same machine could make new rules look slower than they are, and jetgate put them off
+  until the next query. It now measures such rules for longer before it decides. The limit is the same.
 - **`rules owasp`** keeps the OWASP Core Rule Set in use, alone and with its automatic updates, as `rules on` did in version 1.0.0. If you have
   written exceptions, check them before you update: the engine has [numbers of its own](docs/firewall.md#custom-rules-and-exceptions). A site
   with lines that only the OWASP rules know, such as an exception or a paranoia level, keeps these rules, and `jetgate check` says so and
