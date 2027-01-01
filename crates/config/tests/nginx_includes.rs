@@ -65,3 +65,81 @@ fn punctuation_in_a_value_does_not_choose_the_language() {
         assert!(checked.config.is_some(), "{line}: {}", checked.report(&path, true));
     }
 }
+
+#[test]
+fn a_file_can_begin_with_a_table_or_a_group_and_have_no_site() {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("one-block.conf");
+    for text in [
+        "upstream app\n# Back ends\n{\n server 127.0.0.1:8081;\n}\n",
+        "location /\n{ return 204; }",
+        "geo $country\r\n{ default 0; }",
+        "map $host $name { default shop; }",
+        "map \"$host $uri\" $name # Where to send it\n{ default shop; }",
+        "map\n ${host}\n $name\n { default shop; }",
+        "split_clients \"$remote_addr\" $store { 50% a; * b; }",
+        "pid app.pid; map $host $name\n{ default shop; }",
+        "user nobody;",
+        "expires 1d;",
+    ] {
+        fs::write(&path, text).unwrap();
+        assert_eq!(check(&path).kind, Kind::Nginx, "{text}");
+    }
+    for text in [
+        "map {mobile} from {header.user-agent} { ~*phone 1 }\ngroup upstream\n{ 127.0.0.1:8080 }\na.test { app upstream }",
+        "map choice from \"$street\" { * 1 }\na.test { respond 204 }",
+        "upstream { respond 204 }",
+        "location\n{ respond 204 }",
+        "geo { respond 204 }",
+        "header X-Example 'one; two'; # shared header\na.test { respond 204 }",
+        "expires 1d; header X-Shop yes;\na.test { respond 204 }",
+        "expires 1d;\na.test { respond 204 }",
+        "log-format sample {method};\na.test { respond 204 }",
+    ] {
+        fs::write(&path, text).unwrap();
+        let checked = check(&path);
+        assert_eq!(checked.kind, Kind::Own, "{text}");
+        assert!(checked.config.is_some(), "{text}: {}", checked.report(&path, true));
+    }
+}
+
+#[test]
+fn the_first_setting_in_a_folder_decides_its_language() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("first-group");
+    fs::create_dir_all(&folder).unwrap();
+    let group = folder.join("01-group.conf");
+    let site = folder.join("02-site.conf");
+    fs::write(folder.join("00-notes.conf"), "# Add local settings here\r\n\r\n").unwrap();
+    let upstream = "upstream shop\n{ server 127.0.0.1:3000; }";
+    let proxy = "server { listen 8080; location / { proxy_pass http://shop; } }";
+    for (first, second, kind) in [
+        (upstream, proxy, Kind::Nginx),
+        ("map $host $choice { default 1; }", "server { listen 8080; return 204; }", Kind::Nginx),
+        ("", "server { listen 8080; return 204; }", Kind::Nginx),
+        ("", "example.org:8080 { respond 204 }", Kind::Own),
+        ("header X-Example 'one; two';", "example.org:8080 { respond 204 }", Kind::Own),
+        ("expires 1d; header X-Shop yes;", "example.org:8080 { respond 204 }", Kind::Own),
+    ] {
+        fs::write(&group, first).unwrap();
+        fs::write(&site, second).unwrap();
+        let checked = check(&folder);
+        assert_eq!(checked.kind, kind, "{first} {second}");
+        assert!(checked.config.is_some(), "{}", checked.report(&folder, true));
+        assert_eq!(checked.config.unwrap().sites.len(), 1);
+    }
+    fs::write(&group, "expires 1d;header X-Shop yes;").unwrap();
+    let checked = check(&folder);
+    let report = checked.report(&folder, true);
+    assert_eq!(checked.kind, Kind::Own);
+    assert!(checked.config.is_none() && report.contains("expires 1d; header X-Shop yes;"), "{report}");
+    for text in ["expires later;header X-Shop yes;", "expires 1d;header X-Shop;", "expires '1d;header' X-Shop yes;"] {
+        fs::write(&group, text).unwrap();
+        let checked = check(&folder);
+        assert!(checked.config.is_none());
+        assert!(!checked.report(&folder, true).contains("put a space after the semicolon"), "{text}");
+    }
+    for (text, what) in [(upstream, "main file"), ("upstream shop { least_conn; }", "address and port")] {
+        fs::write(&group, text).unwrap();
+        let report = check(&group).report(&group, true);
+        assert!(report.contains(what) && !report.contains("github.com"), "{report}");
+    }
+}

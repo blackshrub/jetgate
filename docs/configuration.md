@@ -65,7 +65,7 @@ Start a line with the directive name. Separate its arguments with spaces. These 
 
 | Sign | Meaning |
 | --- | --- |
-| `;` | Ends a line, as the end of the row does: `expires 1d; header X-Shop yes` |
+| `;` | Ends a line. Put a space before the next setting, as in `expires 1d; header X-Shop yes`. Inside a word, as in `one;two`, the semicolon stays in the value. |
 | `{` and `}` | Enclose a block, which holds the lines that belong to a site, a path or a condition |
 | `,` | Separates the entries of a list. After a comma the list may continue in the next row |
 | `"` or `'` | Enclose a word that contains spaces or signs of this table. `\"` is a quotation mark inside of `"..."` |

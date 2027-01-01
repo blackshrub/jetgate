@@ -159,6 +159,47 @@ fn parse_lines(sources: &Sources, file: u32) -> Result<Vec<Line>, Problem> {
     }
 }
 
+/// A semicolon alone does not make a jetgate setting into a line of nginx.
+pub(super) fn only_ours(name: &str) -> bool {
+    use crate::words::{Place, place};
+    matches!(place(name), Some(Place::Top | Place::Anywhere)) && name != "include" && !is_in(MAIN, name) && !is_a_line(name)
+}
+
+/// An nginx block may stand in a file of its own. Look as far as its opening brace, across comments and line breaks.
+pub(super) fn opens_block(text: &str, after_line: bool) -> bool {
+    let text = text.trim_start_matches([' ', '\t', '\r']);
+    let name = text.split([' ', '\t', '\r', '\n', ';', '{', '}']).next().unwrap_or("");
+    let (least, most) = match name {
+        "server" | "http" | "events" | "stream" | "mail" | "types" => (0, 0),
+        "upstream" => (1, 1),
+        "location" | "geo" => (1, 2),
+        "map" | "split_clients" => (2, 2),
+        _ => return false,
+    };
+    let mut rest = &text[name.len()..];
+    for count in 0..=most {
+        rest = rest.trim_start();
+        while rest.starts_with('#') {
+            let Some((_, more)) = rest.split_once('\n') else { return false };
+            rest = more.trim_start();
+        }
+        if let Some(body) = rest.strip_prefix('{') {
+            // A log format such as `{method};http{status}` has a value here, not a block.
+            return count >= least && (!after_line || value::braced_name(body).is_none());
+        }
+        if count == most || rest.is_empty() || rest.starts_with([';', '}']) {
+            return false;
+        }
+        // Our map has "from" where nginx has the name it sets.
+        if name == "map" && count == 1 && !rest.trim_start_matches(['"', '\'']).starts_with('$') {
+            return false;
+        }
+        let Some(end) = end_of_word(rest.as_bytes(), 0) else { return false };
+        rest = &rest[end..];
+    }
+    false
+}
+
 fn end_of_word(text: &[u8], from: usize) -> Option<usize> {
     let quote = Some(text[from]).filter(|byte| matches!(byte, b'"' | b'\''));
     let mut at = from + usize::from(quote.is_some());

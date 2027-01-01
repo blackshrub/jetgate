@@ -457,6 +457,12 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Moving from another web server
 
+- A file with just an [nginx group or table](docs/switching.md#directives-of-nginx) is recognised across line breaks.
+  In a folder, an empty file or one with only comments no longer hides the language of the next file.
+  A jetgate site named `upstream`, `location` or `geo` is no longer taken for an nginx block.
+  A semicolon on a jetgate line such as `header X-Shop yes;` no longer makes the file look like nginx.
+  The check says what to do when a group has no server or the file defines no site.
+  It can also point out a [missing space after a semicolon](docs/configuration.md#how-a-line-is-written).
 - A `#` in a quoted file name no longer hides an [nginx block](docs/switching.md#directives-of-nginx) on the same line.
   A jetgate log format such as `{method};http{status}` is no longer mistaken for an nginx block.
 - [`jetgate convert`](docs/switching.md) writes texts such as the `"{}"` in `return 200 "{}"`, and entries of a `map` such as `"#a" 1`. It

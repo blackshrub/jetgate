@@ -136,17 +136,19 @@ fn is_apache(path: &Path, text: &str) -> bool {
 
 /// nginx puts its sites into blocks named "server", and ends its lines with a semicolon. Several of its lines may stand on one.
 fn is_nginx(text: &str) -> bool {
-    let block = |word: &str| matches!(word, "server" | "http" | "events" | "stream" | "mail" | "upstream" | "location" | "geo" | "types");
     let (mut depth, mut semicolons, mut others) = (0, 0, 0);
-    let (mut quote, mut bare) = (None, false);
-    for mut line in text.lines().map(str::trim) {
-        if quote.is_none() && (line.is_empty() || line.starts_with('#')) {
+    let (mut quote, mut position, mut own) = (None, 0, false);
+    for raw in text.split_inclusive('\n') {
+        let rest = &text[position..];
+        position += raw.len();
+        let mut line = raw.trim_end();
+        if quote.is_none() && (line.is_empty() || line.trim_start().starts_with('#')) {
             continue;
         }
-        if bare && line.starts_with('{') {
+        let outside = depth == 0 && quote.is_none();
+        if outside && nginx::opens_block(rest, false) {
             return true;
         }
-        let outside = depth == 0;
         let mut start = 0;
         let mut chars = line.char_indices();
         while let Some((at, c)) = chars.next() {
@@ -162,31 +164,28 @@ fn is_nginx(text: &str) -> bool {
                     line = line[..at].trim_end();
                     break;
                 }
-                ';' => start = at + 1,
-                '}' => {
-                    depth -= 1;
-                    start = at + 1;
-                }
-                '{' => {
-                    // A log format such as `{method};http{status}` has a value here, not a block.
-                    if depth == 0
-                        && block(line[start..at].split_whitespace().next().unwrap_or(""))
-                        && (start == 0 || value::braced_name(&line[at + 1..]).is_none())
-                    {
+                ';' | '}' => {
+                    if c == '}' {
+                        depth -= 1;
+                    } else if depth == 0 && !own {
+                        own = line[start..at].split_whitespace().next().is_some_and(nginx::only_ours);
+                        start = at + 1;
+                    }
+                    if depth == 0 && nginx::opens_block(&rest[at + 1..], true) {
                         return true;
                     }
-                    depth += 1;
                 }
+                '{' => depth += 1,
                 _ => {}
             }
         }
-        bare = depth == 0 && quote.is_none() && block(line[start..].trim());
         if outside {
             semicolons += i32::from(line.ends_with(';'));
             others += i32::from(!line.ends_with([';', '{', '}']));
         }
     }
-    semicolons > others
+    // Both languages allow a semicolon after a setting. A site in our own words can follow it.
+    !own && semicolons > others && !(text.contains('{') && tree::has_block(text))
 }
 
 fn files_of(folder: &Path) -> Vec<PathBuf> {
@@ -232,13 +231,21 @@ pub(crate) fn check_without(path: &Path, given: &str, without: &[At]) -> Checked
         new.problems.push(Problem::new(Default::default(), text, Fix::Do("Write the path of a file or of another folder.".to_owned())));
         return new;
     }
-    // One look at the first file is enough: nobody mixes two languages in a folder.
-    let text = std::fs::read(&files[0]).map(|text| String::from_utf8_lossy(&text).into_owned()).unwrap_or_default();
-    new.kind = if haproxy::is_haproxy(&files[0], &text) {
+    // An empty file, or one with only comments, says nothing about the language of the folder.
+    let (first, text) = files
+        .iter()
+        .find_map(|file| {
+            let Ok(bytes) = std::fs::read(file) else { return Some((file, String::new())) };
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let has_setting = || text.lines().map(str::trim).any(|line| !line.is_empty() && !line.starts_with('#'));
+            (files.len() == 1 || has_setting()).then_some((file, text))
+        })
+        .unwrap_or((&files[0], String::new()));
+    new.kind = if haproxy::is_haproxy(first, &text) {
         Kind::Haproxy
-    } else if caddy::is_caddyfile(&files[0]) {
+    } else if caddy::is_caddyfile(first) {
         Kind::Caddy
-    } else if is_apache(&files[0], &text) {
+    } else if is_apache(first, &text) {
         Kind::Apache
     } else if is_nginx(&text) {
         Kind::Nginx
@@ -247,7 +254,7 @@ pub(crate) fn check_without(path: &Path, given: &str, without: &[At]) -> Checked
     };
     if new.kind != Kind::Own {
         let said = match new.kind {
-            Kind::Haproxy => haproxy::read(&mut new.sources, &files[0]).map(|lines| haproxy::translate(&lines)),
+            Kind::Haproxy => haproxy::read(&mut new.sources, first).map(|lines| haproxy::translate(&lines)),
             Kind::Caddy => caddy::read(&mut new.sources, &start, without),
             Kind::Apache => apache::read(&mut new.sources, &start).map(|lines| apache::translate(&new.sources, &lines)),
             _ => nginx::read(&mut new.sources, &start).map(|mut lines| {

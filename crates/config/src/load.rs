@@ -458,7 +458,11 @@ impl Loader<'_> {
         // The first container may start later than this server.
         if sites.is_empty() && streams.is_empty() && loader.problems.is_empty() && loader.config.docker.is_none() {
             let at = lines.first().map(Line::at).unwrap_or_default();
-            let fix = Fix::Add("below".to_owned(), "example.com {\n    files /var/www\n}".to_owned());
+            let fix = if loader.is_translated {
+                Fix::Do("Run \"jetgate check\" on the main file that includes this one, or add a site to this configuration.".to_owned())
+            } else {
+                Fix::Add("below".to_owned(), "example.com {\n    files /var/www\n}".to_owned())
+            };
             loader.problems.push(Problem::new(at, "there is no site here, so nobody would get an answer", fix));
         }
         loader.look_at_addresses();
@@ -542,7 +546,29 @@ impl Loader<'_> {
             self.wrong(word.at, "a title of several words needs quotation marks", fix);
             return true;
         }
-        let before = &line.words[most].text;
+        let previous = &line.words[most];
+        let before = &previous.text;
+        // A semicolon inside an unquoted word belongs to the value. Two settings need a space between them.
+        if !self.trial
+            && line.block.is_none()
+            && !previous.quoted
+            && let Some((value, next)) = before.split_once(';')
+            && !value.is_empty()
+            && words::place(next).is_some()
+        {
+            let mut first = line.words[..=most].to_vec();
+            let mut second = line.words[most..].to_vec();
+            first[most] = like(previous, value);
+            second[0] = like(previous, next);
+            if self.reads(&first, line) && self.reads(&second, line) {
+                self.wrong(
+                    previous.part(None, value.len(), 1),
+                    "put a space after the semicolon to start the next setting",
+                    Fix::Here("; ".to_owned()),
+                );
+                return true;
+            }
+        }
         // Who names rules here wants to leave out these, and not the whole firewall.
         let is_number = |word: &Word| word.text.starts_with(|first: char| first.is_ascii_digit());
         if line.name() == "rules" && line.words[2..].iter().all(is_number) {
@@ -1351,7 +1377,13 @@ impl Loader<'_> {
             }
         }
         if group.members.is_empty() {
-            let fix = Fix::Add("into its block".to_owned(), "    10.0.0.5:8080".to_owned());
+            let fix = if self.is_translated {
+                Fix::Do(
+                    "Add a server to this group with the address and port of your application or the path to its Unix socket.".to_owned(),
+                )
+            } else {
+                Fix::Add("into its block".to_owned(), "    10.0.0.5:8080".to_owned())
+            };
             return self.wrong(line.at(), format!("the group \"{}\" has no address", name.text), fix);
         }
         if group.queue.is_some() && group.members.iter().all(|member| member.limit == 0) {

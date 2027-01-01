@@ -247,6 +247,13 @@ For switches such as `autoindex` and `proxy_buffering`, `ON` and `OFF` work the 
 `add_header_inherit MERGE` works like `add_header_inherit merge`. Header values keep their spelling.
 A value in a `map` keeps its spelling.
 
+A file with only an `upstream` or a `map` is still read as nginx, even if the opening brace stands on the next line.
+Run `jetgate check` on the main file that includes it to check the sites that use the group or the table.
+A group needs at least one server, for example `server 127.0.0.1:3000;` if the application listens there.
+When a folder has no main file, jetgate looks at the first `.conf` file with a setting. Empty files and comments
+before it do not decide the language. A jetgate setting such as `header X-Shop yes;` still uses jetgate syntax
+when you end the line with a semicolon.
+
 | Subject | Directives | Details |
 | --- | --- | --- |
 | Reverse proxy and load balancing | `proxy_pass`, `upstream`, `proxy_next_upstream`, `sub_filter`, `ssi` | [Applications](applications.md#migrating-from-nginx) |
