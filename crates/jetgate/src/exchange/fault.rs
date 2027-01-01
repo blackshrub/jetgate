@@ -139,6 +139,14 @@ pub fn cut(known: &Known, e: &io::Error) {
     say(format!("{}: {why}", member.name), known);
 }
 
+/// Writes down that an application has led to a path with `..`, which nobody follows.
+pub fn climbs(known: &Known) {
+    let Some(member) = &known.reply.member else { return };
+    let text = "its header X-Accel-Redirect names a path with \"..\", which may lead out of the folder that it means. The visitor gets 404. \
+                Have the application send the path without \"..\", and check the names that it puts there";
+    say(format!("{}: {text}", member.name), known);
+}
+
 /// Writes down that nobody may answer, and how to change that.
 pub fn paused(group: &Group, known: &Known) {
     let names: Vec<_> = group.members().iter().filter(|member| member.health.is_paused()).map(|member| &*member.name).collect();

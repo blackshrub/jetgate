@@ -635,6 +635,50 @@ fn headers_and_paths_are_translated() {
     has(&ask(&server, "/to/says/200?X-Accel-Redirect:%20/files/a.txt", ""), &["200 ", "content-type: text/plain", "\r\n\r\na file"]);
 }
 
+#[test]
+fn an_application_leads_inside_only_where_it_may() {
+    const TO: [&str; 7] = [
+        "/files/a.txt",
+        "/files/a.txt?from=../b",
+        "/files/a..txt",
+        "/files/../secret/b.txt",
+        "/files/%2e%2E/secret/b.txt",
+        "/files/..%2Fsecret/b.txt",
+        "/secret/x/..",
+    ];
+    let application = Origin::new(|head, _, stream| {
+        let number: usize = target(head).rsplit('/').next().unwrap().parse().unwrap();
+        reply(stream, 200, &format!("X-Accel-Limit-Rate: 2\r\nX-Accel-Redirect: {}\r\n", TO[number]), b"its own");
+    });
+    let at = application.address;
+    let files = [("www/files/a.txt", "a"), ("www/files/a..txt", "dots"), ("www/secret/b.txt", "secret")];
+    let ours = format!(
+        "example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles www\n/files/* internal\n/app/* app {at}
+        /own/* {{ app {at}; cache-ignore X-Accel-Redirect X-Accel-Limit-Rate }}\n}}"
+    );
+    let nginx = format!(
+        "events {{}}\nhttp {{ server {{ listen 127.0.0.1:0; root www; location /files/ {{ internal; }}
+        location /app/ {{ proxy_pass http://{at}; }}
+        location /own/ {{ proxy_pass http://{at}; proxy_ignore_headers X-Accel-Redirect X-Accel-Limit-Rate; }} }} }}"
+    );
+    for config in [ours, nginx] {
+        let server = Server::with(&config, &files);
+        let get = |target: String| {
+            let (status, body) = server.get(&target);
+            (status, if status == 200 { String::from_utf8(body).unwrap() } else { String::new() })
+        };
+        let found = |text: &str| (200, text.to_owned());
+        assert_eq!(get("/files/a.txt".to_owned()).0, 404);
+        assert_eq!([0, 1, 2].map(|n| get(format!("/app/{n}"))), ["a", "a", "dots"].map(found));
+        // A name that a visitor has sent may be in the path, so nobody follows it out of its folder.
+        assert_eq!([3, 4, 5, 6].map(|n| get(format!("/app/{n}"))), [(); 4].map(|()| (404, String::new())));
+        // Whoever does not trust an application gets what it says itself, and at full speed.
+        let start = Instant::now();
+        assert_eq!([0, 3].map(|n| get(format!("/own/{n}"))), ["its own"; 2].map(found));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+}
+
 /// Who shares fonts writes these two lines, into the site or into a section for the files.
 #[test]
 fn a_header_of_apache_names_the_site_that_asked() {

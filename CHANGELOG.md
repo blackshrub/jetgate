@@ -58,6 +58,11 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   page or `X-Accel-Redirect`, and to scripts such as `/admin.php/x`. For a path that only the server itself may use, write
   [`internal`](docs/configuration.md#named-blocks-and-internal-paths) in place of `deny all`. In files of nginx, `if (…) { return 403; }` of
   a server now also applies to internal redirects, as in nginx.
+- **`X-Accel-Redirect`:** if an application puts a file name from the request into this header, as in `/files/../secret/a.txt`, jetgate left
+  the folder and sent the other file. A path with `..` in this header is now answered with 404, as in nginx. In files of nginx,
+  `proxy_ignore_headers X-Accel-Redirect` had no effect, so an application could open `internal` paths in spite of it. It now applies, also
+  for `X-Accel-Limit-Rate` and `X-Accel-Buffering`. In files of jetgate, write
+  [`cache-ignore X-Accel-Redirect`](docs/configuration.md#named-blocks-and-internal-paths).
 - **Conditions about the visitor:** `if {user} is bob { deny all }` had no effect, because conditions were evaluated before the login, when no
   name was known. An account that such a condition refuses was admitted, and `if {user} is not alice { respond 403 }` refused everybody. The
   same applied to `{login.email}`, to claims of a token that only a path requires, to names that `ask` fills with `set`, and to `map`, `set`

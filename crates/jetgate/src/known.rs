@@ -377,13 +377,8 @@ fn method_field(field: &[u8]) -> Option<Vec<u8>> {
     is_it.then_some(value)
 }
 
-/// The path without `//`, `/./`, `/../` and `%XX`. The inner one is nothing if it was like that. Nothing at all: it leads out of the
-/// site, or has something in it that no path may have.
-pub fn clean(path: &[u8]) -> Option<Option<Vec<u8>>> {
-    let odd = |pair: &[u8]| pair[0] == b'/' && matches!(pair[1], b'/' | b'.');
-    if !path.contains(&b'%') && !path.windows(2).any(odd) {
-        return Some(None);
-    }
+/// The path with the bytes that `%XX` stands for. Nothing if one of them is not written out.
+fn decoded(path: &[u8]) -> Option<Vec<u8>> {
     let mut decoded = Vec::with_capacity(path.len());
     let mut rest = path;
     while let [first, after @ ..] = rest {
@@ -397,6 +392,22 @@ pub fn clean(path: &[u8]) -> Option<Option<Vec<u8>>> {
             *first
         });
     }
+    Some(decoded)
+}
+
+/// Whether a part of the path is `..`, also if it is written with `%XX`.
+pub fn climbs(path: &[u8]) -> bool {
+    decoded(path).is_some_and(|path| path.split(|&c| c == b'/').any(|part| part == b".."))
+}
+
+/// The path without `//`, `/./`, `/../` and `%XX`. The inner one is nothing if it was like that. Nothing at all: it leads out of the
+/// site, or has something in it that no path may have.
+pub fn clean(path: &[u8]) -> Option<Option<Vec<u8>>> {
+    let odd = |pair: &[u8]| pair[0] == b'/' && matches!(pair[1], b'/' | b'.');
+    if !path.contains(&b'%') && !path.windows(2).any(odd) {
+        return Some(None);
+    }
+    let decoded = decoded(path)?;
     if decoded.contains(&0) {
         return None;
     }

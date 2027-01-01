@@ -239,7 +239,7 @@ as the time and space limits allow.
 | `cache-key {host}{uri}` | The cache key, which determines [which requests share a response](#which-requests-share-a-response). | scheme, host, path, query and application |
 | `cache-stale failure timeout updating 500` | Conditions for the delivery of stale content. `off` disables it. | `updating failure timeout` |
 | `cache-together 5s` | Maximum time for which requests wait for another request that fetches the same page. | `5s` |
-| `cache-ignore Set-Cookie` | Response headers that the cache disregards. The cookie itself is never stored. | |
+| `cache-ignore Set-Cookie` | Response headers that the cache disregards. The cookie itself is never stored. `X-Accel-Redirect`, `X-Accel-Limit-Rate` and `X-Accel-Buffering` then have no effect at all, [also without a cache](configuration.md#named-blocks-and-internal-paths). | |
 | `cache-uses 2` | Number of requests for a page after which it is stored. | `1` |
 | `cache-parts on` | Stores [large files](#large-files) in parts of 1 MB and fetches only the parts that are requested. A size sets the parts, from `64KB`. | `off` |
 | `cache-skip {query.fresh}` | With one of these values, the request is sent to the application server, and the new response is stored for all clients. | |
