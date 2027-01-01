@@ -298,6 +298,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - [Response comparisons](docs/numbers.md#test-method) now recognise the same cache lifetime across a change of the second.
   Previously, two identical responses a second apart could appear to disagree about `Expires`.
 
+- [The comparison client](docs/numbers.md#test-method) records the page it timed on the first visit, even when a larger
+  page came first on the list. It distinguishes ties from missing times and checks the options and page list before writing results.
+- [`bench/visitors.py`](docs/numbers.md#test-method) reports extra files before writing a new set of pages. A smaller count
+  in the same directory could leave old pages in the compression test.
 - [Field runs](docs/numbers.md#test-method) now record a competitor with five disturbed attempts as having no result at that load.
   An incomplete run, a failed job or a missing clean result for jetgate still stops publication.
 - [Benchmark exports](docs/numbers.md#rebuild-the-tables-and-charts) keep the original pass numbers when a server misses a pass.

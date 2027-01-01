@@ -297,6 +297,15 @@ OWASP measurement.
   [The comparison client](../bench/compare) checks how long a response remains fresh. When both reference responses give the
   same interval from `Date` to `Expires`, a response sent one second later can expire one second later. A change to the
   interval still counts as a difference.
+  Pass `--rounds 0` to compare answers without timing them. For a timed run, `--largest 128` leaves pages larger than 128 KiB
+  out of the timings. In `times.tsv`, the first visit names the first page that fits. A tie gives neither server a win.
+  If no pairs were timed, the table shows `no times`. A dash in the percentage column means the reference value was zero.
+  Give `--protocols` one or more of `1`, `2` and `3`, for example `--protocols 12` for HTTP/1.1 and HTTP/2.
+  Use at least one worker (`--at-once 1`) and list at least one HTTPS URL. The client checks these options and the list
+  before writing the output files.
+- **Pages for the compression test.** [`bench/visitors.py`](../bench/visitors.py) writes one file per visitor in each of four folders.
+  The test reads every file in those folders. To go from 1,000 visitors to 100, choose a new output folder. If an extra file
+  would change the input, the script names it and stops before replacing any pages.
 - **Kernel interface.** jetgate ran over epoll in all tests (`JETGATE_WITHOUT_IO_URING=1`), as it does in containers, where io_uring is
   usually blocked. Without this setting it uses io_uring wherever the system permits it.
 - **Servers that wait.** Three servers leave much of their processor time unused in some tests, because their requests wait for something else.

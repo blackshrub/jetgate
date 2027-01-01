@@ -5,7 +5,7 @@ usage: bench/visitors.py TEXTS FOLDER [COUNT]
 TEXTS is the folder that bench/texts.py has filled. Three of its pages get what a shop adds to a page for one visitor: the name and
 the cart, a secret token in each form, a new nonce for each script, the time, and a table with this visitor's own orders. FOLDER gets
 COUNT of each (default 1000), in the folders 8, 25 and 72 by their size in KB. The folder json gets the answers of an API: the same
-orders as JSON, where no text is the same for two visitors.
+orders as JSON, where no text is the same for two visitors. Use a new FOLDER for a smaller COUNT.
 """
 import json
 import random
@@ -81,9 +81,27 @@ def page(text, r, count):
 
 
 def main():
-    if len(sys.argv) < 3:
+    if len(sys.argv) not in (3, 4):
         sys.exit(__doc__)
-    texts, folder, count = Path(sys.argv[1]), Path(sys.argv[2]), int((sys.argv[3:] or [1000])[0])
+    texts, folder = map(Path, sys.argv[1:3])
+    try:
+        count = int(sys.argv[3]) if len(sys.argv) == 4 else 1000
+    except ValueError:
+        count = 0
+    if count <= 0:
+        sys.exit("COUNT must be a positive integer. Use 1000 or leave it out.")
+    # The compression test reads every file. Check all four folders before replacing any page.
+    for size in (*PAGES, "json"):
+        directory = folder / size
+        if not directory.exists():
+            continue
+        if not directory.is_dir():
+            sys.exit(f"{directory} is not a directory. Choose a new FOLDER.")
+        ending = "json" if size == "json" else "html"
+        for path in directory.iterdir():
+            n = int(path.stem) if path.stem.isdecimal() else -1
+            if not (0 <= n < count and path.name == f"{n}.{ending}" and path.is_file()):
+                sys.exit(f"{path} would be an extra input to the compression test. Choose a new FOLDER.")
     for size, (name, many) in PAGES.items():
         text = (texts / name).read_text(errors="replace")
         (folder / size).mkdir(parents=True, exist_ok=True)

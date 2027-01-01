@@ -4,7 +4,7 @@
 //!                [--old-http3 ADDRESS]
 //!
 //! OLD and NEW are addresses with a port. PAGES is a file with one page in each line, such as https://example.org/about. Every host is
-//! asked over HTTP/1.1, HTTP/2 and HTTP/3: first with a new connection for its first page, as on a first visit, then for one page after
+//! asked over HTTP/1.1, HTTP/2 and HTTP/3: first with a new connection for its first timed page, as on a first visit, then for one page after
 //! the other on connections that stay open. Both servers are asked right after each other, and take turns in who goes first, so whatever
 //! else the machine does meets both. Where they do not answer with the same status, or one of them says that this visitor has asked too
 //! often, neither time counts.
@@ -73,6 +73,7 @@ type Pair = [Took; 2];
 /// What came out for one host over one protocol.
 #[derive(Default)]
 struct Outcome {
+    first_page: String,
     first: Vec<Pair>,
     next: BTreeMap<String, Vec<Pair>>,
     /// What was not the same, for each page.
@@ -240,6 +241,7 @@ impl Plan {
         if !result.errors.is_empty() || timed.is_empty() {
             return result;
         }
+        result.first_page.clone_from(timed[0]);
         for round in 0..self.rounds {
             let (mut pair, mut statuses) = (Pair::default(), [0; 2]);
             let from = self.address();
@@ -313,9 +315,21 @@ fn at(pairs: &[Pair], server: usize, share: f64) -> f64 {
     values.get(((values.len() as f64 * share) as usize).min(values.len().saturating_sub(1))).copied().unwrap_or(f64::NAN)
 }
 
-/// Whether the new one is faster, by how many of the pairs it wins. A coin would be this far off once in 700 tries.
+fn show(old: f64, new: f64) -> String {
+    if old == 0.0 { format!("{old:8.2} {new:8.2}    -") } else { format!("{old:8.2} {new:8.2} {:>3.0}%", 100.0 * new / old) }
+}
+
+/// Whether the new one is faster, counting only the pairs in which one server won.
 fn verdict(pairs: &[Pair]) -> &'static str {
-    let (wins, all) = (pairs.iter().filter(|pair| pair[1].ms < pair[0].ms).count() as f64, pairs.len() as f64);
+    if pairs.is_empty() {
+        return "no times";
+    }
+    let wins = pairs.iter().filter(|pair| pair[1].ms < pair[0].ms).count() as f64;
+    let losses = pairs.iter().filter(|pair| pair[1].ms > pair[0].ms).count() as f64;
+    let all = wins + losses;
+    if all == 0.0 {
+        return "the same";
+    }
     match (wins - all / 2.0) / (all / 4.0).sqrt() {
         z if z >= 3.0 => "faster",
         z if z <= -3.0 => "SLOWER",
@@ -328,7 +342,10 @@ fn main() {
     let (mut plain, mut options) = (Vec::new(), HashMap::new());
     while let Some(word) = words.next() {
         match word.strip_prefix("--") {
-            Some(name) => drop(options.insert(name.to_owned(), words.next().unwrap_or_else(|| stop(&format!("--{name} needs a value"))))),
+            Some(name @ ("rounds" | "protocols" | "from" | "at-once" | "largest" | "roots" | "exchange" | "raw" | "old-http3")) => {
+                options.insert(name.to_owned(), words.next().unwrap_or_else(|| stop(&format!("--{name} needs a value"))));
+            }
+            Some(name) => stop(&format!("unknown option --{name}, use one of the options below")),
             None => plain.push(word),
         }
     }
@@ -336,6 +353,14 @@ fn main() {
     let number = |name: &str, usual: usize| {
         options.get(name).map_or(usual, |value| value.parse().unwrap_or_else(|_| stop(&format!("--{name} needs a number, not {value}"))))
     };
+    let at_once = number("at-once", 1);
+    if at_once == 0 {
+        stop("--at-once needs at least one worker, for example --at-once 1");
+    }
+    let protocols = options.get("protocols").map_or("123", String::as_str);
+    if protocols.is_empty() || !protocols.bytes().all(|byte| matches!(byte, b'1'..=b'3')) {
+        stop("--protocols needs one or more of 1, 2 and 3, for example --protocols 12");
+    }
     let mut roots = RootCertStore::empty();
     let file = options.get("roots").map_or("/etc/ssl/certs/ca-certificates.crt", |file| &**file);
     let found = rustls::pki_types::CertificateDer::pem_file_iter(file).unwrap_or_else(|e| stop(&format!("{file} cannot be read: {e}")));
@@ -359,7 +384,7 @@ fn main() {
         old_http3: address(options.get("old-http3").unwrap_or(old)),
         rounds: number("rounds", 40),
         largest: number("largest", 2048) << 10,
-        protocols: options.get("protocols").map_or("123", |text| text).bytes().map(|byte| byte - b'0').collect(),
+        protocols: protocols.bytes().map(|byte| byte - b'0').collect(),
         from: options.get("from").map(|text| text.parse().unwrap_or_else(|_| stop(&format!("{text} is not an address")))),
         visitors: AtomicU32::new(0),
         tls: Arc::new(tls),
@@ -375,6 +400,9 @@ fn main() {
             None => hosts.push((host.to_owned(), vec![target])),
         }
     }
+    if hosts.is_empty() {
+        stop(&format!("{pages} has no pages, add one https:// URL per line"));
+    }
     let raw = options.get("raw").map(PathBuf::from);
     if let Some(folder) = &raw {
         fs::create_dir_all(folder).unwrap_or_else(|e| stop(&format!("{}: {e}", folder.display())));
@@ -385,14 +413,16 @@ fn main() {
     );
     let (at_work, tables) = (AtomicUsize::new(0), Mutex::new([String::new(), String::new()]));
     thread::scope(|scope| {
-        for _ in 0..number("at-once", 1) {
+        for _ in 0..at_once.min(hosts.len()) {
             scope.spawn(|| {
                 while let Some((host, pages)) = hosts.get(at_work.fetch_add(1, Relaxed)) {
                     for &protocol in &plan.protocols {
                         let result = plan.compare(host, pages, protocol);
                         let next: Vec<Pair> = result.next.values().flatten().copied().collect();
-                        let show = |old: f64, new: f64| format!("{old:8.2} {new:8.2} {:>3.0}%", 100.0 * new / old);
-                        let both = |pairs: &[Pair], share| show(at(pairs, 0, share), at(pairs, 1, share));
+                        let missing = || format!("{:>22}", "-");
+                        let both = |pairs: &[Pair], share| {
+                            if pairs.is_empty() { missing() } else { show(at(pairs, 0, share), at(pairs, 1, share)) }
+                        };
                         let [old, new] = [0, 1].map(|server| result.sent(server) / 1024.0);
                         let mut lines = format!(
                             "{host:32} {protocol:>4} {:>5} {} {} {} {}  {} same, {} not, {} faults, {} left out; {} / {}\n",
@@ -400,7 +430,7 @@ fn main() {
                             both(&result.first, 0.5),
                             both(&next, 0.5),
                             both(&next, 0.95),
-                            show(old, new),
+                            if next.is_empty() { missing() } else { show(old, new) },
                             result.same,
                             result.differences.len(),
                             result.errors.len(),
@@ -413,7 +443,7 @@ fn main() {
                             found.iter().for_each(|what| _ = writeln!(tables[1], "{host}\t{protocol}\t{page}\t{what}"));
                         }
                         result.errors.iter().for_each(|what| _ = writeln!(tables[1], "{host}\t{protocol}\t-\tFAULT {what}"));
-                        let first = result.first.iter().map(|pair| ("first", &pages[0], pair));
+                        let first = result.first.iter().map(|pair| ("first", &result.first_page, pair));
                         let next = result.next.iter().flat_map(|(page, pairs)| pairs.iter().map(move |pair| ("next", page, pair)));
                         for (kind, page, [old, new]) in first.chain(next) {
                             let (ms, sent) = (format_args!("{:.3}\t{:.3}", old.ms, new.ms), format_args!("{}\t{}", old.sent, new.sent));
@@ -441,6 +471,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tie_is_neither_a_win_nor_a_loss() {
+        let took = |ms| Took { ms, sent: 0 };
+        let mut pairs = vec![[took(1.0), took(1.0)]; 10];
+        assert_eq!(verdict(&pairs), "the same");
+        pairs.extend([[took(2.0), took(1.0)]; 10]);
+        assert_eq!(verdict(&pairs), "faster");
+        for pair in &mut pairs {
+            pair.swap(0, 1);
+        }
+        assert_eq!(verdict(&pairs), "SLOWER");
+        assert_eq!(verdict(&[]), "no times");
+        assert_eq!(show(0.0, 1.0).split_whitespace().last(), Some("-"));
+        assert_eq!(show(2.0, 1.0).split_whitespace().last(), Some("50%"));
+    }
 
     fn timed_response(sent: u8, expires: u8) -> Answer {
         let fields = vec![
