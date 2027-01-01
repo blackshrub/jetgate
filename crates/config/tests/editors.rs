@@ -73,3 +73,18 @@ fn the_editors_know_every_value_and_no_other() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[test]
+fn both_editors_mark_the_same_options() {
+    let mut vim = keywords("jetgateOption");
+    vim.remove("contained");
+    // limit is also a directive. Vim matches it separately inside a line.
+    assert!(VIM.contains(r"syn match jetgateOption contained /\S\@1<!limit\S\@!/"));
+    vim.insert("limit".to_owned());
+    let (_, option) = TEXTMATE.split_once("\"option\": {").unwrap();
+    assert_eq!(choices(TEXTMATE, "\"option-line\": {"), vim);
+    assert_eq!(choices(option, r"(?<!\\S)"), vim);
+    for word in ["after", "at", "down", "ok"] {
+        assert!(vim.contains(word), "{word} is missing");
+    }
+}

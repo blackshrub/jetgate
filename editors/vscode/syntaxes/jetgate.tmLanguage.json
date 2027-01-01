@@ -79,7 +79,7 @@
       ]
     },
     "option-line": {
-      "begin": "(?:as|audience|backup|burst|by|check|client|every|failures|fails|flags|for|from|in|issuer|keep|key|limit|of|over|param|parents|pass|passes|password|pause|per|pick|port|queue|renew|root|scope|secret|share|slow-start|split|sticky|tries|until|weight|with|within|without)(?=[,;}]?(?:\\s|$))",
+      "begin": "(?:after|as|at|audience|backup|burst|by|check|client|down|every|failures|fails|flags|for|from|in|issuer|keep|key|limit|of|ok|over|param|parents|pass|passes|password|pause|per|pick|port|queue|renew|root|scope|secret|share|slow-start|split|sticky|tries|until|weight|with|within|without)(?=[,;}]?(?:\\s|$))",
       "beginCaptures": { "0": { "name": "variable.parameter.option.jetgate" } },
       "end": "(?=;(?:\\s|$)|\\}(?:[\\s;]|$)|\\{(?:[\\s;}]|$))|$",
       "patterns": [
@@ -239,7 +239,7 @@
     },
     "option": {
       "name": "variable.parameter.option.jetgate",
-      "match": "(?<!\\S)(?:as|audience|backup|burst|by|check|client|every|failures|fails|flags|for|from|in|issuer|keep|key|limit|of|over|param|parents|pass|passes|password|pause|per|pick|port|queue|renew|root|scope|secret|share|slow-start|split|sticky|tries|until|weight|with|within|without)(?=[,;}]?(?:\\s|$))"
+      "match": "(?<!\\S)(?:after|as|at|audience|backup|burst|by|check|client|down|every|failures|fails|flags|for|from|in|issuer|keep|key|limit|of|ok|over|param|parents|pass|passes|password|pause|per|pick|port|queue|renew|root|scope|secret|share|slow-start|split|sticky|tries|until|weight|with|within|without)(?=[,;}]?(?:\\s|$))"
     },
     "test": {
       "name": "keyword.operator.word.jetgate",

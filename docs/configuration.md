@@ -69,6 +69,8 @@ in the example above.
 
 [Syntax highlighting](../editors/README.md) is available for Visual Studio Code, Vim, Neovim and other editors. It marks the directive
 after a quoted path, such as `expires` in `"/my files/*" expires 30d`, and shows the boundaries of nested `if` and `else` blocks.
+It also marks options such as `down` after a server address, `at` in `expires at 03:00`, `after` in `speed 1MB after 10MB` and `ok` at the end
+of a `header` line.
 
 ## Sites and their names
 

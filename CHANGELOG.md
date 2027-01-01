@@ -429,6 +429,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Changes of the configuration
 
+- [Syntax highlighting](docs/configuration.md#how-a-line-is-written) in Vim and Visual Studio Code now marks the options `after`, `at`,
+  `down` and `ok`.
 - In a [quoted argument](docs/configuration.md#how-a-line-is-written), `jetgate check` marks and corrects the value at its original
   position, including after escaped quotes, backslashes and line breaks.
 - `jetgate explain` preserves milliseconds in the [idle timeout](docs/tcp.md#directives). It used to show `500ms` as `0s`.
