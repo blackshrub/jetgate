@@ -473,6 +473,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   name that a client tries. Before, such a line did not count failed attempts.
 - [Configuration checks](docs/running.md#fail-safe-configuration) keep a file named `check` when `-t` or `-T` follows the command.
   Before, the check could report success for a different file. The same fix keeps the topic in `jetgate help help --help`.
+- `jetgate check` no longer reports that [the country of a client](docs/access.md#countries) is always empty just because
+  a custom database type contains `ASN`.
 - [Shell completion](docs/running.md#manual-page-and-shell-completion) offers `-h`, command names after `-h` and `--help`, and
   the options of `check` after `-t` and `-T`.
 - [Shell completion](docs/running.md#manual-page-and-shell-completion) offers files for `try` and `switch`, and suggests `back` after

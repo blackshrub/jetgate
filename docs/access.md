@@ -68,7 +68,8 @@ Two providers offer files in the required format `.mmdb` free of charge:
 - [GeoLite2](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data) by MaxMind needs a free account.
 
 A new file is in use within one minute, without a reload. If it is damaged, the previous one stays in use and the log states the
-reason. `jetgate check` names every value that none of the files contains.
+reason. `jetgate check` warns when none of the configured database types can supply a value you use. If it does not recognise
+a type, it skips this warning. For example, a custom database with `ASN` in its type name can also supply a country.
 
 An address shows where a connection comes from, not who the person is. With a VPN or a mobile network, a client can appear in another
 country.

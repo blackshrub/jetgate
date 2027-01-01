@@ -137,14 +137,20 @@ impl Places {
         self.made
     }
 
-    /// Whether files of this kind know such a fact. For a kind with another name the answer is always yes.
+    /// Whether this kind of file can supply the fact. An unknown kind may supply any fact.
     pub fn has(&self, fact: Fact) -> bool {
-        let [country, city, network] = ["Country", "City", "ASN"].map(|word| self.kind.contains(word));
-        match fact {
-            _ if !(country || city || network) => true,
-            Fact::Country | Fact::CountryName | Fact::Continent => country || city,
-            Fact::NetworkNumber | Fact::NetworkOwner => network,
-            _ => city,
+        let network = matches!(fact, Fact::NetworkNumber | Fact::NetworkOwner);
+        match self.kind() {
+            "GeoIP2-Country"
+            | "GeoIP2-Country-Shield"
+            | "GeoLite2-Country"
+            | "DBIP-Country-Lite"
+            | "DBIP-Country-Lite (compat=GeoLite2-Country)" => {
+                matches!(fact, Fact::Country | Fact::CountryName | Fact::Continent)
+            }
+            "GeoIP2-City" | "GeoIP2-City-Shield" | "GeoLite2-City" | "DBIP-City-Lite" | "DBIP-City-Lite (compat=GeoLite2-City)" => !network,
+            "GeoLite2-ASN" | "DBIP-ASN-Lite" | "DBIP-ASN-Lite (compat=GeoLite2-ASN)" => network,
+            _ => true,
         }
     }
 

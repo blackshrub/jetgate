@@ -88,11 +88,22 @@ fn check_says_what_the_files_cannot_do() {
         let done = Command::new(env!("CARGO_BIN_EXE_jetgate")).arg("check").arg(&config).output().unwrap();
         (done.status.success(), String::from_utf8([done.stdout, done.stderr].concat()).unwrap())
     };
-    write(&path, "DBIP-Country-Lite", vec![([192, 0, 2], country("ID", "Indonesia"))]);
+    for kind in ["DBIP-Country-Lite", "GeoIP2-Country", "GeoLite2-Country"] {
+        write(&path, kind, vec![([192, 0, 2], country("ID", "Indonesia"))]);
+        let (is_right, said) = check();
+        assert!(is_right, "{said}");
+        has(&said, &["jetgate.conf:3: {client.city} is always empty", &format!("only {kind}")]);
+        assert!(!said.contains("{client.country} is"), "{said}");
+    }
+    let network = map([("autonomous_system_number", Some(Whole(6, 64500)))]);
+    write(&path, "GeoLite2-ASN", vec![([192, 0, 2], network)]);
     let (is_right, said) = check();
     assert!(is_right, "{said}");
-    has(&said, &["jetgate.conf:3: {client.city} is always empty", "only DBIP-Country-Lite"]);
-    assert!(!said.contains("{client.country} is"), "{said}");
+    has(&said, &["{client.country} is always empty", "only GeoLite2-ASN"]);
+    write(&path, "Office-ASN-and-Location", vec![([192, 0, 2], country("ID", "Indonesia"))]);
+    let (is_right, said) = check();
+    assert!(is_right, "{said}");
+    assert!(!said.contains("is always empty"), "{said}");
     fs::write(&path, "nothing").unwrap();
     let (is_right, said) = check();
     assert!(!is_right, "{said}");
