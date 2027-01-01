@@ -33,7 +33,10 @@ request](help.md#try-it-as-this-visitor) before a change goes live.
 
 The main file, `/etc/jetgate/jetgate.conf`, contains server-wide settings. Its `include sites/*.conf` line loads one file per site,
 for example `/etc/jetgate/sites/example.com.conf`. Relative paths start in the folder containing the file with that line. An asterisk
-(`*`) matches any part of a name. Run these commands after each change.
+(`*`) matches any part of a name. A question mark matches one character, so `sites/?.conf` matches `sites/é.conf`.
+`[a-c]` matches `a`, `b` or `c`. Put a dash first or last to include it, as in `[a-c-]`. Use `[!a-c]` to exclude a range.
+
+Run these commands after each change.
 
 ```sh
 jetgate check     # looks for mistakes and changes nothing

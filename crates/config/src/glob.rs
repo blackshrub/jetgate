@@ -2,6 +2,7 @@
 use std::{
     fs,
     path::{Component, Path, PathBuf},
+    str::Chars,
 };
 
 /// All files whose names fit, in the order of their names. A star stands for any part of a name, a question mark for one letter.
@@ -27,7 +28,7 @@ pub(super) fn paths(base: &Path, pattern: &str) -> Vec<PathBuf> {
         let mut next = Vec::new();
         for folder in found {
             let names = fs::read_dir(&folder).into_iter().flatten().flatten().map(|entry| entry.file_name());
-            let mut names: Vec<_> = names.filter(|name| fits(part.as_bytes(), name.to_string_lossy().as_bytes())).collect();
+            let mut names: Vec<_> = names.filter(|name| fits(&part, &name.to_string_lossy())).collect();
             names.sort();
             next.extend(names.into_iter().map(|name| folder.join(name)));
         }
@@ -36,32 +37,56 @@ pub(super) fn paths(base: &Path, pattern: &str) -> Vec<PathBuf> {
     found
 }
 
-fn fits(pattern: &[u8], name: &[u8]) -> bool {
+fn fits(pattern: &str, name: &str) -> bool {
     // Hidden files want to be named.
-    if name.first() == Some(&b'.') && pattern.first() != Some(&b'.') {
+    if name.starts_with('.') && !pattern.starts_with('.') {
         return false;
     }
-    match (pattern, name) {
-        ([], []) => true,
-        ([b'*', rest @ ..], _) => (0..=name.len()).any(|n| fits_rest(rest, &name[n..])),
-        _ => fits_rest(pattern, name),
+    let (mut pattern, mut name) = (pattern.chars(), name.chars());
+    let mut star = None;
+    while let Some(letter) = name.next() {
+        if pattern.as_str().starts_with('*') {
+            pattern = pattern.as_str().trim_start_matches('*').chars();
+            star = Some((pattern.clone(), name.clone()));
+        }
+        let matches = match pattern.next() {
+            Some('?') => true,
+            Some('[') => in_set(&mut pattern, letter),
+            Some(literal) => literal == letter,
+            None => false,
+        };
+        if !matches {
+            // Let the last star take one more letter and try the rest of the pattern again.
+            let Some((after, rest)) = &mut star else { return false };
+            pattern = after.clone();
+            name = rest.clone();
+            rest.next();
+        }
     }
+    pattern.all(|letter| letter == '*')
 }
 
-fn fits_rest(pattern: &[u8], name: &[u8]) -> bool {
-    match (pattern, name) {
-        ([], []) => true,
-        ([b'*', rest @ ..], _) => (0..=name.len()).any(|n| fits_rest(rest, &name[n..])),
-        ([b'?', pattern @ ..], [_, name @ ..]) => fits_rest(pattern, name),
-        ([b'[', rest @ ..], [first, name @ ..]) => {
-            let Some(end) = rest.iter().position(|&byte| byte == b']').filter(|&end| end > 0) else { return false };
-            let (is_not, set) = if matches!(rest[0], b'!' | b'^') { (true, &rest[1..end]) } else { (false, &rest[..end]) };
-            let in_range = set.windows(3).any(|part| part[1] == b'-' && (part[0]..=part[2]).contains(first));
-            (set.contains(first) || in_range) != is_not && fits_rest(&rest[end + 1..], name)
-        }
-        ([a, pattern @ ..], [b, name @ ..]) => a == b && fits_rest(pattern, name),
-        _ => false,
+fn in_set(pattern: &mut Chars<'_>, letter: char) -> bool {
+    let negative = pattern.as_str().starts_with(['!', '^']);
+    if negative {
+        pattern.next();
     }
+    let mut first = true;
+    let mut found = false;
+    while let Some(low) = pattern.next() {
+        if low == ']' && !first {
+            return found != negative;
+        }
+        first = false;
+        if pattern.as_str().starts_with('-') && !pattern.as_str().starts_with("-]") {
+            pattern.next();
+            let Some(high) = pattern.next() else { return false };
+            found |= (low..=high).contains(&letter);
+        } else {
+            found |= low == letter;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -77,10 +102,23 @@ mod tests {
             ("a*b*c", "axxbyyc", true),
             ("a?c", "abc", true),
             ("[a-c]1", "b1", true),
+            ("[a-c]1", "-1", false),
+            ("[!a-c]1", "-1", true),
+            ("[-a-c]", "-", true),
+            ("[a-c-]", "-", true),
+            ("[]a]", "]", true),
+            ("[α-χ]", "γ", true),
+            ("[α-χ]", "ω", false),
+            ("[é京]", "京", true),
+            ("?.conf", "é.conf", true),
+            ("??.conf", "é.conf", false),
+            ("*é?.conf", "é京éα.conf", true),
+            ("*é?.conf", "αé.conf", false),
+            ("**.conf", ".a.conf", false),
             ("[!a-c]1", "b1", false),
             ("*", "", true),
         ] {
-            assert_eq!(fits(pattern.as_bytes(), name.as_bytes()), expected, "{pattern} {name}");
+            assert_eq!(fits(pattern, name), expected, "{pattern} {name}");
         }
         assert_eq!(find(Path::new(env!("CARGO_MANIFEST_DIR")), "s*c/li?.rs"), [Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs")]);
     }

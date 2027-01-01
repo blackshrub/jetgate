@@ -507,6 +507,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   90-day limit.
 - [Syntax highlighting](docs/configuration.md#how-a-line-is-written) in Vim and Visual Studio Code now marks the options `after`, `at`,
   `down` and `ok`.
+- [File patterns](docs/configuration.md#files-and-folders) in `include` now match one character per `?`, including `é`.
+  A range such as `[a-c]` no longer includes the dash.
 - In a [quoted argument](docs/configuration.md#how-a-line-is-written), `jetgate check` marks and corrects the value at its original
   position, including after escaped quotes, backslashes and line breaks.
 - An explicit [TCP idle timeout](docs/tcp.md#directives) also applies while a client that has finished sending waits for the reply.
