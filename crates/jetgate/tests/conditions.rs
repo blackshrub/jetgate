@@ -552,6 +552,14 @@ fn a_method_that_the_request_names_goes_to_the_application() {
         assert_eq!(all(&answer, "cache-control"), if is_private { &["private"][..] } else { &[] }, "{answer}");
     }
     assert!(all(&does(&server, "GET", "/a?_method=PUT", "").1, "cache-control").is_empty());
+    // A file that the application has answered with is no different.
+    let site = format!("/says/* app {}\n/files/* {{ internal; files files }}", application.address);
+    let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{site}\n}}\n"), &[("files/a.txt", "a file")]);
+    for (more, private) in [(more, &["private"][..]), ("", &[])] {
+        let (status, answer) = does(&server, "GET", "/says/200?X-Accel-Redirect:%20/files/a.txt", more);
+        assert!(status == 200 && answer.ends_with("a file"), "{answer}");
+        assert_eq!(all(&answer, "cache-control"), private, "{answer}");
+    }
 }
 
 /// With nginx, such a rule goes by the first line only, and the editor of WordPress saves with POST and names PUT.

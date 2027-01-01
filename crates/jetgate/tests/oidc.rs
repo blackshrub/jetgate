@@ -1,7 +1,11 @@
 //! A page behind `login with` is closed for everybody who has not signed in, whatever a request brings along.
 mod common;
 
-use common::{provider::*, *};
+use common::{
+    origin::{Origin, reply, target},
+    provider::*,
+    *,
+};
 use signin::{Attempt, Purpose, Session};
 use std::{
     fs,
@@ -229,6 +233,27 @@ fn a_session_lets_in_and_its_cookie_stays_here() {
     has(&ask(&server, "/", &format!("{lines}X-Forwarded-Proto: http\r\n")), &["HTTP/1.1 403 "]);
     assert!(server.logged("A session travels only over https"));
     has(&ask(&server, "/", &format!("{lines}X-Forwarded-Proto: https\r\n")), &["HTTP/1.1 200 "]);
+}
+
+#[test]
+fn a_file_that_an_application_lets_out_stays_private() {
+    let house = House::new("files");
+    let app = Origin::new(|head, _, stream| {
+        let cache = if target(head).ends_with("public") { "Cache-Control: public, max-age=60\r\n" } else { "" };
+        reply(stream, 200, &format!("X-Accel-Redirect: /inside/report.txt\r\n{cache}"), b"");
+    });
+    fs::write(house.folder.join("report.txt"), "for Anna").unwrap();
+    let site = format!("{}\n/load/* {{\napp {}\n}}", house.lines(&house.address(), &house.with_key("")), app.address);
+    let inside = format!("/inside/* {{\ninternal\nfiles {}\n}}", house.folder.display());
+    let server = Server::with(&format!("{HOST} {{\nlisten 127.0.0.1:0\nrules off\n{site}\n{inside}\n}}\n"), &[]);
+    let cookie = house.cookie(&anna(FAR));
+    // Without this line a cache on the way may keep the file, and give it to somebody who has not signed in.
+    has(&ask(&server, "/load/1", &cookie), &["HTTP/1.1 200 ", "cache-control: private\r\n", "for Anna"]);
+    // What the application says itself about caches stands.
+    let public = ask(&server, "/load/public", &cookie);
+    has(&public, &["HTTP/1.1 200 ", "max-age=60\r\n", "for Anna"]);
+    assert!(!public.contains("private"), "{public}");
+    has(&ask(&server, "/load/1", ""), &["HTTP/1.1 401 "]);
 }
 
 #[test]

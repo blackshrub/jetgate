@@ -430,6 +430,9 @@ to this path, the visitor is asked before the session ends.
   the recipient and the validity of each token are verified. A login that is not completed within 10 minutes has to be repeated.
 - **Unavailable provider:** people who have signed in are not affected. All others see a page that asks them to try again.
 - **Cache:** with [`cache`](cache.md), a page is stored only if the key of the cache contains a claim, such as `{login.email}`.
+- **Caches in front of jetgate:** responses to people who have signed in have the header `Cache-Control: private`, unless the application sends a
+  `Cache-Control` of its own. This includes files that the application has sent with
+  [`X-Accel-Redirect`](configuration.md#named-blocks-and-internal-paths).
 - **Several servers:** create a file with `openssl rand -hex 32 > /etc/jetgate/sessions.key`, copy it to all servers and name it with
   `key file`. A session then applies to all of them.
 
