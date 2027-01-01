@@ -36,7 +36,8 @@ or `--json` for the same data in JSON. Both return exit code 0 when all checks p
 
 `jetgate reload` reads the configuration files again. Existing connections continue with the new configuration, including those over HTTP/2,
 HTTP/3 and WebSocket. The pages in the cache and the counters of all limits are retained. A port that is no longer configured is closed when
-all clients connected to it have received their last response.
+all clients connected to it have received their last response. When jetgate frees the old configuration, workers using `epoll` keep their
+list of connections that are ready to read or write.
 
 **A mistake changes nothing.** jetgate checks the entire configuration before applying it. If a check fails, the command identifies
 the file and line and explains how to fix the error. The server keeps its current configuration. Running `jetgate check` first is optional.

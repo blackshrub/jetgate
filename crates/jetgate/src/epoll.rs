@@ -458,10 +458,12 @@ impl Epoll {
         Ok(())
     }
 
-    /// Gives back the room for the names of many descriptors. Nothing may be left of them.
+    /// Gives back the room for the names once the worker has dealt with all of them.
     pub fn rest(&mut self) {
-        self.events = vec![NOTHING; NAMED_FIRST];
-        self.order = Vec::new();
+        if self.named.is_empty() {
+            self.events = vec![NOTHING; NAMED_FIRST];
+            self.order = Vec::new();
+        }
     }
 
     /// How many descriptors epoll has named that nobody has looked at yet.
@@ -760,6 +762,12 @@ fn in_a_crowd_only_as_many_are_read_as_there_is_room_for() {
     let mut room = 100;
     while epoll.hear(&mut room, &mut buffers, &mut done) && room > 0 {}
     assert_eq!((done.len(), done[0].0, room), (101, COUNT as u64 - 1, 0));
+    // The old configuration can ask for a rest while the worker is still busy with this list.
+    epoll.rest();
+    epoll.look(false, false).unwrap();
+    room = 1;
+    while epoll.hear(&mut room, &mut buffers, &mut done) {}
+    assert_eq!(done.len(), 102);
     // The others are named again, and none of them gets lost.
     while done.len() < COUNT {
         epoll.look(true, false).unwrap();
