@@ -422,6 +422,8 @@ fn stand_at<'s>(known: &mut Known<'s>, path: Vec<u8>, called: Option<Led<'s>>) -
 struct Others {
     of: Option<Vec<u8>>,
     paths: Vec<Vec<u8>>,
+    /// From here on they have a slash at the end more or less than one before.
+    changed: usize,
 }
 
 /// Has the rules for the other spellings of the path judge the request as well, before a program gets it: nobody knows which one it goes by. `is_file`:
@@ -453,8 +455,9 @@ fn reread<'s>(known: &mut Known<'s>, answer: &'s Answer, is_file: bool) -> Optio
         }
         others.retain(|other| !all.iter().any(|one| one.paths.contains(other)));
         if !others.is_empty() {
+            let changed = others.len();
             spelling::add_slashes(&mut others, readings);
-            all.push(Others { of: (!is_raw && readings.judges).then(|| path.to_vec()), paths: others });
+            all.push(Others { of: (!is_raw && readings.judges).then(|| path.to_vec()), paths: others, changed });
         }
     }
     if all.is_empty() {
@@ -463,11 +466,14 @@ fn reread<'s>(known: &mut Known<'s>, answer: &'s Answer, is_file: bool) -> Optio
     // The rules of these have judged the request already.
     let mut judged = vec![known.area.block];
     judged.extend(known.left.iter().map(|path| known.site.find(path).number));
-    for Others { of, paths } in all {
+    for Others { of, paths, changed } in all {
         let usual = of.map(|path| rules_at(known, path, None));
-        for other in paths {
-            if let Some(refused) = judge_spelling(known, readings, other, &judged, usual) {
-                return Some(refused);
+        for (n, other) in paths.into_iter().enumerate() {
+            let is_added = n >= changed && other.ends_with(b"/");
+            let refused = judge_spelling(known, readings, other, is_added, &judged, usual);
+            known.added = None;
+            if refused.is_some() {
+                return refused;
             }
         }
     }
@@ -495,11 +501,12 @@ fn rules_at<'s>(known: &mut Known<'s>, path: Vec<u8>, called: Option<Led<'s>>) -
 }
 
 /// Has the rules for one of these spellings judge the request. `usual`: what `rules_at` says of the path itself. If lines of the site let it pass
-/// there because they change the path later, they let its spellings pass as well.
+/// there because they change the path later, they let its spellings pass as well. `is_added`: the slash at the end is not from the visitor.
 fn judge_spelling<'s>(
     known: &mut Known<'s>,
     readings: &'s Readings,
     path: Vec<u8>,
+    is_added: bool,
     judged: &[usize],
     usual: Option<Option<&'s Area>>,
 ) -> Option<Next<'s>> {
@@ -507,7 +514,7 @@ fn judge_spelling<'s>(
     // A pattern with capitals may hide behind another one that fits as well.
     for is_loose in [false, true].into_iter().take(1 + usize::from(readings.has_pattern)) {
         let mut patterns = Vec::new();
-        let spelling = Spelling { path: &path, small: &small, is_loose };
+        let spelling = Spelling { path: &path, small: &small, is_loose, is_added };
         let block = known.site.find_alike(readings, &spelling, |pattern| patterns.push(pattern));
         let is_judged = judged.contains(&block.number);
         if is_judged && !readings.judges {
@@ -519,6 +526,7 @@ fn judge_spelling<'s>(
         let is_small = patterns.iter().any(|pattern| !pattern.is_match(&path));
         let ways = [(&path, !is_small), (&small, is_small || readings.judges && small != path)];
         for (path, _) in ways.into_iter().filter(|(_, is_meant)| *is_meant) {
+            known.added = is_added.then(|| path.clone());
             let led = Led { block, patterns: patterns.clone() };
             if let Some(usual) = usual {
                 let is_same = match (usual, rules_at(known, path.clone(), Some(led.clone()))) {
@@ -723,9 +731,12 @@ pub fn holds(known: &mut Known, test: &Test) -> bool {
         Test::Within(text, nets) => known.ip(text).is_some_and(|ip| nets.iter().any(|net| net.holds(ip))),
         Test::Matches(text, pattern) => {
             let (value, is_path) = (known.filled(text), known.is_path(text));
-            known.fits(pattern, &value, is_path)
+            !known.is_about_added(pattern, &value) && known.fits(pattern, &value, is_path)
         }
-        Test::Fits(text, pattern) => pattern.is_match(&known.filled(text)),
+        Test::Fits(text, pattern) => {
+            let value = known.filled(text);
+            pattern.is_match(&value) && !known.is_about_added(pattern, &value)
+        }
         Test::Exists(text, kind) => {
             let entry = known.look(known.area, &known.filled(text));
             match (&entry.what, kind) {

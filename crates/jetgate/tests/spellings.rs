@@ -124,6 +124,32 @@ fn other_paths_stay_open() {
     assert_eq!(others(&server, 200, &["/open/..;/papp/x", "/%25252570app/x", "/papp;/x"]), []);
 }
 
+/// Lists of folders are often closed like this, in front of a program that would show them.
+#[test]
+fn a_rule_for_every_folder_is_not_one_for_files() {
+    let application = Application::start();
+    let app = format!("proxy_pass http://{};", application.address);
+    for (rule, status) in [
+        ("location ~ /$ { return 404; }", 404),
+        ("location ~ ^/files/.*/$ { deny all; }", 403),
+        ("location ~ /$ { auth_basic x; auth_basic_user_file users; }", 401),
+        ("if ($uri ~ /$) { return 404; }", 404),
+        ("if ($is_folder) { return 404; }", 404),
+        ("if ($whole ~ /$) { return 404; }", 404),
+        ("location ~ /$ { return 404; } location ~ ^/admin/ { deny all; }", 404),
+    ] {
+        let config = format!(
+            "events {{}}\nhttp {{\nmap $uri $is_folder {{ default ''; ~/$ 1; }}\nmap $uri $whole {{ default $host$uri; }}\n\
+             server {{\nlisten 127.0.0.1:0;\nserver_name example.org;\n{rule}\nlocation / {{ {app} }}\n}}\n}}\n"
+        );
+        let server = Server::with(&config, &[("users", USERS)]);
+        assert_eq!(others(&server, 200, &["/files/b.jpg", "/files/2026/b.jpg", "/files/B%20c.jpg", "/a"]), [], "{rule}");
+        assert_eq!(others(&server, status, &["/files/c/", "/files/c/;x", "/files/c%2f", "/files/c//"]), [], "{rule}");
+        let admin = if rule.contains("admin") { 403 } else { 200 };
+        assert_eq!(others(&server, admin, &["/admin", "/ADMIN", "/admin;x"]), [], "{rule}");
+    }
+}
+
 #[test]
 fn every_kind_of_rule_holds_for_other_spellings() {
     let application = Application::start();

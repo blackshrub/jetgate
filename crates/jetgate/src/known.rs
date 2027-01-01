@@ -18,6 +18,7 @@ use crate::{
 use config::{
     model::{Answer, Area, Ask, ByMethod, CopyTo, Links, Net, Purge, Settings, Signed, Site, To, Token},
     pattern::Pattern,
+    spelling::is_about_slash,
     tree::At,
     value::{Piece, Text, Value},
 };
@@ -257,6 +258,8 @@ pub struct Known<'s> {
     pub is_known_script: bool,
     /// The rules for other spellings of the path have been looked for.
     pub is_reread: bool,
+    /// The spelling that is judged now, if the server has added the slash at its end.
+    pub added: Option<Vec<u8>>,
     /// The paths from which the configuration has sent the request on, if a program may go by one of them in another way than the rules.
     pub left: Vec<Vec<u8>>,
     /// The answer is the page for an error, and this is its status.
@@ -626,6 +629,7 @@ impl<'s> Known<'s> {
             passed: Vec::new(),
             is_known_script: false,
             is_reread: false,
+            added: None,
             left: Vec::new(),
             is_page: false,
             is_fixed_page: false,
@@ -1011,6 +1015,11 @@ impl<'s> Known<'s> {
         })
     }
 
+    /// Whether a pattern fits a value only because of the slash that the server has added to the path.
+    pub fn is_about_added(&self, pattern: &Pattern, value: &[u8]) -> bool {
+        self.added.as_ref().is_some_and(|path| value.ends_with(path) && is_about_slash(pattern, value))
+    }
+
     /// Whether a pattern fits. If it does, what it has found can be filled in from now on. `is_path`: the value is that of the path.
     pub fn fits(&mut self, pattern: &Pattern, value: &[u8], is_path: bool) -> bool {
         let Some(groups) = Groups::of(pattern, value, is_path) else { return false };
@@ -1378,7 +1387,7 @@ impl<'s> Known<'s> {
         let Some(map) = self.setup.config().maps.get(number).filter(|_| self.depth.get() <= 8) else { return };
         self.depth.set(self.depth.get() + 1);
         let (value, is_path) = (self.filled(&map.from), self.is_path(&map.from));
-        let (text, pattern) = map.find(&value);
+        let (text, pattern) = map.find_without(&value, |pattern| self.is_about_added(pattern, &value));
         let pattern = pattern.filter(|pattern| !pattern.names().is_empty() || text.has_parts());
         match pattern.and_then(|pattern| Some((pattern, Groups::of(pattern, &value, is_path)?))) {
             Some((pattern, groups)) => self.with_groups(pattern, groups, |known| fill(known, text, out)),

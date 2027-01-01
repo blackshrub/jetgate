@@ -930,10 +930,15 @@ impl Map {
 
     /// The value that belongs to this one, and the pattern that has found it.
     pub fn find(&self, value: &[u8]) -> (&Text, Option<&Pattern>) {
+        self.find_without(value, |_| false)
+    }
+
+    /// The same, when some of its patterns do not count.
+    pub fn find_without(&self, value: &[u8], is_out: impl Fn(&Pattern) -> bool) -> (&Text, Option<&Pattern>) {
         if let Some(number) = self.listed(value) {
             return (&self.values[number], None);
         }
-        let found = self.patterns.iter().find(|(pattern, _)| pattern.is_match(value));
+        let found = self.patterns.iter().find(|(pattern, _)| pattern.is_match(value) && !is_out(pattern));
         found.map_or((&self.other, None), |(pattern, number)| (&self.values[*number], Some(pattern)))
     }
 
