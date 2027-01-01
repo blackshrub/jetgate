@@ -91,7 +91,8 @@ fn add<'a>(text: &mut Vec<u8>, name: &[u8], items: impl Iterator<Item = &'a [u8]
         return items.for_each(|item| text.extend(item.iter().chain(b",")));
     }
     if name != b"accept-encoding" {
-        return items.for_each(|item| text.extend(small(item).chain(*b",")));
+        let language = name == b"accept-language";
+        return items.for_each(|item| text.extend(small(item, language).chain(*b",")));
     }
     // Most visitors name only a few codings. Only a longer list needs a separate allocation.
     let mut few = [&[][..]; 8];
@@ -111,13 +112,13 @@ fn add<'a>(text: &mut Vec<u8>, name: &[u8], items: impl Iterator<Item = &'a [u8]
 }
 
 fn codings(text: &mut Vec<u8>, items: &mut [&[u8]]) {
-    items.sort_unstable_by(|one, other| small(one).cmp(small(other)));
-    for group in items.chunk_by(|one, other| small(one).eq(small(other))) {
-        text.extend(small(group[0]).chain(*b","));
+    items.sort_unstable_by(|one, other| small(one, true).cmp(small(other, true)));
+    for group in items.chunk_by(|one, other| small(one, true).eq(small(other, true))) {
+        text.extend(small(group[0], true).chain(*b","));
     }
 }
 
-/// In small letters, without spaces.
-fn small(item: &[u8]) -> impl Iterator<Item = u8> {
-    item.iter().filter(|byte| **byte != b' ').map(u8::to_ascii_lowercase)
+/// Language and coding lists allow a space or tab before a weight. Other fields can have quoted values.
+fn small(item: &[u8], skip_tabs: bool) -> impl Iterator<Item = u8> {
+    item.iter().filter(move |&&byte| byte != b' ' && (!skip_tabs || byte != b'\t')).map(u8::to_ascii_lowercase)
 }

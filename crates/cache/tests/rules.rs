@@ -251,6 +251,19 @@ fn a_long_list_of_codings_names_the_same_form() {
 }
 
 #[test]
+fn a_tab_before_a_weight_is_like_a_space() {
+    let site = Site::new(1 << 20, |_| ());
+    let lines = format!("Vary: Accept-Language, Accept-Encoding\r\n{MINUTE}");
+    let request = "Accept-Language: id, en; q=0.8\r\nAccept-Encoding: gzip, br; q=0.8\r\n";
+    site.put("/", request, &lines, b"first", NOW).unwrap();
+    let same = "Accept-Language: id, en;\tq=0.8\r\nAccept-Encoding: br;\tq=0.8, gzip\r\n";
+    assert_eq!(kind(&site.ask("/", same, NOW)), "fresh");
+    for other in [same.replacen("0.8", "0.7", 1), same.replace("br;\tq=0.8", "br;\tq=0.9"), same.replace("id", "fr")] {
+        assert_eq!(kind(&site.ask("/", &other, NOW)), "fetch");
+    }
+}
+
+#[test]
 fn a_page_has_a_form_for_each_kind_of_request() {
     let site = Site::new(1 << 20, |_| ());
     let answer = format!("Vary: Accept-Encoding, Cookie\r\nvary: accept-encoding\r\n{MINUTE}");

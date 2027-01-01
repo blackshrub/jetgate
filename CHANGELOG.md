@@ -905,6 +905,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - The [large file guide](docs/cache.md#large-files) and `jetgate words cache-parts` now explain why a first request for the middle of a file
   also fetches its first part.
 - A cache purge counts each stored variant once, even when it is present both in memory and on disk.
+- The [cache](docs/cache.md) recognises a tab as well as a space before a weight in `Accept-Language` and `Accept-Encoding`.
 - [Character set overrides](docs/headers.md) correct the label of a file even when its contents already use UTF-8.
 - A [WebDAV upload](docs/drive.md#compatibility) with a fraction of a second before 1970 could set the date one second late.
   For example, `X-OC-Mtime: -0.5` now sets it to the last second of 1969.

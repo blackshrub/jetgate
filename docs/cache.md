@@ -118,7 +118,9 @@ differently from jetgate, jetgate does not store the response for others:
 - **Empty values:** a client with an empty value, as in `Cookie: user_id=`, receives the stored response for clients without this value. Its
   own response is not stored. If the key contains the cookie or the parameter, jetgate stores a separate copy instead.
 
-An address can have up to 64 stored responses that differ by `Vary`. A further one replaces the one that was used longest ago.
+When `Vary` names `Accept-Encoding` or `Accept-Language`, a space or a tab before a weight such as `q=0.8` selects the same response.
+For each key, the memory cache and the disk index each hold up to 64 responses that differ by `Vary`. At that limit,
+the memory cache replaces the least recently used response. The disk index replaces the earliest one stored.
 
 ## Personalized content
 
