@@ -404,6 +404,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   The connection tables identify the fastest competitor and show both rates in requests per second.
 - The [benchmark tables](docs/numbers.md#throughput-by-core-count) and charts now use the core count from the current samples.
   The [connection tests](docs/numbers.md#from-1-to-10240-connections) show how many connections the client requested and how many it used.
+- The [upgrade test](docs/numbers.md#zero-loss-upgrades-under-load) now keeps late answers out of the last tenth of
+  a second. It stops the test processes after an error and reports a failed client instead of waiting for missing counts.
 - The [diagram of a partial move](docs/switching.md#change-over) and the diagram of a request in the README now stand still
   when you turn on reduced motion.
 - The [upgrade chart](docs/numbers.md#zero-loss-upgrades-under-load) now shows the recorded duration and can show a run

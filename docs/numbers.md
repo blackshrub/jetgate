@@ -261,6 +261,11 @@ none either. The result of the second run is in [`bench/results/changes.json`](.
 When you rebuild the pictures, the upgrade chart takes the duration from this file. Both the chart and the first picture
 show how many requests were lost in that run.
 
+For a new run, give `bench/changes.py` a positive whole number of seconds. It counts the outcome of each request
+started during the run, even if the last answer arrives later. The chart counts only answers completed in each tenth
+of a second. If a client misses the run or stops early, or a change fails or finishes after the run, the script
+stops the test processes and writes no result.
+
 ## Rebuild the tables and charts
 
 From the repository root, run `python3 bench/report.py --check` to compare the published results with the recorded samples.
