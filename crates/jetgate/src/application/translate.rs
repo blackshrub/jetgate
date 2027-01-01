@@ -200,7 +200,7 @@ async fn pass_request(socket: &Socket, came: &mut Vec<u8>, body: Option<(&mut Re
             }
             send(call, &piece).await;
         }
-        call.finish(None);
+        call.finish();
     }
     // What comes now belongs to the next request.
     if came.is_empty() && more(socket, came).await.is_none() {

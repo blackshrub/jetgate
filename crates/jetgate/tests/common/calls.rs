@@ -324,6 +324,12 @@ impl Caller {
         }
     }
 
+    /// Ends the call with a field behind its body, which no library for gRPC does.
+    pub fn end_with(&mut self, stream: u32, name: &str, value: &str) {
+        self.client.trailers(stream, [(name.as_bytes(), value.as_bytes())]);
+        self.flush();
+    }
+
     pub fn leave(&mut self, stream: u32) {
         self.client.reset(stream, Code::Cancel);
         self.flush();

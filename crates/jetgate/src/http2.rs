@@ -235,8 +235,9 @@ impl Handler for News<'_> {
         self.shared.with_stream(number, |stream| stream.add(bytes, end));
     }
 
-    fn trailers(&mut self, number: u32, fields: Fields) {
-        self.shared.with_stream(number, |stream| stream.end_with(fields));
+    /// Nobody needs the fields after a body. They only end it.
+    fn trailers(&mut self, number: u32, _: Fields) {
+        self.shared.with_stream(number, |stream| stream.add(b"", true));
     }
 
     fn reset(&mut self, number: u32) {
@@ -373,8 +374,8 @@ mod tests {
             self.0.add(bytes, end);
         }
 
-        fn trailers(&mut self, _: u32, fields: Fields) {
-            self.0.end_with(fields);
+        fn trailers(&mut self, _: u32, _: Fields) {
+            self.0.add(b"", true);
         }
 
         fn reset(&mut self, _: u32) {
@@ -419,7 +420,7 @@ mod tests {
     }
 
     /// Answers a visitor who has room for 1000 bytes at a time. Returns what came of the request and of the answer.
-    async fn answer_slowly() -> (String, String, usize, String) {
+    async fn answer_slowly() -> (String, usize, String) {
         let (shared, stream) = (Rc::new(Shared::new()), Rc::new(Stream::default()));
         let (heard, news) = (Rc::new(RefCell::new(Heard::default())), Rc::new(Bell::default()));
         let mut visitor = Visiting::new(Limits { stream_window: 1000, ..LIMITS });
@@ -452,19 +453,18 @@ mod tests {
             }
             question.extend_from_slice(&part);
         }
-        let after = client.after_body().map(|fields| written(&fields)).unwrap_or_default();
         client.answer(Text::from(b"HTTP/1.1 200 OK\r\n".to_vec()), Part::EMPTY, false).await.unwrap();
         client.send(Text::from(vec![b'x'; 100_000]).into(), false).await.unwrap();
         client.trailers(b"grpc-status: 0\r\n").unwrap();
         news.wait(|| heard.borrow().1.is_some().then_some(())).await.unwrap();
         let Heard(length, last) = heard.take();
-        (String::from_utf8(question).unwrap(), after, length, last.unwrap_or_default())
+        (String::from_utf8(question).unwrap(), length, last.unwrap_or_default())
     }
 
     #[test]
     fn fields_after_a_body_wait_for_a_slow_visitor() {
-        for (question, after, length, last) in in_both(answer_slowly) {
-            assert_eq!((&*question, &*after, length, &*last), ("question", "sum=1", 100_000, "grpc-status=0"));
+        for (question, length, last) in in_both(answer_slowly) {
+            assert_eq!((&*question, length, &*last), ("question", 100_000, "grpc-status=0"));
         }
     }
 
