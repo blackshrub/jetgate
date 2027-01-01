@@ -268,7 +268,8 @@ When a folder has no main file, jetgate looks at the first `.conf` file with a s
 before it do not decide the language. An nginx block such as `otel_exporter`, `acme_issuer` or `match` can come before
 the file with the first `server`. A jetgate setting such as `header X-Shop yes;` still uses jetgate syntax
 when you end the line with a semicolon. A site named `mgmt` or `otel_exporter` can start with a path such as
-`= /health { respond 204 }`. In an nginx `if` block, the comparison can span several lines. The opening
+`= /health { respond 204 }` or `"/store news" { respond 204 }`. Quotes keep a path with spaces together.
+In an nginx `if` block, the comparison can span several lines. The opening
 brace can go on the next line. A condition in jetgate belongs inside a site. If your site fits on one line,
 open a block for it before adding the condition.
 

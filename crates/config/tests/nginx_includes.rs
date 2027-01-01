@@ -102,6 +102,8 @@ fn a_file_can_begin_with_a_table_or_a_group_and_have_no_site() {
         "mgmt { # our site\n respond 204; }",
         "otel_exporter { / { respond 204 } }",
         "mgmt { = /health { respond 204 } }",
+        r#"mgmt { "/store news" { respond 204 } }"#,
+        "otel_exporter { # service status\n '/health' { respond 204 } }",
         "mgmt {\n ^~ /health {\n respond 204\n }\n}",
         "otel_exporter { ~ ^/health { respond 204 } }",
         "otel_exporter { @health { respond 204 } }",

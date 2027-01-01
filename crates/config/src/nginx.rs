@@ -193,7 +193,7 @@ pub(super) fn opens_block(text: &str, after_line: bool) -> bool {
         if let Some(body) = rest.strip_prefix('{') {
             // A site can be called mgmt. Let its first setting tell the two apart.
             if matches!(name, "mgmt" | "otel_exporter") {
-                let first = after_comments(body).split(separators).next().unwrap_or("");
+                let first = after_comments(body).split(separators).next().unwrap_or("").trim_matches(['"', '\'']);
                 if first.is_empty() || load::starts_path(first) || first != "include" && crate::words::place(first).is_some() {
                     return false;
                 }

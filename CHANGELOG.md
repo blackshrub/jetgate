@@ -475,7 +475,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   jetgate now finds `conf/nginx.conf` even when there are no configuration files at the top level.
 - An [nginx folder](docs/switching.md#directives-of-nginx) can start with a file that describes an exporter,
   a certificate issuer or a health check. Its sites now load in either file order.
-- A jetgate site called `mgmt` or `otel_exporter` can start with an exact path or a pattern. An [nginx condition](docs/switching.md#directives-of-nginx)
+- A jetgate site called `mgmt` or `otel_exporter` can start with an exact path, a quoted path or a pattern.
+  An [nginx condition](docs/switching.md#directives-of-nginx)
   still reads as nginx when its brace is on a line of its own. When an [Apache main file](docs/switching.md#apache)
   includes a jetgate site with a missing brace, `jetgate check` now points to the unfinished block.
 - A file with just an [nginx group or table](docs/switching.md#directives-of-nginx) is recognised across line breaks.
