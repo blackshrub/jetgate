@@ -412,6 +412,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - On phones, the [benchmark charts](docs/numbers.md) now show core counts on a separate line.
   Long workload names could cover the first two column headings. The One-Pass Engine diagram now has a description
   that also fits its side-by-side layout on phones.
+- The README links to the [charts for phones](docs/numbers.md#charts-for-phones) beside the wide charts.
 - The [field report](docs/numbers.md#rebuild-the-tables-and-charts) now shows the number of passes for each workload when they differ.
   For [10,240 connections on two cores with the firewall on](bench/results/field/2-cores.md#2-cores--varied-requests--firewall-on),
   the report now shows both disturbed passes of Apache beside the one without a usable answer. When servers use different

@@ -153,9 +153,11 @@ jetgate leads in **1,005 of 1,033** comparisons across 2 to 32 cores. We recorde
 </details>
 <!-- end -->
 
-Compare the same workloads by [99th percentile response time](docs/pictures/every-p99.svg), [99.9%](docs/pictures/every-p999.svg),
-[processor time](docs/pictures/every-cpu.svg) and [memory](docs/pictures/every-memory.svg). The commercial editions NGINX Plus, HAProxy
-Enterprise and LiteSpeed Enterprise have not been tested.
+Compare the same workloads by [99th percentile response time](docs/pictures/every-p99.svg),
+[99.9th percentile response time](docs/pictures/every-p999.svg), [processor time](docs/pictures/every-cpu.svg) and
+[memory](docs/pictures/every-memory.svg). On a phone, use the [charts for small screens](docs/numbers.md#charts-for-phones).
+
+The commercial editions NGINX Plus, HAProxy Enterprise and LiteSpeed Enterprise have not been tested.
 [All results, the test method and its limits](docs/numbers.md)
 
 ### How to reproduce 4.19 million requests per second
