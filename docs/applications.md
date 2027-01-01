@@ -337,6 +337,7 @@ example.com {
 ```
 
 - The first 10 MB are sent at full speed, and the rest at 1 MB per second. Without `after`, the limit applies from the first byte.
+- For example, `speed 5B` sends one byte every 200 milliseconds, starting with the first byte.
 - Each response has its own limit. Other responses on the same HTTP/2 or HTTP/3 connection are not slowed down.
 - An application can set the limit for a single response with the header `X-Accel-Limit-Rate`, in bytes per second. `0` removes the limit.
 - A limited response is not buffered in advance. The application server remains occupied until the response has been sent.
