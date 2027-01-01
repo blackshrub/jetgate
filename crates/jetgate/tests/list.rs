@@ -32,6 +32,18 @@ fn names(server: &Server, target: &str) -> Vec<String> {
 }
 
 #[test]
+fn listings_keep_consecutive_spaces() {
+    let server = start("list on", &[("www/pub/a b.txt", "one"), ("www/pub/a  b.txt", "two")]);
+    let page = ask(&server, "/pub/", PAGE);
+    has(
+        &page,
+        &["white-space:break-spaces", "<a href=\"a%20b.txt\"><span>a b.txt</span>", "<a href=\"a%20%20b.txt\"><span>a  b.txt</span>"],
+    );
+    assert_eq!(server.get("/pub/a%20b.txt"), (200, b"one".to_vec()));
+    assert_eq!(server.get("/pub/a%20%20b.txt"), (200, b"two".to_vec()));
+}
+
+#[test]
 fn a_folder_shows_what_is_in_it() {
     let files = [
         ("www/pub/b.txt", "12345"),

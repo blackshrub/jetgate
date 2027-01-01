@@ -937,6 +937,8 @@ example.com {
 | `list json` | Sends JSON to everybody. |
 | `list off` | Sends no listing. This is the default. |
 
+The page keeps consecutive spaces in file and folder names, so you can tell `a b.txt` from `a  b.txt`.
+
 With `list on`, jetgate uses the weights in `Accept` to choose a format. For example,
 `Accept: text/html;q=0.2, application/json;q=0.8` selects JSON. If the client names both with equal weights, it gets HTML.
 

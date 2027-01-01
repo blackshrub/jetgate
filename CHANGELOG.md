@@ -609,6 +609,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - Imports from nginx and Apache keep temporary redirects temporary when the destination site also serves HTTPS.
 - **Stopping on Alpine:** `rc-service jetgate stop`, and with it a restart or the removal of the package, could report a failure while a
   visitor was still downloading. OpenRC waited only as long as jetgate gives its visitors to finish. Now it waits up to a minute.
+- [Folder listings](docs/access.md#folder-listings) show consecutive spaces in names. Two files could look like one.
 - [Access logs](docs/running.md#access-log) keep `escape=json` from nginx even for an array or string.
   An empty header with an underscore in its name stays empty when nginx accepts it.
 
