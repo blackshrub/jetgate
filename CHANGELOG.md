@@ -96,6 +96,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Limits for failed logins:** `limit ... for 401` did not hold back `GET` requests that were sent at the same time. A client could have
   several hundred passwords checked at once before the limit refused it. Each password now takes one of the permitted attempts first. See
   [Brute-force protection](docs/access.md#brute-force-protection).
+- **Certificate authorities:** if the configured authority returned a certificate for a different key, jetgate stored it in place of the
+  valid one, and the site had no certificate after a restart. An authority could also keep an order going without end, so that no other
+  certificate was renewed. jetgate now checks the certificate before it stores it, accepts proofs only for names that it has ordered,
+  and ends an order after 15 minutes. The [current certificate](docs/certificates.md#automatic-renewal) stays in use.
 - **Client certificates:** a client that resumed an earlier TLS session kept its access after its certificate had expired. The session now
   [ends with the certificate](docs/certificates.md#client-certificates), and a connection that is open at this time is closed after the
   next response.

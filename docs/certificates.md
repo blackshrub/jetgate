@@ -23,6 +23,9 @@ Issuing the first certificate takes a few seconds. In the meantime, the site is 
   hours, and then once a day. For a certificate with a lifetime of 90 days, this leaves more than 30 attempts.
   After a failed order, jetgate first tries the order at the test server of Let's Encrypt and asks for the real certificate only when that
   works. Repeated failures therefore do not use up the [limits of Let's Encrypt](https://letsencrypt.org/docs/rate-limits/).
+- **Checks of each order:** jetgate stores a new certificate only if it belongs to the key of the order and contains all ordered names. It
+  gives a proof only for a name that it has ordered. An order that is not complete after 15 minutes counts as failed, so that it does not
+  delay the certificates of other sites. The time that a new DNS record needs is not included.
 - **Several names:** if `www.example.com` no longer resolves to this server, the certificate for both names stays in use. Shortly before it
   expires, `example.com` receives a certificate of its own.
 - **Restart:** jetgate saves the certificates and the time of the next attempt, so restarting the server does not trigger new orders.
