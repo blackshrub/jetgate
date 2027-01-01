@@ -81,7 +81,7 @@ The final slash also makes no difference when you stop the server and start it a
 paused before the stop stays paused.
 
 jetgate always keeps the five newest changes. Older entries expire after 90 days or when the history exceeds 200 changes or
-100 MB of distinct file contents.
+100 MB of distinct file contents. jetgate records and compares the times of changes in whole seconds.
 
 The history contains the files of the configuration only. Keys, password files and files behind `secret file` are never copied: jetgate
 records only that they changed, and a return leaves them as they are. **A secret written directly into a configuration file is kept with that

@@ -499,6 +499,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Changes of the configuration
 
+- A change in the [configuration history](docs/running.md#returning-to-an-earlier-configuration) now keeps its last second at the
+  90-day limit.
 - [Syntax highlighting](docs/configuration.md#how-a-line-is-written) in Vim and Visual Studio Code now marks the options `after`, `at`,
   `down` and `ok`.
 - In a [quoted argument](docs/configuration.md#how-a-line-is-written), `jetgate check` marks and corrects the value at its original

@@ -481,7 +481,8 @@ impl History {
         for name in self.names("new")? {
             disk::remove(&self.store.join("new").join(name))?;
         }
-        let now = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+        // Changes store whole seconds. Compare both ends at the same precision.
+        let now = time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let (mut needed, mut bytes, mut is_whole) = (HashSet::new(), 0, true);
         for (index, number) in self.numbers()?.into_iter().rev().enumerate() {
             let may_go = index >= self.limits.always;
@@ -504,7 +505,7 @@ impl History {
                 .filter(|entry| !needed.contains(&entry.hash) && more.insert(&entry.hash))
                 .map(|entry| entry.size)
                 .sum::<u64>();
-            let is_old = now.saturating_sub(Duration::from_secs(record.time)) > self.limits.age;
+            let is_old = now.saturating_sub(record.time) > self.limits.age.as_secs();
             if may_go && (index >= self.limits.changes || is_old || bytes > self.limits.bytes) {
                 disk::remove(&path)?;
             } else {

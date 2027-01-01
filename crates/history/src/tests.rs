@@ -456,6 +456,25 @@ fn old_changes_go() {
 }
 
 #[test]
+fn the_last_second_of_the_ninetieth_day_still_counts() {
+    let site = Site::new();
+    for number in 1..=7 {
+        site.write("jetgate.conf", &number.to_string());
+        let time = match number {
+            1 => day(0) + Duration::from_millis(900),
+            6 => day(90) + Duration::from_millis(100),
+            7 => day(90) + Duration::from_secs(1),
+            _ => day(number),
+        };
+        site.with(|sources| site.history.keep(sources, time, "test")).unwrap();
+        if number >= 6 {
+            let (changes, _) = site.history.list().unwrap();
+            assert_eq!(changes.last().unwrap().number, number - 5);
+        }
+    }
+}
+
+#[test]
 fn a_damaged_store() {
     let (site, _, new) = two();
     site.keep(2).unwrap();
