@@ -563,10 +563,13 @@ impl Keeper {
     /// Leaves nothing of the processes that have ended. As the first process of a container, or the first of several servers, this one gets
     /// those that nobody else has. How the next server has ended is asked for when its line ends.
     fn bury(&self) {
-        let heir = self.heir.as_ref().map(|heir| heir.number as i32);
+        Self::bury_children(self.heir.as_ref().map(|heir| heir.number as i32));
+    }
+
+    fn bury_children(heir: Option<i32>) {
         for child in handover::children().into_iter().filter(|child| Some(*child) != heir) {
-            // SAFETY: nobody wants to know how it has ended.
-            unsafe { libc::waitpid(child, ptr::null_mut(), libc::WNOHANG) };
+            // SAFETY: discard only results left to this thread. A worker still needs the result of its own program.
+            unsafe { libc::waitpid(child, ptr::null_mut(), libc::WNOHANG | libc::__WNOTHREAD) };
         }
     }
 
@@ -1116,4 +1119,17 @@ pub fn trouble(path: &std::path::Path, error: &io::Error) -> String {
     // Only a refusal of the system comes with a number.
     let cure = if error.raw_os_error().is_some() { "Start jetgate as root" } else { "Remove what is there" };
     format!("the number of the process cannot be written to {}: {error}. {cure}, or write another path behind \"pid-file\"", path.display())
+}
+
+#[test]
+fn a_worker_keeps_the_result_of_the_program_it_started() {
+    let mut helper = std::process::Command::new("/bin/true").spawn().unwrap();
+    let id = helper.id();
+    let mut info = std::mem::MaybeUninit::uninit();
+    // SAFETY: waitid fills the record. Leave the child ready for either thread to collect.
+    let result = unsafe { libc::waitid(libc::P_PID, id, info.as_mut_ptr(), libc::WEXITED | libc::WNOWAIT) };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    assert!(handover::children().contains(&(id as i32)));
+    std::thread::spawn(|| Keeper::bury_children(None)).join().unwrap();
+    assert!(helper.wait().unwrap().success());
 }

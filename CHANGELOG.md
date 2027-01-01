@@ -722,6 +722,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Reliability and HTTP
 
+- A [worker](docs/running.md#user-and-permissions) can now collect the result of a program that it started even if the main thread
+  hears of its exit first. A missing result could turn an approved request into a 403.
+
 - [Includes](docs/applications.md#includes) now fetch at most eight parts at once for the whole page. A replacement block or an
   application response that included more parts could take the total above eight.
 - The [alerts library](docs/metrics.md#recommended-alerts) used to shorten a command after 300 characters. A command such as

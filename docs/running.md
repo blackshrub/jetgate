@@ -469,6 +469,9 @@ user jetgate
 
 This user should have no other purpose on the machine. jetgate reports at the start if the user has no access to a folder of a site.
 
+When a worker runs a program such as a [file inspector](firewall.md#custom-rule-limits), the worker collects its result.
+The main thread leaves that result for the worker even if the program ends first.
+
 Sometimes other programs have the same user, for example the PHP scripts of a site as `www-data`. They cannot stop or pause jetgate, or reduce
 the number of files that it may open. They can still change the pages in a [cache on disk](cache.md#cache-on-disk) and the priority of the
 threads, so a separate user remains the better choice.
