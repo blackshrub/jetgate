@@ -16,6 +16,7 @@ mod signature;
 
 const NOW: u64 = 1_800_000_000;
 const FOLDER: &str = "coreruleset-4.32.0";
+const OTHERS: [&str; 2] = ["crs-setup.conf.example", "LICENSE"];
 static KEY: LazyLock<signature::Key> = LazyLock::new(signature::Key::of_the_project);
 
 fuzz_target!(|input: &[u8]| {
@@ -36,10 +37,10 @@ fn refused(armour: &str) {
 
 /// All files that come out stand where the firewall looks for them, and nowhere else.
 fn unpack(packed: &[u8]) {
-    let Ok(files) = archive::unpack(packed, FOLDER) else { return };
+    let Ok(files) = archive::unpack(packed, FOLDER, &OTHERS) else { return };
     assert!(files.iter().map(|(_, text)| text.len()).sum::<usize>() <= 50 << 20);
     for (name, _) in &files {
-        let is_known = ["crs-setup.conf.example", "LICENSE"].contains(&name.as_str());
+        let is_known = OTHERS.contains(&name.as_str());
         let is_rule = name.strip_prefix("rules/").is_some_and(|name| !name.contains(['/', '\0']) && name != "..");
         assert!(is_known || is_rule, "{name:?} is not in the folder of the rules");
     }

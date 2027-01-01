@@ -106,12 +106,13 @@ Read the [custom rule limits](firewall.md#custom-rule-limits) before moving an e
 
 ## Fuzzing
 
-A fuzzer changes inputs at random and keeps those that reach new code. The folder [`fuzz/`](../fuzz) contains fifteen targets for
-[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz). They cover parts of the server that read data from clients, applications, other servers and rule updates.
+A fuzzer changes inputs at random and keeps those that reach new code. The folder [`fuzz/`](../fuzz) contains 21 targets for
+[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz). They cover parts of the server that read data from clients, applications, other servers, configuration files and rule updates.
 Most of them also check the result, for example by reading the same input in several pieces.
 
 On 31 December 2026, each target ran for about a minute with AddressSanitizer. The TLS target ran for two minutes, and the three targets
-for HTTP/3 and QUIC connections in two processes each.
+for HTTP/3 and QUIC connections in two processes each. The last six targets were added on 1 January 2027 and ran for a minute in four processes
+each.
 
 | Target | What it reads | Inputs tried |
 | --- | --- | ---: |
@@ -130,13 +131,25 @@ for HTTP/3 and QUIC connections in two processes each.
 | `engine` | Requests that the engine of the firewall judges | 148,327 |
 | `token` | Signed tokens (JWT) and the key sets for them | 346,226 |
 | `rules_archive` | The archive of a rule update | 365,165 |
+| `http1` | Requests and responses of HTTP/1.1, and what the application receives of a request over HTTP/2 | 1,484,814 |
+| `websocket` | WebSocket frames from both sides, also compressed | 422,838 |
+| `proxy_protocol` | The PROXY protocol, versions 1 and 2 | 1,214,551 |
+| `certificate` | Certificates, keys and dates | 105,668 |
+| `includes` | Pages with includes, and what visitors send to them | 59,793 |
+| `configuration` | Configuration files of jetgate, nginx, Apache and HAProxy | 7,196 |
 
-The runs found three mistakes, which are corrected:
+The runs found eight mistakes, which are corrected:
 
 - A client that sent something other than TLS in pieces was not refused at once.
 - The firewall did not see the readable part of a [damaged response](https://github.com/blackshrub/jetgate/security/advisories/GHSA-r295-4pq8-f6qc)
   in Brotli or Zstandard.
 - A file in a drive lost its WebDAV properties when it had 128 or more.
+- Over HTTP/2 and HTTP/3, the application [received the `Expect` header](https://github.com/blackshrub/jetgate/security/advisories/GHSA-3xx3-5pr4-xp39).
+- Over HTTP/2 and HTTP/3, a length with many zeros in front kept an attack
+  [out of the log of the firewall](https://github.com/blackshrub/jetgate/security/advisories/GHSA-hgwf-9hjw-grvp).
+- The conditions of a page with includes could [keep a thread busy](https://github.com/blackshrub/jetgate/security/advisories/GHSA-9jmx-c4g2-xjrm).
+- A translated configuration file lost the quotes around the first word of a line, for example `"#a"` in a `map` of nginx.
+- The time to read a long `.htaccess` file grew with the square of its length.
 
 The final runs ended without a crash or a difference. They are short. Longer runs follow every week.
 

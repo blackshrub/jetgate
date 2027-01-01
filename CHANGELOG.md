@@ -227,7 +227,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   contains the name, and `jetgate check` names each block to which this applies. Pages that an earlier version has stored there are no longer
   used. Visitors without access were never admitted. Reported by [Arrizki Sydiq](https://github.com/arizkis).
 - **Cache keys with several values:** the values of a `cache-key` stood side by side without a border. With
-  `cache-key {host}{uri}{ask.remote-user}`, user 5 received the stored page `/account` of user 15 at the address `/account1`. With
+  `cache-key {host}{uri}{user}`, the user `b` received the stored page `/account` of the user `bob` at the address `/accountbo`. With
   `{host}{uri}{cookie.theme}`, a client without an account could replace the page `/login` for everybody. The key now also contains
   [the length of each value](docs/cache.md#which-requests-share-a-response).
 - **Cache keys with `{path}`:** a path may contain an encoded line break. In programs built from the source code of 31 December 2026 or later,
@@ -325,7 +325,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   Packaging from the extracted archive preserves the commit time without Git.
 - [Fuzz targets](docs/security-testing.md#fuzzing) for cargo-fuzz are in `fuzz/`: HTTP/2, HTTP/3 and QUIC connections, HPACK, QPACK,
   gRPC-Web, FastCGI responses, cluster messages, the first message of a TLS handshake, compressed bodies, WebDAV, signed tokens and the
-  archive of a rule update.
+  archive of a rule update. Six more read HTTP/1.1, WebSocket frames, the PROXY protocol, certificates and keys, pages with includes, and
+  configuration files of jetgate, nginx, Apache and HAProxy.
 
 ### Measurements
 
