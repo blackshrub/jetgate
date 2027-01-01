@@ -1,7 +1,7 @@
 # Prometheus metrics
 
-Add one line to expose 53 metrics to Prometheus. They cover traffic and response times for each site, application server health,
-the cache, the firewall and certificates.
+Add one line to let Prometheus read traffic and response times for each site, application server health,
+cache use, firewall activity and certificate status. Only metrics with data appear in the response.
 
 ```jetgate
 status.example.com {
@@ -85,6 +85,9 @@ groups:
 
 For programs that use the `alerts` crate, a Telegram message can list up to five commands. Only whole commands that fit in the
 [message limit](https://core.telegram.org/bots/api#sendmessage) are included.
+
+The library sends at most ten messages to each address in ten minutes. If the clock goes back, the next message in the queue can
+leave as soon as the limit allows. A failed delivery still has to wait for its retry.
 
 ## Reference
 

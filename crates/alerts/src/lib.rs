@@ -150,6 +150,7 @@ impl Alerts {
     }
 
     /// The messages that are to leave now to these addresses, at most one for each. They count as under way until `done`.
+    /// A message waiting for its first delivery can leave when the address has room, even if the clock has gone back.
     pub fn due(&self, to: &[&str]) -> Vec<Message> {
         let now = (self.clock)();
         let mut list = self.list();
@@ -304,11 +305,12 @@ impl List {
                 self.is_changed |= queue.join();
             }
             let Some(first) = queue.waiting.front_mut().filter(|first| !is_full && !first.sending) else { continue };
-            if first.next > now + LONGEST_PAUSE {
+            if first.tries != 0 && first.next > now + LONGEST_PAUSE {
                 first.next = now + LONGEST_PAUSE;
                 self.is_changed = true;
             }
-            if first.next <= now {
+            // Only a retry has a deadline. A new message carries its creation time.
+            if first.tries == 0 || first.next <= now {
                 first.sending = true;
                 self.is_changed = true;
                 out.push(first.clone());

@@ -119,13 +119,14 @@ fn a_corrected_start_survives_a_restart() {
 fn a_restart_keeps_the_corrected_times_of_deliveries() {
     let place = Place::new("delivery-clock");
     let alerts = place.open();
+    // Only the delivery times move back. Correcting a notice as well would save the queue anyway.
     for i in 0..MOST {
-        let at = 4000 + i as u64;
-        place.at(at);
+        place.at(i as u64);
         alerts.once(&format!("k{i}"), "Notice.", "");
-        assert_eq!(place.told(&alerts, at), ["web1: Notice."]);
+        assert_eq!(place.told(&alerts, 4000 + i as u64), ["web1: Notice."]);
     }
     assert!(place.told(&alerts, 400).is_empty());
+    assert!(alerts.said().is_empty());
     drop(alerts);
     place.at(400 + WINDOW - 1);
     let alerts = place.open();
@@ -135,13 +136,37 @@ fn a_restart_keeps_the_corrected_times_of_deliveries() {
 }
 
 #[test]
+fn a_new_message_can_leave_when_the_address_has_room_again() {
+    let place = Place::new("waiting-clock");
+    let alerts = place.open();
+    for i in 0..MOST {
+        let now = 86_400 + i as u64;
+        place.at(now);
+        alerts.once(&format!("k{i}"), "Notice.", "");
+        assert_eq!(place.told(&alerts, now), ["web1: Notice."]);
+    }
+    let now = 86_400 + MOST as u64;
+    place.at(now);
+    alerts.once("more", "One more.", "");
+    assert!(place.told(&alerts, now).is_empty());
+    assert!(place.told(&alerts, 10).is_empty());
+    assert!(alerts.said().is_empty());
+    drop(alerts);
+    let alerts = place.open();
+    assert!(place.told(&alerts, 10 + WINDOW - 1).is_empty());
+    assert_eq!(place.told(&alerts, 10 + WINDOW), ["web1: One more."]);
+    assert!(place.told(&alerts, now).is_empty());
+}
+
+#[test]
 fn a_restart_keeps_the_corrected_time_of_a_retry() {
     let place = Place::new("retry-clock");
     let alerts = place.open();
-    place.at(4000);
     alerts.once("a", "Notice.", "");
+    place.at(4000);
     alerts.done(&alerts.due(&["a"])[0], again(Some(LONGEST_PAUSE)));
     assert!(place.told(&alerts, 400).is_empty());
+    assert!(alerts.said().is_empty());
     drop(alerts);
     place.at(400 + LONGEST_PAUSE);
     let alerts = place.open();
