@@ -4,7 +4,7 @@ use firewall::{
     program::{load, load_text},
     source,
 };
-use std::path::Path;
+use std::{path::Path, time::Instant};
 
 const JSON: &str = "application/json";
 const FORM: &str = "application/x-www-form-urlencoded";
@@ -476,6 +476,45 @@ fn a_request_that_takes_too_much_work_is_refused() {
         );
     }
     assert_eq!(inspect_with(&firewall, &mut used, true, "POST /", FORM, &long, None).0, Verdict::Pass);
+}
+
+/// A rule can say of each value that it is harmless for another one. The time for that grows with the form, not with its square.
+#[test]
+fn many_harmless_values_are_not_slow() {
+    let rules = r#"
+        SecRuleEngine On
+        SecRequestBodyAccess On
+        SecRequestBodyNoFilesLimit 8388608
+        SecArgumentsLimit 100000
+        SecRule ARGS "@contains fine" "id:1,phase:2,pass,nolog,ctl:ruleRemoveTargetById=3;MATCHED_VAR"
+        SecRule ARGS "@contains good" "id:2,phase:2,pass,nolog,ctl:ruleRemoveTargetById=4;MATCHED_VAR"
+        SecRule ARGS "@contains union" "id:3,phase:2,log,deny,status:403"
+        SecRule ARGS "@contains select" "id:4,phase:2,log,deny,status:403"
+    "#;
+    let firewall = Firewall::new(load_text(rules, Path::new("test.conf")).unwrap());
+    let mut used = (Worker::default(), Inspection::default());
+    let mut ask = |body: &str| {
+        let (verdict, rules, _) = inspect_with(&firewall, &mut used, false, "POST /", FORM, body.as_bytes(), None);
+        (verdict, rules)
+    };
+    let many = "a=a fine union&a=a good select&".repeat(45_000);
+    // Where others want the processor too, one try may take longer, so the fastest of five counts. A form of eight times the size takes about
+    // eight times as long, and 64 times as long if every value were compared with all others.
+    let mut fastest = |body: &str| {
+        let tries = (0..5).map(|_| {
+            let begin = Instant::now();
+            assert_eq!(ask(body).0, Verdict::Pass);
+            begin.elapsed()
+        });
+        tries.min().unwrap()
+    };
+    let (short, long) = (fastest(&many[..many.len() / 8]), fastest(&many));
+    assert!(long < short * 24, "{short:?} for an eighth, {long:?} for the whole form");
+    // A value is harmless for the rule that was named and for no other one, and only in the request that has it.
+    for (body, rule) in [("a=a fine union&a=union", 3), ("a=a fine select", 4), ("a=a good union", 3), ("a=select&a=a good select", 4)] {
+        assert_eq!(ask(body), (Verdict::Deny(403), vec![rule]), "{body}");
+        assert_eq!(ask(&format!("{many}{body}")), (Verdict::Deny(403), vec![rule]), "many and {body}");
+    }
 }
 
 #[test]

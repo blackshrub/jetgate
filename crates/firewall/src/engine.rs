@@ -18,6 +18,7 @@ use crate::{
 };
 use std::{
     borrow::Cow,
+    collections::HashSet,
     io::Write,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
@@ -71,7 +72,7 @@ const ABOUT_FILES: &[u32] = &[
     920_451, 920_500, 920_640, 930_130,
 ];
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash)]
 pub struct Span {
     start: u32,
     end: u32,
@@ -251,8 +252,10 @@ pub struct Inspection {
     removed: Bits,
     /// Targets that a `ctl` action hides: the rule, link and action that say so.
     hidden: Vec<(u32, u16, u16)>,
-    /// Single values that one hides, each with the set of rules.
-    hidden_values: Vec<(usize, Span)>,
+    /// Single values that one hides, each with the set of rules. A form can have as many of them as it has fields, so nobody goes through them all.
+    hidden_values: HashSet<(usize, Span)>,
+    /// The sets that stand in it.
+    hiding: Vec<usize>,
     has_hidden: Bits,
     /// Rules that no guard skips.
     active: Bits,
@@ -348,7 +351,8 @@ impl Default for Inspection {
             hits: Hits::default(),
             removed: Bits::default(),
             hidden: Vec::new(),
-            hidden_values: Vec::new(),
+            hidden_values: HashSet::new(),
+            hiding: Vec::new(),
             has_hidden: Bits::default(),
             active: Bits::default(),
             stale: true,
@@ -1148,6 +1152,7 @@ impl Inspection {
         self.forget_scans();
         self.hidden.clear();
         self.hidden_values.clear();
+        self.hiding.clear();
         self.has_hidden.reset(p.rules.len());
         self.mode = p.settings.mode;
         (self.audit, self.parts) = (p.settings.audit.engine, p.settings.audit.parts);
@@ -1801,7 +1806,7 @@ impl Inspection {
 
     /// Whether a rule has found out that this very value is harmless for `rule`.
     fn hides_value(&self, p: &Program, rule: usize, value: Span) -> bool {
-        self.hidden_values.iter().any(|(set, hidden)| *hidden == value && p.sets[*set].has(rule))
+        self.hiding.iter().any(|set| p.sets[*set].has(rule) && self.hidden_values.contains(&(*set, value)))
     }
 
     fn is_hidden(&self, p: &Program, rule: usize, link: &Link, var: Var, name: &[u8]) -> bool {
@@ -2205,8 +2210,11 @@ impl Inspection {
             }
             Control::RemoveValue(set) => {
                 if let Some(Item { data: Data::Text(value), .. }) = self.matched {
-                    self.hidden_values.push((*set, value));
-                    self.has_hidden.add(&p.sets[*set]);
+                    self.hidden_values.insert((*set, value));
+                    if !self.hiding.contains(set) {
+                        self.hiding.push(*set);
+                        self.has_hidden.add(&p.sets[*set]);
+                    }
                 }
             }
         }
