@@ -379,6 +379,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   For [10,240 connections on two cores with the firewall on](bench/results/field/2-cores.md#2-cores--varied-requests--firewall-on),
   the report now shows both disturbed passes of Apache beside the one without a usable answer. When servers use different
   numbers of connections, one missed pass is counted just once.
+- The [benchmark tables](docs/numbers.md#rebuild-the-tables-and-charts) now label memory in MiB and convert it to GiB
+  in the example for Traefik. Earlier tables labelled the same MiB values as MB. Peak memory includes open files held
+  in memory. The main comparison now checks for enough responses to compare memory, as the charts do. The samples have not changed.
 - [Benchmark exports](docs/numbers.md#rebuild-the-tables-and-charts) keep the original pass numbers when a server misses a pass.
   The publisher checks every load and percentile before replacing tables and distinguishes disturbed runs from missing responses.
   It also stops if a pass omits a server that should have taken part in a load.

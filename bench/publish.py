@@ -19,7 +19,7 @@ from pathlib import Path
 from statistics import median
 
 import pictures
-from evidence import MEASURES, every_sample, evidence, lost, tally
+from evidence import MEASURES, every_sample, evidence, held, lost, tally
 from report import DIFFERENT, FIELDS, OURS, field_results, field_samples, numbers, table, tables
 from servers import SERVERS
 
@@ -103,6 +103,10 @@ def pair(measured, cores, field):
         # The names in report.py are those of two cores.
         case = re.sub(r"^same request, \d+ connections$", "same request, 8 connections", case)
         for name, rows in servers.items():
+            for row in rows:
+                if not held(row, "memory"):
+                    sys.exit(f"{name} answered {row['requests']} requests on {row['connections']} connections. "
+                             f"Repeat {field} on {cores} cores ({row['case']}) before comparing memory.")
             data[case][name] = (round(middle(rows, "requests_s")), middle(rows, "p99_ms"), middle(rows, "cpu_us"))
             memory[name] = max(memory.get(name, 0), middle(rows, "pss_mb"))
     return data, memory
@@ -135,7 +139,7 @@ def few_to_many(measured, cores):
         for case, servers in by_case(measured[cores, field][0]).items():
             rival, rate = max(((name, middle(rows, "requests_s")) for name, rows in servers.items() if name != OURS), key=lambda pair: pair[1], default=("", 0))
             own = servers[OURS]
-            lines.append((f"{int(case.split()[0]):,}", f"{own[0]['connections']:,}", f"{middle(own, 'requests_s'):,.0f}", f"{middle(own, 'p99_ms'):.2f}&nbsp;ms", f"{middle(own, 'pss_mb'):.1f}&nbsp;MB", f"{rate:,.0f} ({rival})"))
+            lines.append((f"{int(case.split()[0]):,}", f"{own[0]['connections']:,}", f"{middle(own, 'requests_s'):,.0f}", f"{middle(own, 'p99_ms'):.2f}&nbsp;ms", f"{middle(own, 'pss_mb'):.1f}&nbsp;MiB", f"{rate:,.0f} ({rival})"))
         parts.append(words + "\n\n" + table(["Requested", "Used", "jetgate (req/s)", "99% within", "Memory", "Fastest competitor (req/s)"], lines))
     if parts:
         parts.insert(0, f"On {cores} cores, the client split the connections evenly across its threads. The first two columns show how many connections it requested and used.")
@@ -185,10 +189,10 @@ def plugin(measured, sizes):
     most = {n: max(some, key=lambda row: row["pss_mb"]) for n, some in rows.items() if some}
     if not most:
         return ""
-    grown = ", ".join(f"{row['pss_mb'] / 1000:.1f} GB with {row['connections']}" for row in most.values())
+    grown = ", ".join(f"{row['pss_mb'] / 1024:.1f} GiB with {row['connections']}" for row in most.values())
     return "\n\n" + lines(
         "\\* The memory of Traefik is no error. Its plugin loads one copy of the firewall, a WebAssembly module, for every request that is checked at the same time, and each "
-        f"copy takes about 0.3 GB. Memory use grew with the number of connections ({grown}). We requested 4 connections per core for Traefik and 32 for the other servers. "
+        f"copy takes about 0.3 GiB. Memory use grew with the number of connections ({grown}). We requested 4 connections per core for Traefik and 32 for the other servers. "
         "[Other users report similar memory use](https://github.com/jcchavezs/coraza-http-wasm-traefik/issues/9). "
         "For Traefik’s remaining throughput, we compared runs with the same connection count. With the firewall on, every request used a different URL. "
         "With it off, the client repeated one URL. The percentage reflects both changes.")
@@ -238,8 +242,8 @@ def front(page, servers, everything, behind, running, cores, measured):
         "capacity": lines(f"Estimated CPU core-hours for the reverse proxy on {cores} cores, with a different URL for each request and a 1 KB response. "
                           "Each row compares jetgate with the next fastest server by throughput in that test.")
         + "\n\n" + table([":Firewall", "jetgate", "Next fastest server", "Difference in core-hours"], hours)
-        + "\n\n" + lines(f"With the firewall on, peak memory was **{peak:,.1f} MB** for jetgate and **{next_peak:,.1f} MB** for {second['name']} "
-                         "(proportional set size). We measured memory during the run. Only CPU time scales with request count in this estimate."),
+        + "\n\n" + lines(f"With the firewall on, peak memory was **{peak:,.1f} MiB** for jetgate and **{next_peak:,.1f} MiB** for {second['name']}. "
+                         "The figures include unmapped server files held in memory. Only CPU time scales with request count in this estimate."),
         "speed": table([f":On {cores} processor cores", "jetgate", "Second best"], rows)
         + "\n\n" + lines("We compare servers with the firewall off in one test and with the same OWASP rules enabled in another. The runner-up can differ by metric.")
         + "\n\n**What explains the gap?** " + lines("." * 32 + why(servers, cores))[32:],
@@ -324,7 +328,7 @@ def main():
     load = f"On {large} cores, the client used {active[DIFFERENT, OURS][0]['connections']:,} of {32 * large:,} requested connections"
     if "Traefik" in guarded[DIFFERENT]:
         load += f", except for Traefik ({active[DIFFERENT, 'Traefik'][0]['connections']:,} of {4 * large:,})"
-        amount = f"{more_memory['Traefik']:,.0f}&nbsp;MB"
+        amount = f"{more_memory['Traefik']:,.0f}&nbsp;MiB"
         checked = checked.replace(amount, amount + "*") + plugin(measured, sizes)
     everything = evidence(measured)
     ahead, level, behind = tally(everything)

@@ -9,9 +9,10 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from common import TRIES
-from evidence import cases_for, every_sample, evidence, verdict
+from evidence import cases_for, every_sample, evidence, shown, verdict
 from field_summary import summarize
 from pictures import PHONE, WIDE, every
+from publish import pair
 from report import field_results, field_samples, field_tables
 from servers import SERVERS
 
@@ -53,6 +54,19 @@ class Field(unittest.TestCase):
             self.assertIn(group["title"], every(width, data, "rate"))
             empty = every(width, data | {"groups": []}, "rate")
             self.assertIn("0 ahead, 0 level, 0 behind", empty)
+
+    def test_memory_is_in_binary_units(self):
+        self.write(1)
+        self.assertIn("Peak memory (MiB)", field_results(self.root))
+        self.assertEqual(shown(1.75, "memory"), "1.75 MiB")
+
+    def test_the_main_table_also_requires_an_answer_for_each_connection_to_compare_memory(self):
+        one = self.rows[1]
+        runs = {(2, "without"): ({(self.case, "Angie"): [one]}, {})}
+        self.assertEqual(pair(runs, 2, "without")[1], {"Angie": one["pss_mb"]})
+        one["requests"] = one["connections"] - 1
+        with self.assertRaisesRegex(SystemExit, "Angie.*Repeat without on 2 cores"):
+            pair(runs, 2, "without")
 
     def test_csv_keeps_the_original_pass_after_no_response(self):
         self.write(3)

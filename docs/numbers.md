@@ -48,23 +48,23 @@ On 32 cores, the client used 1,015 of 1,024 requested connections, except for Tr
 
 |  | Every request different | Remaining throughput | Same request | 99% within | Processor time | Memory | Firewall |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| **jetgate** | **520,178** | **30.2%** | **1,157,129** | **2&nbsp;ms** | **63&nbsp;µs** | **64&nbsp;MB** | **built in** |
-| Zentinel | 12,989 | 59.6% | 13,577 | 83&nbsp;ms | 1,053&nbsp;µs | 281&nbsp;MB | ZentinelSec, a separate program |
-| OpenResty | 12,613 | 1.0% | 21,332 | 515&nbsp;ms | 2,598&nbsp;µs | 394&nbsp;MB | ModSecurity 3 |
-| nginx | 12,476 | 1.1% | 21,075 | 506&nbsp;ms | 2,642&nbsp;µs | 393&nbsp;MB | ModSecurity 3 |
-| Angie | 12,216 | 1.0% | 21,696 | 569&nbsp;ms | 2,683&nbsp;µs | 400&nbsp;MB | ModSecurity 3 |
-| Envoy | 9,335 | 4.4% | 15,580 | 213&nbsp;ms | 3,138&nbsp;µs | 416&nbsp;MB | Coraza |
-| HAProxy | 7,968 | 1.3% | 23,643 | 332&nbsp;ms | 3,935&nbsp;µs | 325&nbsp;MB | Coraza, a separate program |
-| Caddy | 7,124 | 9.8% | 19,909 | 827&nbsp;ms | 4,411&nbsp;µs | 535&nbsp;MB | Coraza |
-| Apache | 6,057 | 1.3% | 9,679 | 864&nbsp;ms | 5,429&nbsp;µs | 435&nbsp;MB | ModSecurity 2 |
-| OpenLiteSpeed | 5,521 | 1.2% | 9,379 | 305&nbsp;ms | 2,971&nbsp;µs | 163&nbsp;MB | ModSecurity 3 |
-| Traefik | 3,806 | 1.4%* | 5,444 | 154&nbsp;ms | 8,110&nbsp;µs | 33,868&nbsp;MB* | Coraza, as WebAssembly |
+| **jetgate** | **520,178** | **30.2%** | **1,157,129** | **2&nbsp;ms** | **63&nbsp;µs** | **64&nbsp;MiB** | **built in** |
+| Zentinel | 12,989 | 59.6% | 13,577 | 83&nbsp;ms | 1,053&nbsp;µs | 281&nbsp;MiB | ZentinelSec, a separate program |
+| OpenResty | 12,613 | 1.0% | 21,332 | 515&nbsp;ms | 2,598&nbsp;µs | 394&nbsp;MiB | ModSecurity 3 |
+| nginx | 12,476 | 1.1% | 21,075 | 506&nbsp;ms | 2,642&nbsp;µs | 393&nbsp;MiB | ModSecurity 3 |
+| Angie | 12,216 | 1.0% | 21,696 | 569&nbsp;ms | 2,683&nbsp;µs | 400&nbsp;MiB | ModSecurity 3 |
+| Envoy | 9,335 | 4.4% | 15,580 | 213&nbsp;ms | 3,138&nbsp;µs | 416&nbsp;MiB | Coraza |
+| HAProxy | 7,968 | 1.3% | 23,643 | 332&nbsp;ms | 3,935&nbsp;µs | 325&nbsp;MiB | Coraza, a separate program |
+| Caddy | 7,124 | 9.8% | 19,909 | 827&nbsp;ms | 4,411&nbsp;µs | 535&nbsp;MiB | Coraza |
+| Apache | 6,057 | 1.3% | 9,679 | 864&nbsp;ms | 5,429&nbsp;µs | 435&nbsp;MiB | ModSecurity 2 |
+| OpenLiteSpeed | 5,521 | 1.2% | 9,379 | 305&nbsp;ms | 2,971&nbsp;µs | 163&nbsp;MiB | ModSecurity 3 |
+| Traefik | 3,806 | 1.4%* | 5,444 | 154&nbsp;ms | 8,110&nbsp;µs | 33,868&nbsp;MiB* | Coraza, as WebAssembly |
 
 \* The memory of Traefik is no error. Its plugin loads one copy of the firewall, a WebAssembly module, for every request that is checked at
-the same time, and each copy takes about 0.3 GB. Memory use grew with the number of connections (2.3 GB with 8, 4.8 GB with 16, 8.4 GB with
-30, 18.9 GB with 63, 33.9 GB with 116). We requested 4 connections per core for Traefik and 32 for the other servers. [Other users report
-similar memory use](https://github.com/jcchavezs/coraza-http-wasm-traefik/issues/9). For Traefik’s remaining throughput, we compared runs
-with the same connection count. With the firewall on, every request used a different URL. With it off, the client repeated one URL. The
+the same time, and each copy takes about 0.3 GiB. Memory use grew with the number of connections (2.3 GiB with 8, 4.7 GiB with 16, 8.2 GiB
+with 30, 18.4 GiB with 63, 33.1 GiB with 116). We requested 4 connections per core for Traefik and 32 for the other servers. [Other users
+report similar memory use](https://github.com/jcchavezs/coraza-http-wasm-traefik/issues/9). For Traefik’s remaining throughput, we compared
+runs with the same connection count. With the firewall on, every request used a different URL. With it off, the client repeated one URL. The
 percentage reflects both changes.
 <!-- end -->
 
@@ -112,21 +112,21 @@ On 32 cores, the client used 1,015 of 1,024 requested connections. For the light
 
 |  | Every request different | Same request | 116 connections | 64 KB answer | 99% within | Processor time | Memory |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **jetgate** | **1,720,114** | **1,737,396** | **1,233,606** | **731,471** | **0.9&nbsp;ms** | **18&nbsp;µs** | **11&nbsp;MB** |
-| Angie | 1,244,962 | 1,213,237 | 1,037,461 | 492,723 | 1.2&nbsp;ms | 26&nbsp;µs | 241&nbsp;MB |
-| OpenResty | 1,219,369 | 1,210,283 | 1,005,364 | 494,526 | 1.4&nbsp;ms | 26&nbsp;µs | 248&nbsp;MB |
-| nginx | 1,167,521 | 1,197,928 | 1,011,911 | 490,103 | 1.4&nbsp;ms | 28&nbsp;µs | 244&nbsp;MB |
-| HAProxy | 633,173 | 645,101 | 743,526 | 236,310 | 15.2&nbsp;ms | 50&nbsp;µs | 179&nbsp;MB |
-| H2O | 594,660 | 660,968 | 547,203 | 357,967 | 15.2&nbsp;ms | 51&nbsp;µs | 95&nbsp;MB |
-| lighttpd | 514,516 | 514,811 | 389,173 | 55,009 | 3.0&nbsp;ms | 62&nbsp;µs | 23&nbsp;MB |
-| Apache | 474,788 | 495,032 | 429,700 | 214,780 | 5.2&nbsp;ms | 69&nbsp;µs | 325&nbsp;MB |
-| OpenLiteSpeed | 468,073 | 524,126 | 527,159 | 145,436 | 3.8&nbsp;ms | 35&nbsp;µs | 45&nbsp;MB |
-| Pingora | 345,734 | 354,413 | 303,337 | 201,379 | 26.5&nbsp;ms | 89&nbsp;µs | 143&nbsp;MB |
-| Traefik | 237,975 | 283,605 | 273,743 | 209,219 | 34.2&nbsp;ms | 122&nbsp;µs | 369&nbsp;MB |
-| Envoy | 210,676 | 224,500 | 209,598 | 196,848 | 11.0&nbsp;ms | 153&nbsp;µs | 169&nbsp;MB |
-| Varnish | 79,717 | 86,510 | 76,320 | 74,843 | 46.8&nbsp;ms | 170&nbsp;µs | 678&nbsp;MB |
-| Caddy | 72,647 | 79,501 | 59,497 | 93,100 | 74.3&nbsp;ms | 309&nbsp;µs | 220&nbsp;MB |
-| Zentinel | 21,806 | 22,833 | 23,346 | 10,479 | 51.0&nbsp;ms | 165&nbsp;µs | 495&nbsp;MB |
+| **jetgate** | **1,720,114** | **1,737,396** | **1,233,606** | **731,471** | **0.9&nbsp;ms** | **18&nbsp;µs** | **11&nbsp;MiB** |
+| Angie | 1,244,962 | 1,213,237 | 1,037,461 | 492,723 | 1.2&nbsp;ms | 26&nbsp;µs | 241&nbsp;MiB |
+| OpenResty | 1,219,369 | 1,210,283 | 1,005,364 | 494,526 | 1.4&nbsp;ms | 26&nbsp;µs | 248&nbsp;MiB |
+| nginx | 1,167,521 | 1,197,928 | 1,011,911 | 490,103 | 1.4&nbsp;ms | 28&nbsp;µs | 244&nbsp;MiB |
+| HAProxy | 633,173 | 645,101 | 743,526 | 236,310 | 15.2&nbsp;ms | 50&nbsp;µs | 179&nbsp;MiB |
+| H2O | 594,660 | 660,968 | 547,203 | 357,967 | 15.2&nbsp;ms | 51&nbsp;µs | 95&nbsp;MiB |
+| lighttpd | 514,516 | 514,811 | 389,173 | 55,009 | 3.0&nbsp;ms | 62&nbsp;µs | 23&nbsp;MiB |
+| Apache | 474,788 | 495,032 | 429,700 | 214,780 | 5.2&nbsp;ms | 69&nbsp;µs | 325&nbsp;MiB |
+| OpenLiteSpeed | 468,073 | 524,126 | 527,159 | 145,436 | 3.8&nbsp;ms | 35&nbsp;µs | 45&nbsp;MiB |
+| Pingora | 345,734 | 354,413 | 303,337 | 201,379 | 26.5&nbsp;ms | 89&nbsp;µs | 143&nbsp;MiB |
+| Traefik | 237,975 | 283,605 | 273,743 | 209,219 | 34.2&nbsp;ms | 122&nbsp;µs | 369&nbsp;MiB |
+| Envoy | 210,676 | 224,500 | 209,598 | 196,848 | 11.0&nbsp;ms | 153&nbsp;µs | 169&nbsp;MiB |
+| Varnish | 79,717 | 86,510 | 76,320 | 74,843 | 46.8&nbsp;ms | 170&nbsp;µs | 678&nbsp;MiB |
+| Caddy | 72,647 | 79,501 | 59,497 | 93,100 | 74.3&nbsp;ms | 309&nbsp;µs | 220&nbsp;MiB |
+| Zentinel | 21,806 | 22,833 | 23,346 | 10,479 | 51.0&nbsp;ms | 165&nbsp;µs | 495&nbsp;MiB |
 <!-- end -->
 
 Every server in this table asks the application for each request. Varnish is a cache, so here it is told to forward (`return (pass)`). What it
@@ -209,27 +209,27 @@ With the firewall on, each request used a different URL.
 
 | Requested | Used | jetgate (req/s) | 99% within | Memory | Fastest competitor (req/s) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 1 | 10,291 | 0.10&nbsp;ms | 42.8&nbsp;MB | 1,464 (Zentinel) |
-| 4 | 4 | 36,590 | 0.12&nbsp;ms | 42.9&nbsp;MB | 4,994 (Zentinel) |
-| 16 | 16 | 144,490 | 0.12&nbsp;ms | 43.4&nbsp;MB | 17,218 (Zentinel) |
-| 64 | 58 | 405,324 | 0.20&nbsp;ms | 44.2&nbsp;MB | 12,995 (Zentinel) |
-| 256 | 232 | 520,685 | 0.59&nbsp;ms | 47.7&nbsp;MB | 13,725 (Zentinel) |
-| 1,024 | 1,015 | 512,077 | 2.36&nbsp;ms | 60.2&nbsp;MB | 12,514 (OpenResty) |
-| 4,096 | 4,089 | 517,063 | 8.48&nbsp;ms | 96.6&nbsp;MB | 12,039 (OpenResty) |
-| 10,240 | 10,237 | 465,762 | 22.96&nbsp;ms | 177.9&nbsp;MB | 12,202 (OpenResty) |
+| 1 | 1 | 10,291 | 0.10&nbsp;ms | 42.8&nbsp;MiB | 1,464 (Zentinel) |
+| 4 | 4 | 36,590 | 0.12&nbsp;ms | 42.9&nbsp;MiB | 4,994 (Zentinel) |
+| 16 | 16 | 144,490 | 0.12&nbsp;ms | 43.4&nbsp;MiB | 17,218 (Zentinel) |
+| 64 | 58 | 405,324 | 0.20&nbsp;ms | 44.2&nbsp;MiB | 12,995 (Zentinel) |
+| 256 | 232 | 520,685 | 0.59&nbsp;ms | 47.7&nbsp;MiB | 13,725 (Zentinel) |
+| 1,024 | 1,015 | 512,077 | 2.36&nbsp;ms | 60.2&nbsp;MiB | 12,514 (OpenResty) |
+| 4,096 | 4,089 | 517,063 | 8.48&nbsp;ms | 96.6&nbsp;MiB | 12,039 (OpenResty) |
+| 10,240 | 10,237 | 465,762 | 22.96&nbsp;ms | 177.9&nbsp;MiB | 12,202 (OpenResty) |
 
 With the firewall off, the client repeated the same request.
 
 | Requested | Used | jetgate (req/s) | 99% within | Memory | Fastest competitor (req/s) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 1 | 17,762 | 0.06&nbsp;ms | 2.3&nbsp;MB | 16,373 (nginx) |
-| 4 | 4 | 58,966 | 0.08&nbsp;ms | 2.4&nbsp;MB | 56,135 (OpenResty) |
-| 16 | 16 | 232,349 | 0.08&nbsp;ms | 2.8&nbsp;MB | 221,230 (Angie) |
-| 64 | 58 | 855,259 | 0.09&nbsp;ms | 3.4&nbsp;MB | 726,513 (OpenResty) |
-| 256 | 232 | 1,712,549 | 0.22&nbsp;ms | 4.8&nbsp;MB | 1,212,813 (Angie) |
-| 1,024 | 1,015 | 1,669,857 | 0.86&nbsp;ms | 10.0&nbsp;MB | 1,211,605 (Angie) |
-| 4,096 | 4,089 | 1,675,271 | 2.89&nbsp;ms | 30.5&nbsp;MB | 1,257,220 (Angie) |
-| 10,240 | 10,237 | 1,334,534 | 8.17&nbsp;ms | 59.2&nbsp;MB | 1,024,985 (Angie) |
+| 1 | 1 | 17,762 | 0.06&nbsp;ms | 2.3&nbsp;MiB | 16,373 (nginx) |
+| 4 | 4 | 58,966 | 0.08&nbsp;ms | 2.4&nbsp;MiB | 56,135 (OpenResty) |
+| 16 | 16 | 232,349 | 0.08&nbsp;ms | 2.8&nbsp;MiB | 221,230 (Angie) |
+| 64 | 58 | 855,259 | 0.09&nbsp;ms | 3.4&nbsp;MiB | 726,513 (OpenResty) |
+| 256 | 232 | 1,712,549 | 0.22&nbsp;ms | 4.8&nbsp;MiB | 1,212,813 (Angie) |
+| 1,024 | 1,015 | 1,669,857 | 0.86&nbsp;ms | 10.0&nbsp;MiB | 1,211,605 (Angie) |
+| 4,096 | 4,089 | 1,675,271 | 2.89&nbsp;ms | 30.5&nbsp;MiB | 1,257,220 (Angie) |
+| 10,240 | 10,237 | 1,334,534 | 8.17&nbsp;ms | 59.2&nbsp;MiB | 1,024,985 (Angie) |
 <!-- end -->
 
 ## Where another server leads
@@ -237,8 +237,8 @@ With the firewall off, the client repeated the same request.
 <!-- behind -->
 |  | Measured | jetgate | Best | Difference | Server |
 | --- | --- | ---: | ---: | ---: | --- |
-| Files, 64 KB, 32 cores | Memory | 6.66 MB | 6.49 MB | H2O 2.7% less | H2O |
-| Files, 64 KB, 2 cores | Memory | 1.75 MB | 1.71 MB | lighttpd 2.3% less | lighttpd |
+| Files, 64 KB, 32 cores | Memory | 6.66 MiB | 6.49 MiB | H2O 2.7% less | H2O |
+| Files, 64 KB, 2 cores | Memory | 1.75 MiB | 1.71 MiB | lighttpd 2.3% less | lighttpd |
 <!-- end -->
 
 ## Zero-Loss Upgrades under load
@@ -275,6 +275,9 @@ If a server has both passes without an answer and passes disturbed by other prog
 
 The chart for a metric shows only workloads with a comparison for that metric. If one group remains, the wide chart puts it
 in the first column. If none remain, the chart shows zero comparisons.
+
+Memory is in MiB (1,048,576 bytes), including the `pss_mb` field in the samples and in `all.csv`.
+One GiB is 1,024 MiB. The samples keep their original values and field names.
 
 The `pass` column in `all.csv` keeps the number from the sample file.
 If a server first responds on pass 2, its first row for that load is numbered 2. Run `python3 bench/test_report.py`
@@ -368,8 +371,11 @@ OWASP measurement.
   With more than one pass, we report median throughput, latency and
   processor time across the clean passes. When both servers have at least three clean passes, overlapping ranges count as a tie.
   With fewer passes for either server, differences below 3% count as a tie.
-  Memory is the highest value (proportional set size). It is compared only between servers that sent at least as many
-  responses as there were connections, because a server needs no memory for connections it has not accepted yet.
+  At each reading we add the proportional set size (PSS) of the server processes and the space allocated to open
+  `memfd` files that none of these processes mapped. We count each file once and report the highest total.
+  The full tables show the peak even if the server sent fewer responses than there were connections.
+  The charts exclude such a series from memory comparisons. If it supplies a memory figure for the main comparison,
+  `bench/publish.py` asks you to repeat the affected load before updating the table.
 - **Attacks.** Before each test with a firewall every server has to answer four attacks with 403, over HTTPS too.
 - **Servers that give no answer.** A server without a single response in a sample gets a second one with four times the time. If there is none
   again, the tables in `bench/results/field` say so.

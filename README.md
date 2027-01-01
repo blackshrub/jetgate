@@ -95,8 +95,8 @@ jetgate with the next fastest server by throughput in that test.
 | On | **17.37** | 292.61 (Zentinel) | 275.24 |
 | Off | **5.08** | 7.22 (Angie) | 2.14 |
 
-With the firewall on, peak memory was **63.9 MB** for jetgate and **229.9 MB** for Zentinel (proportional set size). We measured memory
-during the run. Only CPU time scales with request count in this estimate.
+With the firewall on, peak memory was **63.9 MiB** for jetgate and **229.9 MiB** for Zentinel. The figures include unmapped server files
+held in memory. Only CPU time scales with request count in this estimate.
 <!-- end -->
 
 We used the same connection count for each pair. The application or the load generator can limit throughput.
@@ -147,8 +147,8 @@ jetgate leads in **1,005 of 1,033** comparisons across 2 to 32 cores. We recorde
 
 | Load | Measured | jetgate | Best | Difference | Server |
 | --- | --- | ---: | ---: | ---: | --- |
-| Files, 64 KB, 32 cores | Memory | 6.66 MB | 6.49 MB | H2O 2.7% less | H2O |
-| Files, 64 KB, 2 cores | Memory | 1.75 MB | 1.71 MB | lighttpd 2.3% less | lighttpd |
+| Files, 64 KB, 32 cores | Memory | 6.66 MiB | 6.49 MiB | H2O 2.7% less | H2O |
+| Files, 64 KB, 2 cores | Memory | 1.75 MiB | 1.71 MiB | lighttpd 2.3% less | lighttpd |
 
 </details>
 <!-- end -->

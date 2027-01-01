@@ -13,8 +13,8 @@ These are the results for HAProxy with a 64 KiB body.
 | 16 | 12,039 | 233,611 | 204.47 | 2.99 |
 | 32 | 25,411 | 438,722 | 166.71 | 5.14 |
 
-jetgate led all 20 throughput comparisons. Across throughput, p99, p99.9, CPU time per request and peak proportional set
-size (PSS), it led 99 of 100 comparisons. The remaining comparison was memory on 32 cores with a 64 KiB body.
+jetgate led all 20 throughput comparisons. Across throughput, p99, p99.9, CPU time per request and peak memory,
+it led 99 of 100 comparisons. The remaining comparison was memory on 32 cores with a 64 KiB body.
 The three passes ranged from 31.391 to 34.141 MiB for jetgate and 34.131 to 35.105 MiB for OpenLiteSpeed.
 The ranges overlap by 10 KiB, so this counts as a tie. The [original tables](../../../docs/numbers.md) retain the original run.
 
@@ -23,8 +23,9 @@ The ranges overlap by 10 KiB, so this counts as a tie. The [original tables](../
 The same Xeon 6731E ran the same binaries at 2.4 GHz with the same CPU assignments as in the first run. Each of the
 [15 sample files](#samples) contains the CPU assignments and a measurement for each of the eight servers at each of
 the four loads. All 480 measurements passed. The [24 samples below 95% server CPU](not-the-limit.txt) can reflect
-a limit elsewhere. We kept them all. The timing columns and CPU cost show medians across three passes. Memory shows the
-highest PSS. Server CPU and helper CPU show the lowest server utilisation and the highest utilisation of the client
+a limit elsewhere. We kept them all. The timing columns and CPU cost show medians across three passes. Memory is the highest sum of process
+proportional set size (PSS) and space allocated to open memfd files that none of these processes mapped.
+Server CPU and helper CPU show the lowest server utilisation and the highest utilisation of the client
 or application. For request rates, higher is better. For time and memory, lower is better.
 
 Run `sha256sum -c SHA256SUMS` in this directory to check the recordings. From the current source root, run
@@ -45,7 +46,7 @@ Our runner held the machine lock for the full comparison and checked the existin
 
 ### 1 KiB, 8 connections · Connections 8 · Client threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MiB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **201,491.040** | **0.037** | **0.044** | **0.048** | **0.051** | **9.898** | **5.867** | **99.6%** | **32.3%** |
 | nginx | 117,521.810 | 0.080 | 0.088 | 0.093 | 0.097 | 16.942 | 24.396 | 99.6% | 18.9% |
@@ -58,7 +59,7 @@ Our runner held the machine lock for the full comparison and checked the existin
 
 ### 1 KiB · Connections 64 · Client threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MiB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **223,592.220** | **0.280** | **0.305** | **0.337** | **0.346** | **8.946** | **5.867** | **99.6%** | **34.7%** |
 | OpenResty | 119,854.040 | 0.526 | 0.586 | 0.596 | 0.610 | 16.611 | 26.838 | 99.5% | 19.2% |
@@ -71,7 +72,7 @@ Our runner held the machine lock for the full comparison and checked the existin
 
 ### 1,000 pages · Connections 64 · Client threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MiB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **203,376.190** | **0.303** | **0.343** | **0.381** | **0.414** | **9.882** | **7.113** | **100.0%** | **38.2%** |
 | OpenResty | 118,162.970 | 0.478 | 0.607 | 0.647 | 0.710 | 16.934 | 27.239 | 100.0% | 22.9% |
@@ -84,7 +85,7 @@ Our runner held the machine lock for the full comparison and checked the existin
 
 ### 64 KiB · Connections 64 · Client threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MiB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **105,597.180** | **0.598** | **0.637** | **0.663** | **0.683** | **18.948** | **7.293** | **100.0%** | **38.0%** |
 | nginx | 62,429.870 | 0.950 | 1.120 | 1.140 | 2.750 | 32.107 | 24.798 | 100.0% | 24.6% |
@@ -99,7 +100,7 @@ Our runner held the machine lock for the full comparison and checked the existin
 
 ### 1 KiB, 16 connections · Connections 16 · Client threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MiB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **412,268.980** | **0.036** | **0.041** | **0.047** | **0.052** | **9.706** | **8.652** | **99.8%** | **58.2%** |
 | nginx | 208,386.900 | 0.070 | 0.123 | 0.131 | 0.137 | 18.166 | 38.560 | 74.6% | 32.7% |
@@ -112,7 +113,7 @@ Our runner held the machine lock for the full comparison and checked the existin
 
 ### 1 KiB · Connections 128 · Client threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MiB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **521,711.060** | **0.239** | **0.268** | **0.288** | **0.297** | **7.722** | **8.652** | **100.7%** | **64.1%** |
 | nginx | 216,942.550 | 0.591 | 0.677 | 0.702 | 0.716 | 18.653 | 38.556 | 101.2% | 34.2% |
@@ -125,7 +126,7 @@ Our runner held the machine lock for the full comparison and checked the existin
 
 ### 1,000 pages · Connections 128 · Client threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MiB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **441,952.670** | **0.276** | **0.319** | **0.350** | **0.401** | **9.117** | **11.094** | **100.5%** | **73.2%** |
 | nginx | 212,609.920 | 0.575 | 0.734 | 0.759 | 0.782 | 19.078 | 39.388 | 101.0% | 42.1% |
@@ -138,7 +139,7 @@ Our runner held the machine lock for the full comparison and checked the existin
 
 ### 64 KiB · Connections 128 · Client threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MiB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **213,685.300** | **0.593** | **0.625** | **0.657** | **0.681** | **18.766** | **11.395** | **100.2%** | **73.0%** |
 | nginx | 116,993.130 | 1.050 | 1.250 | 1.280 | 1.340 | 34.355 | 39.399 | 100.5% | 46.6% |
@@ -153,7 +154,7 @@ Our runner held the machine lock for the full comparison and checked the existin
 
 ### 1 KiB, 32 connections · Connections 32 · Client threads 16
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MiB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **768,265.000** | **0.039** | **0.045** | **0.052** | **0.056** | **10.419** | **6.723** | **100.0%** | **57.6%** |
 | OpenResty | 398,888.140 | 0.075 | 0.119 | 0.129 | 0.136 | 19.785 | 69.374 | 95.5% | 31.4% |
@@ -166,7 +167,7 @@ Our runner held the machine lock for the full comparison and checked the existin
 
 ### 1 KiB · Connections 240 · Client threads 20
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MiB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **974,556.610** | **0.242** | **0.272** | **0.293** | **0.303** | **8.326** | **6.723** | **101.4%** | **52.0%** |
 | nginx | 417,856.370 | 0.566 | 0.763 | 0.787 | 0.815 | 19.670 | 66.876 | 102.0% | 26.5% |
@@ -179,7 +180,7 @@ Our runner held the machine lock for the full comparison and checked the existin
 
 ### 1,000 pages · Connections 240 · Client threads 20
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MiB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **803,652.150** | **0.290** | **0.334** | **0.365** | **0.386** | **10.141** | **11.617** | **101.8%** | **57.8%** |
 | nginx | 408,758.120 | 0.577 | 0.714 | 0.751 | 0.818 | 20.158 | 68.600 | 102.8% | 32.3% |
@@ -192,7 +193,7 @@ Our runner held the machine lock for the full comparison and checked the existin
 
 ### 64 KiB · Connections 240 · Client threads 20
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MiB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **413,544.090** | **0.582** | **0.605** | **0.633** | **0.658** | **19.676** | **12.164** | **101.6%** | **58.7%** |
 | Angie | 210,234.170 | 1.170 | 1.430 | 1.500 | 4.670 | 38.491 | 64.746 | 101.2% | 34.7% |
@@ -207,7 +208,7 @@ Our runner held the machine lock for the full comparison and checked the existin
 
 ### 1 KiB, 64 connections · Connections 64 · Client threads 32
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MiB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **1,479,672.810** | **0.040** | **0.051** | **0.062** | **0.068** | **10.905** | **7.996** | **100.8%** | **57.5%** |
 | OpenResty | 628,606.020 | 0.099 | 0.166 | 0.242 | 0.307 | 25.205 | 126.021 | 93.2% | 24.5% |
@@ -220,7 +221,7 @@ Our runner held the machine lock for the full comparison and checked the existin
 
 ### 1 KiB · Connections 480 · Client threads 48
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MiB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **1,767,430.710** | **0.270** | **0.303** | **0.327** | **0.339** | **9.310** | **7.996** | **102.7%** | **44.1%** |
 | OpenResty | 646,303.610 | 0.736 | 1.050 | 1.250 | 1.460 | 25.540 | 126.014 | 103.1% | 17.5% |
@@ -233,7 +234,7 @@ Our runner held the machine lock for the full comparison and checked the existin
 
 ### 1,000 pages · Connections 480 · Client threads 48
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MiB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **1,513,910.980** | **0.315** | **0.361** | **0.395** | **0.412** | **11.004** | **17.789** | **103.1%** | **47.7%** |
 | nginx | 593,422.540 | 0.816 | 1.030 | 1.230 | 1.430 | 28.229 | 127.010 | 103.6% | 19.0% |
@@ -246,7 +247,7 @@ Our runner held the machine lock for the full comparison and checked the existin
 
 ### 64 KiB · Connections 480 · Client threads 48
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MiB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **803,061.100** | **0.606** | **0.633** | **0.664** | **0.691** | **20.487** | **18.832** | **102.4%** | **49.2%** |
 | OpenResty | 368,935.300 | 1.280 | 1.710 | 1.970 | 5.240 | 44.507 | 129.628 | 102.5% | 25.8% |
@@ -261,7 +262,7 @@ Our runner held the machine lock for the full comparison and checked the existin
 
 ### 1 KiB, 128 connections · Connections 126 · Client threads 42
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MiB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **3,228,382.220** | **0.036** | **0.043** | **0.052** | **0.060** | **9.978** | **12.734** | **100.5%** | **79.4%** |
 | nginx | 854,044.730 | 0.137 | 0.260 | 0.398 | 0.514 | 36.471 | 237.001 | 97.3% | 21.9% |
@@ -274,7 +275,7 @@ Our runner held the machine lock for the full comparison and checked the existin
 
 ### 1 KiB · Connections 972 · Client threads 54
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MiB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **3,976,004.450** | **0.238** | **0.274** | **0.297** | **0.311** | **8.234** | **12.734** | **102.2%** | **72.0%** |
 | nginx | 863,946.830 | 1.130 | 1.530 | 1.870 | 3.800 | 38.392 | 236.999 | 102.8% | 17.9% |
@@ -287,7 +288,7 @@ Our runner held the machine lock for the full comparison and checked the existin
 
 ### 1,000 pages · Connections 972 · Client threads 54
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MiB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **3,579,527.650** | **0.259** | **0.306** | **0.336** | **0.368** | **9.137** | **32.953** | **102.2%** | **81.4%** |
 | HAProxy | 784,372.510 | 1.180 | 1.740 | 4.790 | 13.970 | 42.884 | 328.980 | 104.0% | 20.9% |
@@ -300,7 +301,7 @@ Our runner held the machine lock for the full comparison and checked the existin
 
 ### 64 KiB · Connections 972 · Client threads 54
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MiB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **1,689,591.960** | **0.568** | **0.601** | **0.641** | **0.682** | **19.229** | **34.141** | **101.5%** | **80.2%** |
 | nginx | 631,739.900 | 1.550 | 1.880 | 2.220 | 10.160 | 51.573 | 244.151 | 101.3% | 35.4% |

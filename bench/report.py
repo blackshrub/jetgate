@@ -114,7 +114,7 @@ def read(kind, check=False):
         for line in lines:
             if match := re.match(r"(\S.*?)\s{2,}requests/s", line):
                 title = match[1]
-            elif match := re.match(r"(\S.*?)\s{2,}([\d,]+)\s+([\d.]+) ms\s+([\d.]+) us(?:\s+([\d.]+) MB)?", line):
+            elif match := re.match(r"(\S.*?)\s{2,}([\d,]+)\s+([\d.]+) ms\s+([\d.]+) us(?:\s+([\d.]+) Mi?B)?", line):
                 new = (int(match[2].replace(",", "")), float(match[3]), float(match[4]))
                 key = title, match[1]
                 if key not in missing or min(new) <= 0:
@@ -127,7 +127,7 @@ def read(kind, check=False):
                     old = data.setdefault(title, {}).get(match[1], new)
                     data[title][match[1]] = (max(new[0], old[0]), min(new[1], old[1]), min(new[2], old[2]))
             elif not raw and line.startswith("memory after the test:"):
-                for name, amount in re.findall(r"(\w+) ([\d.]+) MB", line):
+                for name, amount in re.findall(r"(\w+) ([\d.]+) Mi?B", line):
                     memory[name] = max(float(amount), memory.get(name, 0))
         if missing:
             raise SystemExit(f"{path} is incomplete. Check the missing results for {sorted(missing)}.")
@@ -168,12 +168,12 @@ def tables(without, guarded, memory, more_memory, few_connections=8):
     for n in sorted(without[DIFFERENT], key=lambda n: -without[DIFFERENT][n][0]):
         rate, slowest, cost = without[DIFFERENT][n]
         others = [f"{without[load][n][0]:,}" for load in (SAME, FEW, LARGE)]
-        first.append((n, f"{rate:,}", *others, f"{slowest:.1f}&nbsp;ms", f"{cost:.0f}&nbsp;µs", f"{memory[n]:.0f}&nbsp;MB"))
+        first.append((n, f"{rate:,}", *others, f"{slowest:.1f}&nbsp;ms", f"{cost:.0f}&nbsp;µs", f"{memory[n]:.0f}&nbsp;MiB"))
     for n in sorted(guarded[DIFFERENT], key=lambda n: -guarded[DIFFERENT][n][0]):
         rate, slowest, cost = guarded[DIFFERENT][n]
         firewall = FIREWALLS[n][3] if n in FIREWALLS else "built in"
         some = [f"{rate:,}", share(left(without, guarded, n), n), f"{guarded[SAME][n][0]:,}", f"{slowest:.0f}&nbsp;ms"]
-        second.append((n, *some, f"{cost:,.0f}&nbsp;µs", f"{more_memory[n]:,.0f}&nbsp;MB", firewall))
+        second.append((n, *some, f"{cost:,.0f}&nbsp;µs", f"{more_memory[n]:,.0f}&nbsp;MiB", firewall))
     end = ["99% within", "Processor time", "Memory"]
     return (
         table(["", "Every request different", "Same request", f"{few_connections:,} connections", "64 KB answer", *end], first),
@@ -327,7 +327,7 @@ def field_tables(cores, field, samples, overloaded, *, count=None):
         metrics = {"requests_s": "Requests/s"}
         if not field.endswith("handshakes"):
             metrics.update(p50_ms="p50 (ms)", p90_ms="p90 (ms)", p99_ms="p99 (ms)", p999_ms="p99.9 (ms)")
-        metrics.update(cpu_us="CPU (µs/request)", pss_mb="Peak PSS (MB)")
+        metrics.update(cpu_us="CPU (µs/request)", pss_mb="Peak memory (MiB)")
         body = []
         for name, rows in sorted(entries.items(), key=lambda pair: -median(r["requests_s"] for r in pair[1])):
             cells = [(max if k == "pss_mb" else median)(r[k] for r in rows) for k in metrics]
@@ -467,7 +467,8 @@ def field_results(root, only=None, *, checked=None):
     result = [
         "# Field measurements" + (f" on {only} cores" if only else ""),
         f"Passes per workload {span} · CPU frequency limit {clock:g} MHz",
-        "Each table shows medians across clean passes and peak proportional set size (PSS). "
+        "Each table shows medians across clean passes. Memory is the highest sum of process PSS and allocated space "
+        "in open memfd files that none of these processes mapped. "
         "Helpers are the load generator and the application. Server CPU below 95% or helper CPU above 90% "
         "can indicate a limit outside the server. The client timer excludes the TLS handshake, so new connections "
         "have no latency column.",
@@ -519,7 +520,7 @@ def main():
     words = page.read_text()
     if raw:
         method = ("- **Selection of results.** Throughput, 99th percentile latency and processor time are the medians of all clean rounds\n"
-                  "  across the three runs for each workload. Memory is the highest observed proportional set size.\n")
+                  "  across the three runs for each workload. Memory is the highest observed value.\n")
         words, found = re.subn(r"^- \*\*Selection of results\.\*\*.*?(?=^- \*\*)", method, words, flags=re.M | re.S)
         if found != 1:
             raise SystemExit("Describe the selection of results in docs/numbers.md before publishing the comparison.")

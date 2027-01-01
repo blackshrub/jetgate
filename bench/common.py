@@ -265,7 +265,7 @@ def cpu(pids):
 
 
 def memory(pids):
-    """Megabytes these processes use, with shared pages split between them, and with files in memory that they have only open."""
+    """Mebibytes these processes use, with shared pages split between them, and with files in memory that they have only open."""
     mapped = sum(int(re.search(r"^Pss:\s+(\d+)", text, re.M)[1]) for text in about(pids, "smaps_rollup")) / 1024
     files = {}
     for pid in pids:
@@ -556,7 +556,7 @@ def clock(cores, which="scaling_cur_freq"):
 
 @contextlib.contextmanager
 def watched(pids, cores=(), clocks=None):
-    """A list that fills with the megabytes these processes use while the block runs, and `clocks` with the speed of the cores."""
+    """A list that fills with the mebibytes these processes use while the block runs, and `clocks` with the speed of the cores."""
     amounts, done = [], threading.Event()
 
     def watch():
@@ -679,7 +679,7 @@ def compare(title, names, pids, load, rounds, notes=None, cores=()):
             time.sleep(0.3)
     save_samples(samples)
     width = max(28, len(title) + 2)
-    print(f"\n{title:{width}}{'requests/s':>12}{'99% within':>14}{'CPU/request':>14}{'memory':>13}")
+    print(f"\n{title:{width}}{'requests/s':>12}{'99% within':>14}{'CPU/request':>14}{'memory':>14}")
     for port, runs in results.items():
         rate = max(r[0] for r in runs)
         slowest, cost = (min(r[i] for r in runs) for i in (1, 2))
@@ -692,4 +692,4 @@ def compare(title, names, pids, load, rounds, notes=None, cores=()):
             note += f"  the {helper} may be the limit, {share:.0%} busy"
         if port in disturbed:
             note += f"  DISTURBED in {TRIES} samples in a row"
-        print(f"{names[port]:{width}}{rate:12,.0f}{slowest:11.2f} ms{cost:11.1f} us{max(r[3] for r in runs):10.1f} MB{note}", flush=True)
+        print(f"{names[port]:{width}}{rate:12,.0f}{slowest:11.2f} ms{cost:11.1f} us{max(r[3] for r in runs):10.1f} MiB{note}", flush=True)

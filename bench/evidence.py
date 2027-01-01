@@ -19,7 +19,7 @@ WITHOUT_ONE = {"H2O": "no free firewall found", "lighttpd": "no free firewall fo
 MEASURES = (
     ("rate", "requests_s", "Requests per second", "", True), ("p99", "p99_ms", "99% of responses within", "ms", False),
     ("p999", "p999_ms", "99.9% of responses within", "ms", False), ("cpu", "cpu_us", "Processor time per request", "µs", False),
-    ("memory", "pss_mb", "Memory", "MB", False),
+    ("memory", "pss_mb", "Memory", "MiB", False),
 )
 CONNECTIONS = (1, 4, 16, 64, 256, 1024, 4096, 10240)
 

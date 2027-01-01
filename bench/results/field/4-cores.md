@@ -2,13 +2,13 @@
 
 Passes per workload 3 · CPU frequency limit 2400 MHz
 
-Each table shows medians across clean passes and peak proportional set size (PSS). Helpers are the load generator and the application. Server CPU below 95% or helper CPU above 90% can indicate a limit outside the server. The client timer excludes the TLS handshake, so new connections have no latency column.
+Each table shows medians across clean passes. Memory is the highest sum of process PSS and allocated space in open memfd files that none of these processes mapped. Helpers are the load generator and the application. Server CPU below 95% or helper CPU above 90% can indicate a limit outside the server. The client timer excludes the TLS handshake, so new connections have no latency column.
 
 ## 4 cores · Reverse proxy · firewall off
 
 ### same request, 16 connections · Connections used 16 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **185,667.210** | **0.084** | **0.091** | **0.101** | **0.115** | **21.556** | **2.055** | **99.8%** | **36.6%** |
 | nginx | 145,560.150 | 0.107 | 0.158 | 0.171 | 0.185 | 27.423 | 38.292 | 88.7% | 28.8% |
@@ -28,7 +28,7 @@ Each table shows medians across clean passes and peak proportional set size (PSS
 
 ### every request different · Connections used 128 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **208,435.010** | **0.604** | **0.655** | **0.682** | **0.748** | **19.286** | **2.344** | **100.5%** | **45.9%** |
 | nginx | 142,600.530 | 0.900 | 1.050 | 1.070 | 1.110 | 28.191 | 38.189 | 100.0% | 33.5% |
@@ -48,7 +48,7 @@ Each table shows medians across clean passes and peak proportional set size (PSS
 
 ### same request · Connections used 128 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **213,412.870** | **0.598** | **0.646** | **0.670** | **0.698** | **18.919** | **2.211** | **100.7%** | **41.5%** |
 | Angie | 153,904.000 | 0.816 | 0.940 | 0.980 | 1.020 | 26.214 | 33.963 | 100.5% | 30.6% |
@@ -68,7 +68,7 @@ Each table shows medians across clean passes and peak proportional set size (PSS
 
 ### same request, 64 KB answer · Connections used 128 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **126,128.680** | **1.000** | **1.090** | **1.190** | **1.300** | **31.869** | **2.629** | **100.5%** | **68.4%** |
 | OpenResty | 56,477.990 | 2.120 | 2.810 | 2.890 | 3.330 | 71.158 | 40.965 | 100.5% | 30.7% |
@@ -90,7 +90,7 @@ Each table shows medians across clean passes and peak proportional set size (PSS
 
 ### every request different · Connections used 16 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Traefik | 596.720 | 23.930 | 48.120 | 70.130 | 83.960 | 6,711.891 | 4,806.566 | 100.0% | 0.4% |
 
@@ -98,7 +98,7 @@ No measurement at this load, or only disturbed ones: Angie, Apache, Caddy, Envoy
 
 ### same request · Connections used 16 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Traefik | 895.370 | 15.980 | 32.930 | 50.580 | 66.850 | 4,419.948 | 4,808.223 | 98.4% | 0.2% |
 
@@ -106,7 +106,7 @@ No measurement at this load, or only disturbed ones: Angie, Apache, Caddy, Envoy
 
 ### every request different · Connections used 128 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **68,437.840** | **1.840** | **2.140** | **2.250** | **2.420** | **58.668** | **20.422** | **100.4%** | **17.1%** |
 | Zentinel | 6,865.290 | 18.190 | 24.720 | 30.990 | 35.980 | 571.547 | 81.988 | 98.1% | 1.9% |
@@ -123,7 +123,7 @@ No measurement at this load, or only disturbed ones: Traefik.
 
 ### same request · Connections used 128 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **144,877.920** | **0.870** | **0.970** | **1.030** | **1.080** | **27.711** | **20.082** | **100.4%** | **29.5%** |
 | Zentinel | 10,690.340 | 11.600 | 15.680 | 19.600 | 23.140 | 363.986 | 87.414 | 97.2% | 2.3% |
@@ -142,7 +142,7 @@ No measurement at this load, or only disturbed ones: Traefik.
 
 ### Connections requested 1 · Connections used 1 · Load threads 1
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **17,969.910** | **0.054** | **0.058** | **0.062** | **0.067** | **26.320** | **1.395** | **11.5%** | **22.7%** |
 | nginx | 16,548.830 | 0.059 | 0.063 | 0.067 | 0.072 | 30.779 | 37.131 | 12.7% | 26.4% |
@@ -162,7 +162,7 @@ No measurement at this load, or only disturbed ones: Traefik.
 
 ### Connections requested 4 · Connections used 4 · Load threads 4
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **63,269.230** | **0.064** | **0.067** | **0.074** | **0.080** | **30.905** | **1.469** | **48.4%** | **23.4%** |
 | H2O | 59,879.810 | 0.065 | 0.073 | 0.083 | 0.098 | 34.670 | 3.723 | 48.4% | 22.7% |
@@ -182,7 +182,7 @@ No measurement at this load, or only disturbed ones: Traefik.
 
 ### Connections requested 16 · Connections used 16 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **187,043.870** | **0.084** | **0.090** | **0.100** | **0.112** | **21.398** | **1.570** | **99.8%** | **36.3%** |
 | Angie | 145,839.250 | 0.121 | 0.154 | 0.165 | 0.175 | 26.979 | 32.997 | 97.3% | 29.1% |
@@ -202,7 +202,7 @@ No measurement at this load, or only disturbed ones: Traefik.
 
 ### Connections requested 64 · Connections used 64 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **211,461.930** | **0.288** | **0.331** | **0.341** | **0.353** | **18.965** | **1.875** | **100.2%** | **42.6%** |
 | nginx | 155,241.090 | 0.381 | 0.534 | 0.563 | 0.578 | 25.775 | 37.746 | 100.0% | 30.5% |
@@ -222,7 +222,7 @@ No measurement at this load, or only disturbed ones: Traefik.
 
 ### Connections requested 256 · Connections used 256 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **201,132.070** | **1.220** | **1.270** | **1.310** | **1.470** | **19.313** | **2.949** | **96.4%** | **39.2%** |
 | nginx | 147,879.150 | 1.610 | 2.140 | 2.170 | 7.110 | 26.448 | 39.082 | 97.5% | 29.5% |
@@ -242,7 +242,7 @@ No measurement at this load, or only disturbed ones: Traefik.
 
 ### Connections requested 1,024 · Connections used 1,024 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **222,009.050** | **4.590** | **4.670** | **4.730** | **4.820** | **18.054** | **7.598** | **99.8%** | **41.5%** |
 | OpenResty | 145,010.910 | 7.050 | 7.550 | 7.600 | 7.700 | 27.685 | 49.001 | 99.5% | 28.9% |
@@ -262,7 +262,7 @@ No measurement at this load, or only disturbed ones: Traefik.
 
 ### Connections requested 4,096 · Connections used 4,096 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **228,637.840** | **17.650** | **20.100** | **21.100** | **23.030** | **17.582** | **19.227** | **99.7%** | **40.1%** |
 | nginx | 139,243.400 | 29.220 | 30.760 | 31.300 | 31.540 | 29.181 | 71.071 | 99.8% | 28.1% |
@@ -284,7 +284,7 @@ No answer, or connections closed and errors, in two attempts, the second four ti
 
 ### Connections requested 10,240 · Connections used 10,240 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **188,379.020** | **54.190** | **57.110** | **59.560** | **60.360** | **21.610** | **22.586** | **100.3%** | **33.8%** |
 | nginx | 123,311.430 | 82.860 | 83.740 | 84.190 | 84.410 | 33.648 | 118.628 | 100.4% | 26.2% |
@@ -307,7 +307,7 @@ No answer, or connections closed and errors, in two attempts, the second four ti
 
 ### Connections requested 1 · Connections used 1 · Load threads 1
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **10,343.540** | **0.090** | **0.095** | **0.100** | **0.106** | **62.357** | **18.828** | **16.1%** | **17.6%** |
 | Zentinel | 1,248.370 | 0.749 | 0.788 | 89.220 | 108.730 | 957.149 | 63.164 | 29.9% | 2.0% |
@@ -323,7 +323,7 @@ No answer, or connections closed and errors, in two attempts, the second four ti
 
 ### Connections requested 4 · Connections used 4 · Load threads 4
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **40,846.850** | **0.091** | **0.096** | **0.103** | **0.109** | **64.374** | **18.922** | **65.7%** | **18.8%** |
 | Zentinel | 3,702.180 | 0.950 | 1.370 | 1.930 | 2.420 | 851.610 | 65.219 | 78.6% | 1.9% |
@@ -339,7 +339,7 @@ No answer, or connections closed and errors, in two attempts, the second four ti
 
 ### Connections requested 16 · Connections used 16 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **66,128.010** | **0.237** | **0.245** | **0.257** | **0.311** | **60.506** | **19.145** | **100.0%** | **16.2%** |
 | Zentinel | 5,717.620 | 2.660 | 3.630 | 5.090 | 6.160 | 653.840 | 69.023 | 93.4% | 1.4% |
@@ -355,7 +355,7 @@ No answer, or connections closed and errors, in two attempts, the second four ti
 
 ### Connections requested 64 · Connections used 64 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **69,503.330** | **0.841** | **1.130** | **1.180** | **1.230** | **57.559** | **20.141** | **100.0%** | **17.7%** |
 | Zentinel | 6,718.390 | 9.060 | 13.160 | 17.240 | 21.150 | 572.765 | 77.773 | 96.2% | 1.6% |
@@ -371,7 +371,7 @@ No answer, or connections closed and errors, in two attempts, the second four ti
 
 ### Connections requested 256 · Connections used 256 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **65,848.770** | **3.890** | **4.210** | **4.370** | **4.560** | **61.181** | **22.914** | **100.6%** | **16.1%** |
 | Zentinel | 6,915.420 | 36.320 | 43.550 | 51.280 | 58.770 | 574.380 | 97.027 | 99.1% | 1.7% |
@@ -388,7 +388,7 @@ No measurement at this load, or only disturbed ones: Traefik.
 
 ### Connections requested 1,024 · Connections used 1,024 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **63,606.480** | **16.140** | **16.290** | **16.640** | **16.870** | **62.156** | **37.141** | **99.9%** | **16.5%** |
 | Zentinel | 6,968.350 | 145.610 | 153.960 | 165.670 | 177.320 | 569.147 | 146.230 | 97.4% | 1.8% |
@@ -405,7 +405,7 @@ No measurement at this load, or only disturbed ones: Traefik.
 
 ### Connections requested 4,096 · Connections used 4,096 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **67,997.140** | **59.540** | **67.920** | **71.840** | **76.210** | **59.473** | **64.797** | **100.1%** | **16.3%** |
 | Zentinel | 6,564.830 | 619.530 | 629.310 | 637.930 | 643.470 | 605.130 | 461.715 | 99.0% | 2.5% |
@@ -423,7 +423,7 @@ No measurement at this load, or only disturbed ones: Traefik.
 
 ### Connections requested 10,240 · Connections used 10,240 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **62,259.310** | **163.550** | **174.100** | **180.330** | **186.340** | **66.154** | **68.777** | **101.0%** | **17.7%** |
 | Zentinel | 6,838.280 | 1,490.000 | 1,510.000 | 1,520.000 | 1,530.000 | 635.636 | 1,124.508 | 102.0% | 3.3% |
@@ -445,7 +445,7 @@ No measurement at this load, or only disturbed ones: Traefik.
 
 ### file, 1 KB, 16 connections · Connections used 16 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **403,406.710** | **0.037** | **0.042** | **0.048** | **0.053** | **9.916** | **1.797** | **100.0%** | **55.1%** |
 | lighttpd | 355,185.350 | 0.041 | 0.071 | 0.109 | 0.115 | 11.261 | 2.258 | 98.9% | 53.1% |
@@ -461,7 +461,7 @@ No measurement at this load, or only disturbed ones: Envoy, HAProxy, Pingora, Tr
 
 ### file, 1 KB · Connections used 128 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **510,450.870** | **0.244** | **0.273** | **0.298** | **0.307** | **7.874** | **1.797** | **100.5%** | **63.4%** |
 | lighttpd | 392,196.700 | 0.315 | 0.571 | 0.801 | 0.841 | 10.202 | 2.242 | 99.4% | 53.9% |
@@ -477,7 +477,7 @@ No measurement at this load, or only disturbed ones: Envoy, HAProxy, Pingora, Tr
 
 ### file, 64 KB · Connections used 128 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **207,518.460** | **0.610** | **0.644** | **0.676** | **0.701** | **19.369** | **2.176** | **100.2%** | **72.2%** |
 | lighttpd | 171,759.080 | 0.715 | 1.320 | 1.880 | 2.010 | 23.454 | 2.316 | 100.0% | 58.5% |
@@ -495,7 +495,7 @@ No measurement at this load, or only disturbed ones: Envoy, HAProxy, Pingora, Tr
 
 ### from the cache, 1 KB, 16 connections · Connections used 16 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **412,937.690** | **0.036** | **0.041** | **0.047** | **0.052** | **9.688** | **8.648** | **99.8%** | **57.4%** |
 | OpenResty | 211,480.910 | 0.079 | 0.095 | 0.104 | 0.109 | 18.921 | 41.105 | 99.8% | 35.6% |
@@ -510,7 +510,7 @@ No measurement at this load, or only disturbed ones: Caddy, Envoy, H2O, Pingora,
 
 ### from the cache, 1 KB · Connections used 128 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **518,725.480** | **0.241** | **0.269** | **0.291** | **0.301** | **7.784** | **8.648** | **100.5%** | **65.0%** |
 | nginx | 218,910.980 | 0.607 | 0.663 | 0.690 | 0.706 | 18.360 | 38.538 | 100.5% | 34.4% |
@@ -525,7 +525,7 @@ No measurement at this load, or only disturbed ones: Caddy, Envoy, H2O, Pingora,
 
 ### from the cache, 1,000 pages · Connections used 128 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **442,587.420** | **0.276** | **0.319** | **0.355** | **0.418** | **9.082** | **11.117** | **100.5%** | **72.1%** |
 | nginx | 213,182.690 | 0.592 | 0.710 | 0.733 | 0.755 | 18.984 | 39.373 | 101.2% | 42.4% |
@@ -540,7 +540,7 @@ No measurement at this load, or only disturbed ones: Caddy, Envoy, H2O, Pingora,
 
 ### from the cache, 64 KB · Connections used 128 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **210,085.600** | **0.603** | **0.640** | **0.671** | **0.694** | **19.132** | **11.422** | **100.2%** | **72.5%** |
 | nginx | 116,664.360 | 0.950 | 1.440 | 1.470 | 1.630 | 34.452 | 39.381 | 100.3% | 46.7% |
@@ -557,7 +557,7 @@ No measurement at this load, or only disturbed ones: Caddy, Envoy, H2O, Pingora,
 
 ### HTTPS, 1 KB, 16 connections · Connections used 16 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **153,209.410** | **0.098** | **0.105** | **0.113** | **0.122** | **25.011** | **4.977** | **95.8%** | **34.2%** |
 | H2O | 101,488.010 | 0.113 | 0.317 | 0.474 | 0.523 | 36.825 | 8.239 | 93.4% | 28.3% |
@@ -577,7 +577,7 @@ No measurement at this load, or only disturbed ones: Caddy, Envoy, H2O, Pingora,
 
 ### HTTPS, 1 KB · Connections used 128 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **174,321.510** | **0.679** | **0.741** | **0.767** | **1.140** | **21.609** | **4.969** | **94.2%** | **37.6%** |
 | H2O | 104,864.470 | 1.110 | 1.420 | 1.930 | 21.280 | 35.385 | 8.173 | 92.6% | 30.4% |
@@ -597,7 +597,7 @@ No measurement at this load, or only disturbed ones: Caddy, Envoy, H2O, Pingora,
 
 ### HTTPS, 64 KB · Connections used 128 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **35,496.130** | **3.360** | **3.510** | **3.630** | **4.220** | **106.538** | **10.742** | **94.5%** | **28.4%** |
 | OpenLiteSpeed | 30,983.500 | 3.850 | 5.490 | 7.020 | 16.250 | 123.208 | 26.039 | 94.7% | 30.9% |
@@ -619,7 +619,7 @@ No measurement at this load, or only disturbed ones: Caddy, Envoy, H2O, Pingora,
 
 ### HTTPS, a new connection each time · Connections used 128 · Load threads 32
 
-| Server | Requests/s | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **17,761.230** | **219.696** | **4.477** | **97.5%** | **97.3%** |
 | H2O | 11,287.580 | 342.392 | 6.910 | 96.3% | 94.5% |
@@ -641,7 +641,7 @@ No measurement at this load, or only disturbed ones: Caddy, Envoy, H2O, Pingora,
 
 ### HTTP/2, 1 KB, 16 connections · Connections used 16 · Load threads 8 · 10 streams per connection
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **272,116.000** | **0.569** | **0.613** | **0.707** | **0.849** | **14.700** | **13.668** | **100.0%** | **52.2%** |
 | H2O | 183,288.000 | 0.855 | 1.098 | 1.309 | 1.408 | 21.680 | 23.995 | 99.2% | 39.1% |
@@ -661,7 +661,7 @@ No measurement at this load, or only disturbed ones: Caddy, Envoy, H2O, Pingora,
 
 ### HTTP/2, 1 KB · Connections used 128 · Load threads 8 · 10 streams per connection
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **266,590.000** | **4.669** | **4.875** | **6.172** | **9.526** | **15.117** | **13.668** | **100.2%** | **48.0%** |
 | H2O | 169,341.000 | 7.171 | 7.918 | 9.737 | 56.070 | 22.558 | 23.995 | 95.5% | 34.8% |
@@ -683,7 +683,7 @@ No measurement at this load, or only disturbed ones: Caddy, Envoy, H2O, Pingora,
 
 ### HTTP/3, 1 KB, 16 connections · Connections used 16 · Load threads 8 · 10 streams per connection
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **196,403.000** | **0.809** | **1.268** | **1.445** | **1.733** | **20.404** | **20.723** | **99.0%** | **41.8%** |
 | H2O | 111,940.000 | 0.601 | 1.700 | 25.026 | 25.415 | 27.942 | 31.334 | 77.8% | 26.8% |
@@ -700,7 +700,7 @@ No measurement at this load, or only disturbed ones: Apache, Pingora, Varnish, Z
 
 ### HTTP/3, 1 KB · Connections used 128 · Load threads 8 · 10 streams per connection
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **190,571.000** | **6.610** | **7.285** | **7.799** | **11.637** | **21.095** | **20.348** | **100.5%** | **39.4%** |
 | nginx | 117,586.000 | 7.093 | 16.391 | 62.185 | 152.635 | 34.188 | 81.568 | 100.0% | 31.4% |
@@ -719,7 +719,7 @@ No measurement at this load, or only disturbed ones: Apache, Pingora, Varnish, Z
 
 ### steady, 10,000 requests/s for each core · Connections used 128 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Angie | 39,784.030 | 0.072 | 0.093 | 0.119 | 0.139 | 30.921 | 34.034 | 30.6% | 12.9% |
 | OpenResty | 39,783.330 | 0.073 | 0.090 | 0.117 | 0.127 | 30.848 | 40.608 | 30.1% | 11.2% |
@@ -739,7 +739,7 @@ No measurement at this load, or only disturbed ones: Apache, Pingora, Varnish, Z
 
 ### steady, 30,000 requests/s for each core · Connections used 128 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Angie | 119,341.220 | 0.159 | 0.253 | 0.900 | 0.960 | 30.910 | 34.141 | 85.4% | 32.8% |
 | **jetgate** | **119,338.990** | **0.099** | **0.142** | **0.166** | **0.181** | **26.146** | **2.395** | **74.5%** | **30.6%** |
@@ -761,7 +761,7 @@ No measurement at this load, or only disturbed ones: Apache, Pingora, Varnish, Z
 
 ### HTTPS, 1 KB, 16 connections · Connections used 16 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **61,697.670** | **0.248** | **0.257** | **0.273** | **0.302** | **63.390** | **29.367** | **97.8%** | **19.3%** |
 | Zentinel | 5,526.870 | 2.720 | 3.690 | 5.150 | 6.490 | 668.967 | 86.512 | 91.9% | 2.3% |
@@ -777,7 +777,7 @@ No measurement at this load, or only disturbed ones: Apache, Pingora, Varnish, Z
 
 ### HTTPS, 1 KB · Connections used 16 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Traefik | 578.480 | 24.210 | 47.360 | 69.720 | 86.980 | 6,770.921 | 4,796.520 | 97.9% | 0.6% |
 
@@ -785,7 +785,7 @@ No measurement at this load, or only disturbed ones: Angie, Apache, Caddy, Envoy
 
 ### HTTPS, 64 KB · Connections used 16 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Traefik | 559.710 | 25.120 | 50.800 | 77.600 | 93.510 | 7,004.367 | 4,905.090 | 96.2% | 1.1% |
 
@@ -793,7 +793,7 @@ No measurement at this load, or only disturbed ones: Angie, Apache, Caddy, Envoy
 
 ### HTTPS, 1 KB · Connections used 128 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **61,753.230** | **1.950** | **2.280** | **2.400** | **2.500** | **63.182** | **29.367** | **97.5%** | **21.0%** |
 | Zentinel | 6,539.650 | 18.720 | 25.150 | 31.580 | 41.850 | 582.883 | 85.391 | 95.0% | 4.1% |
@@ -810,7 +810,7 @@ No measurement at this load, or only disturbed ones: Traefik.
 
 ### HTTPS, 64 KB · Connections used 128 · Load threads 8
 
-| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | p50 (ms) | p90 (ms) | p99 (ms) | p99.9 (ms) | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **25,989.250** | **4.750** | **4.930** | **5.100** | **5.420** | **149.930** | **33.898** | **97.4%** | **23.9%** |
 | Zentinel | 5,476.440 | 22.240 | 30.040 | 38.060 | 45.350 | 704.650 | 110.629 | 96.3% | 6.6% |
@@ -829,7 +829,7 @@ No measurement at this load, or only disturbed ones: Traefik.
 
 ### HTTPS, a new connection each time · Connections used 32 · Load threads 32
 
-| Server | Requests/s | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Traefik | 473.300 | 7,909.372 | 8,217.816 | 89.2% | 30.4% |
 
@@ -837,7 +837,7 @@ No measurement at this load, or only disturbed ones: Angie, Apache, Caddy, Envoy
 
 ### HTTPS, a new connection each time · Connections used 128 · Load threads 32
 
-| Server | Requests/s | CPU (µs/request) | Peak PSS (MB) | Min server CPU | Max helper CPU |
+| Server | Requests/s | CPU (µs/request) | Peak memory (MiB) | Min server CPU | Max helper CPU |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | **jetgate** | **14,586.300** | **268.184** | **28.672** | **97.4%** | **97.2%** |
 | Zentinel | 2,512.500 | 1,551.257 | 106.449 | 97.2% | 69.3% |
