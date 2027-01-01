@@ -16,7 +16,10 @@ use std::{
     },
     process::{Command, Stdio},
     ptr,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -871,7 +874,7 @@ fn a_new_version_that_does_not_work_harms_nobody() {
 /// Where a server tells systemd how it is.
 struct Notes {
     name: String,
-    ear: UnixDatagram,
+    heard: mpsc::Receiver<String>,
 }
 
 impl Notes {
@@ -880,29 +883,59 @@ impl Notes {
         // A cross-build directory alone can exceed the Unix socket path limit.
         let name = format!("jetgate-notify-{}-{}", std::process::id(), COUNT.fetch_add(1, Relaxed));
         let ear = UnixDatagram::bind_addr(&Local::from_abstract_name(&name).unwrap()).unwrap();
-        ear.set_read_timeout(Some(PATIENCE)).unwrap();
-        Self { name, ear }
+        let (tell, heard) = mpsc::channel();
+        // A new network has only ten places for what nobody has read yet, and the server waits for one while a test waits for the server.
+        thread::spawn(move || {
+            let mut text = [0; 500];
+            while let Ok(count) = ear.recv(&mut text)
+                && tell.send(String::from_utf8_lossy(&text[..count]).into_owned()).is_ok()
+            {}
+        });
+        Self { name, heard }
     }
 
     fn place(&self) -> String {
         format!("@{}", self.name)
     }
 
+    #[track_caller]
     fn next(&self) -> String {
-        let mut text = [0; 500];
-        let count = self.ear.recv(&mut text).unwrap();
-        String::from_utf8_lossy(&text[..count]).into_owned()
+        self.heard.recv_timeout(PATIENCE).unwrap()
     }
 
     /// The next one that is more than a sign of life.
+    #[track_caller]
     fn word(&self) -> String {
+        let start = Instant::now();
         loop {
             let next = self.next();
             if next != "WATCHDOG=1" {
                 return next;
             }
+            assert!(start.elapsed() < PATIENCE, "only signs of life have come");
         }
     }
+}
+
+/// Whoever has started it may have the socket open and read nothing.
+#[test]
+fn nobody_holds_it_up_by_not_listening() {
+    let name = Local::from_abstract_name(format!("jetgate-deaf-{}", std::process::id())).unwrap();
+    let _ear = UnixDatagram::bind_addr(&name).unwrap();
+    let place = format!("@jetgate-deaf-{}", std::process::id());
+    let server = Server::launch("example.org {\nlisten 127.0.0.1:0\nrules off\nrespond 200 hello\n}\n", &[], &[("NOTIFY_SOCKET", &place)]);
+    // One sender alone may reach its own limit before that of the socket.
+    loop {
+        let mouth = UnixDatagram::unbound().unwrap();
+        mouth.set_nonblocking(true).unwrap();
+        if mouth.send_to_addr(b"full", &name).is_err() {
+            break;
+        }
+        while mouth.send_to_addr(b"full", &name).is_ok() {}
+    }
+    let start = Instant::now();
+    let (is_done, said) = server.say("reload");
+    assert!(is_done && start.elapsed() < PATIENCE, "{said}");
 }
 
 #[test]

@@ -150,6 +150,7 @@ supervisor, the first process remains as a small placeholder that passes signals
 
 jetgate sends `READY=1` to `NOTIFY_SOCKET` once it can accept requests. The socket can have a file name or an abstract name
 starting with `@`. Both work even when the name contains bytes outside UTF-8.
+If the other program does not read and the socket is full, jetgate waits two seconds for each message and then goes on without it.
 
 The packages install both files of this page: the unit for systemd as `/usr/lib/systemd/system/jetgate.service` and the rules for
 logrotate as `/etc/logrotate.d/jetgate`. Nothing has to be created. A unit of your own in `/etc/systemd/system` would replace the one from

@@ -14,6 +14,9 @@ use std::{
     time::Duration,
 };
 
+/// So long a message waits for its place. Who has the socket open and reads nothing must not stop the commands.
+const PATIENCE: Duration = Duration::from_secs(2);
+
 /// Whether systemd has started the server, or somebody else who listens like it.
 pub fn is_there() -> bool {
     env::var_os("NOTIFY_SOCKET").is_some()
@@ -23,7 +26,11 @@ pub fn is_there() -> bool {
 pub fn say(state: &str) {
     let Some(place) = env::var_os("NOTIFY_SOCKET") else { return };
     // Whoever does not listen any more has nothing to miss.
-    let _ = address(&place).and_then(|address| UnixDatagram::unbound()?.send_to_addr(state.as_bytes(), &address));
+    let _ = address(&place).and_then(|address| {
+        let mouth = UnixDatagram::unbound()?;
+        mouth.set_write_timeout(Some(PATIENCE))?;
+        mouth.send_to_addr(state.as_bytes(), &address)
+    });
 }
 
 fn address(place: &OsStr) -> io::Result<SocketAddr> {

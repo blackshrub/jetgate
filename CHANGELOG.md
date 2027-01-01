@@ -779,6 +779,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   omits the trailing slash. The query and fragment stay intact.
 - [Service notifications](docs/running.md#operation-with-systemd) now reach a socket whose name contains bytes outside UTF-8.
   Previously, a supervisor could wait for a ready server until it timed out.
+- `jetgate reload`, `jetgate restart` and the other commands no longer wait without end when the program that started jetgate has
+  `NOTIFY_SOCKET` open and does not read from it. Each message now [waits at most two seconds](docs/running.md#operation-with-systemd).
 - The [command help and manual](docs/running.md#fail-safe-configuration) now explain when `workers` and `user` take effect
   and which process finishes requests during a restart.
 - The [alerts library](docs/metrics.md#recommended-alerts) counts the commands at the end of a message towards the Telegram limit.
