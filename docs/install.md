@@ -127,7 +127,8 @@ The start page is the site `:80` in `/etc/jetgate/jetgate.conf`: remove it when 
 The package manager installs a new version like any other update. jetgate then passes the open ports and the running requests on to the new
 version, and [no request is lost](running.md#zero-loss-upgrades). If the new version does not start, the current one continues.
 
-Your configuration files are never replaced. [Versions and compatibility](compatibility.md) describes what stays the same within version 1.
+Your configuration files are never replaced. [Versions and compatibility](compatibility.md) describes what stays the same within a major
+version, and [what to do when you update from version 1](compatibility.md#from-version-1-to-version-2).
 
 ## Installation by hand
 

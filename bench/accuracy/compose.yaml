@@ -13,7 +13,7 @@ services:
   # jetgate with its own engine, the default.
   jetgate:
     profiles: [jetgate]
-    image: ${JETGATE_IMAGE:-ghcr.io/blackshrub/jetgate:1.1.0}
+    image: ${JETGATE_IMAGE:-ghcr.io/blackshrub/jetgate:2.0.0}
     volumes: ["./firewalls/jetgate.conf:/etc/jetgate/jetgate.conf:ro"]
     networks: {default: {aliases: [jetgate.test]}}
     labels: {accuracy.name: "jetgate", accuracy.url: "http://jetgate.test"}
@@ -21,7 +21,7 @@ services:
   # jetgate with the OWASP rules alone, like the servers below.
   jetgate-owasp:
     profiles: [jetgate-owasp]
-    image: ${JETGATE_IMAGE:-ghcr.io/blackshrub/jetgate:1.1.0}
+    image: ${JETGATE_IMAGE:-ghcr.io/blackshrub/jetgate:2.0.0}
     volumes: ["./firewalls/jetgate-owasp.conf:/etc/jetgate/jetgate.conf:ro"]
     networks: {default: {aliases: [jetgate-owasp.test]}}
     labels: {accuracy.name: "jetgate, OWASP CRS 4.32.0", accuracy.url: "http://jetgate-owasp.test"}

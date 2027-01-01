@@ -352,13 +352,13 @@ and nothing on the server changes.
 | | |
 | --- | --- |
 | Version | 1.0.0, with all changes in the [changelog](CHANGELOG.md#100) |
-| Security fixes | [Corrections for version 1.0.0](CHANGELOG.md#security) are in the source code. The packages follow with version 1.1 |
-| New since 1.0.0 | [Everything in the source code that comes with version 1.1](CHANGELOG.md#changes-since-100): moving single sites with `jetgate switch`, profiles for 35 applications such as n8n, Grafana and Immich, certificates through the DNS, sites from Docker labels, `jetgate top`, and reasons for each refusal with `jetgate why` |
+| Security fixes | [Corrections for version 1.0.0](CHANGELOG.md#security) are in the source code. The packages follow with version 2.0.0 |
+| New since 1.0.0 | [Everything in the source code that comes with version 2.0.0](CHANGELOG.md#changes-since-100): moving single sites with `jetgate switch`, profiles for 35 applications such as n8n, Grafana and Immich, certificates through the DNS, sites from Docker labels, `jetgate top`, and reasons for each refusal with `jetgate why` |
 | Internal tests | The official suites of the OWASP Core Rule Set and of ModSecurity, all 147 HTTP/2 checks of [h2spec](https://github.com/summerwind/h2spec), and more than 1,500 tests of its own |
 | Security testing | [Test methods and results](docs/security-testing.md) |
 | Independent audit | No independent audit to date |
-| Compatibility | [What stays the same within version 1](docs/compatibility.md) and which versions receive fixes |
-| Known limits | [What version 1 does not do](docs/limits.md), and what to use instead |
+| Compatibility | [What stays the same within a major version](docs/compatibility.md), how to update from version 1, and which versions receive fixes |
+| Known limits | [What jetgate does not do](docs/limits.md), and what to use instead |
 | Questions | [Discussions](https://github.com/blackshrub/jetgate/discussions) |
 | Bug reports and ideas | [Issue tracker](https://github.com/blackshrub/jetgate/issues/new/choose), with separate forms for bugs and feature requests |
 | Technical discussion | [engineering@jetgate.io](mailto:engineering@jetgate.io) |

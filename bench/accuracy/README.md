@@ -17,7 +17,7 @@ bench/accuracy/run.py --fast all               # 15% of the requests, for a tria
 The first run downloads 1.2 GB of data. All requests to one firewall took between 1.2 and 2.7 hours with 24 or 32 workers (`--workers`).
 The program ends with a table and writes the status of every request to `accuracy/NAME/requests.jsonl.gz`.
 
-The test uses the image of jetgate 1.1.0, the first version with an engine of its own. Before its release, or for a jetgate that you have
+The test uses the image of jetgate 2.0.0, the first version with an engine of its own. Before its release, or for a jetgate that you have
 changed, build an image from the source code. This needs [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) with zig, and
 Docker with buildx. On a machine with an x86-64 processor:
 

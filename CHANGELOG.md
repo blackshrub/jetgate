@@ -1,13 +1,26 @@
 # Changelog
 
 jetgate follows [semantic versioning](https://semver.org/). [Versions and compatibility](docs/compatibility.md) describes what stays the same
-within version 1.
+within a major version.
 
 ## Changes since 1.0.0
 
+These changes come with version 2.0.0. It is a new major version because `rules on` and the labels of four metrics no longer mean what they
+meant in version 1.0.0.
+
+### Before you update from version 1.0.0
+
+- **Firewall:** `rules on`, which is also the default, was the OWASP Core Rule Set in version 1.0.0 and is now
+  [the engine of jetgate](docs/firewall.md#how-the-engine-decides). To keep the OWASP rules, write `rules owasp` after the update.
+  Version 1.0.0 does not know this line and does not start with it. [From version 1 to version 2](docs/compatibility.md#from-version-1-to-version-2)
+  shows the steps, also for an update during which the OWASP rules never pause.
+- **Metrics:** `jetgate_rules_info`, `jetgate_rules_trial_refusals`, `jetgate_rules_asked_timestamp_seconds` and `jetgate_rules_trouble` have
+  the additional label `set`, because the engine and the OWASP rules are updated separately. Check queries and alerts that compare or add
+  up these metrics.
+
 ### Security
 
-These corrections are in the source code now and in the packages from version 1.1 on. Version 1.0.0 does not contain them. If you use one of
+These corrections are in the source code now and in the packages from version 2.0.0 on. Version 1.0.0 does not contain them. If you use one of
 the features named here, [build jetgate from source](docs/install.md#build-from-source) or apply what the
 [advisory](https://github.com/blackshrub/jetgate/security/advisories) for it recommends for version 1.0.0.
 
@@ -379,7 +392,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **HTTP/3 with a QUIC implementation of our own:** the server needs 67% less processor time for a new connection, 25% less for a response of
   1 MB, 19% less for an upload of 1 MB and 11% to 15% less for a response of 1 KB. A quiet connection takes 7.4 KB of memory, before it was
   24.7 KB. On a line that loses 1% of the packets, downloads are 35% faster. Your configuration stays as it is.
-  [The measurement](docs/numbers.md#http3-in-version-11) shows how to repeat this.
+  [The measurement](docs/numbers.md#http3-in-version-20) shows how to repeat this.
 - **Many HTTP/3 clients at once:** jetgate now collects their packets while it is busy with others. With the usual settings of Linux, the
   kernel threw many of them away, and each cost its client a second or longer. A worker that has more to do than it can handle reads the
   packets in short turns and gives a third of its time to new visitors. All 2,000 clients of a full worker got responses in our test.

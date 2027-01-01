@@ -369,9 +369,9 @@ The same rule across all six rounds determines whether the change blocks the rel
 Run `python3 bench/against.py --read against` to review the saved results. A failed or missing pass, a missing measurement
 or different loads stop the comparison. Check the logs in `against/old/results` and `against/new/results` before starting a new run.
 
-### HTTP/3 in version 1.1
+### HTTP/3 in version 2.0
 
-Version 1.1 has a QUIC implementation of its own. Before, jetgate used a library. We compared the two on 31 December 2026 on a Xeon 6731E,
+Version 2.0 has a QUIC implementation of its own. Before, jetgate used a library. We compared the two on 31 December 2026 on a Xeon 6731E,
 in turns on the same cores, nine rounds for each workload. The new one was faster in all nine rounds of every workload.
 
 | Workload | Server time with the library | Server time in 1.1 | Difference |
@@ -394,7 +394,7 @@ With 0.1% loss, the difference can be chance. On the full line, 3,517 packets we
 
 In the first table, the client and the server exchange their packets in memory, so these times do not include the network functions of the
 operating system.
-Throughput over a network improves by less. To repeat that comparison, run this in the source of version 1.1
+Throughput over a network improves by less. To repeat that comparison, run this in the source of version 2.0
 and at commit `3ecaaf8`, the last one we measured with the library:
 
 ```sh

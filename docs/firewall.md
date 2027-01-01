@@ -297,7 +297,7 @@ An error in a rule file prevents the start of the server, and the message names 
 The engine and the OWASP rules have different numbers. An exception for the OWASP rule 942100 has no effect on the engine, and the reverse
 applies as well. `jetgate check` lists such exceptions. Exceptions by tag, such as `attack-sqli`, work with both.
 
-In version 1.0, `rules on` was the OWASP Core Rule Set. If a rule file of a site has lines that only the OWASP rules know, these rules stay in
+In version 1.0, `rules on` was the OWASP Core Rule Set, and [`rules owasp` keeps it](compatibility.md#from-version-1-to-version-2). If a rule file of a site has lines that only the OWASP rules know, these rules stay in
 use after an update, and `jetgate check` says so. Examples are a paranoia level, a threshold, another setting such as
 `tx.max_num_args`, and an exception by a tag or a message that the engine does not have. To use the engine, take these lines out.
 

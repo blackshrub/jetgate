@@ -1,6 +1,6 @@
 # Known limits
 
-Before installing jetgate, check whether version 1 supports the features your sites need. Run `jetgate check` on an existing configuration
+Before installing jetgate, check whether it supports the features your sites need. Run `jetgate check` on an existing configuration
 to find anything outside the limits below. For each problem, the command reports the line, explains why it fails and suggests an
 alternative when one exists.
 
