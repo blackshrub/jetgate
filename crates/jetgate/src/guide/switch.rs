@@ -814,6 +814,9 @@ impl Record {
                 _ => return Err(incomplete(number + 1)),
             }
         }
+        // A move can recreate a site file that was removed after an earlier move.
+        record.made.sort_unstable();
+        record.made.dedup();
         Ok(record)
     }
 
@@ -923,11 +926,28 @@ fn keep_sites(made: &[&PathBuf], keep: &Path) -> Result<(), String> {
         return Ok(());
     }
     fs::create_dir_all(keep).map_err(|why| format!("Cannot create {}: {why}", keep.display()))?;
-    for path in made {
-        let to = keep.join(path.file_name().unwrap_or_default());
-        fs::copy(path, &to).map_err(|why| format!("Cannot save {} in {}: {why}", path.display(), to.display()))?;
-    }
-    Ok(())
+    // A failed copy, for instance on a full disk, must leave the previous copies intact.
+    let pending = keep.join(format!(".saving-{}", std::process::id()));
+    fs::create_dir(&pending).map_err(|why| format!("Cannot create {}: {why}", pending.display()))?;
+    let save = || {
+        for path in made {
+            let name = path.file_name().unwrap_or_default();
+            let to = keep.join(name);
+            if to.is_dir() {
+                return Err(format!("Cannot save {}. Move the directory {} out of the way.", path.display(), to.display()));
+            }
+            fs::copy(path, pending.join(name)).map_err(|why| format!("Cannot save {} in {}: {why}", path.display(), to.display()))?;
+        }
+        for path in made {
+            let name = path.file_name().unwrap_or_default();
+            let to = keep.join(name);
+            fs::rename(pending.join(name), &to).map_err(|why| format!("Cannot save {} in {}: {why}", path.display(), to.display()))?;
+        }
+        Ok(())
+    };
+    let result = save();
+    let _ = fs::remove_dir_all(&pending);
+    result
 }
 
 #[cfg(test)]
@@ -1155,17 +1175,34 @@ mod tests {
     }
 
     #[test]
+    fn a_recreated_site_file_is_moved_back_only_once() {
+        let file = std::env::temp_dir().join(format!("jetgate-switch-again-{}", std::process::id()));
+        fs::write(&file, "made /sites/a.conf\nmade /sites/b.conf\nmade /sites/a.conf\n").unwrap();
+        let record = Record::load(&file).unwrap();
+        fs::remove_file(file).unwrap();
+        assert_eq!(record.made, [PathBuf::from("/sites/a.conf"), PathBuf::from("/sites/b.conf")]);
+    }
+
+    #[test]
     fn a_failed_backup_leaves_all_sites_in_place() {
         let folder = std::env::temp_dir().join(format!("jetgate-switch-sites-{}", std::process::id()));
         let keep = folder.join("kept");
         let first = folder.join("first.conf");
         let second = folder.join("second.conf");
         fs::create_dir_all(keep.join("second.conf")).unwrap();
+        let previous = keep.join("first.conf");
+        fs::write(&previous, "previous").unwrap();
         fs::write(&first, "one").unwrap();
         fs::write(&second, "two").unwrap();
         let why = keep_sites(&[&first, &second], &keep).unwrap_err();
         assert!(why.contains("second.conf"), "{why}");
+        assert_eq!(fs::read_to_string(&previous).unwrap(), "previous");
         fs::remove_dir(keep.join("second.conf")).unwrap();
+        fs::remove_file(&second).unwrap();
+        assert!(keep_sites(&[&first, &second], &keep).is_err());
+        assert_eq!(fs::read_to_string(&previous).unwrap(), "previous");
+        assert_eq!(fs::read_dir(&keep).unwrap().count(), 1);
+        fs::write(&second, "two").unwrap();
         keep_sites(&[&first, &second], &keep).unwrap();
         assert_eq!(fs::read_to_string(keep.join("first.conf")).unwrap(), "one");
         assert_eq!(fs::read_to_string(keep.join("second.conf")).unwrap(), "two");

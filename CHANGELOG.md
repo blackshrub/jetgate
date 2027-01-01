@@ -348,6 +348,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - [`jetgate switch`](docs/switching.md#change-over) lists the sites it finds on this machine. Choose which ones to move.
   The rest continue to run on nginx, Angie or Caddy behind jetgate. jetgate compares responses before and after the move
   and rolls back if the comparison fails. To return to the previous servers, run `jetgate switch back`.
+- [`jetgate switch back`](docs/switching.md#change-over) keeps the previous copies of site files if copying fails partway through.
+  If a site file was removed and then created again by another move, the command saves and removes it only once.
 - `jetgate switch` uses the certificates that Caddy obtained and renews them. Sites with local names or `tls internal` no longer stop the move.
   A site of a Caddyfile that jetgate cannot serve stays with Caddy, and the others move without it.
 - If another program obtained one certificate for each name of a site, each name keeps its own until jetgate has one for all of them. Visitors

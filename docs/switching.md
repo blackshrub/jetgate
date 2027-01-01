@@ -132,7 +132,9 @@ Return to the previous servers at any time, with their files as they are now:
 sudo jetgate switch back
 ```
 
-The command saves the site files before it stops jetgate. If a copy fails, the active files and services stay in place.
+The command copies all site files before replacing any saved copy. It then stops jetgate.
+If a move recreated a site file that you removed after an earlier move, the command saves that file once.
+If copying fails, the earlier copies, active files and services stay in place.
 Correct the file permissions or free the disk space indicated by the error, then run the same command again.
 If the saved list of moved sites is empty or ends in the middle of an entry, restore the file named in the message from
 the last successful move before trying again.
