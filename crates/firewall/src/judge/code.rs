@@ -316,8 +316,9 @@ pub fn runs_in_address(s: &[u8]) -> bool {
 
 /// Whether a text in quotes begins a tag. A browser shows what such an address gives back as a page: `javascript:decodeURI("<svg onload="+a+">")`
 fn holds_tag(s: &[u8]) -> bool {
-    memchr::memchr_iter(b'<', s)
-        .any(|at| s.get(at + 1).is_some_and(u8::is_ascii_alphabetic) && s[..at].iter().any(|c| matches!(c, b'"' | b'\'' | b'`')))
+    let Some(quote) = memchr::memchr3(b'"', b'\'', b'`', s) else { return false };
+    let behind = &s[quote..];
+    memchr::memchr_iter(b'<', behind).any(|at| behind.get(at + 1).is_some_and(u8::is_ascii_alphabetic))
 }
 
 /// What stands in an attribute such as onload. The functions of the page itself say nothing: onclick="showMenu(this)". `is_foreign`: the attribute
@@ -395,10 +396,11 @@ pub(super) fn is_uncalled(s: &[u8]) -> bool {
                 None => return false,
             },
             b'/' if depth > 0 && body.get(at + 1) == Some(&b'/') => {
-                let line = &body[at..];
+                let end = memchr::memchr2(b'\r', b'\n', &body[at..]);
+                let line = &body[at..end.map_or(body.len(), |end| at + end)];
                 // Two more signs end a line in a script.
                 let other = memmem::find_iter(line, b"\xe2\x80").find(|end| matches!(line.get(end + 2), Some(0xa8 | 0xa9)));
-                match memchr::memchr2(b'\r', b'\n', line).into_iter().chain(other).min() {
+                match other.or(end) {
                     Some(length) => at += length,
                     None => return false,
                 }
@@ -1686,10 +1688,20 @@ fn sets_php(s: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, in_php, in_template, runs};
+    use super::{Kind, holds_tag, in_php, in_template, is_uncalled, runs};
 
     fn wrong(is: impl Fn(&[u8]) -> bool, wanted: bool, texts: &[&'static str]) -> Vec<&'static str> {
         texts.iter().copied().filter(|text| is(text.as_bytes()) != wanted).collect()
+    }
+
+    /// Each tag once went over everything in front of it, and each comment over everything behind it, which took a minute here.
+    #[test]
+    fn many_tags_and_comments_are_read_once() {
+        let start = std::time::Instant::now();
+        assert!(!holds_tag(&b"<b".repeat(500_000)) && holds_tag(b"a('<b')") && !holds_tag(b"a<b('c')"));
+        assert!(is_uncalled(&[b"function(){", &b"//\n".repeat(300_000)[..], b"}"].concat()));
+        assert!(!is_uncalled("function(){//\u{2028}}b()//\n}".as_bytes()) && is_uncalled("function(){//}\n}".as_bytes()));
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
     }
 
     #[test]

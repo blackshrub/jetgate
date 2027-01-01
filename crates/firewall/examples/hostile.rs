@@ -192,6 +192,17 @@ fn main() {
             [[b"/?a=".to_vec(), encode(&fill(text, n / 16))].concat(), printable, Vec::new(), Vec::new()]
         });
     }
+    for (name, front, text) in [
+        ("tags in an address", "javascript:a(1)", "<b"),
+        ("comments in a function", "function(){alert(1)\n", "//\n"),
+        ("lines of a head", "a:b\r\n", "Content-Type:text/plain\r\n"),
+        ("lists in a query", "1'", "end/**/in(1)"),
+    ] {
+        measure(name.into(), &|n| {
+            let value = [front.as_bytes(), &fill(text.as_bytes(), n)].concat();
+            [b"/".to_vec(), Vec::new(), form.clone(), [b"a=".to_vec(), encode(&value)].concat()]
+        });
+    }
     let plain = |kind: &str, body: Vec<u8>| [b"/".to_vec(), Vec::new(), kind.as_bytes().to_vec(), body];
     measure("dots and signs behind one slash".into(), &|n| {
         plain("application/x-www-form-urlencoded", [b"a=/".to_vec(), encode(&fill(b"..\x07", n))].concat())

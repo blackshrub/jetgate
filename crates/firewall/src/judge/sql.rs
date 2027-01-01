@@ -2515,11 +2515,15 @@ fn calls_with_numbers(s: &[u8]) -> bool {
     compares_numbers(rest).is_some_and(|rest| matches!(rest.first(), Some(b',' | b')')))
 }
 
-/// What MySQL takes behind a text that it searches for: `in boolean mode`
+/// What MySQL takes behind a text that it searches for: `in boolean mode`. Behind each IN the rest of a long text may be one word, so no more of
+/// it is read than the longest of these has.
 fn is_way_of_searching(s: &[u8]) -> bool {
-    let mut words = s.split(u8::is_ascii_whitespace).filter(|word| !word.is_empty());
-    words.next().is_some_and(|word| among(word, &["BOOLEAN", "NATURAL"]))
-        && words.next().is_some_and(|word| is(&word[..word.len().min(4)], "MODE") || is(word, "LANGUAGE"))
+    let blanks = |s: &[u8]| s.iter().take_while(|c| matches!(c, 0..=b' ' | 0xa0)).count();
+    let word = |s: &[u8]| s.iter().take(9).take_while(|c| c.is_ascii_alphabetic()).count();
+    let s = &s[blanks(s)..];
+    let (first, rest) = s.split_at(word(s));
+    let rest = &rest[blanks(rest)..];
+    among(first, &["BOOLEAN", "NATURAL"]) && among(&rest[..word(rest)], &["MODE", "LANGUAGE"])
 }
 
 /// What stands behind `1=1` at the beginning.
@@ -2621,7 +2625,7 @@ fn is_dangerous(name: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{runs, surely_runs, tells_numbers};
+    use super::{is_way_of_searching, runs, surely_runs, tells_numbers};
 
     #[test]
     fn a_word_may_be_longer_than_all_that_are_known() {
@@ -2724,6 +2728,17 @@ mod tests {
         assert_eq!(missed.collect::<Vec<_>>(), [""; 0]);
     }
 
+    /// Behind each IN the whole rest was read for a word, which took more than a minute here.
+    #[test]
+    fn many_ways_of_a_search_are_read_once() {
+        let start = std::time::Instant::now();
+        let is = |text: &&str| is_way_of_searching(&text.as_bytes()[2..]);
+        assert!(["in boolean mode)", "in\nNATURAL  language mode", "in\u{b}boolean\u{b}mode"].iter().all(is));
+        assert!(!["in(1)", "in boolean", "in booleans mode", "in natural order"].iter().any(is));
+        runs(&[b"1'", &b"end/**/in(1)".repeat(200_000)[..]].concat());
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    }
+
     #[test]
     fn finds_what_needs_no_doubt() {
         // Each of them is found without a word of the model.
@@ -2731,6 +2746,7 @@ mod tests {
             "1 or elt(7425=7425,8842)",
             "1) and make_set(8486=6544,6544)",
             "1' in boolean mode) or 2006=2006#",
+            "1'in\u{b}boolean\u{b}mode) or 1=1#",
             "(1589=1589)*1",
             "1;iif(5257=5257,1,1/0)",
             "1;truncate users",

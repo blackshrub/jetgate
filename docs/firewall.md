@@ -565,8 +565,8 @@ identical.
   which ModSecurity also uses, in an implementation of our own. The results for 167,656 sample texts from version 4.0.3 fall within
   the [error limits for each category](../crates/firewall/tests/injection.rs).
 - **Processing time.** The built-in rules use the linear expression engine, and the readers of the engine have a limit of work. Run
-  `cargo run --release -p firewall --example hostile crates/firewall/crs/engine.conf` to compare inspection times at 32 and 128 KiB with 45
-  shapes of text that are made to take long. With `jetgate.conf` in its place, the OWASP rules are measured.
+  `cargo run --release -p firewall --example hostile crates/firewall/crs/engine.conf` to compare inspection times at 32 and 128 KiB for more
+  than 200 texts that are made to take long. It shows the 45 slowest. With `jetgate.conf` in its place, the OWASP rules are measured.
 - **Engine.** Its readers have [tests of their own](../crates/firewall/src/judge) with attacks and with harmless texts for each language, and
   [whole requests](../crates/firewall/tests/engine.rs). `cargo run --profile quick -p firewall --example readers
   crates/firewall/crs/engine.model` searches with random texts for one that takes too long or stops the program.

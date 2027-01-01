@@ -1,7 +1,7 @@
 //! Reads a text as an address, a name of a file, or a part of an answer.
 use super::{names::Use, words::places};
 use memchr::memmem;
-use std::cell::Cell;
+use std::cell::{Cell, LazyCell};
 
 /// So much of a line in front of the name of a file says whether people write about it.
 const FRONT: usize = 512;
@@ -457,7 +457,9 @@ pub fn adds_line(s: &[u8]) -> bool {
         let name = line.iter().take(40).take_while(|c| c.is_ascii_alphanumeric() || **c == b'-').count();
         name > 0 && line.get(name) == Some(&b':') && !line[name..].starts_with(b"://")
     };
-    let is_list = || is_line(first) && s[end..].split(|c| matches!(c, b'\r' | b'\n')).all(|line| line.is_empty() || is_line(line));
+    // Each line asks for it, so it is found out once.
+    let is_list =
+        LazyCell::new(|| is_line(first) && s[end..].split(|c| matches!(c, b'\r' | b'\n')).all(|line| line.is_empty() || is_line(line)));
     // Nothing but a name, a number or an address, as it stands in a field
     let is_field = !first.contains(&b' ');
     let is_value = is_field && !is_parts && !first.contains(&b':');
@@ -500,7 +502,7 @@ pub fn adds_line(s: &[u8]) -> bool {
                 && (ends_request && !is_parts && !name.is_empty()
                     || is_value && name.len() > 3 && name[..2].eq_ignore_ascii_case(b"x-")
                     || among(&HEADS)
-                        && !(is_plain() && is_list())
+                        && !(is_plain() && *is_list)
                         && !((is_parts || is_whole)
                             && !among(&[
                                 "set-cookie",
@@ -783,6 +785,14 @@ mod tests {
         ] {
             assert!(names_system(text.as_bytes()), "{text}");
         }
+    }
+
+    /// Each line once looked at all others, which took a minute here.
+    #[test]
+    fn many_lines_are_read_once() {
+        let start = std::time::Instant::now();
+        assert!(!adds_line(&[b"a:b\r\n", &b"Content-Type:text/plain\r\n".repeat(40_000)[..]].concat()));
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
     }
 
     #[test]
