@@ -90,6 +90,8 @@ the same firewalls:
   browser or parser.
 - [`shapes/`](shapes/README.md): 6,801 forms, JSON and XML bodies of unusual shape, with attacks and ordinary texts, that at least one of five
   frameworks reads completely.
+- [`holes/`](holes/README.md): the requests that show 2,634 known holes (CVE) of the last ten years, as RFC 9411 asks for them, also while
+  ordinary traffic runs.
 - `padding.py`: attacks behind 8 KB to 8 MB of ordinary words, in a form, in JSON and in a form with parts, and the same requests without the
   attack. The table shows for each size how many of both reached the application. The right numbers are none of the attacks and all of the
   ordinary requests. Some firewalls answer every request over their limit with 400 or 413. That stops the attacks, and also everybody who

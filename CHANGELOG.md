@@ -234,6 +234,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   folder holds the program and the settings of each firewall, and no results yet. Two more tests send
   [110,267 attacks that worked](bench/accuracy/attackers/README.md) against a real database, shell, browser or parser, and
   [6,801 forms, JSON and XML bodies of unusual shape](bench/accuracy/shapes/README.md) that five common frameworks read.
+  [The requests that show 2,634 known holes](bench/accuracy/holes/README.md) of the last ten years can also be sent while ordinary traffic
+  runs, as RFC 9411 describes it.
   [`padding.py` and `gotestwaf.py`](bench/accuracy/README.md#more-tests) hide attacks behind up to 8 MB of ordinary text and
   run GoTestWAF by Wallarm.
 - The [field benchmark](docs/numbers.md#test-method) records separate results for the OWASP rules and the jetgate engine on the
