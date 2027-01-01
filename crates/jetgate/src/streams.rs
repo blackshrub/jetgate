@@ -243,8 +243,6 @@ pub struct Stream {
     is_whole: Cell<bool>,
     /// How much of it is still to come, if the client has said how long it is.
     left: Cell<Option<u64>>,
-    /// The fields that came after it.
-    after: RefCell<Option<Fields>>,
     /// The client does not want an answer any more, or has left.
     is_gone: Cell<bool>,
     /// Somebody else wants it all the same.
@@ -269,12 +267,6 @@ impl Stream {
         self.body.borrow_mut().extend_from_slice(bytes);
         self.is_whole.set(self.is_whole.get() || is_last);
         self.bell.ring();
-    }
-
-    /// Takes the fields after the request's body, which end it.
-    pub fn end_with(&self, fields: Fields) {
-        self.after.replace(Some(fields));
-        self.add(b"", true);
     }
 
     /// How much of the body waits to be used.
@@ -514,11 +506,6 @@ impl Client {
             wait.begin(self);
             is_late = self.stream.bell.next().await.is_err();
         }
-    }
-
-    /// The fields that came after the request's body. They are here as soon as `body` has said that it is over.
-    pub fn after_body(&self) -> Option<Fields> {
-        self.stream.after.take()
     }
 
     /// Ends the answer with these lines instead of a last piece. Everything before them has to be sent.
@@ -762,7 +749,7 @@ mod tests {
                     stream.add(piece.as_bytes(), !has_fields && number + 1 == pieces.len());
                 }
                 if has_fields {
-                    stream.end_with(Fields::default());
+                    stream.add(b"", true);
                 }
                 let is_whole = match client.body().await {
                     Ok(whole) => {

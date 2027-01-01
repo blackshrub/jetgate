@@ -36,6 +36,25 @@ fn pieces_go_on_in_either_direction() {
     assert!(has(&said, 0) && said.body == b"15", "{said:?}");
 }
 
+/// The library for Go takes such a field for a broken connection, and closes it with the calls of everybody else.
+#[test]
+fn a_field_behind_a_request_stays_here() {
+    let (calls, server) = start(None);
+    let (mut other, mut caller) = (Caller::new(&server), Caller::new(&server));
+    let waiting = other.call("/collect", &[]);
+    other.send(waiting, b"hello", false);
+    for field in ["x-checksum", "x-real-ip", "x-remote-user"] {
+        let call = caller.call("/collect", &[]);
+        caller.send(call, b"hello", false);
+        caller.end_with(call, field, "one");
+        let said = caller.end(call);
+        assert!(has(&said, 0) && said.body == b"5", "{field}: {said:?}");
+        assert_eq!(calls.count(&format!("{field}: ")), 0);
+    }
+    other.send(waiting, b"", true);
+    assert!(has(&other.end(waiting), 0));
+}
+
 /// The answer to each piece comes before the next one is sent. A firewall does not wait for the end either, and still sees the address.
 #[test]
 fn both_sides_talk_at_once() {

@@ -11,6 +11,9 @@ These corrections are in the source code now and in the packages from version 1.
 the features named here, [build jetgate from source](docs/install.md#build-from-source) or apply what the
 [advisory](https://github.com/blackshrub/jetgate/security/advisories) for it recommends for version 1.0.0.
 
+- **gRPC:** fields that a client sent after the body of a call went on to the application. Applications with the library for Go close the
+  connection in that case, which ended up to 100 running calls of other clients. jetgate no longer passes these fields on, because
+  [gRPC](docs/applications.md#grpc) does not define any for requests.
 - **Firewall and pages for errors:** if the firewall refused a form because of its body, and an application provided the page for the status,
   as in `errors 403 /denied`, the request for this page announced a body that never followed. The application then took the start of the
   next request for this body. Other visitors could receive wrong responses, and a stranger could hide a request from the firewall, from

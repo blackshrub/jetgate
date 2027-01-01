@@ -557,6 +557,7 @@ Each message is forwarded as soon as it arrives. Clients connect over HTTP/2 or 
 | Size | `upload 10MB` limits the size of all messages that a call sends. Without this line there is no limit. |
 | Errors | The client receives a gRPC status that its library understands: 14 (`UNAVAILABLE`), 4 (`DEADLINE_EXCEEDED`), 8 (`RESOURCE_EXHAUSTED`) or 13 (`INTERNAL`). The access log contains 502, 504 or 413. |
 | Firewall | The rules inspect the address and the header fields. The messages are binary and are not inspected. |
+| Trailers | Those of the application reach the client. gRPC defines none for requests, so fields that a client sends after the body are not passed on. |
 
 - **Health checks:** `check grpc shop.Cart` calls the standard service `grpc.health.v1.Health` and asks for the service `shop.Cart`. Without a
   name it asks for the server as a whole. If the application does not implement the health service, add `status 12`: the server then counts

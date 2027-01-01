@@ -9,7 +9,6 @@ use crate::{
     streams,
 };
 use grpcweb::Form;
-use protocols::Fields;
 use std::{
     cell::Cell,
     future::poll_fn,
@@ -66,7 +65,6 @@ struct Upload<'v> {
     /// The request has no body, which its first frame says.
     is_absent: bool,
     is_whole: bool,
-    after: Option<Fields>,
     /// All that has come of it is still here.
     is_kept: bool,
     /// So long it may be. Zero: any size.
@@ -88,7 +86,7 @@ impl Upload<'_> {
                 (self.is_kept, self.next) = (false, (0, 0));
             }
             if self.is_whole {
-                call.finish(self.after.as_ref());
+                call.finish();
                 return Ok(true);
             }
             let part = match &mut self.source {
@@ -97,7 +95,6 @@ impl Upload<'_> {
             };
             if part.is_empty() {
                 self.is_whole = true;
-                self.after = if let Source::Visitor(visitor) = self.source { visitor.after_body() } else { None };
             } else {
                 self.size += part.len();
                 if self.most > 0 && self.size as u64 > self.most {
@@ -172,7 +169,7 @@ pub async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s 
     let is_whole = plan.known.gets || plan.body == Body::NONE;
     let most = if settings.is_upload_chosen && web.is_none() { settings.upload } else { 0 };
     let size = held.len();
-    let mut upload = Upload { source, parts: vec![], next: (0, 0), size, is_absent: is_whole, is_whole, after: None, is_kept: true, most };
+    let mut upload = Upload { source, parts: vec![], next: (0, 0), size, is_absent: is_whole, is_whole, is_kept: true, most };
     if !held.is_empty() {
         upload.parts.push(held);
     }

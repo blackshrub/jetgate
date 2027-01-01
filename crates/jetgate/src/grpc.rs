@@ -399,13 +399,10 @@ impl Call {
         .await
     }
 
-    /// Ends the request, with the fields that come after its body.
-    pub fn finish(&self, after: Option<&Fields>) {
-        let mut client = self.link.client.borrow_mut();
-        match after.filter(|fields| !fields.is_empty()) {
-            Some(fields) => client.trailers(self.line.stream, fields.iter()),
-            None => drop(client.send(self.line.stream, b"", true)),
-        }
+    /// Ends the request. Fields that a visitor has sent after its body stay here: gRPC has none, and applications with the library for Go close
+    /// the connection with the calls of everybody else when one comes.
+    pub fn finish(&self) {
+        self.link.client.borrow_mut().send(self.line.stream, b"", true);
         self.link.bell.ring();
     }
 

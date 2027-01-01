@@ -414,8 +414,7 @@ impl Carrier for Shared {
         while stream.waiting() < PIECE {
             match http.body(number.into()) {
                 Body::Data(bytes) => stream.add(&bytes, false),
-                Body::Trailers(fields) => return stream.end_with(fields),
-                Body::End => return stream.add(b"", true),
+                Body::Trailers(_) | Body::End => return stream.add(b"", true),
                 Body::Nothing => return,
                 Body::Reset => return stream.give_up(),
             }
