@@ -346,7 +346,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   `times.tsv`. Two different times could previously look like a tie in that file. A query can follow the host directly,
   and the part after `#` stays with the client. Profile training checks which visits arrived even when the count is right.
 - [Profile training](docs/numbers.md#test-method) now stops if a visitor fails or a comparison reports different answers, errors or
-  missing visits. A failure in one worker could previously leave the build running with incomplete counts.
+  missing visits. It also stops if the site or any forwarding mode left no counts. A failure in one worker could
+  previously leave the build running with incomplete counts.
 - The [third-party notices](docs/install.md#check-a-package) in packages, containers and binary archives now include
   `unicode-normalization` and `tinyvec`.
 - The [source archive](docs/install.md#build-from-source) now includes the exact dependencies of the client used to train the release build.

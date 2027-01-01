@@ -267,7 +267,8 @@ def visit(server, visitor, counts):
             finally:
                 running.send_signal(signal.SIGTERM)
                 running.wait(60)
-        running = subprocess.Popen([server, folder / "site.conf"], stdout=said, stderr=said)
+        env = {**os.environ, "LLVM_PROFILE_FILE": f"{counts}/site-%m-%p.profraw"}
+        running = subprocess.Popen([server, folder / "site.conf"], stdout=said, stderr=said, env=env)
         here = f"127.0.0.1:{SECURE}"
         compare = [visitor, here, here, folder / "pages.txt", "--roots", folder / "own.pem", "--at-once", "2"]
         try:
@@ -306,6 +307,16 @@ def side_by_side(folder, alone, visitor, tool, names):
     return folder / "gathered"
 
 
+def profiles(counts):
+    """Every forwarding mode and the visit to the site must have left counts of their own."""
+    groups = {}
+    for name in (*WAYS, "site"):
+        groups[name] = sorted(file for file in counts.glob(f"{name}-*.profraw") if file.is_file() and file.stat().st_size)
+        if not groups[name]:
+            sys.exit(f"No counts from {name}. Check that the server can write to {counts} and run bench/learn.py again.")
+    return groups
+
+
 def main():
     if sys.argv[1:2] == ["--visit"]:
         return visit(*sys.argv[2:5])
@@ -339,16 +350,11 @@ def main():
     alone = next(way for way in ways if subprocess.run([*way, "true"], capture_output=True).returncode == 0)
     visitor = folder / "compare" / KIND / "release/compare"
     do(*alone, sys.executable, __file__, "--visit", server, visitor, counts)
-    files = [file for file in counts.iterdir() if file.stat().st_size]
-    if not files:
-        sys.exit("The run has left no counts, so there is nothing to learn from.")
-    do(tool, "merge", "-o", folder / "counts.profdata", *files)
+    groups = profiles(counts)
+    do(tool, "merge", "-o", folder / "counts.profdata", *(file for files in groups.values() for file in files))
     names = []
     for way in WAYS:
-        own = [file for file in files if file.name.startswith(f"{way}-")]
-        if not own:
-            sys.exit("Forwarding has left no counts, so nobody knows which functions it needs.")
-        do(tool, "merge", "-o", folder / f"{way}.profdata", *own)
+        do(tool, "merge", "-o", folder / f"{way}.profdata", *groups[way])
         names += used(tool, folder / f"{way}.profdata")
     names = list(dict.fromkeys(names + used(tool, folder / "counts.profdata")))
     order = sorting(folder, names)

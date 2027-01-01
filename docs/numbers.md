@@ -307,7 +307,9 @@ OWASP measurement.
   built by `bench/sources.sh` and `bench/firewalls.sh`, where the options of each build can be read.
   When you build from current source, training stops if a visitor fails, the comparison client reports a difference or a fault, or a
   scheduled visit is missing. Training checks each host, HTTP version and page on both first and later visits. A duplicate
-  cannot make up for a missing visit. Check the error and rerun `bench/learn.py` in a fresh output directory before measuring.
+  cannot make up for a missing visit. The run must also leave counts for the site and for each forwarding mode. If a set
+  is missing, check that the server can write to the counts directory. Correct the error and rerun `bench/learn.py`
+  in a fresh output directory before measuring.
   [The comparison client](../bench/compare) checks how long a response remains fresh. When both reference responses give the
   same interval from `Date` to `Expires`, a response sent one second later can expire one second later. A change to the
   interval still counts as a difference.

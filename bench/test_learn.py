@@ -11,6 +11,25 @@ import learn
 
 
 class Training(unittest.TestCase):
+    def test_every_visit_needs_its_own_counts(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            for way in learn.WAYS:
+                (folder / f"{way}-123-1.profraw").write_bytes(b"counts")
+            (folder / "site-123-1.profraw").touch()
+            (folder / "site-notes.txt").write_bytes(b"notes")
+            (folder / "default.profraw").write_bytes(b"counts")
+            with self.assertRaisesRegex(SystemExit, "from site"):
+                learn.profiles(folder)
+            for worker in (1, 2):
+                (folder / f"site-123-{worker}.profraw").write_bytes(b"counts")
+            groups = learn.profiles(folder)
+            self.assertEqual(len(groups["site"]), 2)
+            self.assertEqual(sum(map(len, groups.values())), len(learn.WAYS) + 2)
+            (folder / "plain-123-1.profraw").unlink()
+            with self.assertRaisesRegex(SystemExit, "from plain"):
+                learn.profiles(folder)
+
     def test_one_wrong_answer_stops_the_build(self):
         with patch.object(learn.http.client, "HTTPConnection") as connect:
             connect.return_value.getresponse.return_value.read.return_value = b"short"
