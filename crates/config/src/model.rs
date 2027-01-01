@@ -1734,6 +1734,11 @@ impl Default for Cache {
 }
 
 impl Settings {
+    /// Whether a header of the application counts here. The name is in small letters.
+    pub fn listens_to(&self, name: &str) -> bool {
+        !self.cache.ignore.iter().any(|ignored| ignored == name)
+    }
+
     /// Whether a visitor has to show something before this block answers, or its author has written that nobody has to.
     pub fn is_asked(&self) -> bool {
         self.login.is_some()

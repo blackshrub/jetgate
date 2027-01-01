@@ -272,7 +272,7 @@ pub fn leave(source: Source, folder: &Arc<Path>) -> impl Future<Output = ()> + u
 /// How much of an answer does not wait for a slow visitor. The application may have said something about it.
 pub fn wanted(settings: &Settings, r: &http::Response) -> u64 {
     let usual = settings.ahead();
-    match r.header(b"x-accel-buffering") {
+    match r.header(b"x-accel-buffering").filter(|_| settings.listens_to("x-accel-buffering")) {
         // Each event counts when it comes.
         _ if is_events(r.header(b"content-type").unwrap_or_default()) => 0,
         Some(said) if said.eq_ignore_ascii_case(b"no") => 0,

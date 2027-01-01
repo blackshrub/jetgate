@@ -6,7 +6,7 @@ use crate::{
     files::{self, Offer, Sent},
     http::{self, Body, Chunks, Head, write_field},
     http1,
-    known::{Known, Reply, Visitor, bare, encode, is_condition, keep_in_line, port},
+    known::{Known, Reply, Visitor, bare, climbs, encode, is_condition, keep_in_line, port},
     later::Later,
     learned,
     limits::{self, Counter},
@@ -2114,8 +2114,13 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], retry_since:
         Fault::new(502, websocket::STRANGE, Reason::Invalid).log(&plan.known);
         return Read::Stop(plan.failed(app, 502), false);
     };
-    if let Some(to) = r.header(b"x-accel-redirect") {
+    if let Some(to) = r.header(b"x-accel-redirect").filter(|_| settings.listens_to("x-accel-redirect")) {
         plan.keep_nothing();
+        if climbs(to.split(|&c| c == b'?').next().unwrap_or_default()) {
+            // The application may have put a name there that a visitor has sent.
+            fault::climbs(&plan.known);
+            return Read::Stop(Next::Refuse(404), is_whole);
+        }
         let is_wanted = |h: &&http::Field| WITH_A_FILE.iter().any(|name| h.0.eq_ignore_ascii_case(name));
         plan.known.extra.clear();
         r.headers.iter().filter(is_wanted).for_each(|(name, value)| write_field(name, value, &mut plan.known.extra));
@@ -2139,7 +2144,8 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], retry_since:
     match shape.apply(&mut plan.known, app, &r, None) {
         Ok(sender) => {
             let ahead = if is_whole || upgrades { 0 } else { ahead::wanted(settings, &r) };
-            let speed = r.header(b"x-accel-limit-rate").and_then(|said| str::from_utf8(said).ok()?.trim().parse().ok());
+            let speed = r.header(b"x-accel-limit-rate").filter(|_| settings.listens_to("x-accel-limit-rate"));
+            let speed = speed.and_then(|said| str::from_utf8(said).ok()?.trim().parse().ok());
             let learner = Learner::new(&plan.known, &r);
             Read::Answer(Reused::room().fill(Answer {
                 offer: bound::offer(&r).filter(|_| app.fcgi().is_none()),

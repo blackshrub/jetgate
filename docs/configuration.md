@@ -158,6 +158,26 @@ example.com {
 `internal` closes a path to visitors in the same way. With `/404.html internal` they receive 404 at this address, and `errors 404 /404.html`
 may still send the file.
 
+An application can open such a path for a client, for example after it has checked an order. It responds with the header
+`X-Accel-Redirect: /files/plan.pdf`, and jetgate sends the file in place of the response:
+
+```jetgate
+example.com {
+    files /var/www/shop
+    /files/* internal
+    /download/* app 127.0.0.1:3000
+    /partner/* {
+        app 10.0.0.9:3000
+        cache-ignore X-Accel-Redirect
+    }
+}
+```
+
+- **Paths with `..`:** if the path in this header contains `..`, also in the form `%2e%2e`, the client receives 404, as with nginx. A file
+  name from a request can therefore not lead out of the folder. The application must still check which files a client may have.
+- **Applications of others:** with `cache-ignore X-Accel-Redirect`, jetgate sends the response of the application and does not follow the
+  header. In files of nginx, `proxy_ignore_headers X-Accel-Redirect` does the same.
+
 ## Conditions
 
 `if` applies its block only to some requests. `else if` and `else` continue the condition directly before them. Several `if` lines in one
