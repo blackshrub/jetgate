@@ -202,14 +202,28 @@ impl Group {
         let (Some(queue), Some((most, time))) = (&self.queue, self.queue_limit) else { return Err(Refused::Full) };
         let own_now = || own.filter(|&own| self.answers_its_own(own, tried));
         let id = |own: usize| self.members[own].id();
+        // If this member goes down while the request waits, the visitor can still go elsewhere.
+        let assigned = own_now();
         let elsewhere = || {
-            own_now().ok_or(Refused::Full)?;
+            let own = assigned.ok_or(Refused::Full)?;
             let front = queue.front(self);
-            if front.leaves(None) { self.look_behind(&front, key, tried) } else { Err(Refused::Full) }
+            if !front.leaves(None) {
+                return Err(Refused::Full);
+            }
+            // The assigned member cannot get the same request a second time after its deadline.
+            let mut others = tried.clone();
+            others.insert(own);
+            self.look_behind(&front, key, &others).map_err(|_| Refused::Full)
         };
-        let Some(place) = queue.line_up(most, own_now().map(id), self, tried) else { return elsewhere() };
+        let Some(place) = queue.line_up(most, assigned.map(id), self, tried) else { return elsewhere() };
         let until = here().now() + time.as_millis() as u64;
         loop {
+            // A place may have become free after the deadline but before this worker ran again.
+            let left = Duration::from_millis(until.saturating_sub(here().now()));
+            if left.is_zero() {
+                drop(place);
+                return elsewhere();
+            }
             let (call, wake) = call();
             let own = own_now();
             // Whoever ends between this look and the last one has called nobody. That is why it looks after it can be called.
@@ -224,16 +238,65 @@ impl Group {
                     chosen => return chosen,
                 }
             }
-            let left = Duration::from_millis(until.saturating_sub(here().now()));
-            if left.is_zero() {
-                drop(place);
-                return elsewhere();
-            }
             here().limit(left.min(LOOK_AGAIN));
             // The first one may wait for another application than the rest, so everybody looks now and then.
             let _ = call.wait().await;
         }
     }
+}
+
+#[test]
+fn a_place_returned_after_the_deadline_is_too_late() {
+    use crate::runtime::{sleep, tests::in_both};
+    use config::model;
+    use std::{future::poll_fn, net::Ipv4Addr, pin::pin, task::Poll};
+
+    in_both(|| async {
+        let member = |port| model::Member {
+            address: model::Address::Ip(Ipv4Addr::LOCALHOST.into(), port),
+            weight: 1,
+            backup: false,
+            down: false,
+            failures: 1,
+            pause: Duration::from_secs(30),
+            limit: 1,
+            slow_start: Duration::ZERO,
+        };
+        let time = Duration::from_millis(10);
+        for (own, fail) in [(None, false), (Some(0), false), (Some(0), true)] {
+            let mut members = vec![member(18101)];
+            if fail {
+                members.push(member(18102));
+            }
+            let settings = model::Group { name: "deadline".to_owned(), members, queue: Some((2, time)), ..Default::default() };
+            let group = Group::new(&settings, None, None, None);
+            let first = &group.members[0];
+            let busy = Busy::new(first).unwrap();
+            let tried = Tried::default();
+            let mut waiting = pin!(group.wait(b"", &tried, own));
+            poll_fn(|cx| {
+                assert!(waiting.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            if fail {
+                first.health.has_failed(1, Duration::from_secs(30), || "maintenance".to_owned());
+                assert!(!group.answers_its_own(0, &tried));
+            }
+            // Neither the free place nor the failed member is seen until the next poll.
+            let until = here().now() + time.as_millis() as u64;
+            while here().now() < until {
+                sleep(time).await;
+            }
+            drop(busy);
+            if fail {
+                assert!(matches!(waiting.await, Ok((1, _))));
+            } else {
+                assert!(matches!(waiting.await, Err(Refused::Full)));
+                assert!(group.choose(b"", &tried, None).is_ok());
+            }
+        }
+    });
 }
 
 #[test]

@@ -665,6 +665,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   `s-maxage`. A successful revalidation starts a new age calculation.
 - `respond` omits content for 204, 205 and 304. The configuration check rejects an interim status as a final response.
 - Enabling health checks during a failure no longer keeps a recovered application out of service.
+- When a place opens after the [queue timeout](docs/applications.md#connection-limits-and-request-queue), a request that has
+  already waited too long no longer takes it.
 - Requests in the [queue](docs/applications.md#connection-limits-and-request-queue) keep their place when a reload changes
   connection limits or disables the queue. Each free slot goes to the first request that can use it.
 - Imports from Caddy preserve upload and buffer limits in bytes. Configuration history shows when a link points to a different file with

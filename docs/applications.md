@@ -136,7 +136,8 @@ shop.example.com {
 - When a reload adds a limit, requests already running on that server count toward it. For example, if 12 requests are running
   when you set `limit 10`, all 12 continue. The server receives another request once fewer than 10 remain active.
 - When both servers have reached 100 requests, up to 50 more wait for a maximum of 10 seconds, in the order of their arrival. Any further
-  request receives status 503 immediately, and so does a request whose waiting time has expired. Without `queue`, no new request waits.
+  request receives status 503 immediately. Once the waiting time expires, the request receives 503 even if a place opens before the
+  worker next checks the queue. [Sticky sessions](#sticky-sessions) can try a different server at that point. Without `queue`, no new request waits.
 - A client that disconnects gives up its place in the queue.
 - After a reload, waiting requests keep their original servers and limits. Each free place goes to the first request that can use it.
   For example, if the limit rises from 100 to 120, new requests can use the extra capacity. Earlier requests wait until fewer than 100
