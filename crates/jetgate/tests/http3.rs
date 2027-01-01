@@ -331,6 +331,7 @@ fn everything_works_over_http3_too() {
 
 #[test]
 fn many_requests_share_a_connection() {
+    common::room_for_sockets();
     let application = Application::start();
     for has_ring in [true, false] {
         let server = two_sites(&format!("app http://{}", application.address), "respond 200", &[], has_ring);
@@ -416,6 +417,7 @@ fn far_visitor(to: SocketAddr) -> TcpStream {
 /// Long answers to visitors who read nothing hold many buffers. Datagrams need some too, and those who send them are not to wait.
 #[test]
 fn slow_visitors_over_tls_hold_up_nobody_over_http3() {
+    common::room_for_sockets();
     const SIZE: usize = 3_000_000;
     let whole = Arc::new(body(SIZE));
     let text = whole.clone();
@@ -478,12 +480,13 @@ fn visitors_go_before_the_handshakes_of_others_over_http3() {
         server.signal(libc::SIGCONT);
         assert_eq!(visitor.answer(stream).body, b"here");
         let answered = came(&visitor.socket);
-        let before = others.iter().filter(|other| {
-            other.socket.set_read_timeout(Some(PATIENCE)).unwrap();
-            other.socket.recv(&mut [0; 2000]).unwrap();
-            came(&other.socket) < answered
-        });
-        let before = before.count();
+        assert!(!answered.is_zero());
+        let mut before = 0;
+        for other in &mut others {
+            // Drive the QUIC timers until the first datagram arrives, even if the first transmission was lost.
+            other.until(|client| !came(&client.socket).is_zero());
+            before += usize::from(came(&other.socket) < answered);
+        }
         assert!(before < MANY / 2, "{before} of {MANY} were served first, with io_uring: {has_ring}");
     }
 }

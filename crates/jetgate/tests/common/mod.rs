@@ -709,6 +709,20 @@ pub fn on_trial() -> String {
     format!("used 4.99.0\ntrial {now}\n")
 }
 
+/// The client and the test application share a file limit. They can hold thousands of sockets at once.
+pub fn room_for_sockets() {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: both calls use a valid struct. Only this test process's soft limit may grow.
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit), 0);
+        let wanted = limit.rlim_max.min(16_384);
+        if limit.rlim_cur < wanted {
+            limit.rlim_cur = wanted;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit), 0);
+        }
+    }
+}
+
 /// An address where nobody listens. The system could give one that it has chosen to somebody else a moment later, but not these.
 pub fn nobody() -> SocketAddr {
     static NEXT: AtomicU16 = AtomicU16::new(0);

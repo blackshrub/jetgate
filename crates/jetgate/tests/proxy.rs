@@ -73,6 +73,7 @@ fn a_client_may_send_ahead_and_stop_sending() {
 
 #[test]
 fn slow_clients_hold_up_nobody() {
+    common::room_for_sockets();
     let application = Application::start();
     let server = Server::start(&application, None);
     // More than a socket takes at once.

@@ -869,6 +869,7 @@ fn an_answer_that_breaks_off_does_not_look_whole() {
 
 #[test]
 fn everybody_gets_an_answer_when_there_are_many() {
+    common::room_for_sockets();
     let text = page(60_000);
     let is_open = Arc::new(AtomicBool::new(false));
     let origin = Origin::new({
