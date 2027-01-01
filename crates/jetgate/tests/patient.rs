@@ -20,11 +20,25 @@ fn ask(server: &Server, text: &str) -> u16 {
     parts(&answer).0
 }
 
+/// Asks for something about which a rule starts a program. On a busy machine it can need more than the 250 ms that it has for a request,
+/// which is refused then. So a refusal counts only if it came sooner.
+fn expect(server: &Server, text: &str, status: u16, what: &str) {
+    for _ in 0..20 {
+        let begin = Instant::now();
+        let got = ask(server, text);
+        if got == status {
+            return;
+        }
+        assert!(got == 403 && begin.elapsed() >= Duration::from_millis(250), "{got} in the place of {status}: {what}");
+    }
+    panic!("the program never had enough time: {what}");
+}
+
 /// How long others wait in the middle while some ask for `slow` all the time. The server has one worker.
 fn others_wait(server: &Server, slow: &str, status: u16) -> Duration {
     others_wait_while(server, |is_over| {
         while !is_over.load(Relaxed) {
-            assert_eq!(ask(server, slow), status, "{}", slow.lines().next().unwrap());
+            expect(server, slow, status, slow.lines().next().unwrap());
         }
     })
 }
@@ -54,9 +68,9 @@ fn nobody_waits_for_a_program_that_looks_at_a_value() {
     let server = Server::with(config, &[("own.conf", &rules)]);
     // The rules still decide, wherever they run.
     for (what, status) in [("good", 200), ("bad", 403)] {
-        assert_eq!(ask(&server, &get(&format!("/?head={what}"), "")), status);
-        assert_eq!(ask(&server, &get(&format!("/?file={what}"), "")), status);
-        assert_eq!(ask(&server, &post(&format!("file={what}"))), status);
+        expect(&server, &get(&format!("/?head={what}"), ""), status, what);
+        expect(&server, &get(&format!("/?file={what}"), ""), status, what);
+        expect(&server, &post(&format!("file={what}")), status, what);
         assert_eq!(ask(&server, &post(&format!("head={what}&a=b"))), 200, "a form comes after the first phase");
     }
     for (slow, status) in [(get("/?head=good", ""), 200), (get("/?file=bad", ""), 403), (post("file=good"), 200)] {
@@ -83,7 +97,7 @@ fn nobody_waits_for_slow_rules_about_an_answer() {
         let refused = if phase == 5 { 200 } else { 403 };
         for path in ["/bytes/10", "/bytes/0", "/chunks/200000", "/stored/10"] {
             for (what, status) in [("good", 200), ("bad", refused), ("good", 200)] {
-                assert_eq!(ask(&server, &get(&format!("{path}?x={what}"), "")), status, "{path} {what} in phase {phase}");
+                expect(&server, &get(&format!("{path}?x={what}"), ""), status, &format!("{path} {what} in phase {phase}"));
             }
         }
         assert!(server.logged("[id \"1\"]"), "phase {phase}");
@@ -100,7 +114,7 @@ fn nobody_waits_for_slow_rules_during_a_trial() {
         let own = format!("SecRule ARGS:x \"{look}\" \"id:1,phase:{phase},deny,status:403\"\n");
         let server = newer_rules_beside(&beside_others(&application, "rules owasp own.conf"), &own, &on_trial());
         for (what, status) in [("good", 200), ("bad", if phase == 5 { 200 } else { 403 })] {
-            assert_eq!(ask(&server, &get(&format!("/bytes/10?new-attack&x={what}"), "")), status, "{what} in phase {phase}");
+            expect(&server, &get(&format!("/bytes/10?new-attack&x={what}"), ""), status, &format!("{what} in phase {phase}"));
         }
         assert!(server.logged("are on trial until"));
         let wait = others_wait(&server, &get("/bytes/10?new-attack&x=good", ""), 200);

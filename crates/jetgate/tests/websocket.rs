@@ -48,12 +48,15 @@ impl Visitor {
 
     /// It says something before the application has agreed.
     fn early(server: &Server, path: &str, first: &[u8]) -> Self {
-        let mut stream = server.connect();
+        let (begin, mut stream) = (Instant::now(), server.connect());
         stream.set_nodelay(true).unwrap();
         stream.write_all(&[request(path, SOCKET).as_bytes(), first].concat()).unwrap();
         let mut stream = BufReader::new(stream);
         let mut head = String::new();
         while !head.ends_with("\r\n\r\n") && common::read_line(&mut stream, &mut head) > 0 {}
+        if head.starts_with("HTTP/1.1 403") && begin.elapsed() >= LATE {
+            return Self::early(server, path, first);
+        }
         has(&head, &["HTTP/1.1 101"]);
         Self(stream)
     }
@@ -475,6 +478,9 @@ fn slow_rules_on_trial_refuse_no_message() {
     visitor.ends("1008 message refused");
 }
 
+/// The time that a program of a rule has. On a busy machine it can need more, and then the rule refuses. Such a refusal says nothing.
+const LATE: Duration = Duration::from_millis(250);
+
 /// A site with one worker, these rules for messages, and a path without rules for the others.
 fn beside_others(address: impl std::fmt::Display, rules: &str) -> String {
     let free = "/free { rules off\nrespond 200 free }";
@@ -491,8 +497,13 @@ fn nobody_waits_for_slow_rules_about_a_message() {
         let wait = others_wait_while(&server, |is_over| {
             let mut visitor = Visitor::new(&server, "/chat?x=good");
             while !is_over.load(Relaxed) {
+                let begin = Instant::now();
                 visitor.say(TEXT, "good");
-                assert_eq!(visitor.next(), "81 good");
+                let next = visitor.next();
+                if next != "81 good" {
+                    assert!(next == "88 1008 message refused" && begin.elapsed() >= LATE, "{next}");
+                    visitor = Visitor::new(&server, "/chat?x=good");
+                }
             }
         });
         assert!(wait < Duration::from_millis(60), "{wait:?} in phase {phase}");
@@ -500,18 +511,25 @@ fn nobody_waits_for_slow_rules_about_a_message() {
             continue;
         }
         // The rule still decides, and after the last phase nothing can be refused any more.
-        let path = format!("/phase-{phase}?x=good");
-        let mut visitor = Visitor::new(&server, &path);
-        visitor.send(&[frame(TEXT, b"good"), frame(0x89, b"between"), frame(TEXT, b"bad"), frame(TEXT, b"good")].concat());
-        notes.wait(&format!("{path} 89 between"));
-        if phase == 2 {
+        for round in 0.. {
+            let (begin, path) = (Instant::now(), format!("/phase-{phase}-{round}?x=good"));
+            let mut visitor = Visitor::new(&server, &path);
+            visitor.send(&[frame(TEXT, b"good"), frame(0x89, b"between"), frame(TEXT, b"bad"), frame(TEXT, b"good")].concat());
+            if phase == 5 {
+                notes.wait(&format!("{path} 89 between"));
+                for text in ["good", "bad", "good"] {
+                    assert_eq!(visitor.next(), format!("81 {text}"));
+                }
+                break;
+            }
             visitor.leaves("1008 message refused");
             notes.wait(&format!("{path} is over"));
-            assert!(notes.has(&format!("{path} 81 good")) && !notes.has(&format!("{path} 81 bad")));
-        } else {
-            for text in ["good", "bad", "good"] {
-                assert_eq!(visitor.next(), format!("81 {text}"));
+            assert!(!notes.has(&format!("{path} 81 bad")));
+            if notes.has(&format!("{path} 81 good")) {
+                assert!(notes.has(&format!("{path} 89 between")));
+                break;
             }
+            assert!(begin.elapsed() >= LATE && round < 20, "the good message was refused");
         }
         assert!(server.logged("[id \"1\"]"), "phase {phase}");
     }

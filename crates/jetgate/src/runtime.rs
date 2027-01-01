@@ -1588,26 +1588,25 @@ pub mod tests {
     #[test]
     fn what_comes_in_is_heard_between_long_heads() {
         async fn begin_all() -> usize {
-            let begun = Rc::new(Cell::new(0));
+            let (begun, (other, own)) = (Rc::new(Cell::new(0)), pair());
+            let other = Rc::new(RefCell::new(other));
             for _ in 0..100 {
-                let begun = begun.clone();
+                let (begun, other) = (begun.clone(), other.clone());
                 here().spawn(async move {
                     Turn::to_begin_long().await;
                     thread::sleep(Duration::from_millis(2));
                     begun.set(begun.get() + 1);
+                    // Not from another thread: on a busy machine that could begin much later.
+                    if begun.get() == 10 {
+                        other.borrow_mut().write_all(b"What?").unwrap();
+                    }
                 });
             }
-            let (mut other, own) = pair();
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(20));
-                other.write_all(b"What?").unwrap();
-                other
-            });
             own.receive().await.unwrap();
             begun.get()
         }
         for before in in_both(begin_all) {
-            assert!(before < 50, "{before} of 100");
+            assert!((10..15).contains(&before), "{before} of 100");
         }
     }
 
