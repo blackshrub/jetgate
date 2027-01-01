@@ -4,7 +4,7 @@
 //! addresses, and the blocks for file names stand in each of them: no file gets past a rule because another block won.
 use super::folders::{Folders, Reach};
 use super::{
-    Line, Sites, Word, is_in, limits,
+    Line, Sites, Word, is_in, last, limits,
     logins::{self, How, Login},
     make,
     marks::{Asker, When, goes_by, is_set},
@@ -17,6 +17,7 @@ use crate::apache::htaccess;
 use std::{
     cell::Cell,
     net::{Ipv4Addr, Ipv6Addr},
+    path::Path,
 };
 
 /// The settings that a section may hold like a site.
@@ -672,9 +673,24 @@ impl<'a> Sites<'a> {
             }
             let is_pattern = line.name().ends_with("match") || line.words.get(1).is_some_and(|word| word.text == "~");
             let Some(about) = line.words.last().filter(|_| line.words.len() > 1) else { continue };
-            let is_wild = !is_pattern && !is_access && about.text.contains(['*', '?', '[']);
-            if is_folder && is_wild && self.is_apart(&about.text) {
-                self.once(line.at(), format!("no address leads to <{}>, so it is left out", self.shown(line)), None);
+            let is_wild = !is_pattern && !is_access && about.text.contains(usual::WILD);
+            if is_folder && !is_pattern && !about.text.starts_with('/') {
+                let base = last(self.main, "serverroot").map_or("/var/www", |root| &*root.text);
+                let whole = usual::clean(&format!("{base}/{}", about.text));
+                let text = format!(
+                    "<{}> does not begin with a slash. Apache then looks for it in the folder in which somebody started it, so it is \
+                     not certain which files these rules are about",
+                    self.shown(line)
+                );
+                self.once(line.at(), text, Some(&format!("Write the whole path, such as <Directory \"{whole}\">")));
+                continue;
+            }
+            let folder = if is_folder && !is_pattern { usual::clean(&about.text) } else { String::new() };
+            let folder = folder.trim_end_matches('/');
+            // Apache takes the name of a file as well.
+            let is_wild = is_wild || !folder.is_empty() && Path::new(folder).is_file();
+            if is_folder && is_wild && self.is_apart(folder) {
+                self.nowhere(line);
                 continue;
             }
             let place = if is_file {
@@ -701,10 +717,10 @@ impl<'a> Sites<'a> {
                 Folders::of(&about.text).filter(|_| !has_names).map(Place::Folders)
             } else if is_folder && is_wild {
                 let has_names = line.block.iter().flatten().any(|line| is_in(" files filesmatch ", line.name()));
-                let pattern = usual::as_pattern(&about.text).filter(|_| !has_names);
-                pattern.and_then(|pattern| Folders::of(&pattern)).map(Place::Folders)
+                let pattern = usual::as_pattern(folder).filter(|_| !has_names);
+                pattern.and_then(|pattern| Folders::with_files(&pattern)).map(Place::Folders)
             } else if is_folder {
-                Some(Place::Folder(about.text.trim_end_matches('/').to_owned()))
+                Some(Place::Folder(folder.to_owned()))
             } else if is_pattern {
                 Some(Place::Pattern(vec![word(about, "~"), word(about, &*about.text)], None))
             } else {
@@ -718,6 +734,8 @@ impl<'a> Sites<'a> {
             let depth = |folder: &str, is_access: bool| 2 * folder.matches('/').count() + usize::from(is_access);
             let rank = match &place {
                 Place::Folder(folder) => (0, depth(folder, is_access)),
+                // Apache takes folders with `*` in their turn, and only real patterns after all of them.
+                Place::Folders(_) if is_wild => (0, depth(folder, false)),
                 Place::Folders(_) => (1, 0),
                 _ if is_file => {
                     let is_inside = around.last().is_some_and(|one| one.name() == htaccess::FILE);
@@ -1192,7 +1210,12 @@ impl<'a> Sites<'a> {
                 if wide != narrow && !closes && !around.is_nobody() && who != everybody {
                     let text =
                         format!("<{}> also fits names of files, and this version cannot tell who may see those", self.shown(section.line));
-                    self.once(section.line.at(), text, Some("End the pattern with a slash, so that it is about folders only"));
+                    let fix = if section.rank.0 == 0 {
+                        "Write one section for each folder, with its whole name"
+                    } else {
+                        "End the pattern with a slash, so that it is about folders only"
+                    };
+                    self.once(section.line.at(), text, Some(fix));
                 }
                 let place = &section.line.words[0];
                 head = vec![word(place, "~"), word(place, if closes { &**wide } else { &**narrow })];
@@ -1370,11 +1393,16 @@ impl<'a> Sites<'a> {
         reason.iter().rev().fold(line, |line, ask| self.only_if(ask, line, from))
     }
 
-    /// Says which sections no address leads to.
+    /// Says which sections no address leads to. The rules in them keep nobody out, and in Apache it is the same: it looks at no link for that.
+    /// The target of a `RewriteRule` is an address here, so nobody sees a folder that only such a line names.
     pub(super) fn unused(&mut self, all: &[Section<'a>]) {
         for section in all.iter().filter(|section| !section.is_used.get()) {
-            self.once(section.line.at(), format!("no address leads to <{}>, so it is left out", self.shown(section.line)), None);
+            self.nowhere(section.line);
         }
+    }
+
+    fn nowhere(&mut self, line: &Line) {
+        self.once(line.at(), format!("no address leads to <{}>, so it is left out", self.shown(line)), None);
     }
 }
 

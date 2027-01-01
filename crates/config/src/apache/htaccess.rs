@@ -1,5 +1,7 @@
 //! The files `.htaccess`. Apache looks for them with every request. Here they are read once, with the rest of the configuration.
+use super::sites::usual;
 use super::{Reader, parse, sites};
+use crate::pattern::Pattern;
 use crate::tree::{At, Line, Problem, Word};
 use std::{
     collections::HashSet,
@@ -79,13 +81,21 @@ pub(super) fn refusal(name: &str) -> (String, String) {
 
 /// A line `AllowOverride` or `AllowOverrideList`, with the folder of its section.
 struct Rule {
+    /// The folder, or what stands before the first `*` of its name.
     folder: PathBuf,
+    wild: Option<Pattern>,
+    depth: usize,
     is_list: bool,
     /// In small letters and without `none`.
     words: Vec<String>,
 }
 
 impl Rule {
+    fn holds(&self, folder: &Path) -> bool {
+        let fits = |wild: &Pattern| wild.is_match(format!("{}/", folder.display()).as_bytes());
+        self.wild.as_ref().map_or_else(|| folder.starts_with(&self.folder), fits)
+    }
+
     fn is_open(&self) -> bool {
         self.words.iter().any(|word| !word.starts_with("nonfatal"))
     }
@@ -101,8 +111,8 @@ impl<'r> Allowed<'r> {
     /// The rule of the nearest folder counts. Without one nothing is allowed.
     fn at(rules: &'r [Rule], folder: &str) -> Self {
         let of = |is_list: bool| {
-            let fits = rules.iter().filter(|rule| rule.is_list == is_list && on_disk(folder).starts_with(&rule.folder));
-            fits.max_by_key(|rule| rule.folder.components().count()).map_or(&[][..], |rule| &rule.words[..])
+            let fits = rules.iter().filter(|rule| rule.is_list == is_list && rule.holds(on_disk(folder)));
+            fits.max_by_key(|rule| rule.depth).map_or(&[][..], |rule| &rule.words[..])
         };
         Self { kinds: of(false), names: of(true) }
     }
@@ -212,9 +222,16 @@ impl Reader<'_> {
         let mut rules = Vec::new();
         for section in all("directory") {
             let Some(folder) = section.words.get(1) else { continue };
+            let path = usual::clean(&folder.text);
+            let wild = usual::as_pattern(&path).filter(|_| path.contains(usual::WILD));
+            let wild = wild.and_then(|pattern| Pattern::new(&pattern, false).ok());
+            let start = path.split(usual::WILD).next().and_then(|start| start.rsplit_once('/')).filter(|_| wild.is_some());
+            let folder = PathBuf::from(start.map_or(&*path, |(start, _)| if start.is_empty() { "/" } else { start }));
+            let depth = Path::new(&path).components().count();
             for line in section.block.iter().flatten().filter(|line| line.name().starts_with("allowoverride")) {
                 let words = line.words[1..].iter().map(|word| word.text.to_ascii_lowercase()).filter(|word| word != "none").collect();
-                rules.push(Rule { folder: PathBuf::from(&folder.text), is_list: line.name() != "allowoverride", words });
+                let is_list = line.name() != "allowoverride";
+                rules.push(Rule { folder: folder.clone(), wild: wild.clone(), depth, is_list, words });
             }
         }
         let mut out = Vec::new();
@@ -229,12 +246,14 @@ impl Reader<'_> {
         let root = all("documentroot").next_back().and_then(|line| line.words.get(1));
         let mut seen = HashSet::new();
         let is_searched = |folder: &str| {
-            let opens_later = |rule: &Rule| rule.is_open() && rule.folder.starts_with(on_disk(folder));
+            let may_be_below = |rule: &Rule| rule.wild.is_some() && on_disk(folder).starts_with(&rule.folder);
+            let opens_later = |rule: &Rule| rule.is_open() && (rule.folder.starts_with(on_disk(folder)) || may_be_below(rule));
             Allowed::at(&rules, folder).is_open() || rules.iter().any(opens_later)
         };
         for start in root.into_iter().chain(all("alias").filter_map(|line| line.words.get(2))) {
             let at = start.at;
             let path = if start.text.starts_with('/') { start.text.clone() } else { format!("{base}/{}", start.text) };
+            let path = usual::clean(&path);
             let start = path.trim_end_matches('/');
             // Apache looks above the folder of the site too.
             let mut above = vec![start];

@@ -1,7 +1,7 @@
 //! Several servers behind one application: `<Proxy balancer://shop>` becomes a group.
 use super::{
     Host, Line, Sites, Word, all,
-    proxy::{Target, is_wide, time},
+    proxy::{Target, are_wide, time},
 };
 use crate::{
     nginx::{make, word},
@@ -154,11 +154,13 @@ impl<'a> Sites<'a> {
             let (parts, rest) = (&mut found[known], &line.words[number + 1..]);
             match line.name() {
                 "proxy" => {
+                    let is_rule = |inner: &&Line| !matches!(inner.name(), "balancermember" | "proxyset") && cookie(inner).is_none();
+                    let is_open = are_wide(line.block.iter().flatten().filter(is_rule));
                     for inner in line.block.iter().flatten() {
                         match inner.name() {
                             "balancermember" => parts.servers.push((inner, &inner.words[1..])),
                             "proxyset" => parts.settings.extend(&inner.words[1..]),
-                            _ if is_wide(inner) || cookie(inner).is_some() => {}
+                            _ if is_open || cookie(inner).is_some() => {}
                             _ => {
                                 let text = format!("\"{}\" stands in a balancer, and a group has no line for that", self.shown(inner));
                                 self.once(inner.at(), text, Some("Write it into the <Location> that leads to the balancer"));

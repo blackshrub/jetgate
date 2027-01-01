@@ -25,7 +25,7 @@ mod proxy;
 mod rewrite;
 mod sections;
 mod smaller;
-mod usual;
+pub(super) mod usual;
 
 use marks::Asker;
 pub use plain::Plain;
@@ -403,10 +403,10 @@ impl<'a> Sites<'a> {
     /// A path without `/` at its start belongs below the folder of `ServerRoot`.
     pub fn path(&mut self, from: &Word) -> Word {
         if from.text.starts_with('/') {
-            return word(from, crate::value::plain(&from.text));
+            return word(from, crate::value::plain(&usual::clean(&from.text)));
         }
         match last(self.main, "serverroot") {
-            Some(root) => word(from, crate::value::plain(&format!("{}/{}", root.text.trim_end_matches('/'), from.text))),
+            Some(root) => word(from, crate::value::plain(&usual::clean(&format!("{}/{}", root.text, from.text)))),
             None => {
                 let text = format!("nothing says in which folder {} is", from.text);
                 self.wrong(from.at, text, format!("Write the whole path, such as /etc/apache2/{}", from.text));

@@ -341,6 +341,11 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   `GET //evil.example`, jetgate turned `http://10.0.0.5:3000//evil.example/` into `//evil.example/`, which is another host to a browser.
   Redirects of the configuration with a part of the request behind a slash, such as `return 302 /$1`, did the same. Now
   [only an address that the configuration itself begins with `//`](docs/applications.md#redirects-and-cookies) leads to another host.
+- **`<Directory>` in files of Apache:** jetgate left out a section with `*`, `?` or `[...]` below the folder of the site, such as
+  `<Directory "/var/www/*/private">`, and one whose path contains `//`, `/./` or `/../`. Visitors could open what the section closes, and
+  `jetgate check` only showed a note. These sections now [count as in Apache](docs/switching.md#apache), also for `AllowOverride`. A section
+  for a single file did not count either. It now does if the file is there when jetgate reads the configuration. A path that does not begin
+  with a slash now stops the start, and the message says what to write.
 
 ### Building from source
 
@@ -647,6 +652,12 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   name that a client tries. Before, such a line did not count failed attempts.
 - [Apache imports](docs/switching.md#apache) recognise a main file with just `Listen` and `Include`, read included folders
   recursively and report an unmatched pattern unless the line is `IncludeOptional`.
+- An Apache configuration with `RemoteIPHeader` and a rule by address has to
+  [name the servers in front](docs/switching.md#apache) with `RemoteIPInternalProxy`. Without this line, the rule would look at the address of
+  the server in front instead of the visitor. Next to `RemoteIPTrustedProxy`, a rule for private addresses is reported too, because Apache does not
+  accept such addresses from these servers.
+- `<Proxy>` in an [Apache configuration](docs/switching.md#apache) with `Order allow,deny` and no `Allow` line now refuses every request, as in
+  Apache. Before, jetgate ignored this in the `<Proxy>` of a balancer.
 - [Configuration checks](docs/running.md#fail-safe-configuration) keep a file named `check` when `-t` or `-T` follows the command.
   Before, the check could report success for a different file. The same fix keeps the topic in `jetgate help help --help`.
 - `jetgate check` no longer reports that [the country of a client](docs/access.md#countries) is always empty just because

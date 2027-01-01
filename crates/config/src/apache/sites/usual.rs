@@ -1,7 +1,8 @@
 //! What the files say that Apache comes with on Debian, Ubuntu, Red Hat, Fedora and Alpine. Nearly everybody has these lines and has never
 //! thought about them, so a site does not wait for them. What is different without them is said once.
-use super::{Sites, is_in, values};
+use super::{Sites, is_in, last, values};
 use crate::tree::Line;
+use std::path::Path;
 
 /// How the lists of folders look.
 const LOOKS: &str = " indexoptions addicon addiconbytype addiconbyencoding defaulticon adddescription indexstylesheet indexorderdefault \
@@ -28,34 +29,75 @@ fn names_hosts(section: &Line) -> bool {
     section.block.iter().flatten().any(|line| is_one(line) || names_hosts(line))
 }
 
-/// The name of a folder with `*` and `?` as a pattern for its path.
-pub(super) fn as_pattern(wild: &str) -> Option<String> {
+/// A path as Apache compares it: without `//`, `.` and `..`. It looks at no link for that.
+pub(in crate::apache) fn clean(path: &str) -> String {
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => _ = parts.pop(),
+            part => parts.push(part),
+        }
+    }
+    let end = if path.ends_with('/') && !parts.is_empty() { "/" } else { "" };
+    format!("/{}{end}", parts.join("/"))
+}
+
+/// The signs that stand for other ones in the name of a folder.
+pub(in crate::apache) const WILD: [char; 3] = ['*', '?', '['];
+
+/// The name of a folder with these signs as a pattern for its path.
+pub(in crate::apache) fn as_pattern(wild: &str) -> Option<String> {
     let mut out = "^".to_owned();
-    for sign in wild.trim_end_matches('/').chars() {
+    let mut signs = wild.trim_end_matches('/').chars();
+    while let Some(sign) = signs.next() {
         match sign {
             '*' => out.push_str("[^/]*"),
             '?' => out.push_str("[^/]"),
-            '[' => return None,
-            '.' | '+' | '(' | ')' | '{' | '}' | '|' | '^' | '$' | '\\' => out.extend(['\\', sign]),
+            '[' => {
+                let (inner, rest) = signs.as_str().split_once(']')?;
+                let names = inner.trim_start_matches(['!', '^']);
+                let is_plain = names.chars().all(|sign| sign.is_ascii_alphanumeric() || matches!(sign, '-' | '_'));
+                if names.is_empty() || !is_plain || names.starts_with('-') || names.ends_with('-') || inner.len() > names.len() + 1 {
+                    return None;
+                }
+                // No such sign ever stands for a slash.
+                out.push_str(&if inner == names { format!("[{names}]") } else { format!("[^{names}/]") });
+                signs = rest.chars();
+            }
+            '\\' => return None,
+            '.' | '+' | '(' | ')' | '{' | '}' | '|' | '^' | '$' => out.extend(['\\', sign]),
             _ => out.push(sign),
         }
     }
     Some(out + "/")
 }
 
-/// Whether a line in here names a folder that begins like this.
-fn names(lines: &[Line], start: &str) -> bool {
+/// Whether a line in here names a folder that begins like this, or one around it.
+fn names(lines: &[Line], start: &str, base: &str) -> bool {
+    let is_near = |text: &str| {
+        let path = clean(&if text.starts_with('/') { text.to_owned() } else { format!("{base}/{text}") });
+        // What follows such a sign is different for each address.
+        match path.split_once(['%', '$', '*']) {
+            Some((path, _)) => path.contains(start) || start.starts_with(path),
+            None => path.contains(start) || Path::new(start).starts_with(&path),
+        }
+    };
     lines.iter().any(|line| {
         let is_one =
             is_in(" serverroot documentroot virtualdocumentroot virtualscriptalias alias aliasmatch scriptalias userdir ", line.name());
-        is_one && line.words[1..].iter().any(|word| word.text.contains(start)) || names(line.block.as_deref().unwrap_or_default(), start)
+        // The first word of an alias is an address.
+        let first = if line.words.len() == 3 && line.name().contains("alias") { 2 } else { 1 };
+        is_one && line.words.iter().skip(first).any(|word| is_near(&word.text))
+            || names(line.block.as_deref().unwrap_or_default(), start, base)
     })
 }
 
 impl<'a> Sites<'a> {
     /// Whether no site has its files below a folder like `/home/*/public_html`, which Red Hat brings for the pages of its users.
     pub(super) fn is_apart(&self, wild: &str) -> bool {
-        wild.find(['*', '?', '[']).is_some_and(|end| !names(self.main, &wild[..end]))
+        let base = last(self.main, "serverroot").map_or("", |root| &*root.text);
+        wild.find(WILD).is_some_and(|end| !names(self.main, &wild[..end], base))
     }
 
     /// Says what a line of these does here. `false` if it is none, or if it does more than usual.

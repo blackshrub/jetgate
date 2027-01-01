@@ -295,6 +295,9 @@ if the folder can be empty. Keep a path that contains spaces in quotes, as in `I
   `FallbackResource`, `php_value` and `php_flag` are read. The WordPress rules in `.htaccess` work without changes. If PHP runs inside
   Apache (`mod_php`), install PHP-FPM first. In folders with `php_flag engine off` or `RemoveHandler .php`, and in sites with an `index.php`
   but no line for PHP, scripts are refused with status 403, so that nobody sees their source.
+- **Folders:** `<Directory>` counts with `*`, `?` and `[...]` in its name, and the deepest folder has the last word, as in Apache. A path
+  without a slash at its start is a mistake, because Apache then looks in the folder in which somebody started it. As in Apache, rules for the
+  target of a symbolic link do not count for an address that leads through the link. `jetgate check` names sections that no address leads to.
 - **Rules for specific methods:** jetgate reads `<Limit>`, `<LimitExcept>`, `AllowMethods` and `SSLRequireSSL`, including in `.htaccess` files.
   If another directive grants everyone access and makes a `<Limit>` ineffective, jetgate explains how to correct it.
 - **Patterns and shared settings:** `ProxyPassMatch` with a pattern about beginnings, such as `^/(app|api)/(.*)$`, `ProxySet`, and the
@@ -304,8 +307,11 @@ if the folder can be empty. Keep a path that contains spaces in quotes, as in `I
 - **Server status:** a `<Location>` with `SetHandler server-status` shows the [metrics](metrics.md) of jetgate. The access rules around it
   stay. `server-info` answers with 404, because the configuration is not shown to visitors.
 - **Servers in front:** `RemoteIPHeader`, the lists of internal and trusted proxies and `RemoteIPProxyProtocol` become
-  [`trust` and `listen ... proxy`](behind.md). Without a list, Apache accepts the address from every client. jetgate keeps this, and a note
-  recommends naming the servers.
+  [`trust` and `listen ... proxy`](behind.md). Without a list, Apache accepts the address from every client. jetgate accepts it from nobody
+  and uses the address of the connection. If the configuration also has a rule by address, such as `Require ip`, `Require local` or a
+  `RewriteCond` with `%{REMOTE_ADDR}`, jetgate does not start until `RemoteIPInternalProxy` names the servers. Apache ignores private
+  addresses from a `RemoteIPTrustedProxy`, and jetgate has no such distinction. Next to a rule that can match private addresses, jetgate
+  therefore asks for `RemoteIPInternalProxy` and explains what to check first.
 - **Files that can be changed:** `Dav On` opens the folder as a [Shared Drive](drive.md#migrating-from-apache).
 
 Balancers (`balancer://`) are translated if the site has `ProxyPreserveHost On`. Rewrite rules (`RewriteRule`, `RewriteCond`) become steps
