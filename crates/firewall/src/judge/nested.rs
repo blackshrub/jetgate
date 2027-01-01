@@ -161,6 +161,27 @@ pub fn of_base64(s: &[u8]) -> (Vec<Vec<u8>>, bool) {
     (decoded.filter(|text| is_text(text)).collect(), is_token)
 }
 
+/// What programs in Java, JavaScript and others read where a text has letters in the form \u0074\u0068. Nobody writes four of them in a row who could
+/// write the letters.
+pub fn of_escapes(s: &[u8]) -> Option<Vec<u8>> {
+    let letter = |at: usize| match s.get(at..at + 6)? {
+        [b'\\', b'u', b'0', b'0', high, low] => {
+            let digit = |c: u8| char::from(c).to_digit(16).and_then(|n| u8::try_from(n).ok());
+            Some(digit(*high)? << 4 | digit(*low)?).filter(u8::is_ascii)
+        }
+        _ => None,
+    };
+    let first = memchr::memmem::find(s, b"\\u00")?;
+    memchr::memmem::find_iter(&s[first..], b"\\u00").map(|at| first + at).find(|at| (0..4).all(|n| letter(at + 6 * n).is_some()))?;
+    let (mut text, mut at) = (Vec::with_capacity(s.len()), 0);
+    while at < s.len() {
+        let found = letter(at);
+        text.push(found.unwrap_or(s[at]));
+        at += if found.is_some() { 6 } else { 1 };
+    }
+    Some(text)
+}
+
 fn is_text(s: &[u8]) -> bool {
     std::str::from_utf8(s).is_ok_and(|s| !s.bytes().any(|c| c.is_ascii_control() && !matches!(c, b'\t' | b'\r' | b'\n')))
 }
@@ -466,7 +487,16 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{of_form, of_graphql, of_json, of_loose};
+    use super::{of_escapes, of_form, of_graphql, of_json, of_loose};
+
+    #[test]
+    fn reads_letters_that_are_written_as_numbers() {
+        let text = |s: &str| of_escapes(s.as_bytes()).map(|text| String::from_utf8(text).unwrap());
+        assert_eq!(text(r"a=\u0027\u0069\u0064\u0027.b".replace(r"\\", r"\").as_str()).unwrap(), "a='id'.b");
+        // Three in a row are an accent or two, and the others are no letters.
+        assert_eq!(text(r"\u0041\u0042\u0043".replace(r"\\", r"\").as_str()), None);
+        assert_eq!(text(r"\u4f60\u597d\u4f60\u597d".replace(r"\\", r"\").as_str()), None);
+    }
 
     #[test]
     fn takes_a_form_within_a_value_apart() {

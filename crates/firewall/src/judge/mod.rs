@@ -35,13 +35,14 @@ const DEEPEST: u8 = 4;
 const SHORT: usize = 24;
 
 /// What a database of documents reads as a condition and not as the name of a field: `password[$ne]=`. It takes them only in this case.
-const OPERATORS: [&[u8]; 20] = [
+const OPERATORS: [&[u8]; 21] = [
     b"accumulator",
     b"and",
     b"elemMatch",
     b"eq",
     b"exists",
     b"expr",
+    b"func",
     b"function",
     b"gt",
     b"gte",
@@ -479,6 +480,9 @@ fn any_text(text: &[u8], inside: Inside, is_one: &mut dyn FnMut(&[u8], Role) -> 
         let (texts, is_token) = if depth < DEEPEST { nested::of_base64(&text) } else { Default::default() };
         let may_be_file = holds_files && !is_token && !texts.is_empty();
         if is_one(&text, if may_be_file && role == Role::Value { Role::Packed } else { role }) {
+            return true;
+        }
+        if depth < DEEPEST && nested::of_escapes(&text).is_some_and(|text| any_text(&text, deeper, is_one)) {
             return true;
         }
         let deeper = match () {

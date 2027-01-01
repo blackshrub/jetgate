@@ -52,7 +52,8 @@ Most requests contain nothing that resembles an attack, so the engine spends its
 
 The readers also examine what is packed inside a value: JSON, forms, GraphQL and several layers of URL encoding. A value of 16 or more
 characters that is entirely Base64 is decoded, and so are the parts of a login token (JWT) between its dots. The readers then examine the text
-inside. If the decoded bytes are not text, or only a part of the value is Base64, the value is examined as it was sent.
+inside. If the decoded bytes are not text, or only a part of the value is Base64, the value is examined as it was sent. Four or more letters in
+a row that are written as numbers, such as `\u0065\u0076\u0061\u006c`, are also examined as the letters that a program in Java or JavaScript reads there.
 
 Programs send files as Base64 within JSON and XML, such as a script for a repository, a Secret of Kubernetes or something attached to a mail.
 The engine lets these files pass: it does not examine a decoded text of several lines there. In a text of one line, it looks only for what
@@ -110,9 +111,14 @@ and the values of a JSON or XML document.
   an object of Java or .NET in a body, which runs when an application opens it. The engine also refuses an upload if the name of the file is that
   of a program, such as `shell.php`, is `web.config`, or leads out of its folder, such as `../../a.txt`. A tag, a command or a template in the name
   of an uploaded file, such as `$(id).jpg`, is refused.
-- **Uploaded files:** the engine reads the first 16 KB of each one. It refuses a drawing (SVG) with a script, PHP code behind a name such as
-  `shell.php.jpg`, a ZIP archive whose first file leads out of its folder, and a DjVu picture with a command. All other files pass, also HTML
-  pages. Do not store uploads in a folder where the server runs programs.
+- **Uploaded files:** the engine reads the first 16 KB of each one. It refuses a drawing (SVG) with a script, a picture with PHP code, PHP code
+  behind a name such as `shell.php.jpg`, a ZIP archive whose first file leads out of its folder, and a DjVu picture with a command. It also
+  refuses an XML document that loads `/etc/passwd` or an address through an entity, a style sheet (XSLT) that calls Java, and an SQL dump that
+  reads files or starts programs. All other files pass, also HTML pages. Do not store uploads in a folder where the server runs programs.
+- **Steps in an address:** the engine refuses `/a/../b`, `/a/..;/b`, `/a/..%2Fb`, `/a/%2e%2e/b` and `/images../b`, and the folders `WEB-INF` and
+  `META-INF`. Ordinary links do not contain them. If a program of yours sends such addresses on purpose,
+  write `SecRuleRemoveById 202045` into a [rule file](#custom-rules-and-exceptions).
+- **Logins:** the engine reads the user name of `Authorization: Basic` like a field of a form.
 - **Pages for administrators:** with the engine, `/actuator/env`, `/actuator/heapdump` and `/debug/pprof/heap` receive status 403, and so do the
   pages beside them that show the settings or the memory of an application. `/actuator/health` and `/actuator/prometheus` pass. If you open the
   others from outside, protect them with a [login](access.md) and write `SecRuleRemoveById 202014` into a

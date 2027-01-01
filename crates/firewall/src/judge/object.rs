@@ -114,6 +114,37 @@ pub fn takes_hold(s: &[u8]) -> bool {
     }) || has_object(s)
         || uses_server(s)
         || runs_ruby(s)
+        || orders_driver(s)
+        || runs_groovy(s)
+}
+
+/// The address of a database with an order for its driver, which runs or fetches something as soon as somebody tests the connection:
+/// `jdbc:h2:mem:a;INIT=CREATE ALIAS …`, `jdbc:db2://a/b:clientRerouteServerListJNDIName=ldap://…`
+fn orders_driver(s: &[u8]) -> bool {
+    const ORDERS: [&[u8]; 12] = [
+        b";init=",
+        b"autodeserialize=",
+        b"interceptors=",
+        b"socketfactoryarg=",
+        b"jndiname=",
+        b"loggerfile=",
+        b"allowloadlocalinfile=",
+        b"allowurlinlocalinfile=",
+        b"ldap://",
+        b"ldaps://",
+        b"rmi://",
+        b"dns://",
+    ];
+    places(s, b"jdbc:").next().is_some_and(|at| {
+        let rest = s[at..at + (s.len() - at).min(4096)].to_ascii_lowercase();
+        ORDERS.iter().any(|order| memchr::memmem::find(&rest, order).is_some())
+    })
+}
+
+/// `'id'.execute()`, with which Groovy starts a program, and the marks that fetch a library while it only reads the text
+fn runs_groovy(s: &[u8]) -> bool {
+    places(s, b".execute()").any(|at| matches!(s[..at].trim_ascii_end().last(), Some(b'\'' | b'"')))
+        || [&b"@Grab("[..], b"@GrabConfig(", b"@GrabResolver(", b"@ASTTest("].iter().any(|mark| memchr::memmem::find(s, mark).is_some())
 }
 
 /// The rest of a name that begins a report: `org.hibernate.HibernateException: could not execute statement`
@@ -159,8 +190,27 @@ pub fn is_packed(s: &[u8]) -> bool {
         [0xac, 0xed, 0, 5, ..] => !is_own(s),
         [b'r', b'O', b'0', b'A', b'B', b'Q' | b'X' | b'c'..=b'z', ..] => !is_own(&plain(s)),
         [b'A', b'A', b'E', b'A', b'A', b'A', b'D', b'/' | b'_', b'/' | b'_', b'/' | b'_', ..] => true,
+        [b'/', b'w', b'E', ..] => is_bad_state(&plain(s)),
         _ => false,
     }
+}
+
+/// The state of a page of .NET, which the browser sends back, with a class that starts a program when somebody reads it
+fn is_bad_state(state: &[u8]) -> bool {
+    const CLASSES: [&[u8]; 11] = [
+        b"SortedSet`1",
+        b"System.Diagnostics.Process",
+        b"ObjectDataProvider",
+        b"TextFormattingRunProperties",
+        b"ActivitySurrogate",
+        b"AxHost+State",
+        b"WindowsIdentity",
+        b"ClaimsPrincipal",
+        b"SessionSecurityToken",
+        b"RolePrincipal",
+        b"PSObject",
+    ];
+    CLASSES.iter().any(|class| memchr::memmem::find(state, class).is_some())
 }
 
 /// Objects as PHP, Python and Ruby write them down: `O:8:"Name":1:{`, also in base64.
@@ -382,7 +432,13 @@ fn runs_ruby(s: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_class, takes_hold};
+    use super::{is_class, is_packed, takes_hold};
+
+    #[test]
+    fn reads_the_state_of_a_page() {
+        assert!(is_packed(b"/wEyXVN5c3RlbS5Db2xsZWN0aW9ucy5HZW5lcmljLlNvcnRlZFNldGAxW1tTeXN0ZW0uU3RyaW5nXV0="));
+        assert!(!is_packed(b"/wEPDwUKLTExNjg0MzMzNmRkV3bm8k9Zc1m0a1cC2ZV1mGf0b0E="));
+    }
 
     #[test]
     fn finds_what_takes_hold_of_a_program() {
@@ -393,6 +449,13 @@ mod tests {
             "gAWVHQAAAAAAAACMBXBvc2l4lIwGc3lzdGVtlJOUjAJpZJSFlFKULg==",
             "gAJjX19idWlsdGluX18KZXZhbApxAFgBAAAAMXEBhXECUnEDLg==",
             "gASVHQAAAAAAAACMCGJ1aWx0aW5zlIwEZXZhbJSTlIwBMZSFlFKULg==",
+            // Drivers of databases and Groovy
+            "jdbc:h2:mem:a;MODE=MSSQLServer;INIT=CREATE ALIAS B AS 'c'",
+            "jdbc:db2://127.0.0.1:50000/BLUDB:clientRerouteServerListJNDIName=ldap://a.example:1389;",
+            "jdbc:oracle:thin:@ldap://a.example:1389/test",
+            "jdbc:mysql://a.example/b?autoDeserialize=true",
+            "throw new Exception('id'.execute().text);",
+            "@GrabConfig(disableChecksums=true)\n@GrabResolver(name='a', root='http://a.example')",
             // Java
             "java.lang.Runtime.getRuntime().exec('id')",
             "T(java.lang.Runtime)",

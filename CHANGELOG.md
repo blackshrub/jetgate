@@ -310,7 +310,14 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Names of uploaded files:** the engine refuses a file whose [name leads out of its folder](docs/firewall.md#what-is-checked), such as
   `../../a.txt`, a program behind a name such as `a.asp;.jpg`, and a command as a name, such as `$(id).jpg`.
 - **Content of uploaded files:** the engine refuses [a drawing with a script, hidden PHP code and a ZIP archive](docs/firewall.md#what-is-checked)
-  whose first file leads out of its folder.
+  whose first file leads out of its folder. It also refuses a picture with PHP code, an XML document that loads a file of the server, a style
+  sheet that calls Java, and an SQL dump that reads files or starts programs.
+- **Steps in an address:** the engine refuses [addresses such as `/a/../b`, `/a/..;/b` and `/images../b`](docs/firewall.md#what-is-checked),
+  which ordinary links do not contain.
+- **User names of logins:** the engine reads [the name in `Authorization: Basic`](docs/firewall.md#what-is-checked) like a field of a form.
+- **Known holes:** the engine finds more attacks on holes of the last ten years, for example orders for the driver of a database
+  (`jdbc:h2:mem:a;INIT=…`), programs in Groovy, [text written as `\u0065\u0076\u0061\u006c`](docs/firewall.md#how-the-engine-decides) and the state of a page of
+  ASP.NET with an object that starts a program.
 - **Pages for administrators:** the engine refuses [`/actuator/env`, `/actuator/heapdump`, `/debug/pprof/heap`](docs/firewall.md#what-is-checked)
   and similar pages, which show the settings or the memory of an application.
 - **Fewer requests with an error:** the engine accepts [a `Content-Type` that is sent twice](docs/firewall.md#what-is-checked) for JSON, plain text and

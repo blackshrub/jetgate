@@ -895,6 +895,14 @@ pub fn in_template(s: &[u8]) -> bool {
     if memmem::find(s, b"${").is_some() && (asks_for_address(s) || memmem::find(s, b"${::-").is_some()) {
         return true;
     }
+    // $\A{1+1}, which a filter for messages takes for ${1+1}
+    if places(s, b"$\\").any(|at| {
+        let name = &s[at + 2..];
+        let name = name.strip_prefix(b"\\").unwrap_or(name);
+        matches!(name, [letter, b'{', ..] if letter.is_ascii_alphabetic())
+    }) {
+        return true;
+    }
     // <%@ page import="java.io.*" %>
     let is_directive = |s: &[u8]| {
         among(
@@ -1237,8 +1245,27 @@ fn ends_php(s: &[u8]) -> bool {
             && memchr(b')', &rest[end..])
                 .is_some_and(|close| matches!(rest[end + close + 1..].trim_ascii_start().first(), None | Some(b';' | b'/' | b'#')))
     };
+    // ');echo 'a'.md5('b');//
+    let goes_on = || {
+        let Some(at) = s.iter().take(64).position(|c| matches!(c, b'\'' | b'"')) else { return false };
+        let Some(rest) = s[at + 1..].trim_ascii_start().strip_prefix(b")") else { return false };
+        let Some(rest) = rest.trim_ascii_start().strip_prefix(b";") else { return false };
+        let code = rest.trim_ascii();
+        code.strip_suffix(b"//").or_else(|| code.strip_suffix(b"#")).or_else(|| code.strip_suffix(b"/*")).is_some_and(|code| {
+            code.trim_ascii_end().ends_with(b";") && code.iter().any(|c| matches!(c, b'(' | b'\'' | b'"' | b'`' | b'$'))
+        })
+    };
+    // echo md5("a"); is a whole program, and no sentence.
+    let writes = || {
+        let Some(rest) = s.trim_ascii().strip_prefix(b"echo").or_else(|| s.trim_ascii().strip_prefix(b"print")) else { return false };
+        let call = rest.trim_ascii_start();
+        let name = call.iter().take_while(|c| is_name(**c)).count();
+        call.len() < rest.len() && name > 1 && call[name..].starts_with(b"(") && call.ends_with(b");")
+    };
     is_statement(0)
+        || writes()
         || effort::tries(memchr::memchr_iter(b';', s)).any(|at| is_statement(at + 1))
+        || goes_on()
         || places(s, b"$GLOBALS[").next().is_some()
 }
 
@@ -1469,6 +1496,9 @@ mod tests {
             [before.as_bytes(), &b"(".repeat(5000), inside.as_bytes(), &b")".repeat(5000), after.as_bytes()].concat()
         };
         assert!(in_template(&deep("{{", "7*7", "}}")) && in_php(&deep("system", "'id'", ";")) && runs(&deep("alert", "1", ""), Kind::Page));
+        assert!(in_template(b"$\\A{3*3333}") && in_template(b"$\\\\A{3*3333}") && !in_template(b"C$\\a b{1}"));
+        assert!(in_php(b"cats');echo 'a'.md5('b');//") && !in_php(b"(see 'a'); then b //"));
+        assert!(in_php(b"echo md5(\"a\");") && !in_php(b"echo (a);") && !in_php(b"echo of the past (2);"));
         assert!(!in_template(&deep("{{", "price", "}}")) && !runs(&deep("a note ", "see below", ""), Kind::Page));
     }
 

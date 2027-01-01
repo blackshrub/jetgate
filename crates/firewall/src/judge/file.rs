@@ -281,6 +281,10 @@ fn climbs_to_server(path: &[u8]) -> bool {
         if climbs && rest.starts_with(PROGRAM_FILES) {
             return true;
         }
+        // Three steps and more up to a folder that everybody may write to
+        if climbs && path[..at].ends_with(b"../../../") && (rest.starts_with(b"tmp/") || rest.starts_with(b"dev/shm/")) {
+            return true;
+        }
         let rest = &rest
             [..rest.iter().take(256).take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'/' | b'~')).count()];
         let name = &rest[rest.iter().rposition(|c| *c == b'/').map_or(0, |n| n + 1)..];
@@ -299,7 +303,22 @@ fn climbs_to_server(path: &[u8]) -> bool {
             || climbs && is_system()
             || climbs && is_among(&PROGRAMS, ending) && is_kept(stem)
             || is_among(
-                &["access_log", "error_log", "passwd", "shadow", "id_rsa", "authorized_keys", "known_hosts", "dockerfile", "makefile"],
+                &[
+                    "access_log",
+                    "error_log",
+                    "passwd",
+                    "shadow",
+                    "id_rsa",
+                    "authorized_keys",
+                    "known_hosts",
+                    "dockerfile",
+                    "makefile",
+                    "web.xml",
+                    "server.xml",
+                    "struts.xml",
+                    "local.xml",
+                    "applicationcontext.xml",
+                ],
                 name,
             )
     })
@@ -580,6 +599,7 @@ mod tests {
             "/../a",
             "../logs/access_log",
             "../../config.php",
+            "../../web.xml",
             "../php/php.ini",
             "x/../../.env",
             "..\\..\\web.config",

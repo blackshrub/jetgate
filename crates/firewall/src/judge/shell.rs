@@ -299,6 +299,16 @@ fn runs_somehow(s: &[u8], is_strict: bool) -> bool {
     if is_only_file(s) || is_told(s) || builds(s) {
         return false;
     }
+    // $(id 2>&1) in a form that nobody escaped: the text ends where the next field begins.
+    if let Some(cut) = s.trim_ascii_end().strip_suffix(b"2>") {
+        let open =
+            memmem::rfind(cut, b"$(").map(|at| (at + 2, &b")"[..])).or_else(|| memchr::memrchr(b'`', cut).map(|at| (at + 1, &b"`"[..])));
+        if let Some((at, close)) = open
+            && in_any_place(&[&s[..at], cut[at..].trim_ascii_end(), close].concat(), names::of_unix, is_strict)
+        {
+            return true;
+        }
+    }
     // Some programs make a new line of a return.
     if memchr::memchr_iter(b'\r', s).any(|at| s.get(at + 1).is_some_and(|next| *next != b'\n'))
         && in_any_place(&s.iter().map(|c| if *c == b'\r' { b'\n' } else { *c }).collect::<Vec<_>>(), names::of_unix, is_strict)

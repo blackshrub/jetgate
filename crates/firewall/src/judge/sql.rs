@@ -197,13 +197,13 @@ const VALUES: [&str; 9] = [
 
 /// Whether a database would do something else because of `s`.
 pub fn runs(s: &[u8]) -> bool {
-    tries_operators(s) || weighs_numbers(s) || !is_told(s) && runs_somehow(s, false)
+    tries_operators(s) || weighs_numbers(s) || measures(s) || !is_told(s) && runs_somehow(s, false)
 }
 
 /// Whether that is so without a doubt: it is a statement of its own, or has comments between its words, as no language for filters has them. This does
 /// not depend on what else stands in the text, so nobody can hide a statement between ordinary words.
 pub fn surely_runs(s: &[u8]) -> bool {
-    sets_columns(s) || tries_operators(s) || weighs_numbers(s) || may_be_sure(s) && runs_somehow(s, true)
+    sets_columns(s) || tries_operators(s) || weighs_numbers(s) || measures(s) || may_be_sure(s) && runs_somehow(s, true)
 }
 
 /// Whether a short text has nothing but quotes, numbers and operators, the first of them right behind the first quote: `'oR'2'LiKE'2`, `")^("`,
@@ -228,6 +228,30 @@ fn tries_operators(s: &[u8]) -> bool {
     (is_joined && behind != [*quote] || is_compared)
         && s.iter().all(|c| c.is_ascii_alphanumeric() || b"'\"()=^|&<>-#*/+ ".contains(c))
         && s.split(|c| !c.is_ascii_alphabetic()).all(is_known)
+}
+
+/// Whether the text has what only somebody writes who reads a database letter by letter or through its errors, or who goes on behind the end of a name:
+/// `ascii(substr(…`, `updatexml(1,concat(0x7e,…`, `'||case when …`, `a" cross join (select …`
+fn measures(s: &[u8]) -> bool {
+    const ALONE: [&[u8]; 8] = [
+        b"ascii(substr",
+        b"ascii(mid(",
+        b"ord(substr",
+        b"ord(mid(",
+        b"updatexml(1,concat(",
+        b"updatexml(0,concat(",
+        b"extractvalue(1,concat(",
+        b"extractvalue(0,concat(",
+    ];
+    const BEHIND_QUOTE: [&[u8]; 4] = [b"||casewhen", b"||(casewhen", b"crossjoin(select", b"leftjoin(select"];
+    if memchr::memchr(b'(', s).is_none() && memmem::find(s, b"||").is_none() {
+        return false;
+    }
+    let dense: Vec<u8> = s.iter().filter(|c| !c.is_ascii_whitespace()).map(u8::to_ascii_lowercase).collect();
+    ALONE.iter().any(|order| memmem::find(&dense, order).is_some())
+        || BEHIND_QUOTE
+            .iter()
+            .any(|order| memmem::find_iter(&dense, order).any(|at| matches!(dense[..at].last(), Some(b'\'' | b'"' | b'`'))))
 }
 
 /// Whether these are words of a person: "12 Union Select Road", a column without a table, and "if a < b and c > d then 1=1", which no query can go on
@@ -1581,6 +1605,10 @@ mod tests {
             "if 1=1 then 1=1; drop table a",
             "'oR'2",
             "'oR'2'LiKE'2",
+            "a\" CROSS JOIN (SELECT CURRENT_DATE AS day, 0 AS b) \"z",
+            "slug:['||CASE WHEN 1=1 THEN 0 ELSE EXP(710) END||',a]",
+            "form[7790000+ASCII(SUBSTRING(VERSION(),1,1))]",
+            "s:49:\"0&&updatexml(1,concat(0x7e,(database())),1)",
             "\"^\"",
             "'^''-- 2",
             "\")^(\"",
