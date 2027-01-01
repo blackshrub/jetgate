@@ -85,6 +85,9 @@ groups:
 
 ## Reference
 
+`jetgate_requests_total` counts event streams. The request duration histogram excludes application responses with the media type
+`text/event-stream`, including `text/event-stream; charset=utf-8`. It includes responses with other types such as `text/event-stream-log`.
+
 | Name | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `jetgate_info` | gauge | `version` | Version of the server. |

@@ -138,6 +138,33 @@ fn every_request_is_counted_once() {
     assert!(all.get("process_open_fds").is_none_or(|&number| (10.0..1000.0).contains(&number)), "{all:#?}");
 }
 
+#[test]
+fn request_duration_includes_event_logs_but_not_event_streams() {
+    let origin = Origin::new(|head, _, stream| {
+        let kind = match target(head) {
+            "/events" => "Text/Event-Stream ; charset=utf-8",
+            "/log" => "text/event-stream-log",
+            _ => "text/plain",
+        };
+        reply(stream, 200, &format!("Content-Type: {kind}\r\n"), b"data: hello\n\n");
+    });
+    let server = Server::with(&config(&format!("rules off\napp http://{}", origin.address)), &[]);
+    // On the same connection, the server has counted each answer before it reads the next request.
+    let mut stream = BufReader::new(server.connect());
+    let mut get = |path: &str| {
+        stream.get_mut().write_all(request(path, "").as_bytes()).unwrap();
+        next_answer(&mut stream)
+    };
+    for path in ["/plain", "/log", "/events"] {
+        assert_eq!(get(path).0, 200, "{path}");
+    }
+    let (status, body) = get("/numbers");
+    assert_eq!(status, 200);
+    let all = read(std::str::from_utf8(&body).unwrap());
+    assert_eq!(all["jetgate_requests_total{site=\"example.org\",protocol=\"HTTP/1.1\",code=\"200\"}"], 3.0);
+    assert_eq!(all["jetgate_request_duration_seconds_count{site=\"example.org\"}"], 2.0);
+}
+
 /// What kind of number belongs to a name, which labels it has, and what it says.
 type Said = BTreeMap<String, (String, BTreeSet<String>, String)>;
 

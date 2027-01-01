@@ -534,6 +534,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   send. It could name a different encoding when the client accepted several.
 - The [compression exception for event streams](docs/compression.md#content-types) now matches the full media type.
   It no longer excludes other text types whose names start with `text/event-stream`.
+- Responses with a media type such as `text/event-stream-log` now appear in the [request duration histogram](docs/metrics.md#reference)
+  and follow the usual [buffering settings](docs/applications.md#slow-clients). jetgate previously treated them as event streams.
 - jetgate now honors `Cache-Control: no-transform` in a request when it chooses whether to
   [compress an application response](docs/compression.md#selection-of-the-method), including a response from the cache.
 - [`metrics short`](docs/metrics.md#short-form) now counts each busy HTTP/2 or HTTP/3 connection once. Several requests on one

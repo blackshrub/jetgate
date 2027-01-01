@@ -2280,7 +2280,7 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], retry_since:
 
 /// Whether an answer of this type brings one event after the other.
 fn is_events(kind: &[u8]) -> bool {
-    kind.get(..EVENTS.len()).is_some_and(|start| start.eq_ignore_ascii_case(EVENTS))
+    config::types::bare(kind).eq_ignore_ascii_case(EVENTS)
 }
 
 /// Whether a page for errors is shown in place of this answer.
