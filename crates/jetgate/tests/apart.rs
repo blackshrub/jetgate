@@ -4,7 +4,7 @@ mod common;
 use common::{logins::*, origin::*, *};
 use std::{
     io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpStream},
 };
 
 /// Says what it was told, and what it was asked for.
@@ -181,7 +181,7 @@ fn a_page_for_a_login_that_jetgate_has_written_is_for_nobody_else() {
 #[test]
 fn sites_at_different_addresses_have_pages_of_their_own() {
     let origin = teller("");
-    let (app, inner) = (origin.address, TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap());
+    let (app, inner) = (origin.address, free());
     for key in ["", "cache-key {host}{uri}", "cache-key {header.host}{uri}"] {
         let lines = |role: &str| format!("rules off\nheader X-Cache {{cache}}\ncache 10m\napp {app}\n{key}\napp-header X-Role {role}");
         let config = format!(

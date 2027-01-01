@@ -26,6 +26,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// An address that nobody else uses. A free port of 127.0.0.1 may belong to another program by the time that the server wants it.
+pub fn free() -> SocketAddr {
+    static COUNT: AtomicU32 = AtomicU32::new(1);
+    let [.., high, low] = process::id().to_be_bytes();
+    SocketAddr::from(([127, high | 128, low, COUNT.fetch_add(1, Ordering::Relaxed) as u8], 8080))
+}
+
 /// Whether nobody listens there. A listener just to try it would live on for a moment in each program that another test starts at the same
 /// time, and the address would be taken.
 pub fn is_free(address: impl ToSocketAddrs) -> bool {

@@ -1335,7 +1335,7 @@ fn a_set_in_one_place_leaves_the_map_to_all_others() {
     let wanted = ["one.test/ <usual>", "one.test/special <special>", "one.test/name/of-it <of-it>", "two.test/special <usual>"];
     let has_all = || fs::read_to_string(&log).is_ok_and(|text| wanted.iter().all(|line| text.contains(&format!("seen {line}\n"))));
     let start = std::time::Instant::now();
-    while !has_all() && start.elapsed().as_secs() < 5 {
+    while !has_all() && start.elapsed() < PATIENCE {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(has_all(), "{}", fs::read_to_string(&log).unwrap_or_default());

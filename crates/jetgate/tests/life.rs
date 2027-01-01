@@ -29,6 +29,12 @@ fn site(word: &str, application: &Application) -> String {
     )
 }
 
+/// How many requests of a test stand in this log. Some tools look for web servers on a machine and ask every port. They do not know the name of
+/// the site, so their lines say 421.
+fn lines(log: &str) -> usize {
+    log.lines().filter(|line| !line.contains("\" 421 ")).count()
+}
+
 fn visit(server: &Server) -> (TcpStream, BufReader<TcpStream>) {
     let stream = server.connect();
     (stream.try_clone().unwrap(), BufReader::new(stream))
@@ -143,13 +149,6 @@ fn its_number_never_goes_into_the_file_of_somebody_else() {
     assert!(server.change(&site("three", &application)).0 && !number.exists());
 }
 
-/// An address that nobody else uses.
-fn free() -> SocketAddr {
-    static COUNT: AtomicUsize = AtomicUsize::new(1);
-    let [.., high, low] = std::process::id().to_be_bytes();
-    SocketAddr::from(([127, high | 128, low, COUNT.fetch_add(1, Relaxed) as u8], 8080))
-}
-
 #[test]
 fn doors_open_and_close() {
     let (first, second) = (free(), free());
@@ -226,10 +225,10 @@ fn nobody_notices_many_changes() {
     // Every request is in the log once.
     let wanted = answered.load(Relaxed);
     let start = Instant::now();
-    while fs::read_to_string(server.folder.join("access.log")).unwrap().lines().count() < wanted && start.elapsed().as_secs() < 5 {
+    while lines(&fs::read_to_string(server.folder.join("access.log")).unwrap()) < wanted && start.elapsed() < PATIENCE {
         thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(fs::read_to_string(server.folder.join("access.log")).unwrap().lines().count(), wanted);
+    assert_eq!(lines(&fs::read_to_string(server.folder.join("access.log")).unwrap()), wanted);
 }
 
 /// Has the others stop, also when a test fails.
@@ -272,14 +271,14 @@ fn every_format_goes_on_in_the_new_log() {
     assert_eq!(server.get("/new").0, 200);
     assert!(server.say("reopen").0);
     has(&fs::read_to_string(path).unwrap(), &["A /new", "B /new"]);
-    assert!(fs::read(before).unwrap().is_empty());
+    assert!(!fs::read_to_string(before).unwrap().contains("/new"));
 }
 
 #[test]
 fn logs_go_on_in_a_new_file() {
     let application = Application::start();
     let server = Server::with(&site("one", &application), &[]);
-    let read = |name: &str| fs::read_to_string(server.folder.join(name)).unwrap_or_default().lines().count();
+    let read = |name: &str| lines(&fs::read_to_string(server.folder.join(name)).unwrap_or_default());
     for word in ["reopen", "USR1"] {
         (0..5).for_each(|_| assert_eq!(server.get("/").0, 200));
         fs::rename(server.folder.join("access.log"), server.folder.join("old.log")).unwrap();
@@ -289,15 +288,15 @@ fn logs_go_on_in_a_new_file() {
         } else {
             server.signal(libc::SIGUSR1);
             let start = Instant::now();
-            while !server.folder.join("access.log").exists() && start.elapsed().as_secs() < 5 {
+            while !server.folder.join("access.log").exists() && start.elapsed() < PATIENCE {
                 thread::sleep(Duration::from_millis(1));
             }
         }
         // Nobody writes to the old file any more, and nothing is missing in it.
         assert_eq!(read("old.log"), 5);
         assert_eq!(server.get("/new").0, 200);
-        let lines = server.written("access.log", "/new");
-        assert_eq!(lines.lines().count(), 1, "{lines}");
+        let new = server.written("access.log", "/new");
+        assert_eq!(lines(&new), 1, "{new}");
         assert_eq!(read("old.log"), 5);
         fs::remove_file(server.folder.join("access.log")).unwrap();
         assert!(server.say("reopen").0);
@@ -316,9 +315,9 @@ fn wait_for_lost(server: &Server, number: usize) {
 #[test]
 fn a_full_disk_costs_lines_but_no_answers() {
     // Each write there fails as on a full disk.
-    let server = Server::answering("log /dev/full\nrespond 200 hello\n/numbers {\nlog off\nmetrics\n}", None);
+    let server = Server::answering("respond 200 hello\n/log {\nlog /dev/full\n}\n/numbers {\nmetrics\n}", None);
     for lost in [5, 10] {
-        (0..5).for_each(|_| assert_eq!(server.get("/").0, 200));
+        (0..5).for_each(|_| assert_eq!(server.get("/log").0, 200));
         wait_for_lost(&server, lost);
     }
     let said = server.log.lock().unwrap().clone();
@@ -330,7 +329,7 @@ fn a_full_disk_costs_lines_but_no_answers() {
 fn a_log_goes_on_with_a_new_line_when_there_is_room_again() {
     // SAFETY: nobody else here waits for this signal. It comes with the limit below, and would end the server.
     unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
-    let server = Server::answering("log access.log\nrespond 200 hello\n/numbers {\nlog off\nmetrics\n}", None);
+    let server = Server::answering("respond 200 hello\n/log/* {\nlog access.log\n}\n/numbers {\nmetrics\n}", None);
     // A limit for the size of files cuts off a line as a full disk does.
     let room = |bytes| {
         let limit = libc::rlimit { rlim_cur: bytes, rlim_max: libc::RLIM_INFINITY };
@@ -338,28 +337,28 @@ fn a_log_goes_on_with_a_new_line_when_there_is_room_again() {
         assert_eq!(unsafe { libc::prlimit(server.first() as i32, libc::RLIMIT_FSIZE, &limit, ptr::null_mut()) }, 0);
     };
     let ask = |target: &str| assert_eq!(server.get(target).0, 200);
-    ask("/first");
-    let first = server.written("access.log", "/first");
+    ask("/log/first");
+    let first = server.written("access.log", "/log/first");
     room(first.len() as u64 + 20);
-    ask("/cut");
+    ask("/log/cut");
     wait_for_lost(&server, 1);
-    (0..5).for_each(|_| ask("/lost"));
+    (0..5).for_each(|_| ask("/log/lost"));
     wait_for_lost(&server, 6);
     room(libc::RLIM_INFINITY);
-    ask("/last");
-    let all = server.written("access.log", "/last");
+    ask("/log/last");
+    let all = server.written("access.log", "/log/last");
     let lines: Vec<_> = all.strip_prefix(&first).unwrap().split('\n').collect();
     assert!(matches!(lines[..], [cut, last, ""] if cut.len() == 20 && last.starts_with("127.0.0.1 ")), "{all}");
     assert!(server.logged("access.log is written again. Lines lost: 6\n"));
 
     // Nothing has to be ended in a file that somebody has emptied.
     room(all.len() as u64 + 20);
-    ask("/cut");
+    ask("/log/cut");
     wait_for_lost(&server, 7);
     fs::write(server.folder.join("access.log"), "").unwrap();
     room(libc::RLIM_INFINITY);
-    ask("/new");
-    let new = server.written("access.log", "/new");
+    ask("/log/new");
+    let new = server.written("access.log", "/log/new");
     assert!(new.starts_with("127.0.0.1 ") && new.lines().count() == 1, "{new}");
     assert!(server.logged("access.log is written again. Lines lost: 1\n"));
     let said = server.log.lock().unwrap().clone();
@@ -439,7 +438,7 @@ fn it_ends_when_everybody_has_an_answer() {
         assert!(ending.elapsed() < Duration::from_secs(4), "{how}: {:?}", ending.elapsed());
         assert!(!server.folder.join("number").exists() && !door.exists());
         // The last lines are in the log too.
-        assert_eq!(server.written("access.log", &held).lines().count(), 2);
+        assert_eq!(lines(&server.written("access.log", &held)), 2);
         assert!(server.logged("ending, because "));
     }
 }
