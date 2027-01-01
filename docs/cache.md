@@ -43,6 +43,7 @@ For example, if only gzip is stored and the client accepts gzip and Zstandard, b
 
 A hit on any worker resets the `idle` timer for that response. For example, with `cache-store pictures 1GB idle 1m`,
 an image requested every 40 seconds stays in use even when different workers answer.
+When the cache needs space, it skips pages that are still being sent. Skipping a page leaves its last request time unchanged.
 The response still expires at its original freshness limit.
 
 To determine how long a response stays fresh, jetgate uses the first available setting in this list.

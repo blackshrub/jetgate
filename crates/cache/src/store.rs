@@ -305,10 +305,10 @@ impl Part {
     }
 
     /// The page that should go first. The lock is free now and then while many pages are put in order.
-    fn oldest(&self, regular: bool, now: u64) -> Option<(u64, Id)> {
+    fn oldest(&self, regular: bool) -> Option<(u64, Id)> {
         let mut after = None;
         loop {
-            match self.write().oldest(regular, now, &mut after) {
+            match self.write().oldest(regular, &mut after) {
                 Oldest::Page(used, id) => return Some((used, id)),
                 Oldest::Nothing => return None,
                 Oldest::NotSorted => {}
@@ -418,7 +418,7 @@ impl Inner {
     }
 
     /// Pushes out old pages until there is room. None: what is left is in use, or not enough.
-    pub fn make_room(&self, bytes: u64, now: u64) -> Option<Room> {
+    pub fn make_room(&self, bytes: u64, _now: u64) -> Option<Room> {
         loop {
             if let Some(room) = self.budget.take(bytes) {
                 return Some(room);
@@ -426,17 +426,17 @@ impl Inner {
             // Newcomers have a tenth of the store. So a robot that reads every page once cannot push out the regulars.
             let limit = self.budget.limit();
             let crowded = self.budget.newcomers.load(Relaxed) > limit / 10;
-            if bytes > limit || !(self.push_out(!crowded, now) || self.push_out(crowded, now)) {
+            if bytes > limit || !(self.push_out(!crowded) || self.push_out(crowded)) {
                 return None;
             }
         }
     }
 
     /// False: there is no page of this kind that could go.
-    fn push_out(&self, regular: bool, now: u64) -> bool {
+    fn push_out(&self, regular: bool) -> bool {
         let start = self.hand.fetch_add(1, Relaxed);
         let parts = (0..self.parts.len()).map(|step| &self.parts[start.wrapping_add(step) & (self.parts.len() - 1)]);
-        let found = parts.filter_map(|part| Some((part.oldest(regular, now)?, part))).take(SAMPLES);
+        let found = parts.filter_map(|part| Some((part.oldest(regular)?, part))).take(SAMPLES);
         let Some(((_, id), part)) = found.min_by_key(|((used, _), _)| *used) else { return false };
         let gone = part.write().push_out(id);
         // If another thread was faster, there may be room now.
@@ -531,6 +531,23 @@ mod tests {
         let store = Store::new(1 << 20, Duration::from_secs(60));
         assert!(!store.takes(18_428_747_250_222_997_528));
         assert!(!store.takes(u64::MAX));
+    }
+
+    #[test]
+    fn looking_for_space_does_not_restart_the_idle_timer() {
+        let (limit, now) = (1 << 20, 1000);
+        let store = Store::new(limit, Duration::from_millis(500));
+        let settings = Arc::new(Settings::default());
+        let ask = Ask { method: "GET", key: b"/", head: b""[..].into(), settings: &settings };
+        let mut fill = store.pass(&ask, now);
+        assert!(fill.head(200, b"Cache-Control: max-age=60\r\n", now));
+        let page = fill.commit(now).unwrap();
+        assert!(store.room(limit, now + 400).is_none());
+        drop(page);
+        store.sweep(now + 500);
+        assert_eq!(store.numbers().pages, 1);
+        store.sweep(now + 501);
+        assert_eq!(store.numbers().pages, 0);
     }
 
     #[test]

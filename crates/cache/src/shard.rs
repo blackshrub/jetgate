@@ -225,7 +225,7 @@ impl Shard {
         }
     }
 
-    pub fn oldest(&mut self, regular: bool, now: u64, after: &mut Option<Place>) -> Oldest {
+    pub fn oldest(&mut self, regular: bool, after: &mut Option<Place>) -> Oldest {
         let mut best: Option<(u64, Id)> = None;
         for _ in 0..STEPS {
             let order = &self.order[usize::from(regular)];
@@ -236,17 +236,17 @@ impl Shard {
             let Some(&(queued, key, form)) = first else { return Oldest::Nothing };
             let Some(page) = self.page((key, form)) else { return Oldest::Nothing };
             let (busy, stays) = (page.busy(), regular || !page.again.load(Relaxed));
-            let used = if busy { now } else { page.stored.last_use() }.max(queued);
-            if used == queued && stays {
-                if !busy {
-                    return Oldest::Page(used, (key, form));
-                }
-                // Other pages of the same age may be free. Resume after this one even across lock breaks.
+            if busy && stays {
+                // Resume after it across lock breaks. Looking for space is not a hit on the page.
                 *after = Some((queued, key, form));
                 continue;
             }
+            let used = page.stored.last_use();
+            if used == queued && stays {
+                return Oldest::Page(used, (key, form));
+            }
             self.requeue((key, form), used);
-            if stays && !busy && best.is_none_or(|(time, _)| used < time) {
+            if stays && best.is_none_or(|(time, _)| used < time) {
                 best = Some((used, (key, form)));
             }
         }

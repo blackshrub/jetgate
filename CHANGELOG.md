@@ -711,6 +711,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   only when it needs them.
 - [Cache idle time](docs/cache.md#time-to-live) now counts hits on every worker. A frequently requested page could leave the cache
   too early, and a worker could keep serving a page past a short idle timeout.
+- Looking for space in the cache could restart the [idle timer](docs/cache.md#time-to-live) on a page still being sent.
+  The timer now keeps counting from the last request.
 - The cache compares short lists in [`Accept-Encoding`](docs/cache.md#which-requests-share-a-response) without a separate
   allocation for the list. It still accounts for every entry in longer lists.
 - The [disk cache](docs/cache.md#cache-on-disk) now observes limits below 1 MiB and makes room before writing a larger file after a reload.
