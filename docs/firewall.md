@@ -115,8 +115,9 @@ and the values of a JSON or XML document.
   behind a name such as `shell.php.jpg`, a ZIP archive whose first file leads out of its folder, and a DjVu picture with a command. It also
   refuses an XML document that loads `/etc/passwd` or an address through an entity, a style sheet (XSLT) that calls Java, and an SQL dump that
   reads files or starts programs. All other files pass, also HTML pages. Do not store uploads in a folder where the server runs programs.
-- **Steps in an address:** the engine refuses `/a/../b`, `/a/..;/b`, `/a/..%2Fb`, `/a/%2e%2e/b` and `/images../b`, and the folders `WEB-INF` and
-  `META-INF`. Ordinary links do not contain them. If a program of yours sends such addresses on purpose,
+- **Steps in an address:** the engine refuses `/a/../b`, `/a/..;/b`, `/a/..%2Fb`, `/a/%2e%2e/b` and `/images../b`. Ordinary links do not contain
+  them. It also refuses the folders `WEB-INF` and `META-INF` of an application in Java, for example `/shop/WEB-INF/web.xml`. Deeper in an address,
+  for example `/shop/app/src/branch/main/META-INF/MANIFEST.MF` in Gitea, these folders pass. If a program of yours sends such addresses on purpose,
   write `SecRuleRemoveById 202045` into a [rule file](#custom-rules-and-exceptions).
 - **Logins:** the engine reads the user name of `Authorization: Basic` like a field of a form.
 - **Pages for administrators:** with the engine, `/actuator/env`, `/actuator/heapdump` and `/debug/pprof/heap` receive status 403, and so do the

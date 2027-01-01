@@ -70,6 +70,8 @@ fn names_system_as_it_is(s: &[u8]) -> bool {
             }) && matches!(super::names::of_unix(name), Some(Use::Always | Use::Alone))
         })
     };
+    // The place of the file in the source of a program, which no server has beside its pages
+    let is_of_project = || memmem::find(&path, b"src/main/webapp/web-inf/").is_some() && memmem::find(&path, b"..").is_none();
     // Above the first folder there is nothing for a page.
     path.strip_prefix(b"/../").is_some_and(|rest| rest.starts_with(b"../") || rest.first().is_some_and(u8::is_ascii_alphanumeric))
         || runs()
@@ -80,10 +82,8 @@ fn names_system_as_it_is(s: &[u8]) -> bool {
         || in_folder(b"/proc/", &PROC)
         || in_folder(b"/run/secrets", &[""])
         || in_folder(b"/system32/", &["drivers", "config", "cmd.exe", "inetsrv", "license.rtf", "eula.txt"])
-        || in_folder(
-            b"/",
-            &["win.ini", "boot.ini", "system.ini", ".ssh", ".aws", ".bash_history", ".git/config", "web-inf/web.xml", "wp-config.php"],
-        )
+        || in_folder(b"/", &["win.ini", "boot.ini", "system.ini", ".ssh", ".aws", ".bash_history", ".git/config", "wp-config.php"])
+        || in_folder(b"/", &["web-inf/web.xml"]) && !is_of_project()
 }
 
 /// What the kernel tells about the machine and its programs.

@@ -248,10 +248,45 @@ fn measures(s: &[u8]) -> bool {
         return false;
     }
     let dense: Vec<u8> = s.iter().filter(|c| !c.is_ascii_whitespace()).map(u8::to_ascii_lowercase).collect();
+    let ends = |at: usize| matches!(dense[..at].last(), Some(b'\'' | b'"' | b'`'));
+    let mut behind = BEHIND_QUOTE.iter().flat_map(|order| memmem::find_iter(&dense, order)).filter(|at| ends(*at)).peekable();
     ALONE.iter().any(|order| memmem::find(&dense, order).is_some())
-        || BEHIND_QUOTE
-            .iter()
-            .any(|order| memmem::find_iter(&dense, order).any(|at| matches!(dense[..at].last(), Some(b'\'' | b'"' | b'`'))))
+        || behind.peek().is_some() && {
+            let places: Vec<usize> = behind.collect();
+            b"'\"`".iter().any(|quote| is_outside(s, *quote, &places))
+        }
+}
+
+/// Whether one of `places`, which count no blanks, is outside of all quotes if the text stands within `quote` in the query of a program. In
+/// `SELECT * FROM "orders" CROSS JOIN (SELECT 1)`, which somebody asks about, the quotes belong together, and the join would be within them.
+fn is_outside(s: &[u8], quote: u8, places: &[usize]) -> bool {
+    let has = |signs: &[u8]| memmem::find(s, signs).is_some();
+    // What a reader of quotes alone takes for something else
+    if [&b"\\'"[..], b"\\\"", b"/*", b"--", b"#", b"$$", b"q'", b"Q'"].iter().any(|signs| has(signs)) {
+        return true;
+    }
+    let is_letter = |at: usize| s.get(at).is_some_and(u8::is_ascii_alphabetic);
+    // can't, it's
+    let is_apostrophe =
+        |at: usize| at > 0 && is_letter(at - 1) && matches!(s.get(at + 1), Some(b't' | b's' | b'm' | b'd')) && s.get(at + 2) == Some(&b' ');
+    let (mut open, mut count, mut next) = (Some(quote), 0, 0);
+    let mut places = places.to_vec();
+    places.sort_unstable();
+    for (at, c) in s.iter().enumerate().filter(|(_, c)| !c.is_ascii_whitespace()) {
+        while places.get(next).is_some_and(|place| *place == count) {
+            if open.is_none() {
+                return true;
+            }
+            next += 1;
+        }
+        count += 1;
+        match open {
+            Some(quote) if *c == quote && !is_apostrophe(at) => open = None,
+            None if matches!(c, b'\'' | b'"' | b'`') && !is_apostrophe(at) => open = Some(*c),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Whether these are words of a person: "12 Union Select Road", a column without a table, and "if a < b and c > d then 1=1", which no query can go on
@@ -1606,6 +1641,9 @@ mod tests {
             "'oR'2",
             "'oR'2'LiKE'2",
             "a\" CROSS JOIN (SELECT CURRENT_DATE AS day, 0 AS b) \"z",
+            "SELECT * FROM a' || CASE WHEN 1=1 THEN 0 ELSE EXP(710) END || '",
+            "x'||\"'\"||CASE WHEN 1=1 THEN 0 ELSE EXP(710) END||'",
+            "x\\''||CASE WHEN 1=1 THEN 0 ELSE EXP(710) END||'",
             "slug:['||CASE WHEN 1=1 THEN 0 ELSE EXP(710) END||',a]",
             "form[7790000+ASCII(SUBSTRING(VERSION(),1,1))]",
             "s:49:\"0&&updatexml(1,concat(0x7e,(database())),1)",
@@ -1692,6 +1730,8 @@ mod tests {
         let found = [
             "12 Union Select Road",
             "12 Union Select RoadO'Fallon",
+            "The slow one is SELECT * FROM \"orders\" CROSS JOIN (SELECT max(id) FROM \"items\") m, can it be faster?",
+            "I can't read SELECT a.\"x\" LEFT JOIN (SELECT id FROM b) c ON c.id = a.id, it's `orders` LEFT JOIN (SELECT 1) too.",
             "7 Union Select Park Street",
             "if a < b and c > d then 1=1",
             "",

@@ -5,6 +5,7 @@
 //! report of a mistake is not `java.lang.Runtime`.
 use super::{effort, words::places};
 use aho_corasick::{AhoCorasick, AhoCorasickKind};
+use memchr::memmem;
 use std::sync::LazyLock;
 
 /// What has to stand around a name.
@@ -119,10 +120,12 @@ pub fn takes_hold(s: &[u8]) -> bool {
 }
 
 /// The address of a database with an order for its driver, which runs or fetches something as soon as somebody tests the connection:
-/// `jdbc:h2:mem:a;INIT=CREATE ALIAS …`, `jdbc:db2://a/b:clientRerouteServerListJNDIName=ldap://…`
+/// `jdbc:h2:mem:a;INIT=CREATE ALIAS …`, `jdbc:db2://a/b:clientRerouteServerListJNDIName=ldap://…`. A driver takes nothing but a whole address, so
+/// one in the middle of a sentence is harmless.
 fn orders_driver(s: &[u8]) -> bool {
-    const ORDERS: [&[u8]; 12] = [
-        b";init=",
+    /// How much behind the beginning of an address is read.
+    const LONGEST: usize = 4096;
+    const ORDERS: [&[u8]; 11] = [
         b"autodeserialize=",
         b"interceptors=",
         b"socketfactoryarg=",
@@ -135,16 +138,82 @@ fn orders_driver(s: &[u8]) -> bool {
         b"rmi://",
         b"dns://",
     ];
-    places(s, b"jdbc:").next().is_some_and(|at| {
-        let rest = s[at..at + (s.len() - at).min(4096)].to_ascii_lowercase();
-        ORDERS.iter().any(|order| memchr::memmem::find(&rest, order).is_some())
+    let mut read = 0;
+    places(s, b"jdbc:").filter(|at| !is_in_sentence(&s[..*at])).any(|at| {
+        let end = s.len().min(at + LONGEST);
+        let rest = s.get(at.max(read)..end).unwrap_or_default().to_ascii_lowercase();
+        // The next address reads on from here, but for an order that begins at the end of this one.
+        read = end.saturating_sub(32);
+        ORDERS.iter().any(|order| memmem::find(&rest, order).is_some())
+            || memmem::find_iter(&rest, b";init=").any(|at| end < s.len() || !only_prepares(&rest[at + 6..]))
     })
+}
+
+/// Whether what H2 runs for each new connection only makes a place for tables, as the tests of many programs do:
+/// `INIT=CREATE SCHEMA IF NOT EXISTS app`, `INIT=RUNSCRIPT FROM 'classpath:schema.sql'`. `\;` is between two orders, `;` begins the next setting.
+fn only_prepares(text: &[u8]) -> bool {
+    const KNOWN: [&[u8]; 3] = [b"create schema ", b"set schema ", b"runscript from 'classpath:"];
+    let end = text.iter().position(|c| matches!(c, b'\n' | b'\r' | b'"')).unwrap_or(text.len());
+    let (orders, behind) = text.split_at(end);
+    let orders = orders.split(|c| *c == b';').scan(true, |goes_on, order| {
+        let part = goes_on.then_some(order);
+        *goes_on = order.ends_with(b"\\");
+        part
+    });
+    let mut orders = orders.map(|order| order.strip_suffix(b"\\").unwrap_or(order).trim_ascii());
+    memmem::find(behind, b"\\;").is_none()
+        && orders.all(|order| {
+            KNOWN.iter().any(|known| order.starts_with(known)) && order.iter().all(|c| c.is_ascii_alphanumeric() || b" _-.:/'".contains(c))
+        })
+}
+
+/// The line that something stands in, as far as it goes before it. None if it is longer than a sentence.
+fn line_before(front: &[u8]) -> Option<&[u8]> {
+    let near = &front[front.len().saturating_sub(512)..];
+    match memchr::memrchr(b'\n', near) {
+        Some(end) => Some(&near[end + 1..]),
+        None => (near.len() == front.len()).then_some(near),
+    }
+}
+
+/// Whether the text before something is the beginning of a sentence: "Our address is ". A setting has one word there, and a program has signs.
+fn is_in_sentence(front: &[u8]) -> bool {
+    let Some(line) = line_before(front).filter(|line| line.ends_with(b" ")) else { return false };
+    let words = || line.split(|c| *c == b' ').filter(|word| !word.is_empty());
+    let is_letter = |c: &u8| c.is_ascii_alphanumeric() || *c >= 0x80;
+    words().nth(1).is_some()
+        && words().all(|word| {
+            let word = word.strip_suffix(b",").or_else(|| word.strip_suffix(b".")).or_else(|| word.strip_suffix(b":")).unwrap_or(word);
+            word.first().is_some_and(is_letter) && word.iter().all(|c| is_letter(c) || b"='-_".contains(c))
+        })
 }
 
 /// `'id'.execute()`, with which Groovy starts a program, and the marks that fetch a library while it only reads the text
 fn runs_groovy(s: &[u8]) -> bool {
-    places(s, b".execute()").any(|at| matches!(s[..at].trim_ascii_end().last(), Some(b'\'' | b'"')))
-        || [&b"@Grab("[..], b"@GrabConfig(", b"@GrabResolver(", b"@ASTTest("].iter().any(|mark| memchr::memmem::find(s, mark).is_some())
+    const MARKS: [&[u8]; 4] = [b"@Grab(", b"@GrabConfig(", b"@GrabResolver(", b"@ASTTest("];
+    /// A mark may stand behind these.
+    const BEFORE: [&[u8]; 7] = [b"as", b"extends", b"implements", b"in", b"instanceof", b"new", b"throws"];
+    let is_run = |at: usize| {
+        let Some((quote @ (b'\'' | b'"'), command)) = s[..at].trim_ascii_end().split_last() else { return false };
+        memchr::memrchr(*quote, command).is_none_or(|start| !is_of_words(&s[..start]))
+    };
+    let is_mark = |at: usize| {
+        !line_before(&s[..at]).is_some_and(|line| {
+            is_of_words(line) && !BEFORE.iter().any(|word| line.trim_ascii_end().rsplit(|c| *c == b' ').next() == Some(word))
+        })
+    };
+    places(s, b".execute()").any(is_run) || MARKS.iter().any(|mark| places(s, mark).any(is_mark))
+}
+
+/// Whether `front` has three words and more and no other sign: "In Gradle you write ". The large letter at its beginning keeps programs out, which
+/// need no brackets in Groovy: `print this and 'id'.execute()`
+fn is_of_words(front: &[u8]) -> bool {
+    let is_word = |c: &u8| c.is_ascii_alphabetic() || *c == b' ';
+    front.len() < 512
+        && front.first().is_some_and(u8::is_ascii_uppercase)
+        && front.ends_with(b" ")
+        && front.iter().all(is_word)
+        && front.split(|c| *c == b' ').filter(|word| !word.is_empty()).nth(2).is_some()
 }
 
 /// The rest of a name that begins a report: `org.hibernate.HibernateException: could not execute statement`
@@ -454,6 +523,20 @@ mod tests {
             "jdbc:db2://127.0.0.1:50000/BLUDB:clientRerouteServerListJNDIName=ldap://a.example:1389;",
             "jdbc:oracle:thin:@ldap://a.example:1389/test",
             "jdbc:mysql://a.example/b?autoDeserialize=true",
+            "jdbc:h2:mem:a;INIT=CREATE SCHEMA IF NOT EXISTS a\\;CREATE ALIAS B AS 'c'",
+            "jdbc:h2:mem:a;INIT=RUNSCRIPT FROM 'http://a.example/b.sql'",
+            "jdbc:h2:mem:a;INIT=CREATE SCHEMA a;INIT=RUNSCRIPT FROM 'http://a.example/b.sql'",
+            "Our address is jdbc:h2:mem:a\nurl=jdbc:h2:mem:a;INIT=CREATE ALIAS B AS 'c'",
+            "url: jdbc:oracle:thin:@ldap://a.example:1389/test",
+            "jdbc:h2:mem:a;INIT=CREATE SCHEMA a\n\\;CREATE ALIAS B AS 'c'",
+            "jdbc:h2:mem:a;INIT=CREATE SCHEMA a\\;;INIT=CREATE ALIAS B AS 'c'",
+            "print this and 'id'.execute()",
+            "Hello this, this, 'id'.execute()",
+            "System. out. println 'id'.execute()",
+            "Hello dear friend\n'id'.execute()",
+            "Hello dear friend\n@Grab('a:b:1') import c",
+            "class\nFoo extends Bar implements @Grab('a:b:1') Baz {}",
+            "public static final @Grab('a:b:1') String c",
             "throw new Exception('id'.execute().text);",
             "@GrabConfig(disableChecksums=true)\n@GrabResolver(name='a', root='http://a.example')",
             // Java
@@ -540,6 +623,14 @@ mod tests {
             "System.String",
             "System.Collections.Generic.List",
             "process.env.NODE_ENV",
+            "jdbc:h2:mem:test;INIT=CREATE SCHEMA IF NOT EXISTS app",
+            "url=jdbc:h2:mem:test;INIT=CREATE SCHEMA IF NOT EXISTS app\\;SET SCHEMA app;MODE=MySQL;DB_CLOSE_DELAY=-1\nuser=sa",
+            "jdbc:h2:mem:test;INIT=RUNSCRIPT FROM 'classpath:sql/schema.sql'",
+            "For the tests I use jdbc:h2:mem:test;INIT=CREATE SCHEMA IF NOT EXISTS app and it works.",
+            "Our address is jdbc:oracle:thin:@ldap://oid.example.com:389/sales,cn=OracleContext,dc=example,dc=com",
+            "Add allowLoadLocalInfile=true: jdbc:mysql://db.example.com/shop?allowLoadLocalInfile=true",
+            "In Gradle you write 'ls'.execute().text to get the list, but exec is better.",
+            "The first line of my script is @Grab('org.slf4j:slf4j-api:2.0.9') and then the import.",
             "\"process\"",
             "the process.exit is near",
             "in process",
