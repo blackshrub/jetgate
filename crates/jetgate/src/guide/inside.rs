@@ -631,6 +631,7 @@ impl Rewrite<'_> {
         if listens.is_empty() {
             listens.push(Line::new(rest.first().map(Line::at).unwrap_or_default(), ["listen", "80"]));
         }
+        let uses_udp = |line: &Line| line.words[2..].iter().any(|word| matches!(&*word.text, "quic" | "udp"));
         let mut new: Vec<Line> = Vec::new();
         for line in &listens {
             let Some(place) = line.words.get(1) else { continue };
@@ -641,7 +642,7 @@ impl Rewrite<'_> {
                     Err(_) => (&*place.text, Some(80)),
                 },
             };
-            let is_udp = line.words[2..].iter().any(|word| matches!(&*word.text, "quic" | "udp"));
+            let is_udp = uses_udp(line);
             let is_v6 = before.starts_with('[');
             for one in self.container.ports.iter().filter(|one| Some(one.inside) == port && one.is_udp == is_udp) {
                 let text = match one.address {
@@ -653,7 +654,7 @@ impl Rewrite<'_> {
                     None if is_v6 => format!("[::]:{}", one.outside),
                     None => one.outside.to_string(),
                 };
-                if new.iter().any(|line| line.words[1].text == text && line.words[2..].iter().any(|word| word.text == "quic") == is_udp) {
+                if new.iter().any(|line| line.words[1].text == text && uses_udp(line) == is_udp) {
                     continue;
                 }
                 let mut line = line.clone();
@@ -1068,6 +1069,18 @@ mod tests {
             let tcp = one.ports().unwrap();
             assert_eq!(tcp.contains(&9001), kind == "tcp");
             assert_eq!(one.ports.iter().any(|port| port.outside == 9001 && port.is_udp), kind == "udp");
+        }
+    }
+
+    #[test]
+    fn a_container_can_publish_the_same_port_for_udp_and_tcp() {
+        let ports = r#""53/udp":[{"HostIp":"0.0.0.0","HostPort":"5353"}],"53/tcp":[{"HostIp":"0.0.0.0","HostPort":"5353"}]"#;
+        let one = container(&ABOUT.replace("\"9000/tcp\":null", ports));
+        for pair in ["listen 53 udp reuseport; listen 53;", "listen 53; listen 53 udp reuseport;"] {
+            let stream = format!("stream {{ server {{ {pair} proxy_pass 10.0.0.5:53; }} }}");
+            let (new, ..) = rewritten(&one, &stream);
+            assert_eq!(new.matches("listen 5353 udp reuseport;").count(), 1, "{new}");
+            assert_eq!(new.matches("listen 5353;").count(), 1, "{new}");
         }
     }
 

@@ -210,6 +210,7 @@ $ sudo jetgate switch
 
 Any other nginx in a container with ports of this machine moves in the same way, if its files and applications can be reached from outside
 the container. jetgate reads the published TCP and UDP ports separately and skips other protocols such as SCTP.
+A DNS server can publish port 53 for both TCP and UDP. The move keeps both listeners whichever one comes first in the file.
 With Podman, jetgate uses the socket `/run/podman/podman.sock`.
 
 ## Switch the firewall on
