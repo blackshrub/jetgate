@@ -547,6 +547,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   the configuration, and what to write if that was a mistake.
 - [`jetgate allow`](docs/help.md#the-firewall-was-wrong) lets a request through that the firewall refused by mistake: this rule, this field,
   this address, and nothing else. Exceptions work beside the files of nginx, Apache, HAProxy and Caddy as well.
+- `jetgate allow` now writes signs such as `;`, a space or a quotation mark into `allowed.rules` [with their number](docs/help.md#the-firewall-was-wrong).
+  They became a `*`, so an exception for the address `/;` held on the whole site.
 - While the firewall only watches, `jetgate why` lists what it would have refused, so the exceptions can be there before it refuses anything.
 - [`jetgate explain`](docs/help.md#try-it-as-this-visitor) tries the request of one visitor and shows which line decides.
 - A [file of refusals](docs/help.md#a-visitor-is-refused) now covers at most one day even when the clock is set back.

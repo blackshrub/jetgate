@@ -54,12 +54,16 @@ fn start() -> (Application, Server) {
 }
 
 fn start_with(line: &str) -> (Application, Server) {
+    start_named(line, "shop.test www.shop.test")
+}
+
+fn start_named(line: &str, names: &str) -> (Application, Server) {
     let application = Application::start();
     // Files of nginx, because an exception has to work beside them too.
     let site = |names: &str| {
         format!("server {{ listen 127.0.0.1:0; server_name {names}; location / {{ proxy_pass http://{}; }} }}\n", application.address)
     };
-    let config = format!("events {{}}\nhttp {{\n{line}\n{}{}}}\n", site("shop.test www.shop.test"), site("other.test"));
+    let config = format!("events {{}}\nhttp {{\n{line}\n{}{}}}\n", site(names), site("other.test"));
     let server = Server::with(&config, &[]);
     (application, server)
 }
@@ -108,6 +112,41 @@ fn an_exception_is_as_narrow_as_the_mistake() {
     has(&said, &["This exception is there already."]);
     assert_eq!(fs::read_to_string(&file).unwrap(), text);
     has(&say(&server, &["allow"]).1, &["  shop.test/comment/* 202024 ARGS:text\n", "allowed.rules"]);
+}
+
+/// A visitor chooses the address and the names of the fields, so none of their signs may make an exception wider than what is shown.
+#[test]
+fn the_signs_of_a_visitor_stand_for_nothing_else() {
+    let (_application, server) = start();
+    for (path, field, line, shown) in [
+        ("/%3b", "%3b", "shop.test/%3B 202024 ARGS:%3B", "At /%3B"),
+        ("/*", "*", "shop.test/%2A 202024 ARGS:%2A", "At /%2A"),
+        ("/%e2%80%ae7", "%22%20x", "shop.test/%E2%80%AE7 202024 ARGS:%22%20x", "At /%E2%80%AE7"),
+    ] {
+        let number = refused(|| send(&server, "shop.test", path, field, HONEST));
+        let (is_done, said, wrong) = say(&server, &["allow", &number, "--yes"]);
+        assert!(is_done, "{said}{wrong}");
+        has(&said, &[shown]);
+        has(&fs::read_to_string(server.folder.join("allowed.rules")).unwrap(), &[&format!("\n{line}\n")]);
+        assert!(is_let_in(&send(&server, "shop.test", path, field, HONEST)), "{line}");
+        for (path, field) in [(path, "text"), ("/login", field), ("/login", "text")] {
+            assert!(!is_let_in(&send(&server, "shop.test", path, field, HONEST)), "{line}: {path} {field}");
+        }
+    }
+}
+
+/// The name of a site may be a pattern, and then the name that the visitor has asked for stands in the file.
+#[test]
+fn a_site_with_a_pattern_for_its_name_gets_its_exception() {
+    for (names, host) in [("www.shop.*", "www.shop.test"), (r"~^shop\d+\.test$", "shop7.test"), ("*.shop.test", "a.shop.test")] {
+        let (_application, server) = start_named("modsecurity on;", names);
+        let number = refused(|| send(&server, host, "/comment", "text", HONEST));
+        let (is_done, said, wrong) = say(&server, &["allow", &number, "--yes"]);
+        assert!(is_done, "{said}{wrong}");
+        let file = fs::read_to_string(server.folder.join("allowed.rules")).unwrap();
+        assert!(is_let_in(&send(&server, host, "/comment", "text", HONEST)), "{names}: {said}{file}");
+        assert!(!is_let_in(&send(&server, "other.test", "/comment", "text", HONEST)), "{names}: {file}");
+    }
 }
 
 #[test]

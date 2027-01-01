@@ -226,11 +226,12 @@ fn wishes(refusal: &Refusal) -> Vec<Wish> {
     // A site without a name answers for every one, and so does the exception.
     let site = match refusal.get("site") {
         "" | "_" => "*",
-        site if site.starts_with(':') || site.contains("://") || site.starts_with('*') => host,
+        site if site.starts_with([':', '*', '~']) || site.contains("://") => &allowed::exact(host.as_bytes()),
+        // The owner has written this one, and in "www.shop.*" the * means what it says.
         site => site.split_once(':').map_or(site, |(name, _)| name),
     };
     let path = unwritten(path);
-    let wish = |path: &str, what: String| Wish { place: allowed::place(site, path), what };
+    let wish = |path: &str, what: String| Wish { place: format!("{site}{path}"), what };
     let mut all = Vec::new();
     // The next page of this kind has another number, and nobody wants to come back for each of them.
     let general = without_numbers(&path);
@@ -246,12 +247,11 @@ fn wishes(refusal: &Refusal) -> Vec<Wish> {
     all
 }
 
-/// The path as the firewall sees it, without its escapes.
+/// The path as the firewall sees it. Only the signs that cannot stand in the file keep their escapes.
 fn unwritten(path: &str) -> String {
     let mut out = Vec::with_capacity(path.len());
     percent_decode(path.as_bytes(), &mut out);
-    // What is no text cannot stand in the file.
-    String::from_utf8_lossy(&out).replace(char::REPLACEMENT_CHARACTER, "*")
+    allowed::exact(&out)
 }
 
 /// Puts a * where a piece of the path is a number or an identifier of 32 digits.

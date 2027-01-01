@@ -11,7 +11,8 @@ pub const FILE: &str = "allowed.rules";
 /// What the file begins with.
 pub const HEAD: &str = "\
 # What the firewall lets through although a rule finds something in it. \"jetgate allow\" writes here, and so can you.
-# In each line: the site and the address, the number of the rule, and the part of the request. A * stands for any text.
+# In each line: the site and the address, the number of the rule, and the part of the request. A * stands for any text, and %3B for the
+# sign with this number, as in an address.
 # Take a line out and say \"jetgate reload\", and the rule holds there again.
 ";
 
@@ -125,14 +126,29 @@ pub(crate) fn give(config: &mut Config, mut all: Vec<Allowed>) {
     config.rules.iter_mut().for_each(|set| set.allowed.clone_from(&all));
 }
 
-/// The site and the address as they stand in a line. Signs that mean something in a file become a *.
-pub fn place(site: &str, path: &str) -> String {
-    format!("{}{}", harmless(site), harmless(path))
+/// The name of a site, or the path of an address without its escapes, as it stands in a line. A visitor has chosen it, so a sign that
+/// means something in the file, or that nobody sees, is written with its number. A * would let more through than the line shows.
+pub fn exact(text: &[u8]) -> String {
+    let is_open = |c: char| {
+        !c.is_whitespace()
+            && !c.is_control()
+            && !matches!(c, '"' | '\'' | '\\' | '{' | '}' | ';' | ',' | '#' | '*' | '%' | '\u{61c}' | '\u{feff}')
+            && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}')
+    };
+    let mut out = String::with_capacity(text.len());
+    let numbers = |out: &mut String, bytes: &[u8]| bytes.iter().for_each(|byte| _ = write!(out, "%{byte:02X}"));
+    for chunk in text.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if is_open(c) { out.push(c) } else { numbers(&mut out, c.encode_utf8(&mut [0; 4]).as_bytes()) }
+        }
+        numbers(&mut out, chunk.invalid());
+    }
+    out
 }
 
 /// A part of a request as it stands in a line. Numbers that count the fields of a form become a *, so that the next one passes too.
 pub fn part(name: &str) -> String {
-    let Some((kind, name)) = name.split_once(':') else { return harmless(name) };
+    let Some((kind, name)) = name.split_once(':') else { return exact(name.as_bytes()) };
     let (mut out, mut rest) = (format!("{kind}:"), name);
     while let Some(at) = rest.find(['[', '.', '_']) {
         let sign = &rest[at..=at];
@@ -142,26 +158,13 @@ pub fn part(name: &str) -> String {
         let ends = if sign == "[" { behind.starts_with(']') } else { behind.is_empty() || behind.starts_with(['.', '[']) };
         // In JSON "array_3" is the fourth in a list, and a name such as "line_2" may stay as it is.
         let counts = digits > 0 && ends && (sign != "_" || before.ends_with("array_"));
-        out.push_str(before);
+        out.push_str(&exact(before.as_bytes()));
         if counts {
             out.push('*');
         }
         rest = if counts { behind } else { &rest[at + 1..] };
     }
-    out.push_str(rest);
-    harmless(&out)
-}
-
-fn harmless(text: &str) -> String {
-    let is_safe = |c: char| !c.is_whitespace() && !c.is_control() && !matches!(c, '"' | '\'' | '\\' | '{' | '}' | ';' | ',' | '#');
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        let c = if is_safe(c) { c } else { '*' };
-        if c != '*' || !out.ends_with('*') {
-            out.push(c);
-        }
-    }
-    out
+    out + &exact(rest.as_bytes())
 }
 
 /// Writes these exceptions as rules, which have to stand before those that they speak about. `first` is the number of the first one.
@@ -194,14 +197,21 @@ pub fn rules(all: &[Allowed], first: u32) -> String {
     out
 }
 
-/// A pattern for this text, in which a * stands for anything. Every other sign can only mean itself, whoever has chosen it.
+/// A pattern for this text, in which a * stands for anything and %3B for the sign with this number. Every other sign can only mean itself,
+/// whoever has chosen it.
 fn pattern(text: &str) -> String {
-    let mut out = String::new();
-    for c in text.bytes() {
-        match c {
-            b'*' => out.push_str(".*"),
-            _ if c.is_ascii_alphanumeric() => out.push(c.into()),
-            _ => _ = write!(out, "\\x{c:02x}"),
+    let (mut out, mut rest) = (String::new(), text.as_bytes());
+    while let [c, behind @ ..] = rest {
+        let number = match rest {
+            [b'%', high, low, ..] => char::from(*high).to_digit(16).zip(char::from(*low).to_digit(16)),
+            _ => None,
+        };
+        rest = if number.is_some() { &behind[2..] } else { behind };
+        match (c, number) {
+            (_, Some((high, low))) => _ = write!(out, "\\x{high:x}{low:x}"),
+            (b'*', None) => out.push_str(".*"),
+            (c, None) if c.is_ascii_alphanumeric() => out.push((*c).into()),
+            (c, None) => _ = write!(out, "\\x{c:02x}"),
         }
     }
     out
@@ -252,13 +262,16 @@ mod tests {
             ("ARGS:a.0", "ARGS:a.*"),
             ("ARGS:line_2", "ARGS:line_2"),
             ("ARGS:field-7", "ARGS:field-7"),
-            ("ARGS:x\" \"id:1;y", "ARGS:x*id:1*y"),
+            ("ARGS:x\" \"id:1;y", "ARGS:x%22%20%22id:1%3By"),
+            ("ARGS:;", "ARGS:%3B"),
+            ("ARGS:*", "ARGS:%2A"),
+            ("ARGS:50%3b[3]", "ARGS:50%253b[*]"),
             ("REQUEST_FILENAME", "REQUEST_FILENAME"),
         ] {
             assert_eq!(part(name), wanted);
-            let line = format!("{} 942100 {wanted}", place("a.test", "/a b/c;d"));
+            let line = format!("a.test{} 942100 {wanted}", exact("/a b/c;d\u{202e}/m\u{fc}ller".as_bytes()));
             let read = read_text(&line).unwrap().remove(0);
-            assert_eq!((read.path.as_deref(), read.part.as_deref()), (Some("/a*b/c*d"), Some(wanted)));
+            assert_eq!((read.path.as_deref(), read.part.as_deref()), (Some("/a%20b/c%3Bd%E2%80%AE/m\u{fc}ller"), Some(wanted)));
         }
     }
 
@@ -274,6 +287,8 @@ mod tests {
                       SecRule SERVER_NAME \"@rx (?i)^(?:a\\x2etest|b\\x2etest)$\" \"t:none,\
                       ctl:ruleRemoveTargetById=7;ARGS:/^a.*\\x5bb\\x5d\\x2f\\x3b\\x22$/\"\n";
         assert_eq!(rules(&[one], 5), wanted);
+        assert_eq!(exact(b"/*\xff%2a\n"), "/%2A%FF%252a%0A");
+        assert_eq!([pattern(&exact(b"/*\xff%2a\n")), pattern("100%/%f*")], [r"\x2f\x2a\xff\x252a\x0a", r"100\x25\x2f\x25f.*"]);
         let whole = Allowed { names: vec![], path: None, rule: 7, part: None };
         assert_eq!(rules(&[whole], 5), "SecAction \"id:5,phase:1,pass,nolog,noauditlog,t:none,ctl:ruleRemoveById=7\"\n");
     }
