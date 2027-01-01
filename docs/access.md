@@ -332,7 +332,8 @@ app.example.com {
 
 - **Responses:** a request without a token receives status 401. An invalid token is answered with status 401 and the reason, and a token
   without a required claim with status 403, as specified in [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750). A request with two
-  different tokens receives status 400, because the application could read the one that was not verified.
+  different tokens receives status 400, because the application could read the one that was not verified. For a cookie or a field of the
+  query, this includes names that some applications treat as the same, such as `access.token` and `access_token` in PHP.
 - **Keys of an issuer:** they are obtained over HTTPS with a verified certificate and renewed after the period that the issuer states, or
   after one hour. A token with an unknown key causes one additional request, at most every 30 seconds. Until the issuer has answered, the
   client receives status 503 with `Retry-After`.

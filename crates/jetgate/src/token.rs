@@ -124,10 +124,16 @@ fn check(source: &Source, token: Result<&[u8], No>, rule: &Token) -> Result<Clai
 /// The token, from where the block says that it stands.
 fn find<'a>(known: &'a Known, from: &'a Carrier) -> Result<Cow<'a, [u8]>, No> {
     let text = match from {
-        Carrier::Cookie(name) => only(known.cookies(name)),
+        Carrier::Cookie(name) => {
+            let all = known.header(b"cookie").flat_map(|line| line.split(|c| b";,".contains(c)));
+            only(known.cookies(name)).and_then(|token| alone(token, name, all))
+        }
         Carrier::Header(name) => only(known.header(name.as_bytes())),
         Carrier::Bearer => only(known.header(b"authorization")),
-        Carrier::Query(name) => only(known.fields(name)),
+        Carrier::Query(name) => {
+            let all = known.query().into_iter().flat_map(|query| query.split(|c| b"&;".contains(c)));
+            only(known.fields(name)).and_then(|token| alone(token, name, all))
+        }
         Carrier::Text(text) => {
             let mut token = Vec::new();
             known.fill(text, &mut token);
@@ -146,6 +152,34 @@ fn find<'a>(known: &'a Known, from: &'a Carrier) -> Result<Cow<'a, [u8]>, No> {
 fn only<'a>(mut all: impl Iterator<Item = &'a [u8]>) -> Result<&'a [u8], No> {
     let first = all.next().ok_or(No::Missing)?;
     if all.all(|other| other == first) { Ok(first) } else { Err(No::Several) }
+}
+
+/// The token, if no other one stands beside it under a name that some application takes for the same. Nobody has checked that one.
+fn alone<'a, 'b>(token: &'a [u8], name: &str, mut pairs: impl Iterator<Item = &'b [u8]>) -> Result<&'a [u8], No> {
+    let (name, plain) = (as_read(name.as_bytes()), decoded(token));
+    // Other cookies may have such a name as well. Only a token has three parts.
+    let is_other = |value: &[u8]| value != plain && value.iter().filter(|&&c| c == b'.').count() > 1;
+    let has_twin = pairs.any(|pair| {
+        let end = pair.iter().position(|&c| c == b'=');
+        end.is_some_and(|end| as_read(&pair[..end]) == name && is_other(&decoded(pair[end + 1..].trim_ascii())))
+    });
+    if has_twin { Err(No::Several) } else { Ok(token) }
+}
+
+/// A name as the most generous application reads it. PHP writes `_` for a dot, a blank and a bracket, ends a name at a zero and takes
+/// `name[0]` for a part of `name`. ASP.NET makes no difference between small and capital letters.
+fn as_read(written: &[u8]) -> Vec<u8> {
+    let name = decoded(written);
+    let name = name.split(|&c| c == 0).next().unwrap_or_default().trim_ascii();
+    let list = name.iter().position(|&c| c == b'[').filter(|&at| at > 0 && name[at..].contains(&b']'));
+    let plain = |&c: &u8| if b". [".contains(&c) { b'_' } else { c.to_ascii_lowercase() };
+    name[..list.unwrap_or(name.len())].iter().map(plain).collect()
+}
+
+fn decoded(written: &[u8]) -> Vec<u8> {
+    let mut plain = Vec::with_capacity(written.len());
+    firewall::transform::url_decode(written, &mut plain);
+    plain
 }
 
 /// Whether a claim has one of these values.
