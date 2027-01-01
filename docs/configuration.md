@@ -93,6 +93,9 @@ use HTTPS with [a certificate that jetgate makes itself](certificates.md#names-i
 Use `udp://` for [UDP services](udp.md) that
 forward datagrams.
 
+`listen unix:/run/jetgate/shop.sock` opens a Unix socket for programs on the same machine. Every user who can enter its folder can connect,
+so the permissions of the folder decide who may use it. The folder has to exist before jetgate starts.
+
 When several sites match, jetgate looks for an exact name first, then the longest matching suffix (`*.example.com`), then the longest
 matching prefix (`www.example.*`). It tries patterns in file order before falling back to the site that matches every name. If no site
 matches, jetgate returns 421.

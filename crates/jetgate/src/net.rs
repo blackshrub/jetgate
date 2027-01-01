@@ -1,16 +1,16 @@
 //! What the server asks the kernel for without a ring.
-use crate::datagram;
+use crate::{datagram, links, rights};
 use std::{
-    ffi::c_long,
-    fs::{File, Permissions},
-    io::{self, PipeReader, PipeWriter, Read},
+    ffi::{CString, c_long},
+    fs::File,
+    io::{self, PipeReader, PipeWriter, Read, Write},
     net::{IpAddr, SocketAddr, TcpStream},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{
             ffi::OsStrExt,
-            fs::{FileTypeExt, PermissionsExt},
-            net::{UnixDatagram, UnixListener, UnixStream},
+            fs::{FileTypeExt, MetadataExt},
+            net::{UnixDatagram, UnixStream},
         },
     },
     path::Path,
@@ -221,23 +221,82 @@ pub fn accept(socket: &impl AsRawFd) -> Option<RawFd> {
     checked(unsafe { libc::accept4(socket.as_raw_fd(), ptr::null_mut(), ptr::null_mut(), libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK) }).ok()
 }
 
+/// Does something in a process of its own, and returns what that process writes.
+///
+/// # Safety
+/// Until it ends, the child may only call the kernel: another thread can hold any lock at this moment, also that of the memory.
+pub unsafe fn apart(work: impl FnOnce(&mut PipeWriter)) -> io::Result<Vec<u8>> {
+    let (mut from, mut to) = io::pipe()?;
+    // SAFETY: whoever calls this has promised it.
+    let child = checked(unsafe { libc::fork() })?;
+    if child == 0 {
+        work(&mut to);
+        // SAFETY: the call takes a number, and leaves out all that the end of the server would do.
+        unsafe { libc::_exit(0) };
+    }
+    drop(to);
+    let mut said = Vec::new();
+    let result = from.read_to_end(&mut said);
+    // SAFETY: the child is ours, nobody else waits for it, and the kernel need not say how it ended.
+    unsafe { libc::waitpid(child, ptr::null_mut(), 0) };
+    result.map(|_| said)
+}
+
 /// Opens a local socket, for so many workers. Whatever is left of a server that has ended goes away.
 pub fn listeners_at(path: &Path, count: usize) -> io::Result<Vec<OwnedFd>> {
-    let is_left = |e: &io::Error| {
-        e.kind() == io::ErrorKind::AddrInUse
-            && UnixStream::connect(path).is_err()
-            && path.metadata().is_ok_and(|about| about.file_type().is_socket())
+    let address = Address::unix(path).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "its path is longer than 107 bytes"))?;
+    // The socket is asked itself. At its path there may be another one by now.
+    let is_left = |socket: &File| {
+        let answer = UnixStream::connect(format!("/proc/self/fd/{}", socket.as_raw_fd()));
+        answer.is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused)
     };
-    let listener = match UnixListener::bind(path) {
-        Err(e) if is_left(&e) => std::fs::remove_file(path).and_then(|()| UnixListener::bind(path))?,
-        listener => listener?,
+    let first = match local(&address) {
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse && remove_if(path, is_left).unwrap_or(false) => local(&address)?,
+        socket => socket?,
     };
-    listener.set_nonblocking(true)?;
-    // Whoever may use it is decided by the folder it lies in.
-    std::fs::set_permissions(path, Permissions::from_mode(0o666))?;
-    let first = OwnedFd::from(listener);
+    listen(&first)?;
     let more = (1..count).map(|_| first.try_clone()).collect::<io::Result<Vec<_>>>()?;
     Ok(std::iter::once(first).chain(more).collect())
+}
+
+/// A local socket that is open to every user from its first moment: who may use it is decided by the folder it lies in. Nothing changes its
+/// rights afterwards. That would mean to walk the path once more, and who owns a folder there could have it end at any file.
+fn local(address: &Address) -> io::Result<OwnedFd> {
+    let socket = socket(address)?;
+    let (raw, length) = address.raw();
+    // What the rights of new files are without is the same for all threads, so another process gives the socket its path.
+    // SAFETY: the child only calls the kernel. The address is as long as it says, and stays until the call is over.
+    let said = unsafe {
+        apart(|answer| {
+            libc::umask(0o111);
+            let bound = checked(libc::bind(socket.as_raw_fd(), raw, length));
+            let _ = answer.write_all(&[bound.map_or_else(|e| e.raw_os_error().unwrap_or(libc::EIO) as u8, |_| 0)]);
+        })
+    }?;
+    match said[..] {
+        [0] => Ok(socket),
+        [error] => Err(io::Error::from_raw_os_error(error.into())),
+        _ => Err(io::Error::other("the process that opens the socket has ended early")),
+    }
+}
+
+/// Removes a local socket of this server from its folder.
+pub fn remove_socket(path: &Path) {
+    let _ = remove_if(path, |socket| socket.metadata().is_ok_and(|about| rights::is_own(about.uid())));
+}
+
+/// Removes a local socket if it is meant, and says whether it has done that. The folder is opened only once, so what is removed lies where
+/// the one that was looked at does, wherever the path leads by then. Nothing but a socket ever goes.
+fn remove_if(path: &Path, is_meant: impl FnOnce(&File) -> bool) -> io::Result<bool> {
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return Ok(false) };
+    let folder = links::way(folder.as_os_str().as_bytes(), None)?;
+    let socket = links::open_at(Some(&folder), name.as_bytes(), libc::O_PATH | libc::O_NOFOLLOW)?;
+    if !socket.metadata()?.file_type().is_socket() || !is_meant(&socket) {
+        return Ok(false);
+    }
+    let name = CString::new(name.as_bytes())?;
+    // SAFETY: the name ends with a zero, and the folder stays open until the call is over.
+    checked(unsafe { libc::unlinkat(folder.as_raw_fd(), name.as_ptr(), 0) }).map(|_| true)
 }
 
 /// One socket per worker, between which the kernel spreads the connections once they listen. Port 0 means any free port.
@@ -661,7 +720,65 @@ fn splice(from: RawFd, to: RawFd, most: usize, flags: u32) -> io::Result<usize> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, net::UdpSocket};
+    use std::{
+        fs,
+        net::UdpSocket,
+        os::unix::{
+            fs::{lchown, symlink},
+            net::UnixListener,
+        },
+    };
+
+    #[test]
+    fn a_local_socket_has_its_rights_from_the_first_moment() {
+        let folder = std::env::temp_dir().join(format!("jetgate-local-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let (name, path) = (CString::new(folder.as_os_str().as_bytes()).unwrap(), folder.join("door.sock"));
+        // SAFETY: the name ends with a zero, and nobody else has the descriptor.
+        let mut news = unsafe {
+            let news = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
+            assert!(libc::inotify_add_watch(news, name.as_ptr(), libc::IN_ATTRIB) > 0);
+            File::from_raw_fd(news)
+        };
+        let sockets = listeners_at(&path, 3).unwrap();
+        assert_eq!((sockets.len(), fs::symlink_metadata(&path).unwrap().mode() & 0o7777), (3, 0o666));
+        // A change would be news, and somebody could lead it to another file.
+        assert_eq!(news.read(&mut [0; 1024]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        UnixStream::connect(&path).unwrap();
+        assert_eq!(listeners_at(&path, 1).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        // What a server has left behind goes, and a new one takes its place.
+        drop(sockets);
+        assert!(path.exists());
+        drop(listeners_at(&path, 1).unwrap());
+        remove_socket(&path);
+        assert!(!path.exists());
+        let far = folder.join("x".repeat(108));
+        assert!(listeners_at(&far, 1).unwrap_err().to_string().contains("107 bytes"));
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn only_a_socket_of_its_own_is_removed() {
+        let folder = std::env::temp_dir().join(format!("jetgate-own-{}", std::process::id()));
+        fs::create_dir_all(folder.join("other")).unwrap();
+        let (path, other) = (folder.join("door.sock"), folder.join("other/door.sock"));
+        fs::write(&path, "a file").unwrap();
+        remove_socket(&path);
+        assert_eq!(listeners_at(&path, 1).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(fs::read(&path).unwrap(), b"a file");
+        fs::remove_file(&path).unwrap();
+        let _listener = UnixListener::bind(&other).unwrap();
+        symlink(&other, &path).unwrap();
+        remove_socket(&path);
+        assert_eq!(listeners_at(&path, 1).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        assert!(path.is_symlink() && other.exists());
+        if rights::is_own(0) {
+            lchown(&other, Some(4321), Some(4321)).unwrap();
+            remove_socket(&other);
+            assert!(other.exists());
+        }
+        fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn datagrams_go_where_their_connection_is_and_new_clients_everywhere() {

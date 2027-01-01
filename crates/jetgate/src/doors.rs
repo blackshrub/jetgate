@@ -8,7 +8,6 @@ use crate::{
 use config::model::Address;
 use std::{
     collections::HashSet,
-    fs,
     io::{self, ErrorKind},
     net::{SocketAddr, ToSocketAddrs},
     os::fd::{AsRawFd, OwnedFd},
@@ -430,7 +429,7 @@ impl Wanted {
 
     fn remove(&self) {
         if let Self::Socket(path) = self {
-            let _ = fs::remove_file(path);
+            net::remove_socket(path);
         }
     }
 }

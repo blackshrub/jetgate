@@ -51,6 +51,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   as in `errors 403 /denied`, the request for this page announced a body that never followed. The application then took the start of the
   next request for this body. Other visitors could receive wrong responses, and a stranger could hide a request from the firewall, from
   `deny` and from a login. The same applied to bodies that arrived too slowly or were too large. A request for such a page now has no body.
+- **Unix sockets that jetgate opens:** with `listen unix:/home/shop/run/web.sock`, jetgate set the permissions of the new socket through its
+  path. A user who owned a folder on that path could lead it to another file at this moment, and every user could then read and change a
+  file of root. The socket now has [its permissions](docs/configuration.md#sites-and-their-names) from the start. Sockets in folders that only
+  root can change, such as `/run/jetgate`, were not affected.
 - **Firewall and internal redirects:** if a request came from a block with `rules off`, `rules watch` or other rules, through `try`, `errors`,
   an authentication service or `X-Accel-Redirect`, the rules of the block that it reached did not check it. They did not check a request
   that `deny`, a login or a limit had refused either, if an application provided the page for this status. An attack that the firewall had

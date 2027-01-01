@@ -8,10 +8,9 @@ use config::model::{self, Config};
 use std::{
     collections::BTreeSet,
     fs,
-    io::{self, ErrorKind, Read, Write},
+    io::{self, ErrorKind, PipeWriter, Write},
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::Path,
-    ptr,
 };
 
 /// So many seconds are enough for all sockets together.
@@ -38,29 +37,17 @@ pub fn complain(config: &Config, rights: Option<&Rights>) -> Vec<String> {
 /// Connects to each of them in a process of its own, and sends nothing. The numbers of the errors come back, zero for none. If a path leads
 /// to a file system that does not answer, those from there on are missing.
 fn knock(addresses: &[Option<Address>], rights: Option<&Rights>) -> io::Result<Vec<u8>> {
-    let (mut from, mut to) = io::pipe()?;
-    // SAFETY: until it ends, the child only calls the kernel, so it needs no lock that another thread holds at this moment.
-    let child = unsafe { libc::fork() };
-    if child < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if child == 0 {
+    let work = |answers: &mut PipeWriter| {
         // SAFETY: the call takes a number. After this time the kernel ends the child, whatever it waits for.
         unsafe { libc::alarm(LIMIT) };
         if rights.is_none_or(|rights| rights.take().is_ok()) {
             for address in addresses {
-                let _ = to.write_all(&[connect(address.as_ref())]);
+                let _ = answers.write_all(&[connect(address.as_ref())]);
             }
         }
-        // SAFETY: the call takes a number, and leaves out all that the end of the server would do.
-        unsafe { libc::_exit(0) };
-    }
-    drop(to);
-    let mut answers = Vec::new();
-    let result = from.read_to_end(&mut answers);
-    // SAFETY: the child is ours, nobody else waits for it, and the kernel need not say how it ended.
-    unsafe { libc::waitpid(child, ptr::null_mut(), 0) };
-    result.map(|_| answers)
+    };
+    // SAFETY: the child only calls the kernel.
+    unsafe { net::apart(work) }
 }
 
 /// The number of the error, or zero.
