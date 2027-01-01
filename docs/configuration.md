@@ -205,8 +205,11 @@ example.com {
 - **Paths with `..`:** if the path in this header contains `..`, also in the form `%2e%2e`, the client receives 404, as with nginx. A file
   name from a request can therefore not lead out of the folder. The application must still check which files a client may have.
 - **Headers of the application:** each `Set-Cookie` reaches the client, whatever the path returns. `Content-Type`, `Content-Disposition`,
-  `Cache-Control` and `Expires` apply to the file. If the path leads to another application, the values that it sends itself come first, and
-  its error pages do not receive these headers.
+  `Cache-Control` and `Expires` apply to the file. If the path leads to another application, the values that it sends itself come first.
+  An error page does not receive these headers.
+- **Your own `header` lines** for the path replace or remove those four headers too. With `header Content-Type text/csv` the file leaves
+  with this type, whatever the application has said. Only a `Cache-Control` with `private`, `no-store` or `no-cache` stays beside your
+  line, so that a cache never gives the file of one client to another.
 - **Applications of others:** with `cache-ignore X-Accel-Redirect`, jetgate sends the response of the application and does not follow the
   header. In files of nginx, `proxy_ignore_headers X-Accel-Redirect` does the same.
 

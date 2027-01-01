@@ -754,6 +754,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Downloads:** if an application [leads to a path with `X-Accel-Redirect`](docs/configuration.md#named-blocks-and-internal-paths) and
   another application answers this path, the cookies of the first one and its `Cache-Control`, `Expires` and `Content-Disposition` now reach the
   visitor. They were lost.
+- If an application leads to a file with `X-Accel-Redirect`, the [`header` lines](docs/configuration.md#named-blocks-and-internal-paths) of
+  the path now apply to what the application said about the file. Two `Content-Type` headers could reach the visitor. If the file was
+  missing, browsers could save the error page as a download.
 - [Folder listings](docs/access.md#folder-listings) and [built-in errors](docs/errors.md#default-responses) now respect the weights in
   `Accept`. A client that prefers JSON to HTML receives JSON even when it lists HTML first.
 - [Built-in error pages](docs/errors.md#default-responses) now use the wildcard in `Accept-Language`. A browser that sends

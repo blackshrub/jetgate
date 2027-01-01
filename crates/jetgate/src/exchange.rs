@@ -1856,6 +1856,12 @@ fn mark_private(known: &Known, lines: &mut Vec<u8>) {
     }
 }
 
+/// Whether this `Cache-Control` keeps an answer out of the caches that many visitors share, or makes them ask each time.
+fn is_for_one(how: &[u8]) -> bool {
+    let words = how.split(|&c| matches!(c, b',' | b'=')).map(<[u8]>::trim_ascii);
+    words.into_iter().any(|word| [&b"private"[..], b"no-store", b"no-cache"].iter().any(|own| word.eq_ignore_ascii_case(own)))
+}
+
 /// Adds the lines that the configuration asks for to the head of an answer. Our own answers also say when they were made.
 fn add_lines(known: &mut Known, status: u16, is_own: bool, head: &mut Vec<u8>) {
     let setup = known.setup;
@@ -1864,18 +1870,22 @@ fn add_lines(known: &mut Known, status: u16, is_own: bool, head: &mut Vec<u8>) {
     known.status = status;
     // Before the answer leaves, so that the next guess finds this one counted.
     known.begin_answer();
+    // Another application has led here with headers of its own. They stand unless this answer or a line of the site says the same.
+    if let Some(led_with) = known.led_with.as_ref().filter(|_| is_good) {
+        let dropped = if is_own { &ready.dropped_for_own } else { &ready.dropped };
+        for name in WITH_A_FILE {
+            if http::values(head, name).next().is_none() {
+                // A line for all files does not open one that the application has given to a single visitor.
+                let stays = |value: &&[u8]| !dropped.takes(name, value, true) || name == b"cache-control" && is_for_one(value);
+                http::values(led_with, name).filter(stays).for_each(|value| write_field(name, value, head));
+            }
+        }
+    }
     if is_own {
         head.extend_from_slice(&known.extra);
         setup.write_date(head);
-    } else {
-        if is_good && !known.extra.is_empty() {
-            // Another application has led here with headers of its own. They stand unless this answer says the same itself.
-            for name in WITH_A_FILE {
-                if !ready.dropped.has(name) && http::values(head, name).next().is_none() {
-                    http::values(&known.extra, name).for_each(|value| write_field(name, value, head));
-                }
-            }
-        }
+    }
+    if !is_own || known.led_with.is_some() {
         mark_private(known, head);
     }
     head.extend_from_slice(&known.cookies);
@@ -2606,8 +2616,8 @@ fn go_on_with<'s>(
             fault::climbs(&plan.known);
             return Read::Stop(Next::Refuse(404), is_whole);
         }
-        let mut lines = mem::take(&mut plan.known.extra);
-        lines.clear();
+        plan.known.extra.clear();
+        let mut lines = Vec::new();
         for (name, value) in r.headers.iter() {
             if name.eq_ignore_ascii_case(b"set-cookie") {
                 write_field(name, value, &mut plan.known.cookies);
@@ -2615,8 +2625,7 @@ fn go_on_with<'s>(
                 write_field(name, value, &mut lines);
             }
         }
-        mark_private(&plan.known, &mut lines);
-        plan.known.extra = lines;
+        plan.known.led_with = Some(lines);
         return Read::Stop(Next::Inside(to.to_vec()), is_whole);
     }
     if is_replaced(&mut plan.known, r) {

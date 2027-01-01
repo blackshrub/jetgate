@@ -580,7 +580,8 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
     }
 
     write_status(status, head);
-    let is_free = |name: &[u8]| known.extra.is_empty() || values(&known.extra, name).next().is_none();
+    let led_with = known.led_with.as_deref().filter(|_| is_good(status)).unwrap_or_default();
+    let is_free = |name: &[u8]| values(led_with, name).next().is_none();
     if status != 304 {
         if is_free(b"content-type") {
             route::write_kind(known, status, "", head);

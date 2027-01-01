@@ -926,6 +926,52 @@ fn headers_stay_when_an_application_leads_to_another_answer() {
     assert_eq!(lines("/to/inner/none"), cookies);
 }
 
+#[test]
+fn header_lines_also_decide_about_a_file_that_an_application_leads_to() {
+    let app = Origin::new(|head, _, stream| {
+        let (file, cache) = target(head).strip_prefix("/to").unwrap().split_once('?').unwrap();
+        let said = "Content-Type: application/pdf\r\nContent-Disposition: attachment\r\n";
+        reply(stream, 200, &format!("{said}Cache-Control: {cache}\r\nX-Accel-Redirect: {file}\r\n"), b"");
+    });
+    let (there, missing) = ("/to/files/a.txt?max-age=5", "/to/files/none.txt?max-age=5");
+    let own = "text/plain; charset=utf-8";
+    for (line, target, [kind, disposition, cache]) in [
+        ("", there, ["application/pdf", "attachment", "max-age=5"]),
+        // An error page is no download, and nobody keeps it as long as the file.
+        ("", missing, [own, "", ""]),
+        ("header Content-Type text/csv", there, ["text/csv", "attachment", "max-age=5"]),
+        ("header Content-Type text/csv", missing, ["text/csv", "", ""]),
+        ("header Content-Type text/csv ok", missing, [own, "", ""]),
+        ("header -Content-Type", there, ["", "attachment", "max-age=5"]),
+        ("header +Content-Type application/pdf", there, ["application/pdf", "attachment", "max-age=5"]),
+        ("header -Content-Disposition", there, ["application/pdf", "", "max-age=5"]),
+        ("hide Content-Type", there, ["application/pdf", "attachment", "max-age=5"]),
+        ("hide Content-Type", missing, [own, "", ""]),
+        ("header Cache-Control public", there, ["application/pdf", "attachment", "public"]),
+        // A line for all files does not open what the application has closed.
+        (
+            "header Cache-Control public",
+            "/to/files/a.txt?Private,no-store",
+            ["application/pdf", "attachment", "Private,no-store and public"],
+        ),
+        ("header Cache-Control public", "/to/files/a.txt?no-store", ["application/pdf", "attachment", "no-store and public"]),
+        ("header -Cache-Control", "/to/files/a.txt?no-cache", ["application/pdf", "attachment", "no-cache"]),
+    ] {
+        let text = format!(
+            "example.org {{\nlisten 127.0.0.1:0\nrules off\n/to/* app {}\n/files/* {{\ninternal\nfiles files\n{line}\n}}\n}}",
+            app.address
+        );
+        let server = Server::with(&text, &[("files/a.txt", "a file")]);
+        let answer = ask(&server, target, "");
+        let values = |name: &str| -> String {
+            let fields = answer.lines().filter_map(|line| line.split_once(": ")).filter(|(key, _)| key.eq_ignore_ascii_case(name));
+            fields.map(|(_, value)| value).collect::<Vec<_>>().join(" and ")
+        };
+        let found = ["content-type", "content-disposition", "cache-control"].map(values);
+        assert_eq!(found, [kind, disposition, cache], "{line} on {target}");
+    }
+}
+
 /// Who shares fonts writes these two lines, into the site or into a section for the files.
 #[test]
 fn a_header_of_apache_names_the_site_that_asked() {

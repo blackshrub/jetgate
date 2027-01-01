@@ -363,6 +363,8 @@ pub struct Known<'s> {
     pub answer_lines: Vec<u8>,
     /// Header lines that belong to the answer, whoever gives it.
     pub extra: Vec<u8>,
+    /// What an application said about a file or another answer that it has led to. Only good answers get these lines.
+    pub led_with: Option<Vec<u8>>,
     pub reply: Reply,
     /// It is a request of the server's own that goes out beside that of a visitor, who has been let in already or is asked about.
     pub is_beside: bool,
@@ -737,6 +739,7 @@ impl<'s> Known<'s> {
             sent_head: 0,
             answer_lines: Vec::new(),
             extra: Vec::new(),
+            led_with: None,
             reply: Reply::default(),
             is_beside: false,
             is_copy: false,
