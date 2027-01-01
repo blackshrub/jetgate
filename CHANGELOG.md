@@ -34,6 +34,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   `session ` with a space, or `access.token` beside `access_token`, reached the application with both, although many applications read
   these names as the same. An application that left the signature to jetgate could believe a forged token. Such a request now
   [receives status 400](docs/access.md#json-web-tokens).
+- **Limits for failed logins:** `limit ... for 401` did not hold back `GET` requests that were sent at the same time. A client could have
+  several hundred passwords checked at once before the limit refused it. Each password now takes one of the permitted attempts first. See
+  [Brute-force protection](docs/access.md#brute-force-protection).
 - **gRPC:** fields that a client sent after the body of a call went on to the application. Applications with the library for Go close the
   connection in that case, which ended up to 100 running calls of other clients. jetgate no longer passes these fields on, because
   [gRPC](docs/applications.md#grpc) does not define any for requests.

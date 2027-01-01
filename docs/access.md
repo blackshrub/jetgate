@@ -527,11 +527,13 @@ example.com {
   `/xmlrpc.php limit 10/m per client` instead.
 - **Successful logins** are not counted, regardless of how many users share an address. `per client` refers to the address: while one user
   of a shared address is over the limit, the others have to wait as well.
-- **Parallel attempts:** a request with a method other than `GET`, `HEAD` or `OPTIONS` reserves one attempt until its response is known.
-  When all attempts are reserved, further requests wait until one is released or the limit is reached. One thousand simultaneous attempts
-  are therefore limited to five. A client that disconnects before the response does not avoid the count.
-- **`GET` requests** do not wait. If many of them end with a listed status code at the same time, all are counted, and the client stays over
-  the limit until the rate has compensated for them, for one hour at most. A limit for a whole site, such as
+- **Parallel attempts:** a request with a method other than `GET`, `HEAD` or `OPTIONS` reserves one attempt until the status code of its
+  response is known. When all attempts are reserved, further requests wait until one is released or the limit is reached. One thousand
+  simultaneous attempts are therefore limited to five. A client that disconnects before the response does not avoid the count.
+- **Passwords in the `Authorization` header:** a `GET` request with `Authorization: Basic` reserves an attempt as well if the limit counts 401
+  or 403. All requests with the same password share one reservation, so the browser of a user still loads all files of a page at once.
+- **Other `GET` requests** do not wait. If many of them end with a listed status code at the same time, all are counted, and the client stays
+  over the limit until the rate has compensated for them, for one hour at most. A limit for a whole site, such as
   `limit 20/m per client for 404`, therefore does not delay any page.
 - **Ranges** such as `for 400-499` are supported.
 - **Refusals by the firewall** count as well: `limit 5/m per client for 403` also turns away a client whose attacks were refused five times.

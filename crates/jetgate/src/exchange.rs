@@ -10,7 +10,7 @@ use crate::{
     known::{Known, Reply, Visitor, bare, climbs, encode, is_condition, keep_in_line, port},
     later::Later,
     learned,
-    limits::{self, Counter},
+    limits::{self, Attempt, Claim, Counter},
     list, login, memory, net,
     numbers::{self, Counting, Reason},
     pace::Pace,
@@ -169,7 +169,6 @@ pub struct Plan<'s> {
     wait: Duration,
     judges: Judges<'s>,
     places: Vec<Place<'s>>,
-    attempts: Vec<Attempt<'s>>,
     /// It is a request of a visitor, and somebody wants to know how many there are.
     counting: Option<Counting<'s>>,
 }
@@ -216,27 +215,6 @@ impl Drop for Place<'_> {
     }
 }
 
-/// A request that counts for a limit only if it ends with one of these numbers.
-struct Attempt<'s> {
-    counter: &'s Counter,
-    limit: &'s Limit,
-    key: u64,
-    came: u64,
-    /// It is more than a question, like a form with a password. It holds a place until its end is known, and counts if nobody waits for
-    /// the end: guessing would cost nothing otherwise for those who hang up in time.
-    is_deed: bool,
-    has_place: bool,
-    is_bad: bool,
-}
-
-impl Drop for Attempt<'_> {
-    fn drop(&mut self) {
-        if self.is_bad || self.has_place {
-            self.counter.end(self.key, self.is_bad, self.has_place, self.came);
-        }
-    }
-}
-
 impl<'s> Plan<'s> {
     fn new(setup: &'s Rc<Setup>, visitor: &'s Visitor, site: &'s Site, next: Next<'s>) -> Reused<Self> {
         Reused::room().fill(Self {
@@ -279,7 +257,6 @@ impl<'s> Plan<'s> {
                 by_form: Vec::new(),
             },
             places: Vec::new(),
-            attempts: Vec::new(),
             counting: None,
         })
     }
@@ -302,7 +279,7 @@ impl<'s> Plan<'s> {
 
     /// Whether others hold all places of a limit, so that nobody knows yet whether this request is over it.
     fn waits_for_others(&self) -> bool {
-        self.attempts.iter().any(|attempt| attempt.is_deed && !attempt.has_place)
+        self.known.attempts.iter().any(Attempt::waits)
     }
 
     pub fn settings(&self) -> &'s Settings {
@@ -415,7 +392,7 @@ fn turn_away<'s>(plan: &mut Plan<'s>, limit: &Limit) -> Next<'s> {
     plan.known.is_over = true;
     if plan.judges.later.is_empty() {
         // Nothing has been tried yet, so it counts nowhere. Later, the answer says whether it has.
-        plan.attempts.drain(..).for_each(|mut attempt| attempt.is_bad = false);
+        plan.known.attempts.drain(..).for_each(|mut attempt| attempt.is_bad = false);
     }
     let counter = &plan.known.setup.config().counters[limit.counter];
     let burst = limit.burst;
@@ -445,12 +422,12 @@ fn too_large<'s>(plan: &mut Plan<'s>, length: Option<u64>) -> Next<'s> {
 
 /// Waits while others hold all places of a limit that counts only bad ends, until it is known how those have ended.
 async fn queue<'s>(gone: impl Future<Output = ()>, plan: &mut Plan<'s>) -> io::Result<Option<Next<'s>>> {
-    let (settings, attempts) = (plan.settings(), &mut plan.attempts);
+    let (settings, attempts) = (plan.settings(), &mut plan.known.attempts);
     let wait = async {
         let (mut left, mut pause) = (settings.times.answer, Duration::from_millis(5));
-        for attempt in attempts.iter_mut().filter(|attempt| attempt.is_deed && !attempt.has_place) {
+        for attempt in attempts.iter_mut().filter(|attempt| attempt.waits()) {
             loop {
-                match attempt.counter.attempt(attempt.key, attempt.limit.burst, true, here().now()) {
+                match attempt.counter.attempt(attempt.key, attempt.limit.burst, attempt.claim, here().now()) {
                     limits::Verdict::Pass => break,
                     limits::Verdict::Wait(_) if !left.is_zero() => sleep(pause).await,
                     _ => return Err(attempt.limit),
@@ -575,6 +552,17 @@ fn limit<'s>(plan: &mut Plan<'s>, settings: &'s Settings, limits: Limits) -> Opt
     None
 }
 
+/// What a request holds that only reads. With a name and a password in its head it is a guess like a form, if the limit counts wrong ones.
+fn password(known: &Known, limit: &Limit, counter: &Counter) -> Claim {
+    let is_basic = |sent: &&[u8]| sent.trim_ascii_start().get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"basic"));
+    if !limit.statuses.iter().any(|&(first, last)| (first..=last).contains(&401) || (first..=last).contains(&403)) {
+        return Claim::Nothing;
+    }
+    // Nobody knows which one the application takes if there are several.
+    let sent: Vec<&[u8]> = known.header(b"authorization").collect();
+    if sent.iter().any(is_basic) { counter.password(&sent) } else { Claim::Nothing }
+}
+
 /// Counts a request for a limit by this key, and refuses it if it is over the limit.
 fn count<'s>(plan: &mut Plan<'s>, limit: &'s Limit, key: &[u8]) -> Option<Next<'s>> {
     let counter: &Counter = &plan.known.setup.live.counters[limit.counter];
@@ -587,12 +575,13 @@ fn count<'s>(plan: &mut Plan<'s>, limit: &'s Limit, key: &[u8]) -> Option<Next<'
     }
     if !limit.statuses.is_empty() {
         let (key, came, is_deed) = (counter.number(key), here().now(), !matches!(plan.known.sent(), b"GET" | b"HEAD" | b"OPTIONS"));
-        let has_place = match counter.attempt(key, limit.burst, is_deed, came) {
-            limits::Verdict::Pass => is_deed,
+        let claim = if is_deed { Claim::Place } else { password(&plan.known, limit, counter) };
+        let has_place = match counter.attempt(key, limit.burst, claim, came) {
+            limits::Verdict::Pass => claim != Claim::Nothing,
             limits::Verdict::Wait(_) => false,
             limits::Verdict::Refuse => return Some(turn_away(plan, limit)),
         };
-        plan.attempts.push(Attempt { counter, limit, key, came, is_deed, has_place, is_bad: is_deed });
+        plan.known.attempts.push(Attempt { counter, limit, key, came, claim, has_place, is_bad: is_deed });
         return None;
     }
     match counter.request(key, limit.burst, limit.waiting, here().now()) {
@@ -1158,6 +1147,9 @@ async fn log_in(client: &Client<'_>, plan: &mut Plan<'_>) -> io::Result<()> {
             break;
         }
         login::check(&mut plan.known, login).await;
+        if matches!(plan.known.login, Some((_, Ok(_)))) {
+            plan.known.attempts.iter_mut().for_each(Attempt::is_let_in);
+        }
         plan.next = after_login(plan);
     }
     Ok(())
@@ -1253,7 +1245,7 @@ impl<'s> Plan<'s> {
             seen.push(limit.counter);
             let is_waiting = || {
                 self.judges.by_form.iter().any(|other| other.counter == limit.counter)
-                    || self.attempts.iter().any(|attempt| attempt.limit.counter == limit.counter)
+                    || self.known.attempts.iter().any(|attempt| attempt.limit.counter == limit.counter)
             };
             is_new && (is_waiting() || self.known.setup.live.counters[limit.counter].has_counted())
         })
@@ -1294,14 +1286,10 @@ pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Re
             Either::Second(()) => Err(ErrorKind::ConnectionAborted.into()),
         };
     }
-    if !plan.attempts.is_empty() {
-        // Before the answer leaves, so that the next guess finds this one counted.
-        let is_known = result.is_ok() || client.sent().0 > 0;
-        let status = plan.known.status;
-        for attempt in plan.attempts.iter_mut().filter(|_| is_known) {
-            attempt.is_bad = attempt.limit.statuses.iter().any(|&(first, last)| (first..=last).contains(&status));
-        }
-        plan.attempts.clear();
+    if result.is_ok() || client.sent().0 > 0 {
+        plan.known.end_attempts();
+    } else {
+        plan.known.attempts.clear();
     }
     let has_logs = !plan.settings().logs.is_empty();
     if result.is_ok() && (has_logs || plan.inspection.is_some() || plan.counting.is_some()) {
@@ -1594,6 +1582,8 @@ fn add_lines(known: &mut Known, status: u16, is_own: bool, head: &mut Vec<u8>) {
     let ready = setup.ready(known.area);
     let is_good = is_good(status);
     known.status = status;
+    // Before the answer leaves, so that the next guess finds this one counted.
+    known.begin_answer();
     if is_own {
         head.extend_from_slice(&known.extra);
         setup.write_date(head);

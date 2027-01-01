@@ -1,8 +1,9 @@
 //! Counts requests and connections, for all workers together. The servers of a cluster count requests together as well.
 use cluster::Secret;
+use config::model;
 use std::{
     cmp::Reverse,
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     hash::{BuildHasher, RandomState},
     mem,
     sync::{Mutex, MutexGuard, PoisonError},
@@ -49,6 +50,8 @@ impl Seen {
 
 struct Shard {
     seen: HashMap<u64, Seen>,
+    /// The passwords that are being tried for a key, and how many requests bring each of them.
+    tried: HashMap<(u64, u64), u32>,
     /// With more keys than this it is looked through.
     many: usize,
     /// The keys of which the other servers have to hear.
@@ -71,9 +74,74 @@ pub enum Verdict {
     Refuse,
 }
 
+/// What a request holds until it is known how it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claim {
+    /// It is only a question.
+    Nothing,
+    /// It is more than that, like a form with a password.
+    Place,
+    /// It brings this password in its head. All requests with the same one share a place, like those for the pictures of a page.
+    Password(u64),
+}
+
+/// A request that counts for a limit only if it ends with one of its numbers.
+pub struct Attempt<'s> {
+    pub counter: &'s Counter,
+    pub limit: &'s model::Limit,
+    pub key: u64,
+    pub came: u64,
+    pub claim: Claim,
+    pub has_place: bool,
+    pub is_bad: bool,
+}
+
+impl Attempt<'_> {
+    /// Whether others hold all places, so that nobody knows yet whether this one is over the limit.
+    pub fn waits(&self) -> bool {
+        self.claim != Claim::Nothing && !self.has_place
+    }
+
+    /// The place is for the next one. This attempt can still end badly.
+    fn give_back(&mut self) {
+        if self.has_place {
+            self.counter.end(self.key, false, self.claim, self.came);
+        }
+        (self.claim, self.has_place) = (Claim::Nothing, false);
+    }
+
+    /// The password was right.
+    pub fn is_let_in(&mut self) {
+        if matches!(self.claim, Claim::Password(_)) {
+            self.give_back();
+        }
+    }
+
+    /// Whether an answer with this status makes it a bad one. If not, it keeps no place until the end of a long answer.
+    pub fn begins_badly(&mut self, status: u16) -> bool {
+        self.is_bad = self.limit.statuses.iter().any(|&(first, last)| (first..=last).contains(&status));
+        if !self.is_bad {
+            self.give_back();
+        }
+        self.is_bad
+    }
+
+    pub fn end_with(mut self, status: u16) {
+        self.begins_badly(status);
+    }
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        if self.is_bad || self.has_place {
+            self.counter.end(self.key, self.is_bad, if self.has_place { self.claim } else { Claim::Nothing }, self.came);
+        }
+    }
+}
+
 impl Counter {
     pub fn new(rate: u64) -> Self {
-        let shard = |_| Mutex::new(Shard { seen: HashMap::new(), many: MANY, tell: Vec::new() });
+        let shard = |_| Mutex::new(Shard { seen: HashMap::new(), tried: HashMap::new(), many: MANY, tell: Vec::new() });
         Self { shards: (0..SHARDS).map(shard).collect(), keys: RandomState::new(), rate, shared: None }
     }
 
@@ -155,34 +223,58 @@ impl Counter {
         }
     }
 
+    /// What a password is called here.
+    pub fn password(&self, sent: &[&[u8]]) -> Claim {
+        Claim::Password(self.keys.hash_one(sent))
+    }
+
     /// Another request that counts only if it ends badly. So many of those may come at once over the rate. One that holds a place keeps
     /// it until its end is known: a thousand guesses at once get no further than one after the other. `Wait` means that all places
     /// are held, so it is to ask again.
-    pub fn attempt(&self, key: u64, most: u32, holds: bool, now: u64) -> Verdict {
+    pub fn attempt(&self, key: u64, most: u32, hold: Claim, now: u64) -> Verdict {
         let shard = &mut *self.shard(key);
-        if !holds && !shard.seen.contains_key(&key) {
+        if hold == Claim::Nothing && !shard.seen.contains_key(&key) {
             return Verdict::Pass;
         }
         self.tidy(shard, now);
         let known = shard.seen.entry(key).or_insert(Seen::new(now));
         let free = (u64::from(most.max(1)) * 1000).saturating_sub(known.count.saturating_sub(self.forgiven(known, now))) / 1000;
-        match holds {
-            _ if free == 0 => Verdict::Refuse,
-            true if free <= known.open.into() => Verdict::Wait(Duration::ZERO),
-            true => {
-                known.open += 1;
-                Verdict::Pass
-            }
-            false => Verdict::Pass,
+        if free == 0 {
+            return Verdict::Refuse;
         }
+        let shared = if let Claim::Password(password) = hold { shard.tried.get_mut(&(key, password)) } else { None };
+        match (hold, shared) {
+            (Claim::Nothing, _) => {}
+            (_, Some(requests)) => *requests += 1,
+            _ if free <= known.open.into() => return Verdict::Wait(Duration::ZERO),
+            _ => {
+                known.open += 1;
+                if let Claim::Password(password) = hold {
+                    shard.tried.insert((key, password), 1);
+                }
+            }
+        }
+        Verdict::Pass
     }
 
-    /// How one has ended that came at this time, and whether it held a place.
-    pub fn end(&self, key: u64, is_bad: bool, held: bool, came: u64) {
+    /// How one has ended that came at this time, and what it held.
+    pub fn end(&self, key: u64, is_bad: bool, held: Claim, came: u64) {
         let shard = &mut *self.shard(key);
         self.tidy(shard, came);
         let known = shard.seen.entry(key).or_insert(Seen::new(came));
-        known.open -= u32::from(held && known.open > 0);
+        let is_free = match held {
+            Claim::Nothing => false,
+            Claim::Place => true,
+            Claim::Password(password) => match shard.tried.entry((key, password)) {
+                Entry::Occupied(mut requests) if *requests.get() > 1 => {
+                    *requests.get_mut() -= 1;
+                    false
+                }
+                Entry::Occupied(last) => last.remove() > 0,
+                Entry::Vacant(_) => false,
+            },
+        };
+        known.open -= u32::from(is_free && known.open > 0);
         if is_bad {
             self.raise(known, 1, came);
             if self.shared.is_some() && known.note(1) {
@@ -304,28 +396,48 @@ mod tests {
     }
 
     #[test]
+    fn requests_with_the_same_password_share_a_place() {
+        let counter = Counter::new(84);
+        let (key, passwords) = (counter.number(b"a"), [&b"1"[..], b"2", b"3"].map(|password| counter.password(&[password])));
+        let attempt = |hold| counter.attempt(key, 2, hold, 0);
+        // A page with many pictures needs one place, however many of them come at once.
+        (0..100).for_each(|_| assert_eq!(attempt(passwords[0]), Verdict::Pass));
+        assert_eq!(
+            [attempt(passwords[1]), attempt(passwords[2]), attempt(Claim::Place)],
+            [Verdict::Pass, Verdict::Wait(Duration::ZERO), Verdict::Wait(Duration::ZERO)]
+        );
+        (0..99).for_each(|_| counter.end(key, false, passwords[0], 0));
+        assert_eq!(attempt(passwords[2]), Verdict::Wait(Duration::ZERO), "the last of them still holds it");
+        counter.end(key, false, passwords[0], 0);
+        assert_eq!(attempt(passwords[2]), Verdict::Pass);
+        passwords[1..].iter().for_each(|&password| counter.end(key, true, password, 0));
+        assert_eq!(attempt(passwords[0]), Verdict::Refuse, "two were wrong");
+        assert!(counter.shard(key).tried.is_empty());
+    }
+
+    #[test]
     fn counts_bad_ends() {
         let (counter, minute) = (Counter::new(84), 60_000);
         let key = counter.number(b"a");
         // Good ones cost nothing, however many there are.
         for _ in 0..100 {
-            assert_eq!(counter.attempt(key, 5, true, 0), Verdict::Pass);
-            counter.end(key, false, true, 0);
+            assert_eq!(counter.attempt(key, 5, Claim::Place, 0), Verdict::Pass);
+            counter.end(key, false, Claim::Place, 0);
         }
         // Many at once: five have a place, the others hear how those have ended.
-        let first: Vec<Verdict> = (0..7).map(|_| counter.attempt(key, 5, true, 0)).collect();
+        let first: Vec<Verdict> = (0..7).map(|_| counter.attempt(key, 5, Claim::Place, 0)).collect();
         assert_eq!(first[4..], [Verdict::Pass, Verdict::Wait(Duration::ZERO), Verdict::Wait(Duration::ZERO)]);
-        assert_eq!(counter.attempt(key, 5, false, 0), Verdict::Pass, "one that holds no place does not wait");
-        counter.end(key, false, true, 0);
-        assert_eq!(counter.attempt(key, 5, true, 0), Verdict::Pass, "a good end has given its place back");
-        (0..5).for_each(|_| counter.end(key, true, true, 0));
-        assert_eq!([true, false].map(|holds| counter.attempt(key, 5, holds, 0)), [Verdict::Refuse, Verdict::Refuse]);
-        assert_eq!(counter.attempt(counter.number(b"b"), 5, true, 0), Verdict::Pass, "somebody else");
-        assert_eq!(counter.attempt(key, 5, true, minute / 5), Verdict::Pass, "one is forgiven after twelve seconds");
+        assert_eq!(counter.attempt(key, 5, Claim::Nothing, 0), Verdict::Pass, "one that holds no place does not wait");
+        counter.end(key, false, Claim::Place, 0);
+        assert_eq!(counter.attempt(key, 5, Claim::Place, 0), Verdict::Pass, "a good end has given its place back");
+        (0..5).for_each(|_| counter.end(key, true, Claim::Place, 0));
+        assert_eq!([Claim::Place, Claim::Nothing].map(|hold| counter.attempt(key, 5, hold, 0)), [Verdict::Refuse, Verdict::Refuse]);
+        assert_eq!(counter.attempt(counter.number(b"b"), 5, Claim::Place, 0), Verdict::Pass, "somebody else");
+        assert_eq!(counter.attempt(key, 5, Claim::Place, minute / 5), Verdict::Pass, "one is forgiven after twelve seconds");
         // A thousand that held no place are paid for one by one, for an hour at most.
         let many = counter.number(b"c");
-        (0..1000).for_each(|_| counter.end(many, true, false, 0));
-        assert_eq!([59, 61].map(|time| counter.attempt(many, 5, false, time * minute)), [Verdict::Refuse, Verdict::Pass]);
+        (0..1000).for_each(|_| counter.end(many, true, Claim::Nothing, 0));
+        assert_eq!([59, 61].map(|time| counter.attempt(many, 5, Claim::Nothing, time * minute)), [Verdict::Refuse, Verdict::Pass]);
     }
 
     #[test]
@@ -431,11 +543,11 @@ mod tests {
         let [first, second] = both(84);
         let key = first.number(b"a");
         for _ in 0..5 {
-            assert_eq!(second.attempt(key, 5, false, 0), Verdict::Pass);
-            first.end(key, true, false, 0);
+            assert_eq!(second.attempt(key, 5, Claim::Nothing, 0), Verdict::Pass);
+            first.end(key, true, Claim::Nothing, 0);
             assert_eq!(tell(&first, &second, 0), [1]);
         }
-        assert_eq!([&first, &second].map(|counter| counter.attempt(key, 5, true, 0)), [Verdict::Refuse, Verdict::Refuse]);
+        assert_eq!([&first, &second].map(|counter| counter.attempt(key, 5, Claim::Place, 0)), [Verdict::Refuse, Verdict::Refuse]);
         assert!(tell(&second, &first, 0).is_empty(), "nobody hears what is known already");
     }
 
@@ -462,16 +574,16 @@ mod tests {
         let [first, second] = both(1000);
         let key = first.number(b"a");
         // The second one has missed five bad ends, and has counted two of its own.
-        (0..5).for_each(|_| first.end(key, true, false, 0));
+        (0..5).for_each(|_| first.end(key, true, Claim::Nothing, 0));
         first.drain(&mut Vec::new());
-        (0..2).for_each(|_| second.end(key, true, false, 0));
+        (0..2).for_each(|_| second.end(key, true, Claim::Nothing, 0));
         let teach = |now| first.left(100, now).iter().for_each(|&(key, left)| second.learn(key, left, now));
         // The last one is on its way already, and is no part of the answer.
-        first.end(key, true, false, 1000);
+        first.end(key, true, Claim::Nothing, 1000);
         assert_eq!(first.left(100, 1000), [(key, 4000)]);
         (0..3).for_each(|_| teach(1000));
         tell(&first, &second, 1000);
-        assert_eq!([999, 1000].map(|later| second.attempt(key, 5, false, 1000 + later)), [Verdict::Refuse, Verdict::Pass]);
+        assert_eq!([999, 1000].map(|later| second.attempt(key, 5, Claim::Nothing, 1000 + later)), [Verdict::Refuse, Verdict::Pass]);
         teach(1_000_000);
         assert_eq!(first.left(100, 1_000_000), [], "all is forgiven");
 

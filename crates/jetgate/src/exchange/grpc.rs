@@ -315,8 +315,10 @@ async fn refuse<'s>(
     let _ = write!(head, "HTTP/1.1 200 OK\r\ngrpc-status: {code}\r\ngrpc-message: {sentence}\r\n");
     let packed = packs.and_then(|form| grpcweb::answer_type(form, b"application/grpc"));
     write_field(b"content-type", packed.as_deref().unwrap_or(b"application/grpc"), &mut head);
+    // The limits, the log and the numbers go by what really happened.
+    plan.known.status = status;
+    plan.known.end_attempts();
     add_lines(&mut plan.known, 200, true, &mut head);
-    // The log and the numbers tell what really happened.
     plan.known.status = status;
     client.answer(head, Body::Chunked, Part::EMPTY, true).await.map(|()| None)
 }

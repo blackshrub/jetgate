@@ -118,6 +118,74 @@ fn nobody_guesses_faster_than_the_limit() {
     }
 }
 
+#[test]
+fn many_guesses_at_once_are_no_way_around_the_limit() {
+    let lines = "listen 127.0.0.1:0\nrules off\nlogin ./users\nlimit 3/h per client for 401\nrespond 200 in";
+    let server = Server::with(&format!("example.org {{\n{lines}\n}}\n"), &[("users", SLOW)]);
+    let at_once = |password: &(dyn Fn(usize) -> String + Sync)| {
+        let mut all: Vec<u16> = thread::scope(|scope| {
+            let send = |number| {
+                let server = &server;
+                scope.spawn(move || get(server, &format!("/{number}"), &format!("alice:{}", password(number))).0)
+            };
+            let threads: Vec<_> = (0..24).map(send).collect();
+            threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+        });
+        all.sort_unstable();
+        all
+    };
+    assert_eq!(at_once(&|_| "secret".to_owned()), [200; 24], "a page with many files brings the same password with each");
+    let all = at_once(&|number| number.to_string());
+    assert_eq!((&all[..3], &all[3..]), (&[401; 3][..], &[429; 21][..]));
+}
+
+#[test]
+fn guesses_at_an_application_are_counted_one_by_one() {
+    let house = Origin::new(|head, _, stream| {
+        thread::sleep(Duration::from_millis(200));
+        let is_right = head.contains(&basic("alice:secret"));
+        reply(stream, if is_right { 200 } else { 401 }, "", b"");
+    });
+    let lines = format!("listen 127.0.0.1:0\nrules off\napp {}\nlimit 3/h per client for 401", house.address);
+    let server = Server::with(&format!("example.org {{\n{lines}\n}}\n"), &[]);
+    for (password, wanted) in [("secret", [200; 12]), ("", [401, 401, 401, 429, 429, 429, 429, 429, 429, 429, 429, 429])] {
+        let mut all: Vec<u16> = thread::scope(|scope| {
+            let send = |number: usize| {
+                let (server, password) = (&server, if password.is_empty() { number.to_string() } else { password.to_owned() });
+                scope.spawn(move || get(server, "/", &format!("alice:{password}")).0)
+            };
+            let threads: Vec<_> = (0..12).map(send).collect();
+            threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+        });
+        all.sort_unstable();
+        assert_eq!(all, wanted);
+    }
+}
+
+#[test]
+fn a_long_answer_keeps_no_place_of_a_limit() {
+    let house = Origin::new(|head, _, stream| {
+        if target(head) == "/long" {
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nbegin").unwrap();
+            thread::sleep(Duration::from_secs(3));
+            let _ = stream.write_all(b"begin");
+        } else {
+            reply(stream, 200, "", b"");
+        }
+    });
+    let lines = format!("listen 127.0.0.1:0\nrules off\napp {}\nlimit 1/h per client for 401", house.address);
+    let server = Server::with(&format!("example.org {{\n{lines}\n}}\n"), &[]);
+    let start = Instant::now();
+    let post = |target: &str| server.send(&request(target, "Content-Length: 0\r\nConnection: close\r\n").replacen("GET", "POST", 1));
+    thread::scope(|scope| {
+        let long = scope.spawn(|| parts(&post("/long")));
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(parts(&post("/short")).0, 200);
+        assert!(start.elapsed() < Duration::from_secs(2), "it has waited for the end of the long one: {:?}", start.elapsed());
+        assert_eq!(long.join().unwrap(), (200, b"beginbegin".to_vec()));
+    });
+}
+
 /// The status for somebody from this address who sends a form or a document.
 fn send_form(server: &Server, target: &str, from: usize, kind: &str, body: &str) -> u16 {
     let more =

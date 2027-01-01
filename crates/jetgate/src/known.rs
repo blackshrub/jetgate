@@ -5,6 +5,7 @@ use crate::{
     exchange::fault,
     files::{Entry, What},
     http::{self, Places, values},
+    limits::Attempt,
     links::Rule,
     part::Text as Bytes,
     runtime::here,
@@ -306,6 +307,8 @@ pub struct Known<'s> {
     pub at_hand: Option<AtHand<'s>>,
     /// The settings of those that had nothing against it. Their limits count as well.
     pub passed: Vec<&'s Settings>,
+    /// For the limits that count only bad ends.
+    pub attempts: Vec<Attempt<'s>>,
     /// The rules for the script have been looked for, although something follows its name in the path.
     pub is_known_script: bool,
     /// The rules for other spellings of the path have been looked for.
@@ -690,6 +693,7 @@ impl<'s> Known<'s> {
             behind: None,
             at_hand: None,
             passed: Vec::new(),
+            attempts: Vec::new(),
             is_known_script: false,
             is_reread: false,
             added: None,
@@ -768,6 +772,18 @@ impl<'s> Known<'s> {
     pub fn is_secure(&self) -> bool {
         let is_so = || self.front_tls.unwrap_or(self.visitor.secure.is_some());
         self.stands_for.map_or_else(is_so, |(_, is_secure)| is_secure)
+    }
+
+    /// The answer begins, so its status is known, unless the rules still refuse what follows.
+    pub fn begin_answer(&mut self) {
+        let status = self.status;
+        self.attempts.retain_mut(|attempt| !attempt.begins_badly(status));
+    }
+
+    /// The last status of the answer is known, and with it which attempts were bad.
+    pub fn end_attempts(&mut self) {
+        let status = self.status;
+        self.attempts.drain(..).for_each(|attempt| attempt.end_with(status));
     }
 
     /// Whether its method takes a page out of the cache, from an address that may do so. No application sees it.
