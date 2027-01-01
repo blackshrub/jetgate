@@ -216,6 +216,19 @@ const CODINGS: &str = "accept-encoding";
 /// After so many seconds in which nothing came in, a worker gives back the memory that it keeps for the next requests.
 const QUIET: u32 = 10;
 
+/// A last read can wake the worker on the very turn that finishes the cleanup.
+fn still_awake(mut is_awake: bool, quiet: u32, is_tidy: bool) -> bool {
+    if !is_awake && quiet == 0 {
+        memory::wake();
+        is_awake = true;
+    }
+    if is_awake && (is_tidy || quiet == QUIET) {
+        here().rest_soon();
+        is_awake = false;
+    }
+    is_awake
+}
+
 /// What a server in front of an application says: who asks, from where, for what, and who has logged in. An application believes it, so nobody
 /// else brings it along. An answer that everybody gets is never asked for with it.
 pub const OF_PROXIES: [&str; 49] = [
@@ -1246,13 +1259,7 @@ impl Setup {
                 let received = here().received();
                 quiet = if received == seen { quiet + 1 } else { 0 };
                 seen = received;
-                if is_awake && (is_tidy || quiet == QUIET) {
-                    here().rest_soon();
-                    is_awake = false;
-                } else if !is_awake && quiet == 0 {
-                    memory::wake();
-                    is_awake = true;
-                }
+                is_awake = still_awake(is_awake, quiet, is_tidy);
                 if is_tidy {
                     return;
                 }
@@ -1327,6 +1334,20 @@ impl Setup {
 #[cfg(test)]
 mod tests {
     use super::OF_PROXIES;
+
+    #[test]
+    fn a_worker_can_rest_after_a_last_read() {
+        use crate::runtime::{give_way, keep_text, spare_text, tests::in_both};
+
+        async fn finish() -> (bool, usize) {
+            keep_text(b"later".to_vec());
+            let awake = super::still_awake(false, 0, true);
+            give_way().await;
+            (awake, spare_text().capacity())
+        }
+
+        assert_eq!(in_both(finish), [(false, 0); 2]);
+    }
 
     /// Whoever wonders why an application does not get a header finds it there.
     #[test]

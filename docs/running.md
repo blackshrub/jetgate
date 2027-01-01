@@ -511,6 +511,10 @@ systemctl start jetgate
 
 ## Memory limit
 
+When all workers are idle, jetgate asks the allocator to release unused memory. This also works when several old
+configurations finish their last requests together after a reload, or when an idle worker finishes a request
+just before the cleanup ends.
+
 jetgate checks how much memory is available: on the machine, and in its container or control group if that has a limit. No configuration is
 required. If jetgate shares the machine with other programs, for example a database, set a limit of its own:
 

@@ -45,7 +45,7 @@ const SHORT: u8 = 1;
 /// Nobody new gets in.
 const USED_UP: u8 = 2;
 
-/// The workers that have something to do, or had until a moment ago.
+/// One entry for each active configuration on each worker.
 static AWAKE: AtomicUsize = AtomicUsize::new(0);
 
 /// How much memory there is, as somebody has seen it the last time, and when it is time to look again.
@@ -70,14 +70,14 @@ pub fn begin() {
     }
 }
 
-/// A worker has something to do.
+/// A worker has something to do for a configuration.
 pub fn wake() {
     AWAKE.fetch_add(1, Relaxed);
 }
 
-/// A worker has nothing left to do. The last one gives back what all of them have kept, because now nobody has to wait for that.
-pub fn rest() {
-    if AWAKE.fetch_sub(1, Relaxed) == 1 {
+/// Balance every wake. When the last worker rests, nobody has to wait for it to give back unused memory.
+pub fn rest(count: usize) {
+    if AWAKE.fetch_sub(count, Relaxed) == count {
         trim();
         net::forget_code();
     }

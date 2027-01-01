@@ -362,9 +362,10 @@ pub struct Runtime {
     rooms: RefCell<[Rooms; STEPS]>,
     /// Whether the kernel has told of more than was looked at until now.
     has_more: Cell<bool>,
-    /// How often bytes have come in, and whether what is kept for the next ones can go.
+    /// How often bytes have come in.
     received: Cell<u64>,
-    has_to_rest: Cell<bool>,
+    /// Several configurations can finish their work during the same turn after a reload.
+    pending_rests: Cell<usize>,
     /// The last tick at which an answer stayed as it was because all encoders were in use.
     lacked: Cell<u64>,
     /// Milliseconds since the system started, and since 1970.
@@ -419,7 +420,7 @@ fn begin(buffers: Buffers, jobs: Option<&'static RefCell<Vec<Job>>>, listen: Lis
         rooms: RefCell::new([Rooms::NONE; STEPS]),
         has_more: Cell::new(false),
         received: Cell::new(0),
-        has_to_rest: Cell::new(false),
+        pending_rests: Cell::new(0),
         lacked: Cell::new(0),
         now: Cell::new(0),
         time: Cell::new(0),
@@ -590,13 +591,14 @@ impl Runtime {
 
     /// Nobody needs this worker for now, so it gives back what it keeps for the next requests.
     pub fn rest_soon(&self) {
-        self.has_to_rest.set(true);
+        self.pending_rests.set(self.pending_rests.get() + 1);
     }
 
     /// Does that, and returns whether. It has to come when everything that the kernel has said is dealt with, so that no buffer holds
     /// anything.
     fn rest(&self) -> bool {
-        if !self.has_to_rest.replace(false) {
+        let count = self.pending_rests.replace(0);
+        if count == 0 {
             return false;
         }
         self.texts.take();
@@ -612,7 +614,7 @@ impl Runtime {
         self.buffers.borrow_mut().rest();
         own::rest();
         net::forget_stack();
-        memory::rest();
+        memory::rest(count);
         true
     }
 
@@ -1497,6 +1499,7 @@ pub mod tests {
             }
             other.write_all(b"All").unwrap();
             last.iter_mut().for_each(|(other, _)| other.write_all(b"What?").unwrap());
+            memory::wake();
             here().rest_soon();
             for asked in asked {
                 asked.once().await.unwrap();
@@ -1678,9 +1681,13 @@ pub mod tests {
             };
             let holds = || here().buffers.borrow().pages() > 0;
             let begin = async || {
-                memory::wake();
-                here().rest_soon();
-                sleep(Duration::from_millis(5)).await;
+                for _ in 0..2 {
+                    memory::wake();
+                    here().rest_soon();
+                }
+                assert_eq!(here().pending_rests.get(), 2);
+                give_way().await;
+                assert_eq!(here().pending_rests.get(), 0);
             };
             let part = receive().await;
             assert!(part.is_lent());

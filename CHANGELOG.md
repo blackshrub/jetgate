@@ -770,6 +770,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - A [background server](docs/running.md#migrating-from-nginx) now follows `error_log` when you add or remove the line and reload.
 - A busy worker using `epoll` keeps its list of ready connections after a [reload](docs/running.md#fail-safe-configuration).
   Freeing the old configuration could erase the list while the worker was still using it.
+- When the last worker becomes idle, jetgate again [releases unused memory](docs/running.md#memory-limit) even
+  after repeated reloads or a last read just as cleanup ends. Previously it could keep counting work that had finished.
 - An [index page](docs/configuration.md#index-pages) such as `index /welcome.html` now works when the folder and the page share
   a configuration block. Previously, `/` could return 404 even when `/welcome.html` returned 200.
 - **Messages:** if the headers of an application contradict each other, or are longer than 64 KB, the log says so. It used to advise
