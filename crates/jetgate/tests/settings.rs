@@ -534,11 +534,12 @@ fn cookies_of_an_application_fit_the_names_that_visitors_use() {
 fn only_a_server_in_front_says_who_asks_for_what() {
     let origin = Origin::new(|head, _, stream| reply(stream, 200, "", head.to_ascii_lowercase().as_bytes()));
     let tricks = "X-Real-IP: evil\r\nForwarded: for=evil\r\nX-Original-URL: /evil\r\nX-Rewrite-URL: /evil\r\nRemote-User: evil\r\n\
-                  X-Forwarded-User: evil\r\nX-Forwarded-Port: evil\r\nTrue-Client-IP: evil\r\nX-Good: yes\r\n";
+                  X-Forwarded-User: evil\r\nX-Forwarded-Port: evil\r\nTrue-Client-IP: evil\r\nClient-IP: evil\r\n\
+                  X-Originating-IP: evil\r\nCF-IPCountry: evil\r\nRemote-Groups: evil\r\nX-Good: yes\r\n";
     for (lines, count) in [
         ("", 0),
         ("trust 192.0.2.0/24 from X-Forwarded-For", 0),
-        ("trust 127.0.0.0/8 from X-Forwarded-For", 8),
+        ("trust 127.0.0.0/8 from X-Forwarded-For", 12),
         ("app-header X-Real-IP {header.x-real-ip}", 1),
     ] {
         let app = origin.address;
@@ -547,6 +548,50 @@ fn only_a_server_in_front_says_who_asks_for_what() {
         has(&answer, &["x-good: yes"]);
         assert_eq!(answer.matches("evil").count(), count, "{lines}: {answer}");
     }
+}
+
+/// What an application learns from this server about the visitor in one block, it believes in every block, and in every site that leads to it.
+#[test]
+fn a_visitor_says_nothing_that_this_server_tells_elsewhere() {
+    let origin = Origin::new(|head, _, stream| reply(stream, 200, "X-Role: of-service\r\n", head.to_ascii_lowercase().as_bytes()));
+    let other = Origin::new(|head, _, stream| reply(stream, 200, "", head.to_ascii_lowercase().as_bytes()));
+    let (app, far) = (origin.address, other.address);
+    let config = format!(
+        "map {{kind}} from {{user}} {{\n\"\" nobody\n* person\n}}
+        example.org {{\nlisten 127.0.0.1:0\nrules off\ntrust 127.0.0.0/8 from X-Forwarded-For\napp {app}
+        /admin/* {{\nlogin Staff {{\nuser alice {{PLAIN}}geheim\n}}\napp-header X-User {{user}}\napp-header X-Kind {{kind}}
+        app-header X-From {{client}}\napp-header Authorization {{user}}\napp-header X-Fixed yes\napp-header X-Shop {{cookie.shop}}\n}}
+        /files/* {{\nask /may-i {{ pass X-Role }}\n}}\n}}
+        shop.example {{\nlisten 127.0.0.1:0\nrules off\napp http://{app}/shop\n}}
+        other.example {{\nlisten 127.0.0.1:0\nrules off\napp {far}\n}}"
+    );
+    let server = Server::with(&config, &[]);
+    let told = ["x-user: evil", "x-kind: evil", "x-from: evil", "x-role: evil"];
+    // What is no word about the visitor belongs to whoever sends it, and so does what every client says for itself.
+    let own = ["authorization: evil", "x-fixed: evil", "x-shop: evil", "cookie: evil"];
+    let evil: String = told.iter().chain(&own).map(|line| format!("{line}\r\n")).collect();
+    for (host, path) in [("example.org", "/"), ("example.org", "/files/a"), ("shop.example", "/")] {
+        let answer =
+            String::from_utf8_lossy(&server.send(&format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{evil}\r\n")))
+                .into_owned();
+        has(&answer, &own);
+        told.iter().for_each(|line| assert!(!answer.contains(line), "{host}{path}: {answer}"));
+    }
+    has(&ask(&server, "/files/a", &evil), &["x-role: of-service"]);
+    // The application that is asked believes its headers too.
+    let asked = origin.asked("/may-i");
+    assert!(!asked.is_empty() && told.iter().all(|line| asked.iter().all(|head| !head.to_ascii_lowercase().contains(line))), "{asked:?}");
+    // An application that learns nothing from this server gets what its visitors say.
+    let answer =
+        String::from_utf8_lossy(&server.send(&format!("GET / HTTP/1.1\r\nHost: other.example\r\nConnection: close\r\n{evil}\r\n")))
+            .into_owned();
+    has(&answer, &told);
+    // A fixed text is taken away for the rest of the site by a line.
+    let lines = "app-header -X-Role\n/admin/* { app-header X-Role admin }";
+    let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\napp {app}\n{lines}\n}}"), &[]);
+    assert!(!ask(&server, "/", "X-Role: admin\r\n").contains("x-role"));
+    let answer = ask(&server, "/admin/", "X-Role: evil\r\n");
+    assert!(answer.contains("x-role: admin") && !answer.contains("evil"), "{answer}");
 }
 
 #[test]

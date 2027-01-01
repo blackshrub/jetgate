@@ -142,18 +142,21 @@ pub fn write_field(name: &[u8], value: &[u8], out: &mut Vec<u8>) {
 pub struct Names {
     names: Vec<Vec<u8>>,
     marks: u64,
+    /// The same by other letters. Few of the headers that are often there share both.
+    others: u64,
 }
 
 impl Names {
     pub fn add(&mut self, name: &str) {
         if !self.has(name.as_bytes()) {
             self.marks |= mark(name.as_bytes());
+            self.others |= other_mark(name.as_bytes());
             self.names.push(name.to_ascii_lowercase().into());
         }
     }
 
     pub fn has(&self, name: &[u8]) -> bool {
-        self.marks & mark(name) != 0 && self.names.iter().any(|own| own.eq_ignore_ascii_case(name))
+        self.marks & mark(name) != 0 && self.others & other_mark(name) != 0 && self.names.iter().any(|own| own.eq_ignore_ascii_case(name))
     }
 }
 
@@ -209,6 +212,12 @@ pub const fn mark(name: &[u8]) -> u64 {
     let (first, last) = if name.is_empty() { (0, 0) } else { (name[0] | 0x20, name[name.len() - 1]) };
     // Of the last one only the lowest bits count, which are the same in large and small letters.
     1 << (((name.len() * 11) ^ first as usize ^ ((last as usize) << 3)) & 63)
+}
+
+/// Another one, by the letter in the middle.
+const fn other_mark(name: &[u8]) -> u64 {
+    let middle = if name.is_empty() { 0 } else { name[name.len() / 2] | 0x20 };
+    1 << (((name.len() * 9) ^ middle as usize) & 63)
 }
 
 /// The marks of these names.

@@ -313,6 +313,9 @@ pub struct Site {
     pub by_method: ByMethod,
     /// What its rules have to know about other spellings of a path. Nothing if they do not go by the path, or if no program answers.
     pub readings: Option<Box<Readings>>,
+    /// The headers, in small letters, in which its applications learn from this server who the visitor is. They believe them, so no visitor brings
+    /// one along, whichever block answers.
+    pub told: Vec<String>,
 }
 
 /// What programs may take for the same path, as far as the names of the blocks in a site tell it.

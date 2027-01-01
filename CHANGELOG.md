@@ -60,6 +60,14 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   address. Many of them take the first address, so a client could pretend to be in the own network. They now receive the address of the client
   alone. If another server stands in front of jetgate, [name it with `trust`](docs/behind.md#what-the-application-learns). The log names the
   line if it is missing.
+- **Headers about the visitor:** if only one block told the application who has logged in, for example `/admin/*` with `app-header X-User {user}`
+  or with `ask` and `pass X-User`, a client could send this header itself to every other path of the site. An application that trusts it
+  everywhere took the client for the person named there. jetgate now [removes such headers](docs/behind.md#what-the-application-learns) from all
+  requests to the application. If a proxy in front of jetgate sets the same header, pass it on with a line such as
+  `app-header X-User {header.x-user}` in the blocks concerned.
+- **Headers of other proxies:** the list of headers that applications receive only from
+  [servers that you trust](docs/behind.md#what-the-application-learns) has 20 more names, among them `Client-IP`, `X-Originating-IP`,
+  `CF-IPCountry`, `Remote-Groups` and `X-Auth-Request-User`.
 - **Internal redirects:** a condition such as `if {path} ~ ^/staff/ { login … }` applied only to the address that the client requested. With
   `/v1/* rewrite ^/v1/(.*)$ /{1}`, `/v1/staff/a` was delivered without the login, and `/` showed an index page that a condition closed. The
   access rules and limits of conditions now apply to every path that a request continues with, through `rewrite`, `try`, `errors`, an index

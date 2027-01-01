@@ -187,7 +187,8 @@ for this page, unless its path has an `ask` line of its own.
 
 ### Security properties
 
-- **Forged headers:** headers that are listed after `pass` are removed from client requests. This also applies to paths with `ask off`.
+- **Forged headers:** headers that are listed after `pass` are removed from client requests. This applies to
+  [the whole site](behind.md#what-the-application-learns), also to paths without `ask`, and to other sites with the same application.
 - **Address of the client:** the service receives it in `X-Forwarded-For`, and never what the client has sent in this header. A client
   therefore cannot pretend to be in your own network. If a server stands in front of jetgate, [name it with `trust`](behind.md).
 - **Unavailable service:** if the authentication service cannot be reached, access is refused, and the log states the reason:

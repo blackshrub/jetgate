@@ -105,8 +105,9 @@ pub async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, question: &'s
     let own = if question.is_short { &[][..] } else { &ABOUT_REQUESTS };
     // What the application does not believe from a visitor is not to be believed here either.
     let of_proxies = if known.area.settings.like_nginx || known.is_from_front() { &[][..] } else { &OF_PROXIES };
-    let mut head =
-        like(known, b"GET", |name| has(&ABOUT_BODIES, name) || has(&CONDITIONS, name) || has(own, name) || has(of_proxies, name));
+    let is_told = |name: &[u8]| known.site.told.iter().any(|told| told.as_bytes().eq_ignore_ascii_case(name));
+    let is_believed = |name: &[u8]| has(of_proxies, name) || is_told(name);
+    let mut head = like(known, b"GET", |name| has(&ABOUT_BODIES, name) || has(&CONDITIONS, name) || has(own, name) || is_believed(name));
     if !question.is_short {
         // It judges the path that the block and the file are found by, and not another way to write it.
         let (asked, mut uri) = (known.asked_path(), Vec::new());
