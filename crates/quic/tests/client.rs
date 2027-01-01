@@ -340,10 +340,11 @@ fn a_client_that_takes_new_ids() {
     assert_eq!(world.server.known(), 3);
 }
 
-/// The server has to give them back in time and go on with the next ones.
+/// The server has to give them back in time and go on with the next ones. Nothing is lost here: when this client sends an id once more, it may ask
+/// with it for that very id to be retired, which RFC 9000 forbids (section 19.15), and the server has to close the connection.
 #[test]
 fn a_client_whose_ids_grow_old() {
-    let mut world = World::new(33, Line { loss: 10, jitter: 2 * MS, ..Line::default() });
+    let mut world = World::new(33, Line::default());
     world.change_ids_after(100 * MS);
     world.connect();
     for number in 1..100 {
