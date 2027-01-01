@@ -171,6 +171,8 @@ pub struct Lines {
     pub keep_good_body: bool,
     /// Those that depend on the request, and whether they are for all answers.
     pub filled: Vec<(String, Text, bool)>,
+    /// Names for which a value is added unless the response already has it.
+    pub additions: Names,
     /// Headers of an application's answer that end here.
     pub dropped: Dropped,
     /// Generated answers follow `header` and `expires`. `hide` applies to the application only.
@@ -343,20 +345,39 @@ impl Lines {
     fn new(area: &Area, site: &Site, config: &Config, firewalls: &[Arc<Judge>], gets_smaller: bool) -> Self {
         let mut ready = Self::default();
         let settings = &area.settings;
+        let mut fixed: Vec<(&str, &str, bool)> = Vec::new();
         for line in &settings.headers {
             ready.keep_good_body |= !line.always && line.keeps_body();
             match &line.change {
-                Change::Add(text) => _ = text.as_fixed().map(|value| ready.dropped.add_same(&line.name, value, line.always)),
+                Change::Add(text) => {
+                    ready.additions.add(&line.name);
+                    if let Some(value) = text.as_fixed() {
+                        ready.dropped.add_same(&line.name, value, line.always);
+                    }
+                }
                 Change::Set(_) | Change::Remove => ready.dropped.add(line.name.clone(), line.always),
             }
             if let Change::Set(text) | Change::Add(text) = &line.change {
                 match text.as_fixed() {
-                    Some(fixed) => {
-                        write_field(line.name.as_bytes(), fixed.as_bytes(), if line.always { &mut ready.every } else { &mut ready.good })
+                    Some(value) => {
+                        if let Some(at) = fixed
+                            .iter()
+                            .position(|(name, old, _)| name.eq_ignore_ascii_case(&line.name) && old.trim_ascii() == value.trim_ascii())
+                        {
+                            if fixed[at].2 || !line.always {
+                                continue;
+                            }
+                            // Keep the unconditional line in its own place amongst the other headers on errors.
+                            fixed.remove(at);
+                        }
+                        fixed.push((&line.name, value, line.always));
                     }
                     None => ready.filled.push((line.name.clone(), text.clone(), line.always)),
                 }
             }
+        }
+        for (name, value, always) in fixed {
+            write_field(name.as_bytes(), value.as_bytes(), if always { &mut ready.every } else { &mut ready.good });
         }
         if settings.expires.is_some() {
             ["expires", "cache-control"].into_iter().for_each(|name| ready.dropped.add(name, false));

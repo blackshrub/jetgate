@@ -849,6 +849,40 @@ fn an_answer_variable_sees_the_type_set_by_the_site() {
 }
 
 #[test]
+fn adding_the_same_link_twice_sends_it_once() {
+    let origin = Origin::new(|head, _, stream| {
+        let status = if target(head) == "/missing" { 404 } else { 200 };
+        reply(stream, status, "Link: </css>\r\n", b"news")
+    });
+    let text = format!(
+        "example.org {{\nlisten 127.0.0.1:0\nrules off\napp {}\n\
+        header +Link {{header.link}}\nheader +link {{header.link}}\n\
+        /ok {{\nheader Link </style> ok\nheader +link </style>\n}}\n\
+        /missing {{\nheader Link </style> ok\nheader +link </other>\nheader +link </style>\n}}\n}}",
+        origin.address
+    );
+    let server = Server::with(&text, &[]);
+    assert_eq!(get(&server, "/ok", "").field("link"), "</style>");
+    assert_eq!(get(&server, "/", "Link: </css>\r\n").field("link"), "</css>");
+    for (path, sent) in [("/missing", ""), ("/", "Link: </style>\r\n")] {
+        let answer = get(&server, path, sent);
+        let links: Vec<_> = answer
+            .head
+            .lines()
+            .filter_map(|line| {
+                let (name, value) = line.split_once(": ")?;
+                name.eq_ignore_ascii_case("link").then_some(value)
+            })
+            .collect();
+        if path == "/missing" {
+            assert_eq!(links, ["</css>", "</other>", "</style>"]);
+        } else {
+            assert_eq!(links, ["</css>", "</style>"]);
+        }
+    }
+}
+
+#[test]
 fn files_get_smaller_too() {
     let (small, large) = (page(5000), page(3 << 20));
     let huge = page(17 << 20);

@@ -1943,6 +1943,7 @@ fn add_lines(known: &mut Known, status: u16, is_own: bool, head: &mut Vec<u8>) {
     }
     for (name, value, is_for_all) in &ready.filled {
         if is_good || *is_for_all {
+            let start = head.len();
             if let Some(lines) = original.as_mut().filter(|_| name.eq_ignore_ascii_case("cache-control")) {
                 mem::swap(lines, &mut known.answer_lines);
                 known.status = original_status;
@@ -1951,6 +1952,13 @@ fn add_lines(known: &mut Known, status: u16, is_own: bool, head: &mut Vec<u8>) {
                 mem::swap(lines, &mut known.answer_lines);
             } else {
                 known.header_line(name, value, head);
+            }
+            let name = name.as_bytes();
+            if ready.additions.has(name)
+                && let Some(new) = http::value(&head[start..], name)
+                && http::values(&head[..start], name).any(|old| old == new)
+            {
+                head.truncate(start);
             }
         }
     }
