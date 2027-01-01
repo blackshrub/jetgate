@@ -258,6 +258,8 @@ with pauses of up to 50 ms, as in a browser, and a third over a new connection e
 lost when its connection is refused or closed early, or when the response is not the complete page. The clients set the pace, so the number
 of requests is no measure of speed. A first run of the same length answered 2,100,503 requests with 57 changes and 18 takeovers, and lost
 none either. The result of the second run is in [`bench/results/changes.json`](../bench/results/changes.json).
+When you rebuild the pictures, the upgrade chart takes the duration from this file. Both the chart and the first picture
+show how many requests were lost in that run.
 
 ## Rebuild the tables and charts
 

@@ -103,7 +103,14 @@ def plate(x, y, w, h, words, size):
     return f'<rect x="{x + 2:g}" y="{y + 2:g}" width="{w - 4:g}" height="{h - 4:g}" rx="5" fill="{YELLOW}" stroke="#17191c" stroke-width="1.5"/>' + middle_text(x + w / 2, y + h / 2 + size * 0.35, words, size, "b", ' style="fill:#17191c"')
 
 
-def hero(w, servers, cores):
+def plural(number, noun):
+    return noun if number == 1 else noun + "s"
+
+
+def hero(w, servers, cores, run):
+    lost = run["lost"]
+    period = "during upgrades" if run["upgrades"] else "under load"
+    losses = f"{lost:,} {plural(lost, 'request')}" if lost else "No request"
     ours = next(one for one in servers if one["name"] == OURS)
     others = [one for one in servers if one is not ours]
     rate, bare, second = ours["with"]["rate"], ours["without"]["rate"], max(one["with"]["rate"] for one in others if one["with"])
@@ -113,7 +120,7 @@ def hero(w, servers, cores):
     facts = (
         ("1st", f"of {len(servers)} web servers", "in throughput"),
         (f"{bare:,}", "requests per second", "with the firewall off"),
-        ("0", "requests lost", "during upgrades"),
+        (f"{lost:,}", plural(lost, "request") + " lost", period),
         ("Free", "with the functions", "that others sell"),
     )
     if w == WIDE:
@@ -143,7 +150,7 @@ def hero(w, servers, cores):
         below += "".join(text(x + 17, y + 64 + at * 25, line, 19, "") for at, line in enumerate(lines))
     title = (
         f"The fastest web server, complete in one program: load balancer, cache, firewall, web server and certificates. {rate:,} requests per second on {cores} processor cores with the firewall on, "
-        f"{times} times the second fastest server. {bare:,} with the firewall off, the highest rate of {len(servers)} web servers. No request lost during upgrades. Free, with the functions that others sell."
+        f"{times} times the second fastest server. {bare:,} with the firewall off, the highest rate of {len(servers)} web servers. {losses} lost {period}. Free, with the functions that others sell."
     )
     return card(w, end + (140 if w == WIDE else 266), title, scene + board + words + below, style)
 
@@ -385,19 +392,23 @@ def speed(w, servers, cores):
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------
-# One minute under load, recorded by changes.py. Every process that took over from the one before it has its own piece of the band.
+# Upgrades under load, recorded by changes.py. Every process that took over from the one before it has its own piece of the band.
 
 
 def upgrades(w, run):
     wide = w == WIDE
     left, right, top, bottom = (24, 976, 104, 292) if wide else (24, 456, 146, 322)
-    out = text(24, 42, "One minute under load", 21, "b")
+    seconds, answered, lost = run["seconds"], run["answered"], run["lost"]
+    changes, takeovers = len(run["changes"]), len(run["upgrades"])
+    duration = f"{seconds} {plural(seconds, 'second')}"
+    heading = "One minute" if seconds == 60 else duration
+    out = text(24, 42, f"{heading} under load", 21, "b")
     for i, line in enumerate(("Each piece of the band is a process that took over from the one before it, each dot a new configuration",) if wide else ("Each piece of the band is a process that took", "over, each dot a new configuration")):
         out += text(24, 67 + i * 23, line, 16 if wide else 17, "q")
     # Three tenths of a second together, and on the phone six, as there is less room.
     near = 1 if wide else 3
     tenths = [sum(part) / len(part) for part in (run["tenths"][max(0, i - near) : i + near + 1] for i in range(len(run["tenths"])))]
-    most = sorted(tenths)[int(len(tenths) * 0.985)]
+    most = sorted(tenths)[int(len(tenths) * 0.985)] or max(tenths) or 1
     unit = (right - left) / run["seconds"]
     borders = [0, *run["upgrades"], run["seconds"]]
     band = ""
@@ -409,12 +420,21 @@ def upgrades(w, run):
             out += middle_text(left + (begin + end) / 2 * unit, bottom + 24, i + 1, 16, "q")
     out += "".join(f'<circle cx="{left + at * unit:.1f}" cy="{top - 8}" r="{3.2 if wide else 2.2}" fill="#f5f6f8"/>' for at in run["changes"])
     out += f'{band}<path d="M{left} {bottom}H{right}" stroke="#f5f6f8" stroke-width="2"/><path d="M{left} {top - 16}V{bottom}" stroke="#f5f6f8" stroke-width="2" class="n"/>'
-    figures = ((f'{run["answered"]:,}', "requests answered"), (len(run["changes"]), "new configurations"), (len(run["upgrades"]), "takeovers"), (run["lost"], "requests lost"))
+    figures = (
+        (f"{answered:,}", plural(answered, "request") + " answered"),
+        (changes, plural(changes, "new configuration")),
+        (takeovers, plural(takeovers, "takeover")),
+        (f"{lost:,}", plural(lost, "request") + " lost"),
+    )
     for i, (figure, words) in enumerate(figures):
         x, y = ((24, 330, 560, 760)[i], bottom + 88) if wide else (24 + i % 2 * 252, bottom + 84 + i // 2 * 92)
         out += text(x, y, figure, 46 if wide else 42, "b y" if i == 3 else "b") + text(x, y + 28, words, 18, "q")
     style = f".n{{animation:n 14s linear infinite}}@keyframes n{{0%{{transform:none;opacity:0}}2%,98%{{opacity:.9}}100%{{transform:translateX({right - left}px);opacity:0}}}}"
-    title = f'In {run["seconds"]} seconds jetgate answered {run["answered"]:,} requests, while it was replaced {len(run["upgrades"])} times and its configuration changed {len(run["changes"])} times. No request was lost.'
+    losses = "No request was lost." if not lost else "1 request was lost." if lost == 1 else f"{lost:,} requests were lost."
+    title = (
+        f"In {duration} jetgate answered {answered:,} {plural(answered, 'request')}, while it was replaced "
+        f"{takeovers} {plural(takeovers, 'time')} and its configuration changed {changes} {plural(changes, 'time')}. {losses}"
+    )
     return card(w, bottom + (140 if wide else 226), title, out, style)
 
 
@@ -542,7 +562,7 @@ def main(cores):
     run = json.loads((ROOT / "bench/results/changes.json").read_text())
     for w, end in ((WIDE, ""), (PHONE, "-phone")):
         pictures = {
-            "hero": hero(w, servers, cores),
+            "hero": hero(w, servers, cores, run),
             "tier": tier(w),
             "switching": switching(w),
             "inspection": inspection(w),

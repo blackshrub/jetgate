@@ -406,6 +406,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   The [connection tests](docs/numbers.md#from-1-to-10240-connections) show how many connections the client requested and how many it used.
 - The [diagram of a partial move](docs/switching.md#change-over) and the diagram of a request in the README now stand still
   when you turn on reduced motion.
+- The [upgrade chart](docs/numbers.md#zero-loss-upgrades-under-load) now shows the recorded duration and can show a run
+  with no answers. Its description and the first picture in the README now use the recorded number of requests lost.
 - The wide [comparison charts](docs/numbers.md#rebuild-the-tables-and-charts) can now show a single group of workloads or
   zero comparisons for a metric. A narrow chart already handled both cases.
 - [Rebuilding the tables and charts](docs/numbers.md#rebuild-the-tables-and-charts) from `bench/results/field` now preserves the

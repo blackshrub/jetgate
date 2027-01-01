@@ -11,10 +11,28 @@ from pathlib import Path
 from common import TRIES
 from evidence import cases_for, every_sample, evidence, shown, verdict
 from field_summary import summarize
-from pictures import PHONE, WIDE, every
+from pictures import OURS, PHONE, WIDE, every, hero, upgrades
 from publish import pair
 from report import field_results, field_samples, field_tables
 from servers import SERVERS
+
+
+class Upgrades(unittest.TestCase):
+    def test_duration_and_losses_come_from_the_run(self):
+        servers = [{"name": name, "with": {"rate": rate}, "without": {"rate": rate}} for name, rate in [(OURS, 20), ("other", 10)]]
+        for width in (WIDE, PHONE):
+            for lost, words in [(0, "No request"), (1, "1 request"), (3, "3 requests")]:
+                run = dict(seconds=8, answered=0, lost=lost, tenths=[0] * 80, changes=[1], upgrades=[2])
+                self.assertIn(f"{words} lost during upgrades", hero(width, servers, 2, run))
+                without = hero(width, servers, 2, dict(run, upgrades=[]))
+                self.assertIn(f"{words} lost under load", without)
+                self.assertNotIn("during upgrades", without)
+                picture = upgrades(width, run)
+                self.assertIn("8 seconds under load", picture)
+                self.assertIn(f"{words} {'were' if lost > 1 else 'was'} lost.", picture)
+                self.assertIn("1 time and its configuration changed 1 time.", picture)
+            sparse = run | dict(seconds=60, answered=1, tenths=[1] + [0] * 599)
+            self.assertIn("One minute under load", upgrades(width, sparse))
 
 
 class Field(unittest.TestCase):
