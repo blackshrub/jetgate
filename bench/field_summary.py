@@ -14,6 +14,10 @@ def summarize(folder):
         for row in map(json.loads, file.read_text().splitlines()):
             if "failed" in row:
                 kind = "overloaded" if row["failed"] != "jetgate" and True in (row.get("no_responses"), row.get("refused")) and "seconds" in row else "failed"
+                # Each field file has one round. A final refusal ends retries of just this server and load.
+                previous = pending.pop((row["failed"], row["case"], 1), 0)
+                if previous >= TRIES:
+                    kind = "failed"
                 with (folder / f"{kind}.txt").open("a") as log:
                     print(f"{file}: {row['failed']}, {row['case']}: {row['reason'].splitlines()[0]}", file=log)
                 continue

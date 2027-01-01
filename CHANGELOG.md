@@ -371,6 +371,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   in the same directory could leave old pages in the compression test.
 - [Field runs](docs/numbers.md#test-method) now record a competitor with five disturbed attempts as having no result at that load.
   An incomplete run, a failed job or a missing clean result for jetgate still stops publication.
+  When a competitor gives no answer after a disturbed attempt, the summary now records only the final outcome.
 - On phones, the [benchmark charts](docs/numbers.md) now show core counts on a separate line.
   Long workload names could cover the first two column headings. The One-Pass Engine diagram now has a description
   that also fits its side-by-side layout on phones.

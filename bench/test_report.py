@@ -128,6 +128,23 @@ class Field(unittest.TestCase):
         self.assertIn("Angie", (self.root / "disturbed.txt").read_text())
         self.assertFalse((self.root / "failed.txt").exists())
 
+    def test_a_final_overload_ends_retries_of_that_load(self):
+        self.rows[1:2] = [self.rows[1] | {"disturbed": True}, self.failed | {"reason": "no responses"}]
+        self.write(1)
+        self.assertEqual(self.passes(), [])
+        with contextlib.redirect_stdout(io.StringIO()):
+            summarize(self.root)
+        self.assertIn("Angie", (self.root / "overloaded.txt").read_text())
+        self.assertEqual(self.passes(), [])
+
+    def test_a_sixth_attempt_cannot_replace_five_disturbed_ones(self):
+        self.rows[1:2] = [self.rows[1] | {"disturbed": True}] * TRIES + [self.failed | {"reason": "no responses"}]
+        self.write(1)
+        with contextlib.redirect_stdout(io.StringIO()):
+            summarize(self.root)
+        self.assertIn("Angie", (self.root / "failed.txt").read_text())
+        self.assertFalse((self.root / "overloaded.txt").exists())
+
     def test_missing_clean_jetgate_sample_and_partial_retries_still_fail(self):
         peer, ours = self.rows[1:3]
         self.rows[1:3] = [peer | {"disturbed": True}] * (TRIES - 1) + [ours | {"disturbed": True}] * TRIES

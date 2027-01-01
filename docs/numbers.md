@@ -359,6 +359,10 @@ OWASP measurement.
 - **Samples.** Every server starts afresh for each pass and a sample takes between one and five seconds. It counts only if other programs
   used at most 1% of the cores meanwhile. Otherwise it is repeated up to four times. If all attempts of another server are
   disturbed, the complete table says that it has no result. `bench/field.sh` lists these loads in `results/disturbed.txt`.
+  The 1.0.0 run listed two such passes in [`failed.txt`](../bench/results/field/failed.txt). The report checks the
+  attempts in the original samples and treats those two entries the same way.
+  If a later attempt ends with no response or a refusal at the longer duration, `results/overloaded.txt` records that
+  outcome for this server and load. Earlier disturbed attempts do not count as a second failure.
   A job that fails, an incomplete set of retries or a load without a clean jetgate result leaves `results/failed.txt`.
   Check the corresponding log and repeat the affected pass before publishing.
   With more than one pass, we report median throughput, latency and
