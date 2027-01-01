@@ -434,8 +434,8 @@ fn alone(model: &Model, text: &[u8]) -> (i32, Kinds) {
 
 /// The same for a text as it is.
 fn as_it_is(model: &Model, text: &[u8]) -> (i32, Kinds) {
-    let score = model.read(text);
-    let is_likely = score >= model.doubtful / 5 * 7;
+    let score = model.read_close(text);
+    let is_likely = score >= model.likely();
     let is_doubtful = score >= model.doubtful;
     let present = if has_sign(text) || object::begins_packed(text) { ByteSet::present(text) } else { ByteSet::EMPTY };
     let asked = READERS.iter().filter(|reader| reader.needs.meets(&present));
@@ -447,6 +447,9 @@ fn as_it_is(model: &Model, text: &[u8]) -> (i32, Kinds) {
         found = found.without(Kind::Command);
     }
     let mut found = Kinds(found.0 | plain.0);
+    if found.is_empty() && !is_likely && score >= model.doubtful / 2 && page::is_short_script(text) {
+        found = found.with(Kind::Page);
+    }
     if found.is_empty() && score >= model.certain {
         found = found.with(Kind::Unknown);
     }

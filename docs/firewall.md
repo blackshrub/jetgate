@@ -55,7 +55,8 @@ characters that is entirely Base64 is decoded, a shorter one if it ends with `=`
 its dots. The readers then examine the text inside, also if it is in UTF-16, as PowerShell takes its programs. If the decoded bytes are not text, the value is examined as it was sent. A single word in Base64 inside a longer value, as in
 `<svg onload=YWxlcnQoMSk+`, is decoded only if code comes out of it. Four or more letters in a row that are written as numbers, such as
 `\u0065\u0076\u0061\u006c`, are also examined as the letters that a program in Java or JavaScript reads there. The same holds for `\u{3c}` and for signs
-in UTF-7, such as `+ADw-script+AD4-`.
+in UTF-7, such as `+ADw-script+AD4-`. If most brackets and quotes stand between blanks, as in `window [ 'al' + 'ert' ] ( 1 )`, the model also reads the
+text without these blanks.
 
 Some Cyrillic and Greek letters look like English ones. If a text consists of English letters and such look-alikes, as `ѕelect` does with its Cyrillic
 `ѕ`, the readers examine it the way it looks. Invisible characters inside a word do not hide it either. Ordinary texts in Russian, Greek or any

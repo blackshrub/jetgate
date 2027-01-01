@@ -93,7 +93,7 @@ static STATEMENTS: Words = Words::new(&[
     "block", "assign", "capture", "debug",
 ]);
 /// Words between two values.
-static BETWEEN: Words = Words::new(&["in", "of", "instanceof", "and", "or", "xor", "is", "as", "if", "else", "matches", "div"]);
+static BETWEEN: Words = Words::new(&["in", "of", "instanceof", "and", "or", "xor", "is", "as", "if", "else", "matches", "div", "extends"]);
 static HEADS: Words = Words::new(&["if", "for", "while", "with", "switch", "catch", "foreach"]);
 
 static OPERATORS: Signs = Signs::new(&[
@@ -276,13 +276,36 @@ fn among(word: &[u8], names: &[&str]) -> bool {
 
 /// Whether `s` holds code that does something, also behind the end of a text in quotes, of a comment and of a line.
 pub fn runs(s: &[u8], kind: Kind) -> bool {
-    let does = |from: usize, is_value: bool| read(&s[from..], kind, is_value, None).is_some_and(|(acts, _)| acts.reach());
+    let does = |from: usize, is_value: bool| {
+        let renames = |acts: Acts| kind == Kind::Page && acts.calls && acts.computes && names_page(&s[from..]);
+        read(&s[from..], kind, is_value, None).is_some_and(|(acts, _)| acts.reach() || renames(acts))
+    };
     does(0, false)
         || does(0, true)
         || b"'\"`".iter().copied().any(|quote| memchr(quote, s).is_some_and(|at| does(at + 1, true)))
         || memmem::find(s, b"*/").is_some_and(|at| does(at + 2, false))
         || memchr(b'\n', s).is_some_and(|at| does(at + 1, false))
         || places(s, b"${").any(|at| read(&s[at + 2..], kind, false, Some(b"}")).is_some_and(|(acts, _)| acts.reach()))
+}
+
+/// Whether a short text is nothing but a script that asks the visitor something or runs a text: `[1].forEach(alert)`. People write `alert (1)` and
+/// `prompt(s)` too.
+pub fn is_script(s: &[u8]) -> bool {
+    const NAMES: [&str; 4] = ["alert", "confirm", "prompt", "eval"];
+    let s = s.trim_ascii();
+    let is_word = || {
+        let (name, rest) = s.split_at(s.iter().take_while(|c| is_name(**c)).count());
+        let inside = rest.trim_ascii_start().strip_prefix(b"(").and_then(|rest| rest.strip_suffix(b")"));
+        among(name, &NAMES)
+            && inside.is_some_and(|inside| {
+                let is_plain = inside.iter().all(|c| c.is_ascii_alphanumeric() || b" ,.!?-/".contains(c));
+                inside.eq_ignore_ascii_case(b"s") || is_plain && matches!(rest.first(), Some(b' ' | b'\t'))
+            })
+    };
+    s.len() <= 256
+        && NAMES.iter().any(|name| memmem::find(s, name.as_bytes()).is_some())
+        && !is_word()
+        && read(s, Kind::Page, false, None).is_some_and(|(acts, _)| acts.reach())
 }
 
 /// Whether the text calls something whose name it puts together from many pieces: `[][(![]+[])[+[]]+(![]+[])[!+[]+!+[]]+…]()`. Nobody writes so for
@@ -473,14 +496,24 @@ impl Reader<'_> {
                     self.at = memmem::find(&self.s[self.at + 2..], b"*/").map_or(self.s.len(), |n| self.at + n + 4)
                 }
                 b'<' if self.follows(b"<!--") => self.skip_line(),
+                // At the start of a line this begins a comment too.
+                b'-' if self.follows(b"-->") && (line || self.at == 0) && self.kind == Kind::Page => self.skip_line(),
                 _ => break,
             }
         }
         line
     }
 
+    /// Whether the `.` or `?.` here has a comment or the end of a line behind it, or blanks on both sides.
+    fn divides(&self) -> bool {
+        let rest = &self.s[self.at..];
+        let rest = rest.strip_prefix(b"?").unwrap_or(rest);
+        let is_behind_blank = self.at > 0 && self.s[self.at - 1].is_ascii_whitespace();
+        matches!(rest, [b'.', b'/', b'*', ..] | [b'.', b'\r' | b'\n', ..]) || is_behind_blank && matches!(rest, [b'.', b' ' | b'\t', ..])
+    }
+
     fn skip_line(&mut self) {
-        self.at = memchr(b'\n', &self.s[self.at..]).map_or(self.s.len(), |n| self.at + n);
+        self.at = memchr::memchr2(b'\n', b'\r', &self.s[self.at..]).map_or(self.s.len(), |n| self.at + n);
     }
 
     /// A text in quotes. One that goes on behind the end is closed by the program, if it is short.
@@ -572,7 +605,7 @@ impl Reader<'_> {
                     b'(' if self.follows(b"(http://") || self.follows(b"(https://") => return None,
                     b'(' => {
                         let name = callee.take().map_or(&b""[..], |(from, to)| &self.s[from..to]);
-                        head = HEADS.has(name);
+                        head = !is_part && HEADS.has(name);
                         parameters |= name.eq_ignore_ascii_case(b"function");
                         if !head && !parameters {
                             self.acts.calls = true;
@@ -632,6 +665,9 @@ impl Reader<'_> {
                                 self.acts.reaches = true;
                                 self.acts.hides_name |= memchr::memchr_iter(b'+', inside).nth(5).is_some();
                             }
+                            // []['constructor'] is [].constructor
+                            self.acts.reaches |= self.kind == Kind::Page
+                                && matches!(inside.trim_ascii(), [a @ (b'\'' | b'"' | b'`'), word @ .., b] if a == b && IN_PAGE.has(word));
                             (callee, is_part) = (Some((from, self.at - 1)), true);
                         }
                         // Behind if (…) and behind a block a new statement can begin.
@@ -660,13 +696,16 @@ impl Reader<'_> {
                             return None;
                         }
                     }
-                    // a./*b*/c is a.c
-                    b'.' if self.kind == Kind::Page && self.follows(b"./*") => {
-                        let rest = after_blanks(&self.s[self.at + 1..]);
+                    // a./*b*/c is a.c, and a . c too. People write a blank only behind a full stop.
+                    b'.' | b'?' if self.kind == Kind::Page && self.divides() => {
+                        let rest = after_blanks(&self.s[self.at + if c == b'.' { 1 } else { 2 }..]);
+                        self.at = self.s.len() - rest.len();
+                        if c == b'?' && matches!(rest.first(), Some(b'(' | b'[' | b'`')) {
+                            continue;
+                        }
                         if !rest.first().is_some_and(|c| is_name(*c) && !c.is_ascii_digit()) {
                             return None;
                         }
-                        self.at = self.s.len() - rest.len();
                         callee = Some(self.name(true));
                         is_part = true;
                     }
@@ -693,11 +732,16 @@ impl Reader<'_> {
                             self.at = from;
                             (is_value, may_miss) = (false, true);
                         } else if self.s[..from].trim_ascii_end().ends_with(b"function")
-                            || callee.is_some_and(|(a, b)| among(&self.s[a..b], &["function", "class"]))
+                            || callee.is_some_and(|(a, b)| self.s[a..b].eq_ignore_ascii_case(b"function"))
                         {
                             // function name()
                             parameters = true;
                             callee = None;
+                        } else if callee.is_some_and(|(a, b)| self.s[a..b].eq_ignore_ascii_case(b"class")) {
+                            callee = None;
+                        } else if !open.is_empty() && callee.is_some_and(|(a, b)| !is_part && among(&self.s[a..b], &["get", "set"])) {
+                            // {get name(){…}}
+                            callee = Some((from, to));
                         } else {
                             return None;
                         }
@@ -716,7 +760,10 @@ impl Reader<'_> {
                         if sign == b"="
                             && let Some((from, to)) = callee.take()
                         {
-                            self.acts.sets |= is_part || among(&self.s[from..to], &["location", "onerror", "formaction", "srcdoc"]);
+                            let name = &self.s[from..to];
+                            self.acts.sets |= is_part
+                                || among(name, &["location", "formaction", "srcdoc"])
+                                || self.kind == Kind::Page && super::page::is_event(name);
                         }
                         callee = None;
                         self.acts.computes |= !matches!(sign, b"," | b"." | b":" | b"=");
@@ -785,6 +832,8 @@ impl Reader<'_> {
                     is_value = true;
                 }
                 b'!' | b'~' | b'+' | b'-' | b'@' | b'&' => self.at += 1,
+                // {*name(){…}}
+                b'*' if may_miss && matches!(open.last(), Some(Open::Block | Open::Object)) && self.kind == Kind::Page => self.at += 1,
                 c if is_name(c) || c == b'\\' && self.kind != Kind::Template => {
                     if c == b'\\' && self.s.get(self.at + 1) != Some(&b'u') && self.kind != Kind::Php {
                         return None;
@@ -864,6 +913,12 @@ impl Reader<'_> {
                 && (among(word, &["location", "cookie"])
                     || self.kind == Kind::Page && among(word, &["src", "action", "formaction"]) && is_elsewhere());
         }
+        // (window)['alert']
+        let rest = if word.eq_ignore_ascii_case(b"window") || word.eq_ignore_ascii_case(b"self") {
+            after_blanks(&rest[rest.iter().take_while(|c| **c == b')').count()..])
+        } else {
+            rest
+        };
         match rest {
             [b'(' | b'`', ..] => CALLABLE.has(word),
             [b'[', ..] => HOLDERS.has(word) || among(word, &["this", "name", "attributes"]),
@@ -1816,7 +1871,7 @@ fn sets_php(s: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, holds_tag, in_php, in_template, is_uncalled, runs};
+    use super::{Kind, holds_tag, in_php, in_template, is_script, is_uncalled, runs};
 
     fn wrong(is: impl Fn(&[u8]) -> bool, wanted: bool, texts: &[&'static str]) -> Vec<&'static str> {
         texts.iter().copied().filter(|text| is(text.as_bytes()) != wanted).collect()
@@ -1875,6 +1930,21 @@ mod tests {
             "document[x]()",
             "');alert(1);('",
             "\"])}catch(e){if(!this.x)alert(document.domain),this.x=1}//",
+            "window . alert(1)",
+            "window.\nalert(1)",
+            "window ?. [ 'alert' ](1)",
+            "(window)['alert'](1)",
+            "[]['constructor']['constructor']('alert(1)')()",
+            "a=window,b='alert',a[b](1)",
+            "1\r-->x\ralert(1)",
+            "//x\ralert(1)",
+            "onload=alert",
+            "class A{static x=alert(1)}",
+            "class A extends alert(1){}",
+            "({get x(){alert(1)}}).x",
+            "({set x(a){alert(a)}}).x=1",
+            "[...{*[Symbol.iterator](){yield alert(1)}}]",
+            "[1].forEach(alert),{x(){alert(1)}}.x()",
         ];
         assert_eq!(wrong(page, true, &attacks), [""; 0]);
         let texts = [
@@ -1887,8 +1957,28 @@ mod tests {
             "document._l();",
             "document.hideMenu()",
             "Read the document. Cookies are listed below.",
+            "Close the window . Open the door (1)",
+            "a=list,b='name',a[b]",
+            "onset=slow",
+            "class A extends B{}",
+            "{get name(){return 1}}",
         ];
         assert_eq!(wrong(page, false, &texts), [""; 0]);
+    }
+
+    #[test]
+    fn knows_a_script_that_stands_alone() {
+        for script in
+            ["[1].forEach(alert)", "alert(1)", "alert`1`", "self['alert'](1)", "eval(name)", "alert(document.cookie)", "confirm(1)"]
+        {
+            assert!(is_script(script.as_bytes()), "{script}");
+        }
+        for text in
+            ["alert (1)", "alert (see below)", "prompt(s)", "Prompt(s)", "alert", "the alert(s) of today", "print(1)", "set an alert"]
+        {
+            assert!(!is_script(text.as_bytes()), "{text}");
+        }
+        assert!(!is_script(format!("alert(1){}", ";".repeat(300)).as_bytes()));
     }
 
     #[test]

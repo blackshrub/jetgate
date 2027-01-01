@@ -33,6 +33,21 @@ const EVENTS: &str = " abort activate afterprint afterscriptexecute afterupdate 
     webkitfullscreenerror webkitmouseforcechanged webkitmouseforcedown webkitmouseforceup webkitmouseforcewillbegin \
     webkitplaybacktargetavailabilitychanged webkitpresentationmodechanged webkittransitionend webkitwillrevealbottom wheel zoom ";
 
+/// Whether something can happen in a page that has this name, without its "on".
+fn is_known(event: &[u8]) -> bool {
+    event.len() < 40 && memmem::find(EVENTS.as_bytes(), &[b" ", event, b" "].concat().to_ascii_lowercase()).is_some()
+}
+
+/// Whether this is the name of a handler: onload
+pub(super) fn is_event(name: &[u8]) -> bool {
+    name.strip_prefix(b"on").is_some_and(is_known)
+}
+
+/// Whether the whole text is a script that nobody writes for anything else, also with blanks that only browsers take for some.
+pub fn is_short_script(s: &[u8]) -> bool {
+    code::is_script(s) || with_plain_blanks(s).is_some_and(|text| code::is_script(&text))
+}
+
 /// Whether a page with `s` in it would run something that comes from `s`.
 pub fn runs(s: &[u8]) -> bool {
     // Letters of seven bits, which old browsers read as <script>
@@ -164,9 +179,9 @@ fn in_page(s: &[u8]) -> bool {
             .is_some_and(|text| has_tag(&text, false) || handles_event(&text) || code::runs(&text, Kind::Page) && !code::is_uncalled(&text))
 }
 
-/// With a plain blank or the end of a line for each of the many others that a program in a page may have between its words. Nothing: there is none.
-fn with_plain_blanks(s: &[u8]) -> Option<Vec<u8>> {
-    let other = |at: usize| match &s[at..] {
+/// The plain blank or end of a line for one of the many others that a program in a page may have between its words, and how long that one is.
+fn plain_blank(s: &[u8]) -> Option<(u8, usize)> {
+    match s {
         [0xe2, 0x80, 0xa8 | 0xa9, ..] => Some((b'\n', 3)),
         [0xe2, 0x80, 0x80..=0x8a | 0xaf, ..]
         | [0xe2, 0x81, 0x9f, ..]
@@ -175,14 +190,18 @@ fn with_plain_blanks(s: &[u8]) -> Option<Vec<u8>> {
         | [0xef, 0xbb, 0xbf, ..] => Some((b' ', 3)),
         [0xc2, 0xa0, ..] => Some((b' ', 2)),
         _ => None,
-    };
+    }
+}
+
+/// With plain blanks for all others. Nothing: there is none.
+fn with_plain_blanks(s: &[u8]) -> Option<Vec<u8>> {
     if s.is_ascii() || effort::spend(s.len() / 8) {
         return None;
     }
-    let first = (0..s.len()).find(|at| s[*at] >= 0x80 && other(*at).is_some())?;
+    let first = (0..s.len()).find(|at| s[*at] >= 0x80 && plain_blank(&s[*at..]).is_some())?;
     let (mut plain, mut at) = (s[..first].to_vec(), first);
     while let Some(&c) = s.get(at) {
-        let (sign, length) = other(at).unwrap_or((c, 1));
+        let (sign, length) = plain_blank(&s[at..]).unwrap_or((c, 1));
         plain.push(sign);
         at += length;
     }
@@ -246,12 +265,19 @@ fn acts(s: &[u8], depth: u8) -> bool {
         || !is_whole(s) && (takes_fields(s) || binds(s) || says_too_much(s))
 }
 
-/// Without the signs that browsers go over within words, and with the plain letters that programs make of some others:
+/// Without the signs that browsers go over within words, and with the plain letters and blanks that programs make of some others:
 /// S&#304;CRIPT in small letters is script.
 fn simple(s: &[u8]) -> Cow<'_, [u8]> {
     let is_control = |c: &u8| matches!(c, 0..=8 | 0xb | 0xe..=0x1f);
     let may_change = super::first(s, |c| {
-        (c < 0x20) & (c != b'\t') & (c != b'\n') & (c != b'\r') & (c != 0xc) | (c == 0xc4) | (c == 0xc5) | (c == 0xe2) | (c == 0xef)
+        (c < 0x20) & (c != b'\t') & (c != b'\n') & (c != b'\r') & (c != 0xc)
+            | (c == 0xc2)
+            | (c == 0xc4)
+            | (c == 0xc5)
+            | (c == 0xe1)
+            | (c == 0xe2)
+            | (c == 0xe3)
+            | (c == 0xef)
     });
     if may_change.is_none() {
         return Cow::Borrowed(s);
@@ -270,7 +296,7 @@ fn simple(s: &[u8]) -> Cow<'_, [u8]> {
                 at += 1;
                 continue;
             }
-            _ => (c, 1),
+            other => plain_blank(other).unwrap_or((c, 1)),
         };
         plain.push(letter);
         at += length;
@@ -696,7 +722,11 @@ fn handles_event(s: &[u8]) -> bool {
         return false;
     }
     let markup = s.iter().position(|c| matches!(c, b'<' | b'"' | b'\'' | b'`'));
-    let (first_tag, end) = (memchr2(b'<', b'>', s), OnceCell::new());
+    let (first_tag, end, last_throw) = (memchr2(b'<', b'>', s), OnceCell::new(), OnceCell::new());
+    let throws = |value: &[u8]| {
+        let last = last_throw.get_or_init(|| s.windows(5).rposition(|word| word.eq_ignore_ascii_case(b"throw")));
+        last.is_some_and(|last| last + value.len() >= s.len())
+    };
     effort::tries(memchr2_iter(b'o', b'O', s)).any(|at| {
         if !matches!(s.get(at + 1), Some(b'n' | b'N'))
             || at > 0 && (s[at - 1].is_ascii_alphanumeric() || matches!(s[at - 1], b'_' | b'-' | b'.' | b'$'))
@@ -731,16 +761,11 @@ fn handles_event(s: &[u8]) -> bool {
                 (Some(next @ (b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'')), None) => {
                     !(in_markup && *next == b' ' && value[length..].trim_ascii_start().starts_with(b"("))
                 }
-                (Some(b'&' | b',' | b';' | b'}' | b')' | b'|' | b'\\'), None) => {
-                    !in_markup && length > 0 && !effort::spend(value.len() / 8) && !contains(value, "throw")
-                }
+                (Some(b'&' | b',' | b';' | b'}' | b')' | b'|' | b'\\'), None) => !in_markup && length > 0 && !throws(value),
                 _ => false,
             }
         };
-        let known = word.len() < 40 && {
-            let lower: Vec<u8> = [b" ", word, b" "].concat().to_ascii_lowercase();
-            memmem::find(EVENTS.as_bytes(), &lower).is_some()
-        };
+        let known = is_known(word);
         let does = |is_one: &dyn Fn(&[u8]) -> bool| {
             effort::spend(value.len() / 8);
             // The attribute ends with its quote. Without one a page ends it at a blank, and somebody else goes on.

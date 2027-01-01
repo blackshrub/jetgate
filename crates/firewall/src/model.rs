@@ -58,6 +58,34 @@ pub fn each_entry(text: &[u8]) -> impl Iterator<Item = [usize; 2]> {
     })
 }
 
+/// The text without the blanks around the signs of a language. Nothing: fewer than half of these signs have a blank on both sides, as in what people and
+/// programs write.
+fn squeezed(text: &[u8]) -> Option<Vec<u8>> {
+    const SIGNS: &[u8] = b"()[]{}=;,+.'\"`<>";
+    let is_blank = |at: usize| text.get(at).is_none_or(|c| matches!(c, b' ' | b'\t' | b'\r' | b'\n'));
+    let is_apart = |at: usize| (at == 0 || is_blank(at - 1)) && is_blank(at + 1);
+    if !memchr::memchr3_iter(b'(', b'[', b'{', text).chain(memchr::memchr3_iter(b'\'', b'"', b'`', text)).any(is_apart) {
+        return None;
+    }
+    let signs = || (0..text.len()).filter(|at| SIGNS.contains(&text[*at]));
+    let apart = signs().filter(|at| is_apart(*at)).count();
+    if apart < 2 || apart * 2 < signs().count() {
+        return None;
+    }
+    let mut left: Vec<u8> = Vec::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(c) = text.get(at) {
+        let blanks = text[at..].iter().take_while(|c| matches!(c, b' ' | b'\t' | b'\r' | b'\n')).count();
+        if blanks == 0 {
+            left.push(*c);
+        } else if left.last().is_some_and(|c| !SIGNS.contains(c)) && text.get(at + blanks).is_some_and(|c| !SIGNS.contains(c)) {
+            left.push(b' ');
+        }
+        at += blanks.max(1);
+    }
+    Some(left)
+}
+
 #[derive(Debug)]
 pub struct Model {
     /// From here on a text is worth a second look.
@@ -108,6 +136,21 @@ impl Model {
             highest = highest.max(sum);
         });
         highest
+    }
+
+    /// From here on all readers look at a text.
+    pub fn likely(&self) -> i32 {
+        self.doubtful / 5 * 7
+    }
+
+    /// The same, with blanks around every sign taken out where somebody has set them: `alert ( 1 )` and `alert(1)` are one script.
+    pub fn read_close(&self, text: &[u8]) -> i32 {
+        let score = self.read(text);
+        if score >= self.likely() {
+            return score;
+        }
+        // From here on the signs themselves would be the proof, and these are not the ones that were sent.
+        squeezed(text).map_or(score, |text| self.read(&text).clamp(score, self.certain - 1))
     }
 
     /// The signs around the place where the text resembles an attack most.
@@ -175,6 +218,34 @@ mod tests {
         each_entry(b";id").last().iter().flatten().for_each(|n| weights[*n] = 50);
         let model = Model::new(50, 100, weights).unwrap();
         assert_eq!((model.read(b";id"), model.read(b"a;id") > 0, model.read(b";idea")), (100, true, 0));
+    }
+
+    #[test]
+    fn blanks_around_the_signs_hide_nothing() {
+        let close = |text: &str| squeezed(text.as_bytes()).map(|text| String::from_utf8(text).unwrap());
+        for (text, same) in [
+            ("alert ( 1 )", "alert(1)"),
+            ("window [ 'al' + 'ert' ] ( 1 )", "window['al'+'ert'](1)"),
+            (" a\n=\n{ } ; return\t\tb ( )", "a={};return b()"),
+        ] {
+            assert_eq!(close(text).as_deref(), Some(same), "{text}");
+        }
+        for text in [
+            "",
+            "alert(1)",
+            "if (a) { b(1); }",
+            "We met (at last) in May.",
+            "a = b",
+            "He said ' no ' , then \"yes\", 'no' and (again) \"yes\".",
+        ] {
+            assert_eq!(close(text), None, "{text}");
+        }
+        // The text as it was sent counts as well, and blanks alone never make a model certain.
+        let mut weights = vec![0i8; ENTRIES];
+        each_entry(b"f(1)").flatten().for_each(|n| weights[n] = 100);
+        let model = Model::new(300, 600, weights).unwrap();
+        assert!(model.read(b"f(1)") >= model.certain && model.read(b"f ( 1 )") < model.likely());
+        assert_eq!((model.read_close(b"f(1)"), model.read_close(b"f ( 1 )")), (model.read(b"f(1)"), 599));
     }
 
     #[test]

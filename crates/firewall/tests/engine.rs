@@ -387,6 +387,13 @@ fn every_way_to_change_a_query_is_found() {
     assert_eq!(missed(include_str!("sql.txt")), [""; 0]);
 }
 
+/// Each line of `page.txt` runs a script when a page shows it, or when a script of the page has it within. All of them were run: by Chromium, Firefox
+/// or WebKit.
+#[test]
+fn every_way_to_write_a_script_is_found() {
+    assert_eq!(missed(include_str!("page.txt")), [""; 0]);
+}
+
 /// What scanners send, and beside each the request of somebody else that looks like it.
 #[test]
 fn what_scanners_send_is_refused_and_its_neighbours_pass() {
