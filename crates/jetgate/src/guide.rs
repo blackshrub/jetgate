@@ -203,18 +203,29 @@ fn new_site(screen: &Screen, all: &[Listener], words: &[String], is_agreed: bool
     true
 }
 
+/// Even a listener beyond the first eight can share a port with one that is shown.
+fn application_choices(found: &[&Listener]) -> Vec<Choice> {
+    found
+        .iter()
+        .take(8)
+        .map(|one| {
+            let shared = found.iter().filter(|other| other.port == one.port).nth(1).is_some();
+            let destination = one.destination();
+            let what = if shared || destination.ip() != std::net::Ipv4Addr::LOCALHOST {
+                destination.to_string()
+            } else {
+                format!("Port {}", one.port)
+            };
+            Choice { what, more: around::place(one) }
+        })
+        .collect()
+}
+
 /// Asks what a site shows. What is there on this machine stands first.
 fn ask_what(screen: &Screen, all: &[Listener], name: Option<&str>) -> What {
     let found = around::applications(all);
-    let found = &found[..found.len().min(8)];
-    let mut choices: Vec<Choice> = found
-        .iter()
-        .map(|one| {
-            let shared = found.iter().filter(|other| other.port == one.port).nth(1).is_some();
-            let what = if shared { one.destination().to_string() } else { format!("Port {}", one.port) };
-            Choice { what, more: around::place(one) }
-        })
-        .collect();
+    let mut choices = application_choices(&found);
+    let found = &found[..choices.len()];
     choices.push(Choice { what: "A folder".to_owned(), more: "pages, a finished front end, or PHP like WordPress and Laravel".to_owned() });
     choices.push(Choice { what: "Another application".to_owned(), more: "a port, or an address like 10.0.0.5:8080".to_owned() });
     let at = screen.choose("Shows", "What should it show?", &choices);
@@ -664,6 +675,25 @@ mod tests {
         });
         let addresses: Vec<_> = around::applications(&all).iter().map(|one| one.destination().to_string()).collect();
         assert_eq!(addresses, ["127.0.0.1:3000", "127.0.0.2:3000", "[::1]:3000"]);
+    }
+
+    #[test]
+    fn the_last_address_can_share_a_port_with_one_beyond_the_list() {
+        let all: Vec<Listener> = (0..9)
+            .map(|i| Listener {
+                address: if i == 8 { "127.0.0.3" } else { "127.0.0.1" }.parse().unwrap(),
+                port: 3200 + i.min(7),
+                process: 1,
+                program: "node".into(),
+            })
+            .collect();
+        let choices = application_choices(&around::applications(&all));
+        assert_eq!(choices.len(), 8);
+        assert_eq!(choices[6].what, "Port 3206");
+        assert_eq!(choices[7].what, "127.0.0.1:3207");
+        assert_eq!(application_choices(&around::applications(&all[..8]))[7].what, "Port 3207");
+        // Typing just the port would reach 127.0.0.1, even when the other application is the only one.
+        assert_eq!(application_choices(&[&all[8]])[0].what, "127.0.0.3:3207");
     }
 
     #[test]

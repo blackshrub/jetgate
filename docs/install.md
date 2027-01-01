@@ -40,9 +40,9 @@ It asks for confirmation before writing anything. To add another site, run `sudo
 
 When you choose an application from the list, `setup` keeps the address it listens on, such as `127.0.0.2:3000`.
 For an application that listens on all IPv4 or all IPv6 addresses, jetgate uses `127.0.0.1` or `[::1]` respectively.
-When comparing a site, `switch` follows the same rule. `setup` lists up to eight applications. If two of them
-listen on the same port, the menu shows both addresses. To enter a different address, include the port. A port alone
-such as `3000` means `127.0.0.1:3000`.
+When comparing a site, `switch` follows the same rule. `setup` lists up to eight applications. A port alone such as
+`3000` means `127.0.0.1:3000`. The menu shows the full address for other destinations and for shared ports,
+even if one application is outside the list. Choose **Another application** to enter its address and port.
 
 If the choices do not fit on the screen or there are ten or more, `setup` shows a numbered list. Type a number and press Enter.
 For example, when the list shows eight applications, type `10` for **Another application**.

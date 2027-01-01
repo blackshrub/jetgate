@@ -965,8 +965,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - [`jetgate setup` and `jetgate switch`](docs/install.md) now reach an application on `127.0.0.2` or one listening on all IPv6
   addresses without trying `127.0.0.1` instead.
 - [`jetgate setup`](docs/install.md) shows the port first on narrow screens, accepts HTTP/2 over TLS and gRPC addresses,
-  and keeps the final slash in an application path. It lists applications on different addresses even when their ports are the same.
-  Long addresses keep the full port number. Typing `10` now selects the tenth choice.
+  and keeps the final slash in an application path. The menu shows the address when a port is shared or when
+  typing the port alone would reach another address. Long addresses keep the full port number. Typing `10` now
+  selects the tenth choice.
 - The [setup test](docs/install.md#check-a-package) checks the message after a final 'No'. Its terminal now sends UTF-8
   text as typed, leaves the last line as it was and stops a command that exceeds the two-minute limit.
 - [Package builds and checks](docs/install.md#check-a-package) reject unknown targets and images before starting work.
