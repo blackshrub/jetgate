@@ -3,6 +3,8 @@
 #   packaging/repository.sh FOLDER
 # What is in the folder already stays, so an older version can still be installed. OUT has the packages, KEYS the keys, and Docker makes
 # the lists with the tools of each distribution. None of these containers gets a key or the network after its tools are there.
+# SHA256SUMS in the folder names every package and is signed. Nothing is signed again unless each older package is still the one that this
+# list names, and unless the containers have left all packages as they were.
 set -eu
 cd "$(dirname "$0")/.."
 root=$(pwd)
@@ -11,9 +13,21 @@ keys=${KEYS:?The folder with the keys of packaging/key.sh}
 to=${1:?The folder for the packages}
 export GNUPGHOME="$keys/openpgp"
 sign() { gpg --batch --yes --quiet --digest-algo SHA256 --local-user 'jetgate packages' "$@"; }
+stop() { echo "$*" >&2; exit 1; }
+# The packages in the folder with their hashes, always in the same order.
+packages() {
+  (cd "$to" && find . -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.apk' -o -name '*.pkg.tar.zst' \) -print0 | LC_ALL=C sort -z |
+    xargs -0r sha256sum)
+}
 
 mkdir -p "$to/apt/pool" "$to/apt/dists/stable/main/binary-amd64" "$to/apt/dists/stable/main/binary-arm64"
 to=$(cd "$to" && pwd)
+older=$(packages)
+if [ -n "$older" ]; then
+  [ -f "$to/SHA256SUMS" ] || stop "$to has packages, but no SHA256SUMS. Compare them with the releases on GitHub, then write and sign the list."
+  gpg --batch --quiet --verify "$to/SHA256SUMS.asc" "$to/SHA256SUMS" 2>/dev/null || stop "The signature of $to/SHA256SUMS is wrong."
+  [ "$older" = "$(cat "$to/SHA256SUMS")" ] || stop "The packages in $to are not the ones that $to/SHA256SUMS names. Find out who changed them."
+fi
 cp "$out"/files/*.deb "$to/apt/pool/"
 for cpu in x86_64 aarch64; do
   mkdir -p "$to/rpm/$cpu" "$to/apk/$cpu" "$to/pacman/$cpu"
@@ -27,6 +41,12 @@ for cpu in x86_64 aarch64; do
   done
 done
 
+all=$(packages)
+# A version that is out stays as it is.
+echo "$older" | while read -r line; do
+  [ -z "$line" ] || echo "$all" | grep -qxF -- "$line" || stop "This would replace a package that is published: ${line#*  }"
+done
+
 # The tools, once.
 docker build --quiet --tag jetgate-lists:apt - >/dev/null <<'IMAGE'
 FROM debian:12
@@ -36,7 +56,10 @@ docker build --quiet --tag jetgate-lists:rpm - >/dev/null <<'IMAGE'
 FROM rockylinux:9
 RUN dnf install -q -y createrepo_c >/dev/null
 IMAGE
-list() { docker run --rm --network none --user "$(id -u):$(id -g)" --volume "$to:/to" --workdir "/to/$2" "$1" sh -ec "$3"; }
+list() {
+  docker run --rm --network none --user "$(id -u):$(id -g)" --volume "$to:/to" --workdir "/to/$2" "$1" sh -ec "$3"
+  [ "$(packages)" = "$all" ] || stop "$1 has changed a package while it made the list."
+}
 
 # shellcheck disable=SC2016
 list jetgate-lists:apt apt '
@@ -74,6 +97,8 @@ for cpu in x86_64 aarch64; do
   fi
 done
 
+echo "$all" >"$to/SHA256SUMS"
+sign --armor --detach-sign --output "$to/SHA256SUMS.asc" "$to/SHA256SUMS"
 gpg --batch --yes --armor --output "$to/jetgate.asc" --export 'jetgate packages'
 gpg --batch --yes --output "$to/jetgate.gpg" --export 'jetgate packages'
 cp "$keys/jetgate.rsa.pub" "$to/jetgate.rsa.pub"

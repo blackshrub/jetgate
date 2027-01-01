@@ -68,6 +68,8 @@ GNUPGHOME="$KEYS/openpgp" gpg --batch --yes --quiet --digest-algo SHA256 --local
 
 # The older versions stay in the folder, so the new lists name them too.
 folder=$OUT/repository
+# Nothing of an earlier try: packaging/repository.sh refuses to replace what is there.
+rm -rf "${folder:?}"
 mkdir -p "$folder"
 [ -z "${WEB:-}" ] || cp -a "$WEB/." "$folder/"
 packaging/repository.sh "$folder"
@@ -80,7 +82,8 @@ together packaging/try.sh "packaging/try-repository.sh '$folder'" packaging/cont
 [ "${1:-}" = publish ] || { say "Everything of $version works. Nothing has been published."; exit 0; }
 
 say "The packages go online, and the lists that name them after them"
-rsync -a --exclude '/apt/dists' --exclude 'repodata' --exclude 'APKINDEX*' --exclude 'jetgate.db*' --exclude 'jetgate.files*' "$folder/" "$WEB/"
+rsync -a --exclude '/apt/dists' --exclude 'repodata' --exclude 'APKINDEX*' --exclude 'jetgate.db*' --exclude 'jetgate.files*' --exclude '/SHA256SUMS*' \
+  "$folder/" "$WEB/"
 rsync -a "$folder/" "$WEB/"
 
 say "The image"
