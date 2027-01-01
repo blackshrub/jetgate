@@ -485,6 +485,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Reliability and HTTP
 
+- [Redirects to an application's root](docs/applications.md#redirects-and-cookies) now use the public path even when the application
+  omits the trailing slash. The query and fragment stay intact.
 - A busy worker using `epoll` keeps its list of ready connections after a [reload](docs/running.md#fail-safe-configuration).
   Freeing the old configuration could erase the list while the worker was still using it.
 - An [index page](docs/configuration.md#index-pages) such as `index /welcome.html` now works when the folder and the page share

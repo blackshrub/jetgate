@@ -2460,7 +2460,7 @@ fn seen_from_outside(known: &Known, app: &App, to: &[u8]) -> Option<Vec<u8>> {
     let after = |name: &str| {
         // An application that is told its name without the usual port writes it so too.
         let names = [Some(name), name.strip_suffix(usual)].into_iter().flatten();
-        names.filter_map(|name| rest.strip_prefix(name.as_bytes())).find(|rest| rest.first() == Some(&b'/'))
+        names.filter_map(|name| rest.strip_prefix(name.as_bytes())).find(|rest| matches!(rest.first(), None | Some(b'/' | b'?' | b'#')))
     };
     let member = known.reply.member.as_ref().and_then(|member| after(&member.name));
     let group = || if let To::Group(number) = &app.to { after(&known.setup.config().groups[*number].name) } else { None };
@@ -2468,12 +2468,16 @@ fn seen_from_outside(known: &Known, app: &App, to: &[u8]) -> Option<Vec<u8>> {
     let others =
         || group_for(known, app, false).filter(|_| known.reply.member.is_none())?.0.members().iter().find_map(|member| after(&member.name));
     let rest = member.or_else(group).or_else(others)?;
+    // A missing path means "/", even when a query or fragment follows the name.
+    let missing = !rest.starts_with(b"/");
     match &app.path {
         Some(NewPath::Start { skip, by }) => {
             let start = known.path().get(..*skip)?;
-            Some([start, rest.strip_prefix(by.as_bytes())?].concat())
+            let tail = if missing && by == "/" { rest } else { rest.strip_prefix(by.as_bytes())? };
+            Some([start, tail].concat())
         }
         Some(NewPath::Whole(_)) => None,
+        None if missing => Some([b"/", rest].concat()),
         None => Some(rest.to_vec()),
     }
 }

@@ -440,7 +440,8 @@ encode `<` in the text of their users, because a comment in such a text would be
 ## Redirects and cookies
 
 An application may be unaware of the host name and path visitors use. By default, jetgate replaces the application server's address in
-redirects with the site's address. Use `app-redirect` for other addresses and `app-cookie` to adjust cookies.
+redirects with the site's address. An empty path counts as `/`. For example, if `/shop/` maps to `http://shop/`, a redirect to
+`http://shop?lang=en#cart` becomes `/shop/?lang=en#cart`. Use `app-redirect` for other addresses and `app-cookie` to adjust cookies.
 
 ```jetgate
 example.com {

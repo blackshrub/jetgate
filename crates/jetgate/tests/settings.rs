@@ -816,6 +816,37 @@ fn a_value_of_the_request_leads_only_where_the_address_says() {
     fs::remove_dir_all(folder).unwrap();
 }
 
+#[test]
+fn redirects_to_the_root_of_an_application() {
+    let origin = Origin::new(|head, _, stream| {
+        let own = format!("http://{}", stream.local_addr().unwrap());
+        let to = match target(head) {
+            "/query" => "http://shop?lang=en#items",
+            "/fragment" => "http://shop#items",
+            "/other" => "http://shop.example/",
+            _ => &own,
+        };
+        reply(stream, 302, &format!("Location: {to}\r\nCache-Control: max-age=60\r\n"), b"moved");
+    });
+    let config = format!(
+        "group shop {{ {} }}\nexample.org {{\nlisten 127.0.0.1:0\nrules off\nheader X-Cache {{cache}}
+        app shop\n/to/* {{ app http://shop/; cache 1m }}\n}}",
+        origin.address
+    );
+    let server = Server::with(&config, &[]);
+    assert_eq!(field(&ask(&server, "/item", ""), "location"), Some("/"));
+    assert_eq!(field(&ask(&server, "/query", ""), "location"), Some("/?lang=en#items"));
+    for (path, expected) in
+        [("/to/item", "/to/"), ("/to/query", "/to/?lang=en#items"), ("/to/fragment", "/to/#items"), ("/to/other", "http://shop.example/")]
+    {
+        for cache in ["MISS", "HIT"] {
+            let answer = ask(&server, path, "");
+            assert_eq!(field(&answer, "location"), Some(expected), "{answer}");
+            assert_eq!(field(&answer, "x-cache"), Some(cache), "{answer}");
+        }
+    }
+}
+
 /// An application that lets another one answer has said something to the visitor too.
 #[test]
 fn headers_stay_when_an_application_leads_to_another_answer() {
