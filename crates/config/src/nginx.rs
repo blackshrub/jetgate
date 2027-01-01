@@ -3972,6 +3972,16 @@ mod tests {
         assert!(!with("http3 off;"));
     }
 
+    /// There a block says by itself what its application gets, and the headers of a visitor go to the others as they are.
+    #[test]
+    fn a_header_of_one_location_is_left_alone_in_the_others() {
+        let file = "server { listen 80; location / { proxy_pass http://127.0.0.1:3000; }
+            location /a/ { proxy_set_header X-User $remote_user; proxy_pass http://127.0.0.1:3000; }
+            location /b/ { auth_request /may; auth_request_set $who $upstream_http_x_role; proxy_set_header X-Role $who;
+                           proxy_pass http://127.0.0.1:3000; } }";
+        assert_eq!(good(file).1.sites[0].told, Vec::<String>::new());
+    }
+
     #[test]
     fn a_server_in_front_says_who_comes() {
         let with = |lines: &str| {

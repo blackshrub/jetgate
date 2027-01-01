@@ -464,6 +464,7 @@ impl Loader {
         self.notes.extend(crate::drives::mark(&mut self.config));
         self.notes.extend(crate::late::mark(&mut self.config));
         self.notes.extend(crate::visitor::mark(&mut self.config));
+        crate::visitor::mark_told(&mut self.config);
         if !self.is_translated {
             self.notes.extend(crate::passed::notes(&self.config));
         }
@@ -1657,6 +1658,7 @@ impl Loader {
             judging: Vec::new(),
             by_method: ByMethod::No,
             readings: None,
+            told: Vec::new(),
         };
         self.look_at_drives(&site);
         self.look_at_logins(&site);

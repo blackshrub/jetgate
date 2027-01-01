@@ -86,10 +86,43 @@ If a server in a private network sends this header and no `trust` line names it,
 your own server, write into the site: trust 10.0.0.5 from X-Forwarded-For
 ```
 
-Applications may also trust headers such as `X-Real-IP`, `Forwarded`, `X-Original-URL`, `X-Forwarded-Port`, `X-Forwarded-User` or
-`Remote-User`. jetgate strips these headers from client requests. It forwards them only from proxies listed in a `trust ... from` line
-that specifies a header. To set a header yourself, use an `app-header` line such as `app-header X-Real-IP {client}`. When reading an
-nginx configuration, jetgate follows nginx's forwarding rules unless the response is cached for all clients.
+Applications may also trust other headers that a proxy sets. jetgate strips these headers from client requests:
+
+`CF-Connecting-IP`, `CF-IPCountry`, `Client-IP`, `CloudFront-Viewer-Address`, `CloudFront-Viewer-Country`, `Fastly-Client-IP`, `Forwarded`,
+`Forwarded-For`, `Front-End-Https`, `Proxy-Client-IP`, `Remote-Email`, `Remote-Groups`, `Remote-Name`, `Remote-User`, `True-Client-IP`,
+`WL-Proxy-Client-IP`, `X-Auth-Request-Email`, `X-Auth-Request-Groups`, `X-Auth-Request-User`, `X-Client-IP`, `X-Cluster-Client-IP`,
+`X-Forwarded`, `X-Forwarded-Client-Cert`, `X-Forwarded-Email`, `X-Forwarded-Groups`, `X-Forwarded-Method`, `X-Forwarded-Path`,
+`X-Forwarded-Port`, `X-Forwarded-Preferred-Username`, `X-Forwarded-Prefix`, `X-Forwarded-Protocol`, `X-Forwarded-Scheme`,
+`X-Forwarded-Server`, `X-Forwarded-SSL`, `X-Forwarded-URI`, `X-Forwarded-User`, `X-Host`, `X-HTTP-Host-Override`, `X-Original-Host`,
+`X-Original-URI`, `X-Original-URL`, `X-Originating-IP`, `X-Real-IP`, `X-Remote-Addr`, `X-Remote-IP`, `X-Remote-User`, `X-Rewrite-URL`,
+`X-URL-Scheme`, `X-WEBAUTH-User`.
+
+jetgate forwards them only from proxies listed in a `trust ... from` line that specifies a header. Such a proxy has to remove them from the
+requests of its own clients. Many CDNs forward a header such as `X-Forwarded-User` as the client has sent it. If yours does and the
+application uses this header, add `app-header -X-Forwarded-User`. To set a header yourself, use an `app-header` line such as
+`app-header X-Real-IP {client}`. When reading an nginx configuration, jetgate follows nginx's forwarding rules unless the response is cached
+for all clients.
+
+**Headers that your configuration fills** are protected as well. If an `app-header` line in any block passes on who the client is or where the
+client comes from, such as `app-header X-User {user}`, or if `ask` has the line `pass X-User`, then no client can send this header. This applies
+to all blocks of the site and to other sites that lead to the same application, also for requests from a proxy. Values of this kind are
+`{user}`, `{login...}`, `{token...}`, `{tls.client...}`, `{signed}`, `{client}`, `{peer}` and [the location of an address](access.md#countries).
+Headers that every client sends for itself, such as `Authorization` and `Cookie`, are excluded.
+
+A header with a fixed text, such as `app-header X-Role admin`, is set only in its own block, because clients may send the same header to other
+blocks for a good reason. If the application trusts it, remove it for the rest of the site:
+
+```jetgate
+example.com {
+  app 127.0.0.1:3000
+  app-header -X-Role
+
+  /admin/* {
+    login /etc/jetgate/users "Administration"
+    app-header X-Role admin
+  }
+}
+```
 
 Use [`app-proxy`](applications.md#source-address-and-proxy-protocol) if your application expects the PROXY protocol. This also works
 [without HTTP](tcp.md#client-address-for-the-application).

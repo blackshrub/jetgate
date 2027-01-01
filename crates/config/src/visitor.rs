@@ -1,12 +1,13 @@
 //! What tells an application who the visitor is: the name of a password, what a service has said that was asked, a certificate. The page
-//! that it answers with may be meant for this visitor alone, so it is kept only if the key of the cache tells these visitors apart.
+//! that it answers with may be meant for this visitor alone, so it is kept only if the key of the cache tells these visitors apart. And what
+//! the application learns in this way, no visitor may say about itself.
 use crate::{
-    model::{Answer, App, Area, Branch, Config, Fcgi, Map, NewPath, Settings, Site, Speaks, Step, To},
+    model::{Answer, App, Area, Branch, Config, Fcgi, Map, NewPath, Otherwise, Settings, Site, Speaks, Step, To},
     tree::{At, Fix, Problem},
     value::{Piece, Text, Value},
 };
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     iter,
     sync::Arc,
 };
@@ -81,6 +82,79 @@ pub fn mark(config: &mut Config) -> Vec<Problem> {
         Problem::new(at, text, Fix::Nothing)
     };
     notes.into_iter().map(note).collect()
+}
+
+/// What a visitor says in a header of its own, whatever a block makes of it for its application.
+const OF_CLIENTS: [&str; 9] =
+    ["accept", "accept-encoding", "accept-language", "authorization", "content-type", "cookie", "origin", "referer", "user-agent"];
+
+/// Whether this server alone knows such a value: who has logged in, or where somebody comes from.
+fn is_about_visitor(value: &Value) -> bool {
+    use Value::*;
+    matches!(value, User | Token(_) | TokenHead(_) | Signed | SignedUntil)
+        || matches!(value, TlsClient | TlsClientName | TlsClientIssuer | TlsClientSerial | TlsClientPrint)
+        || matches!(value, Client | ClientNetwork | ClientPort | Peer | FrontClient | FrontClientPort)
+        || value.is_place()
+}
+
+/// The applications that a site leads to, as far as the configuration names them.
+fn applications(site: &Site, config: &Config) -> HashSet<String> {
+    let mut all = HashSet::new();
+    for area in site.areas() {
+        let otherwise = area.settings.tries.as_ref().map(|(_, otherwise)| otherwise);
+        let other = otherwise.and_then(|otherwise| if let Otherwise::Answer(answer) = otherwise { Some(&**answer) } else { None });
+        for answer in iter::once(&area.answer).chain(other) {
+            let Answer::App(app) = answer else { continue };
+            match &app.to {
+                To::Group(number) => all.extend(config.groups[*number].members.iter().map(|member| member.address.to_string())),
+                // A part that only the request knows may be anything.
+                To::Text(text) => all.extend(text.as_fixed().map(|text| text.split('/').next().unwrap_or(text).to_owned())),
+            }
+        }
+    }
+    all
+}
+
+/// Notes in every site the headers that no visitor may bring along, because its applications learn from this server in them who the visitor is.
+/// It does not matter which block fills them: an application believes its headers, and does not know which block has sent a request. The same
+/// holds for the other sites that lead to it.
+pub fn mark_told(config: &mut Config) {
+    let mut told: Vec<Vec<String>> = Vec::new();
+    for site in &config.sites {
+        let sources = Sources::new(site, &config.maps);
+        let is_like_nginx = site.area.settings.like_nginx;
+        // What a service has answered that was asked says it too.
+        let is_answer = |value: &Value| matches!(value, Value::Slot(number) if sources.asked.contains(number));
+        let is_known_here = |value: &Value| is_about_visitor(value) || is_answer(value);
+        let mut names = BTreeSet::new();
+        for area in site.areas() {
+            let fcgi = if let Answer::App(app) = &area.answer { app.fcgi() } else { None };
+            let params = fcgi.into_iter().flat_map(|fcgi| &fcgi.params);
+            let params = params.filter_map(|(name, text, _)| Some((name.strip_prefix("HTTP_")?.replace('_', "-"), text)));
+            let headers = area.settings.app_headers.iter().filter_map(|(name, text)| Some((name.clone(), text.as_ref()?)));
+            for (name, text) in headers.chain(params) {
+                let name = name.to_ascii_lowercase();
+                let is_of_login = || sources.says(text, 0, &|value| matches!(value, Value::Login(_)));
+                let is_own = || !is_like_nginx && !OF_CLIENTS.contains(&&*name) && sources.says(text, 0, &is_known_here);
+                if name != "host" && !names.contains(&name) && (is_of_login() || is_own()) {
+                    names.insert(name);
+                }
+            }
+        }
+        told.push(names.into_iter().collect());
+    }
+    let mut by_application: HashMap<String, BTreeSet<&String>> = HashMap::new();
+    let reached: Vec<_> = config.sites.iter().map(|site| applications(site, config)).collect();
+    for (names, applications) in told.iter().zip(&reached).filter(|(names, _)| !names.is_empty()) {
+        applications.iter().for_each(|name| by_application.entry(name.clone()).or_default().extend(names));
+    }
+    let of_others = |own: &[String], site: &Site, applications: &HashSet<String>| -> Vec<String> {
+        let others = applications.iter().filter_map(|name| by_application.get(name)).flatten().copied();
+        let others: BTreeSet<&String> = others.filter(|_| !site.area.settings.like_nginx).chain(own).collect();
+        others.into_iter().cloned().collect()
+    };
+    let all: Vec<_> = told.iter().zip(&config.sites).zip(&reached).map(|((own, site), reached)| of_others(own, site, reached)).collect();
+    config.sites.iter_mut().zip(all).for_each(|(site, names)| site.told = names);
 }
 
 /// Goes through a block and all those in it.
@@ -489,6 +563,19 @@ impl<'c> Sources<'c> {
         all
     }
 
+    /// Whether a text has such a value, also behind maps and names.
+    fn says(&self, text: &Text, depth: usize, is_such: &impl Fn(&Value) -> bool) -> bool {
+        text.values().filter(|_| depth < 8).any(|value| match value {
+            value if is_such(value) => true,
+            Value::Map(number) => {
+                let map = &self.maps[*number];
+                [&map.from, &map.other].into_iter().chain(&map.values).any(|text| self.says(text, depth + 1, is_such))
+            }
+            Value::Slot(number) => self.sets.get(number).into_iter().flatten().any(|text| self.says(text, depth + 1, is_such)),
+            _ => false,
+        })
+    }
+
     /// Finds the values in a text that say who the visitor is, also behind maps and names, except those in the key.
     fn find(&self, text: &Text, key: &[Value], depth: usize, out: &mut Vec<Value>) {
         for value in text.values().filter(|value| depth < 8 && !key.contains(value)) {
@@ -524,6 +611,40 @@ mod tests {
         let file = sources.add(Path::new("test.conf"), format!("example.com {{\ncache 1m\napp :3000\n{lines}\n}}"));
         let (config, notes) = load(&parse(&sources, file).unwrap(), Path::new("")).unwrap_or_else(|all| panic!("{lines}: {}", all[0].text));
         (config.sites[0].find(b"/").settings.cache.named.len(), notes.len())
+    }
+
+    /// The headers that no visitor of the first site may bring along.
+    fn told(text: &str) -> String {
+        let mut sources = Sources::default();
+        let file = sources.add(Path::new("test.conf"), text.to_owned());
+        let (config, _) = load(&parse(&sources, file).unwrap(), Path::new("")).unwrap_or_else(|all| panic!("{text}: {}", all[0].text));
+        let usual = ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"];
+        config.sites[0].told.iter().filter(|name| !usual.contains(&&***name)).cloned().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn a_header_about_the_visitor_is_told_by_this_server_alone() {
+        for (lines, wanted) in [
+            ("/a/* {\napp-header X-User {user}\n}", "x-user"),
+            ("/a/* {\nset {who} {user}\napp-header X-User {who}\n}", "x-user"),
+            ("/a/* {\nif {method} is GET {\napp-header X-User {user}\n}\n}", "x-user"),
+            ("/a/* {\nask :9000/verify { pass X-Role Remote-User }\n}", "remote-user x-role"),
+            ("/a/* {\nask :9000/verify { pass Authorization Remote-User }\n}", "remote-user"),
+            ("/a/* {\napp-header X-Cert {tls.client.name}\n}", "x-cert"),
+            ("/a/* {\napp-header X-Address \"{client}:{client.port}\"\n}", "x-address"),
+            ("/a/* {\nfiles /var/www\nphp unix:/run/php.sock {\nparam HTTP_X_USER {user}\nparam USER {user}\n}\n}", "x-user"),
+            // These say nothing about who it is, or every client has them.
+            ("/a/* {\napp-header X-Id {id}\napp-header X-Shop {cookie.shop}\napp-header X-Fixed yes\napp-header -X-Gone\n}", ""),
+            ("/a/* {\napp-header Host {user}.internal\napp-header Authorization {user}\napp-header Cookie who={user}\n}", ""),
+        ] {
+            assert_eq!(told(&format!("example.com {{\napp :3000\n{lines}\n}}")), wanted, "{lines}");
+        }
+        // Another site tells it to the same application, however that one is named.
+        let group = "group shop {\n127.0.0.1:3000\n127.0.0.1:3001\n}";
+        let other = |app: &str| format!("{group}\nexample.com {{\napp {app}\n}}\nexample.net {{\napp shop\napp-header X-User {{user}}\n}}");
+        for (app, wanted) in [("shop", "x-user"), ("127.0.0.1:3001", "x-user"), ("http://127.0.0.1:3000/a", "x-user"), (":3002", "")] {
+            assert_eq!(told(&other(app)), wanted, "{app}");
+        }
     }
 
     #[test]

@@ -208,22 +208,38 @@ const CODINGS: &str = "accept-encoding";
 /// After so many seconds in which nothing came in, a worker gives back the memory that it keeps for the next requests.
 const QUIET: u32 = 10;
 
-/// What a server in front of an application says: who asks, for what, and who has logged in. An application believes it, so nobody else
-/// brings it along. An answer that everybody gets is never asked for with it.
-pub const OF_PROXIES: [&str; 29] = [
+/// What a server in front of an application says: who asks, from where, for what, and who has logged in. An application believes it, so nobody
+/// else brings it along. An answer that everybody gets is never asked for with it.
+pub const OF_PROXIES: [&str; 49] = [
     "cf-connecting-ip",
+    "cf-ipcountry",
+    "client-ip",
+    "cloudfront-viewer-address",
+    "cloudfront-viewer-country",
     "fastly-client-ip",
     "forwarded",
+    "forwarded-for",
     "front-end-https",
+    "proxy-client-ip",
+    "remote-email",
+    "remote-groups",
+    "remote-name",
     "remote-user",
     "true-client-ip",
+    "wl-proxy-client-ip",
+    "x-auth-request-email",
+    "x-auth-request-groups",
+    "x-auth-request-user",
     "x-client-ip",
     "x-cluster-client-ip",
+    "x-forwarded",
+    "x-forwarded-client-cert",
     "x-forwarded-email",
     "x-forwarded-groups",
     "x-forwarded-method",
     "x-forwarded-path",
     "x-forwarded-port",
+    "x-forwarded-preferred-username",
     "x-forwarded-prefix",
     "x-forwarded-protocol",
     "x-forwarded-scheme",
@@ -236,10 +252,14 @@ pub const OF_PROXIES: [&str; 29] = [
     "x-original-host",
     "x-original-uri",
     "x-original-url",
+    "x-originating-ip",
     "x-real-ip",
+    "x-remote-addr",
+    "x-remote-ip",
     "x-remote-user",
     "x-rewrite-url",
     "x-url-scheme",
+    "x-webauth-user",
 ];
 
 /// Whether nobody knows a value before the application has answered.
@@ -258,18 +278,6 @@ fn is_of_address(value: &Value, maps: &[model::Map], depth: usize) -> bool {
     let is_of_request = matches!(value, Host | Path | Uri | Query | MarkedQuery | Mark | Method | Scheme | Https | Protocol | Field(_));
     is_of_request
         || matches!(value, ServerAddress | ServerPort | ServerName | Site | File | Script | ScriptRest | Root | RealRoot | App | AppPort)
-}
-
-/// Whether this comes from the provider of a login, also by way of a map.
-fn is_of_login(value: &Value, maps: &[model::Map], depth: usize) -> bool {
-    match value {
-        Value::Login(_) => true,
-        Value::Map(number) if depth > 0 => {
-            let texts = maps.get(*number).into_iter().flat_map(|map| [&map.from, &map.other].into_iter().chain(&map.values));
-            texts.flat_map(Text::values).any(|value| is_of_login(value, maps, depth - 1))
-        }
-        _ => false,
-    }
 }
 
 /// How a block wants to have its answers kept.
@@ -308,8 +316,8 @@ fn keeping_parts(settings: &Settings, stores: &[model::CacheStore]) -> Option<(u
 }
 
 impl Lines {
-    /// `of_logins` are the headers of the site that say who is logged in, and `gets_smaller` says whether any answer does.
-    fn new(area: &Area, site: &Site, of_logins: &[&str], config: &Config, firewalls: &[Arc<Judge>], gets_smaller: bool) -> Self {
+    /// `gets_smaller` says whether any answer does.
+    fn new(area: &Area, site: &Site, config: &Config, firewalls: &[Arc<Judge>], gets_smaller: bool) -> Self {
         let mut ready = Self::default();
         let settings = &area.settings;
         for line in &settings.headers {
@@ -369,8 +377,9 @@ impl Lines {
                 Some((value, None)) => ready.added_filled.push((name.clone(), value.clone())),
             }
         }
-        // An application believes these headers, so nobody brings one along, also where no login stands in front of it.
-        of_logins.iter().for_each(|name| ready.replaced.add(name));
+        // An application believes these headers, so nobody brings one along, also where no login stands in front of it, and also not through a
+        // server in front, which passes on what it does not know.
+        site.told.iter().for_each(|name| ready.replaced.add(name));
         let formats = settings.logs.iter().map(|&(log, _)| &config.formats[config.logs[log].format].1);
         let asked = settings.logs.iter().filter_map(|(_, test)| test.as_ref()).flat_map(|test| test.texts());
         let later: Vec<&Value> = formats.chain(asked).chain(ready.filled.iter().map(|(_, text, _)| text)).flat_map(Text::values).collect();
@@ -409,17 +418,6 @@ impl Lines {
         CONDITIONS.iter().chain(&OF_PROXIES).chain(&OTHER_METHODS).for_each(|name| ready.replaced_for_all.add(name));
         ready
     }
-}
-
-/// The headers that say to an application who is logged in, wherever they are in a site.
-fn of_logins<'c>(site: &'c Site, config: &Config) -> Vec<&'c str> {
-    let mut names = Vec::new();
-    for (name, text) in site.areas().into_iter().flat_map(|area| &area.settings.app_headers) {
-        if !names.contains(&&**name) && text.iter().flat_map(Text::values).any(|value| is_of_login(value, &config.maps, 4)) {
-            names.push(name);
-        }
-    }
-    names
 }
 
 /// What a block answers, and what it does if a file is not there.
@@ -627,7 +625,6 @@ impl Live {
             before.iter().flat_map(|before| titled(&before.config)).map(|(title, _, area)| (title, area)).collect();
         let mut ready: Vec<Ready> = (0..config.areas).map(|_| Ready::default()).collect();
         let mut trusted = HashMap::new();
-        let mut by_site: HashMap<usize, Vec<&str>> = HashMap::new();
         let mut shared: HashMap<_, Vec<(Option<&Fcgi>, Arc<Lines>)>> = HashMap::new();
         for (title, site, area) in titled(&config) {
             let same = known.get(&title).filter(|old| old.settings.compress == area.settings.compress);
@@ -638,12 +635,11 @@ impl Live {
             let Settings { trust, trust_header, trust_last, trust_front, .. } = &*area.settings;
             let next = trusted.len();
             let trust = *trusted.entry((trust, trust_header, trust_last, trust_front)).or_insert(next);
-            let of_logins = by_site.entry(site.area.number).or_insert_with(|| of_logins(site, &config));
             let alike = shared.entry((site.area.number, Arc::as_ptr(&area.settings))).or_default();
             let lines = match alike.iter().find(|(fcgi, _)| *fcgi == area.fcgi()) {
                 Some((_, lines)) => lines.clone(),
                 None => {
-                    let lines = Arc::new(Lines::new(area, site, of_logins, &config, &firewalls, smaller.is_some()));
+                    let lines = Arc::new(Lines::new(area, site, &config, &firewalls, smaller.is_some()));
                     alike.push((area.fcgi(), lines.clone()));
                     lines
                 }
@@ -1160,5 +1156,20 @@ impl Setup {
         };
         write_field(b"expires", until.as_bytes(), out);
         write_field(b"cache-control", how.as_bytes(), out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OF_PROXIES;
+
+    /// Whoever wonders why an application does not get a header finds it there.
+    #[test]
+    fn the_docs_name_every_header_that_a_visitor_cannot_send() {
+        let page = include_str!("../../../docs/behind.md");
+        let list = page.split_once("jetgate strips these headers from client requests:").unwrap().1.trim_start();
+        let list = list.split_once("\n\n").unwrap().0;
+        let names: Vec<String> = list.split('`').skip(1).step_by(2).map(str::to_ascii_lowercase).collect();
+        assert_eq!(names, OF_PROXIES);
     }
 }
