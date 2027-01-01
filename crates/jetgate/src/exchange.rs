@@ -1490,6 +1490,14 @@ fn is_good(status: u16) -> bool {
     matches!(status, 200 | 201 | 204 | 206 | 301..=304 | 307 | 308)
 }
 
+/// Tells the caches on the way that what an application has answered is for one visitor. The application may not know that only some people
+/// get this, or that a cache on the way does not see which method it has gone by.
+fn mark_private(known: &Known, lines: &mut Vec<u8>) {
+    if known.may_do_more() || known.signed_in.is_some() && http::values(lines, b"cache-control").next().is_none() {
+        write_field(b"cache-control", b"private", lines);
+    }
+}
+
 /// Adds the lines that the configuration asks for to the head of an answer. Our own answers also say when they were made.
 fn add_lines(known: &mut Known, status: u16, is_own: bool, head: &mut Vec<u8>) {
     let setup = known.setup;
@@ -1499,9 +1507,8 @@ fn add_lines(known: &mut Known, status: u16, is_own: bool, head: &mut Vec<u8>) {
     if is_own {
         head.extend_from_slice(&known.extra);
         setup.write_date(head);
-    } else if known.may_do_more() || known.signed_in.is_some() && http::values(head, b"cache-control").next().is_none() {
-        // The application may not know that only some people get this, or that a cache on the way does not see which method it has gone by.
-        write_field(b"cache-control", b"private", head);
+    } else {
+        mark_private(known, head);
     }
     head.extend_from_slice(&known.cookies);
     let keep_lines = |known: &mut Known, head: &[u8]| {
@@ -2124,8 +2131,11 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], retry_since:
             return Read::Stop(Next::Refuse(404), is_whole);
         }
         let is_wanted = |h: &&http::Field| WITH_A_FILE.iter().any(|name| h.0.eq_ignore_ascii_case(name));
-        plan.known.extra.clear();
-        r.headers.iter().filter(is_wanted).for_each(|(name, value)| write_field(name, value, &mut plan.known.extra));
+        let mut lines = mem::take(&mut plan.known.extra);
+        lines.clear();
+        r.headers.iter().filter(is_wanted).for_each(|(name, value)| write_field(name, value, &mut lines));
+        mark_private(&plan.known, &mut lines);
+        plan.known.extra = lines;
         return Read::Stop(Next::Inside(to.to_vec()), is_whole);
     }
     if is_replaced(&mut plan.known, &r) {
