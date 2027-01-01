@@ -357,6 +357,16 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   archive of a rule update. Six more read HTTP/1.1, WebSocket frames, the PROXY protocol, certificates and keys, pages with includes, and
   configuration files of jetgate, nginx, Apache and HAProxy.
 
+### Documentation
+
+- [Lines that jetgate reads from other servers](docs/directives.md) lists every directive of nginx, Apache, HAProxy and Caddy that jetgate reads,
+  and those that it accepts without effect. A test compares the page with the program.
+- [The language of rule files](docs/rules.md) lists everything that a rule file of your own can contain: variables, operators, transformations,
+  actions, directives with their defaults, and the functions for Lua scripts.
+- The other pages now also describe what works without a line in the configuration: how [files are delivered](docs/configuration.md#how-files-are-delivered),
+  the pace of [health checks](docs/applications.md#self-healing-load-balancing), the [start of a TLS connection](docs/certificates.md#fast-and-safe-start-of-a-connection),
+  the [error pages and limits of a sign-in](docs/access.md#properties), and the limits of drives, scripts and TCP and UDP services.
+
 ### Measurements
 
 - [`bench/accuracy`](bench/accuracy/README.md) measures how many attacks a firewall blocks and how many ordinary requests it refuses. It

@@ -243,6 +243,8 @@ rules websocket on
   application could read messages in its body that the rules have not checked as such.
 - **Size:** a message may have 1 MB. A longer one ends the connection with the code 1009. `SecRequestBodyNoFilesLimit` in a rule file changes
   this limit together with the one for bodies.
+- **Short of memory:** if the messages that wait for the rules need too much memory, the connection ends with the code 1013 and the text
+  `try again later`.
 - **Custom rules:** a message is the body of the request that opened the connection. The values of a JSON document are in `ARGS` under their
   names, for example `ARGS:json.text`, and a plain text is `ARGS:message`.
 - **Counters:** a rule for messages can read the counters of a [collection](#counting-across-requests), such as `IP:LOGINS`. A `setvar` on
@@ -282,13 +284,13 @@ and it tests new rules before they can affect a request. No manual intervention,
 
 | Step | Engine of jetgate | OWASP Core Rule Set |
 | --- | --- | --- |
-| Query | Every 15 minutes at `jetgate.io` | Once a day at `github.com` |
+| Query | Every 15 minutes at `jetgate.io`, for the first time at most 15 minutes after the start | Once a day at `github.com`, for the first time 1 to 24 hours after the start |
 | Signature | Two signatures of the jetgate project, Ed25519 and ML-DSA-87. Both have to be valid, so a [quantum computer](certificates.md#quantum-safe-encryption) cannot forge them either. | A valid signature of the OWASP project |
 | Distribution | Each server chooses one of ten groups at random when it starts. The groups receive a new version one after the other. | All servers can receive a new version on the same day |
 | Limits | The release comes from the jetgate project itself and brings its own settings. | Fetched rules can only check requests. jetgate refuses a release whose rules start a program, open a file outside of the release or change a setting such as `SecRuleEngine`. |
-| Test | The new rules must refuse 58 known attacks, accept 71 harmless requests, and use at most 1.5 times as much CPU time as the current rules. | The same |
-| Trial | For at least one day and at most one week, a request is refused only if both the new and the current rules refuse it. The log marks every difference with "on trial". | The same |
-| Activation | The new rules decide alone. Connections, cache and limits are retained. | The same |
+| Test | The new rules must refuse 58 known attacks, accept 71 harmless requests, and use at most 1.5 times as much CPU time as the current rules. A version that fails is not tried again. One that was only too slow is tested again at the next query. The log gives the reason. | The same |
+| Trial | For at least one day and at most one week, a request is refused only if both the new and the current rules refuse it. The log marks every difference with "on trial". During a trial, no newer version of the same rules is fetched. | The same |
+| Activation | The new rules decide alone. Connections, cache and limits are retained. The log says how many requests they alone would have refused. | The same |
 
 If attackers already use a hole that a new version of the engine closes, the version is marked as urgent. Its trial ends as soon as 10 minutes
 pass without a difference, and after an hour at the latest.
@@ -304,11 +306,18 @@ These commands show and control the updates:
 ```sh
 jetgate rules         # shows the versions in use, those on trial and the last query
 jetgate rules now     # looks for a new version immediately
-jetgate rules back    # returns to the previous version and never installs the current one again
+jetgate rules back    # returns to the previous version, or ends a trial. The version that it leaves is not fetched again
 jetgate rules off     # ends the queries, "jetgate rules on" resumes them
 ```
 
 If your sites use both the engine and the OWASP rules, a command applies to both.
+
+- `jetgate rules now` also works during the wait after the start. It reports the result within a minute, or `jetgate rules` shows it later.
+- `jetgate rules off` remains in force after a restart.
+- `jetgate rules --json` prints the state for scripts and monitoring: the version in use, its source, a trial with its end and its
+  differences, refused versions, and the last query.
+- An update of jetgate brings its own rules. If they are as new as a version that you left with `jetgate rules back`, or newer, they are used.
+- If jetgate cannot read the stored state of the rules, it uses the rules that it was installed with, and the log names the file to remove.
 
 `jetgate rules back` waits for the workers to confirm the change. If a required file is missing, the command reports
 the error and the server keeps its active rules. Restore the file, run `jetgate reload` and check the version with
@@ -329,7 +338,8 @@ A server that cannot reach `jetgate.io` or `github.com` keeps its rules and repo
 
 ## Custom rules and exceptions
 
-Rule files are written in SecRule, the language of the Core Rule Set. This example lets the form field `comment` contain SQL, lets the field
+Rule files are written in SecRule, the language of the Core Rule Set. [The language of rule files](rules.md) lists everything that a file can
+contain: variables, operators, transformations, actions and directives. This example lets the form field `comment` contain SQL, lets the field
 `body` contain anything that a tag names, and removes one rule completely:
 
 ```modsecurity
@@ -495,6 +505,9 @@ expire first, and sites that hold less keep theirs. `SecWebAppId` distinguishes 
 remain after a change of the configuration, an upgrade and a restart. The servers of a [cluster](cluster.md) count separately.
 Without rules, [`limit`](access.md#rate-limits) restricts the number of requests or of failed logins.
 
+A collection has room for 64 variables, with names of up to 256 bytes and values of up to 4 KB. A longer value is cut off. Without room for
+another variable, the change counts for the current request only.
+
 ## Log
 
 Each finding is one line on standard error, and under systemd the journal keeps it:
@@ -533,7 +546,7 @@ Secrets are not written, neither to this file nor to the journal:
   password in it.
 - A rule file can hide further values with `sanitiseArg`, `sanitiseRequestHeader` and `sanitiseResponseHeader`.
 - The body of a request is not recorded. A rule file that adds it with `SecAuditLogParts` receives a form without its secrets. Any other body
-  that contains the name of a secret is left out.
+  that contains the name of a secret or is longer than 1 MiB is left out.
 - Only the owner of the file and its group can read it. After a rotation, `jetgate reopen` continues in a new file with the same permissions.
 
 Rule files can set `SecAuditLog`, `SecAuditEngine`, `SecAuditLogParts`, `SecAuditLogFormat` and `SecAuditLogRelevantStatus`.
@@ -541,7 +554,10 @@ In the native format, `SecAuditLogPrefix` adds a label to section markers, heade
 The label can contain up to 128 bytes without control characters. JSON records do not use the label.
 With `SecAuditLogType Concurrent`, each record is written to a file of its own below
 `SecAuditLogStorageDir`. The user that runs the workers must be allowed to write to this folder, and `jetgate check` reports if this is not
-the case. A `rules log` line takes precedence over `SecAuditLog`.
+the case. A `rules log` line takes precedence over `SecAuditLog`. The files are sorted by local time, for example
+`20261228/20261228-1350/20261228-135001-ID`.
+
+If a record cannot be written, the error log says so with the reason, at most once a minute.
 
 ## Performance
 
@@ -608,7 +624,7 @@ These options apply to a rule file that you supply. Review its contents, scripts
 | XML | `SecParseXmlIntoArgs` accepts `On`, `Off` or `OnlyArgs`. Paths support child and descendant elements, namespaces, text tests and equality tests for attributes and local names. `@validateDTD` and `@validateSchema` read local definitions and support a subset of element sequences, attributes and scalar types. An unsupported definition produces a warning and validation fails. External entities stay disabled. |
 | Uploads | `SecUploadFileLimit` limits the files collected. Use `SecTmpSaveUploadedFiles On` and `FILES_TMPNAMES` for temporary files, or `SecUploadKeepFiles On` to retain them. Choose a private `SecUploadDir` outside the document root. Files default to mode 0600. Arrange deletion of retained files. |
 | File inspection | `@inspectFile` takes a local Lua script or a trusted executable. The executable receives the value as a single argument with an empty environment. Use `FILES_TMPNAMES` to pass the upload path. The first output byte must be `1` for approval. Errors, silence and exhausted budgets count as matches, so use a deny rule to refuse the request. Up to eight calls share a 250 ms wait budget per request. |
-| Lua | `SecRuleScript`, `exec` and Lua inspection use fresh interpreters with 4 MiB of Lua memory and an instruction limit of 50,000 per call. Each request permits 32 calls. Scripts can read variables, set collection values and read the supplied upload. String searches are literal. System commands, arbitrary files, network access and script debug output are disabled. |
+| Lua | `SecRuleScript`, `exec` and Lua inspection use fresh interpreters with 4 MiB of Lua memory and an instruction limit of 50,000 per call. Each request permits 32 calls. Scripts can read variables, set collection values and read the supplied upload. String searches are literal. System commands, arbitrary files, network access and script debug output are disabled. A script can change up to 256 variables and transform texts of up to 1 MiB. If a script fails or reaches a limit, the request receives status 500, and the log names the rule. With `rules watch` it passes. |
 | Local data | `SecGeoLookupDb` and `@geoLookup` use GeoIP City or MMDB data. Legacy region names outside the US and Canada remain codes. `@fuzzyHash` compares a value with a local list of signatures. |
 | Remote references | For `SecRemoteRules` and HTTPS lists, place a reviewed copy of `https://example.org/lists/one` at `remote/example.org/lists/one` beside the rule file. No key is sent and no download takes place. A missing rule file stops loading unless `SecRemoteRulesFailAction Warn` is set. |
 

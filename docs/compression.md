@@ -23,6 +23,10 @@ example.com {
   creates a smaller version. After about 16 requests, it creates the smallest version with Brotli level 11. In a test of 101 texts
   from real websites, this version was 19 to 22% smaller than the first. Low-priority threads do this work in the background so
   clients never wait for it.
+  Clients that do not accept Brotli receive Zstandard level 19 or gzip level 9 in its place. The smallest version is made for texts of up to
+  4 MB, and for cached pages only if they stay fresh for ten more seconds.
+- **Long texts:** jetgate keeps compressed versions of texts of up to 16 MB. Longer ones are compressed for each client during delivery.
+- **Load:** a worker compresses up to 64 responses at the same time. Further ones are sent uncompressed, so that nobody has to wait.
 - **Unchanged pages.** When a cached page expires, most applications return the same text. jetgate detects this and keeps the compressed
   versions.
 - **Personalized pages.** Most of a personalized page is the same for every client. Once jetgate identifies the common sections, it

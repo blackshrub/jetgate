@@ -1,0 +1,474 @@
+# The lines that the documentations of nginx 1.31, Apache httpd 2.4, HAProxy 3.2 and Caddy 2 list, by part (29 December 2026).
+# Not here: mail and mgmt of nginx, and the global options of Caddy, which docs/switching.md describes.
+nginx http_core: absolute_redirect, aio, aio_write, alias, auth_delay, chunked_transfer_encoding, client_body_buffer_size, client_body_early_read, client_body_in_file_only, client_body_in_single_buffer, client_body_temp_path, client_body_timeout, client_header_buffer_size, client_header_timeout, client_max_body_size, connection_pool_size, default_type, directio, directio_alignment, disable_symlinks, early_hints, error_log_tag, error_page, etag, http, if_modified_since, ignore_invalid_headers, internal, keepalive_disable, keepalive_min_timeout, keepalive_requests, keepalive_time, keepalive_timeout, large_client_header_buffers, limit_except, limit_rate, limit_rate_after, lingering_close, lingering_time, lingering_timeout, listen, location, log_not_found, log_subrequest, max_headers, max_ranges, merge_slashes, msie_padding, msie_refresh, open_file_cache, open_file_cache_errors, open_file_cache_min_uses, open_file_cache_valid, output_buffers, port_in_redirect, postpone_output, read_ahead, recursive_error_pages, request_pool_size, reset_timedout_connection, resolver, resolver_timeout, root, satisfy, send_lowat, send_timeout, sendfile, sendfile_max_chunk, server, server_name, server_name_in_redirect, server_names_hash_bucket_size, server_names_hash_max_size, server_tokens, subrequest_output_buffer_size, tcp_nodelay, tcp_nopush, try_files, types, types_hash_bucket_size, types_hash_max_size, underscores_in_headers, variables_hash_bucket_size, variables_hash_max_size
+nginx core: accept_mutex, accept_mutex_delay, daemon, debug_connection, debug_points, env, error_log, events, include, load_module, lock_file, master_process, multi_accept, pcre_jit, pid, ssl_engine, ssl_object_cache_inheritable, stall_threshold, thread_pool, timer_resolution, use, user, worker_aio_requests, worker_connections, worker_cpu_affinity, worker_priority, worker_processes, worker_rlimit_core, worker_rlimit_nofile, worker_shutdown_timeout, working_directory
+nginx http_acme: accept_terms_of_service, account_key, acme_certificate, acme_issuer, acme_shared_zone, challenge, common_name_in_csr, contact, external_account_key, preferred_chain, profile, ssl_trusted_certificate, ssl_verify, state_path, uri
+nginx http_log: access_log, log_format, open_log_file_cache
+nginx stream_log: access_log, log_format, open_log_file_cache
+nginx http_addition: add_after_body, add_before_body, addition_types
+nginx http_headers: add_header, add_header_inherit, add_trailer, add_trailer_inherit, expires
+nginx http_access: allow, deny
+nginx stream_access: allow, deny
+nginx http_browser: ancient_browser, ancient_browser_value, modern_browser, modern_browser_value
+nginx http_api: api, status_zone
+nginx http_auth_basic: auth_basic, auth_basic_user_file
+nginx http_auth_jwt: auth_jwt, auth_jwt_claim_set, auth_jwt_header_set, auth_jwt_key_cache, auth_jwt_key_file, auth_jwt_key_request, auth_jwt_leeway, auth_jwt_require, auth_jwt_type
+nginx http_oidc: auth_oidc, client_id, client_secret, config_url, cookie_name, extra_auth_args, frontchannel_logout_uri, issuer, logout_token_hint, logout_uri, oidc_provider, pkce, post_logout_uri, redirect_uri, scope, session_store, session_sync_leeway, session_timeout, ssl_crl, ssl_trusted_certificate, userinfo
+nginx http_auth_request: auth_request, auth_request_set
+nginx http_auth_require: auth_require
+nginx http_autoindex: autoindex, autoindex_exact_size, autoindex_format, autoindex_localtime
+nginx http_rewrite: break, if, return, rewrite, rewrite_log, set, uninitialized_variable_warn
+nginx http_charset: charset, charset_map, charset_types, override_charset, source_charset
+nginx http_dav: create_full_put_path, dav_access, dav_methods, min_delete_depth
+nginx http_db: db_auth, db_bind, db_buffer_size, db_cache, db_connect_timeout, db_get, db_name, db_next_upstream, db_next_upstream_timeout, db_next_upstream_tries, db_pass, db_read_timeout, db_send_timeout, db_socket_keepalive, db_ssl, db_ssl_certificate, db_ssl_certificate_cache, db_ssl_certificate_key, db_ssl_ciphers, db_ssl_conf_command, db_ssl_crl, db_ssl_key_log, db_ssl_name, db_ssl_password_file, db_ssl_protocols, db_ssl_server_name, db_ssl_session_reuse, db_ssl_trusted_certificate, db_ssl_verify, db_ssl_verify_depth, db_type, db_var
+nginx http_empty_gif: empty_gif
+nginx http_f4f: f4f, f4f_buffer_size
+nginx http_fastcgi: fastcgi_allow_upstream, fastcgi_bind, fastcgi_bind_dynamic, fastcgi_buffer_size, fastcgi_buffering, fastcgi_buffers, fastcgi_busy_buffers_size, fastcgi_cache, fastcgi_cache_background_update, fastcgi_cache_bypass, fastcgi_cache_key, fastcgi_cache_lock, fastcgi_cache_lock_age, fastcgi_cache_lock_timeout, fastcgi_cache_max_range_offset, fastcgi_cache_methods, fastcgi_cache_min_uses, fastcgi_cache_path, fastcgi_cache_purge, fastcgi_cache_revalidate, fastcgi_cache_use_stale, fastcgi_cache_valid, fastcgi_catch_stderr, fastcgi_connect_timeout, fastcgi_force_ranges, fastcgi_hide_header, fastcgi_ignore_client_abort, fastcgi_ignore_headers, fastcgi_index, fastcgi_intercept_errors, fastcgi_keep_conn, fastcgi_limit_rate, fastcgi_max_temp_file_size, fastcgi_next_upstream, fastcgi_next_upstream_timeout, fastcgi_next_upstream_tries, fastcgi_no_cache, fastcgi_param, fastcgi_pass, fastcgi_pass_header, fastcgi_pass_request_body, fastcgi_pass_request_headers, fastcgi_read_timeout, fastcgi_request_buffering, fastcgi_request_dynamic, fastcgi_send_lowat, fastcgi_send_timeout, fastcgi_socket_keepalive, fastcgi_socket_rcvbuf, fastcgi_socket_sndbuf, fastcgi_split_path_info, fastcgi_store, fastcgi_store_access, fastcgi_temp_file_write_size, fastcgi_temp_path
+nginx http_flv: flv
+nginx http_geo: geo
+nginx stream_geo: geo
+nginx http_geoip: geoip_city, geoip_country, geoip_org, geoip_proxy, geoip_proxy_recursive
+nginx stream_geoip: geoip_city, geoip_country, geoip_org
+nginx google_perftools: google_perftools_profiles
+nginx http_grpc: grpc_allow_upstream, grpc_bind, grpc_bind_dynamic, grpc_buffer_size, grpc_connect_timeout, grpc_hide_header, grpc_ignore_headers, grpc_intercept_errors, grpc_next_upstream, grpc_next_upstream_timeout, grpc_next_upstream_tries, grpc_pass, grpc_pass_header, grpc_read_timeout, grpc_request_dynamic, grpc_send_timeout, grpc_set_header, grpc_socket_keepalive, grpc_socket_rcvbuf, grpc_socket_sndbuf, grpc_ssl_certificate, grpc_ssl_certificate_cache, grpc_ssl_certificate_key, grpc_ssl_ciphers, grpc_ssl_conf_command, grpc_ssl_crl, grpc_ssl_key_log, grpc_ssl_name, grpc_ssl_password_file, grpc_ssl_protocols, grpc_ssl_server_name, grpc_ssl_session_reuse, grpc_ssl_trusted_certificate, grpc_ssl_verify, grpc_ssl_verify_depth
+nginx http_gunzip: gunzip, gunzip_buffers
+nginx http_gzip: gzip, gzip_buffers, gzip_comp_level, gzip_disable, gzip_http_version, gzip_min_length, gzip_proxied, gzip_types, gzip_vary
+nginx http_gzip_static: gzip_static
+nginx http_upstream: hash, ip_hash, keepalive, keepalive_requests, keepalive_time, keepalive_timeout, least_conn, least_time, ntlm, queue, random, resolver, resolver_timeout, server, state, sticky, upstream, zone
+nginx stream_upstream: hash, least_conn, least_time, random, resolver, resolver_timeout, server, state, upstream, zone
+nginx http_upstream_hc: health_check, match
+nginx stream_upstream_hc: health_check, health_check_timeout, match
+nginx http_hls: hls, hls_buffers, hls_forward_args, hls_fragment, hls_mp4_buffer_size, hls_mp4_max_buffer_size
+nginx http_v2: http2, http2_body_preread_size, http2_chunk_size, http2_idle_timeout, http2_max_concurrent_pushes, http2_max_concurrent_streams, http2_max_field_size, http2_max_header_size, http2_max_requests, http2_push, http2_push_preload, http2_recv_buffer_size, http2_recv_timeout
+nginx http_v3: http3, http3_hq, http3_max_concurrent_streams, http3_stream_buffer_size, quic_active_connection_id_limit, quic_bpf, quic_gso, quic_host_key, quic_retry
+nginx http_image_filter: image_filter, image_filter_buffer, image_filter_interlace, image_filter_jpeg_quality, image_filter_sharpen, image_filter_transparency, image_filter_webp_quality
+nginx http_index: index
+nginx http_internal_redirect: internal_redirect
+nginx http_js: js_access, js_body_filter, js_content, js_context_reuse, js_engine, js_fetch_buffer_size, js_fetch_ciphers, js_fetch_conf_command, js_fetch_keepalive, js_fetch_keepalive_requests, js_fetch_keepalive_time, js_fetch_keepalive_timeout, js_fetch_max_response_buffer_size, js_fetch_protocols, js_fetch_proxy, js_fetch_timeout, js_fetch_trusted_certificate, js_fetch_verify, js_fetch_verify_depth, js_header_filter, js_import, js_include, js_load_http_native_module, js_path, js_periodic, js_preload_object, js_set, js_shared_dict_zone, js_var
+nginx stream_js: js_access, js_context_reuse, js_engine, js_fetch_buffer_size, js_fetch_ciphers, js_fetch_conf_command, js_fetch_keepalive, js_fetch_keepalive_requests, js_fetch_keepalive_time, js_fetch_keepalive_timeout, js_fetch_max_response_buffer_size, js_fetch_protocols, js_fetch_proxy, js_fetch_timeout, js_fetch_trusted_certificate, js_fetch_verify, js_fetch_verify_depth, js_filter, js_import, js_include, js_load_stream_native_module, js_path, js_periodic, js_preload_object, js_preread, js_set, js_shared_dict_zone, js_var
+nginx http_json: json_max_depth, json_set
+nginx http_keyval: keyval, keyval_zone
+nginx stream_keyval: keyval, keyval_zone
+nginx http_limit_conn: limit_conn, limit_conn_dry_run, limit_conn_log_level, limit_conn_status, limit_conn_zone, limit_zone
+nginx stream_limit_conn: limit_conn, limit_conn_dry_run, limit_conn_log_level, limit_conn_zone
+nginx http_limit_req: limit_req, limit_req_dry_run, limit_req_log_level, limit_req_status, limit_req_zone
+nginx stream_core: listen, preread_buffer_size, preread_timeout, proxy_protocol_timeout, resolver, resolver_timeout, server, server_name, server_names_hash_bucket_size, server_names_hash_max_size, stream, tcp_nodelay, variables_hash_bucket_size, variables_hash_max_size
+nginx http_map: map, map_hash_bucket_size, map_hash_max_size
+nginx stream_map: map, map_hash_bucket_size, map_hash_max_size
+nginx http_memcached: memcached_allow_upstream, memcached_bind, memcached_bind_dynamic, memcached_buffer_size, memcached_connect_timeout, memcached_gzip_flag, memcached_next_upstream, memcached_next_upstream_timeout, memcached_next_upstream_tries, memcached_pass, memcached_read_timeout, memcached_send_timeout, memcached_socket_keepalive
+nginx http_mirror: mirror, mirror_request_body
+nginx http_mp4: mp4, mp4_buffer_size, mp4_limit_rate, mp4_limit_rate_after, mp4_max_buffer_size, mp4_start_key_frame
+nginx stream_mqtt_filter: mqtt, mqtt_buffers, mqtt_rewrite_buffer_size, mqtt_set_connect
+nginx stream_mqtt_preread: mqtt_preread
+nginx http_num_map: num_map
+nginx stream_num_map: num_map
+nginx otel: otel_exporter, otel_resource_attr, otel_service_name, otel_span_attr, otel_span_name, otel_trace, otel_trace_context
+nginx stream_pass: pass
+nginx http_perl: perl, perl_modules, perl_require, perl_set
+nginx http_proxy: proxy_allow_upstream, proxy_bind, proxy_bind_dynamic, proxy_buffer_size, proxy_buffering, proxy_buffers, proxy_busy_buffers_size, proxy_cache, proxy_cache_background_update, proxy_cache_bypass, proxy_cache_convert_head, proxy_cache_key, proxy_cache_lock, proxy_cache_lock_age, proxy_cache_lock_timeout, proxy_cache_max_range_offset, proxy_cache_methods, proxy_cache_min_uses, proxy_cache_path, proxy_cache_purge, proxy_cache_revalidate, proxy_cache_use_stale, proxy_cache_valid, proxy_connect_timeout, proxy_cookie_domain, proxy_cookie_flags, proxy_cookie_path, proxy_force_ranges, proxy_headers_hash_bucket_size, proxy_headers_hash_max_size, proxy_hide_header, proxy_http_version, proxy_ignore_client_abort, proxy_ignore_headers, proxy_intercept_errors, proxy_limit_rate, proxy_max_temp_file_size, proxy_method, proxy_next_upstream, proxy_next_upstream_timeout, proxy_next_upstream_tries, proxy_no_cache, proxy_pass, proxy_pass_header, proxy_pass_request_body, proxy_pass_request_headers, proxy_pass_trailers, proxy_read_timeout, proxy_redirect, proxy_request_buffering, proxy_request_dynamic, proxy_send_lowat, proxy_send_timeout, proxy_set_body, proxy_set_header, proxy_socket_keepalive, proxy_socket_rcvbuf, proxy_socket_sndbuf, proxy_ssl_certificate, proxy_ssl_certificate_cache, proxy_ssl_certificate_key, proxy_ssl_ciphers, proxy_ssl_conf_command, proxy_ssl_crl, proxy_ssl_key_log, proxy_ssl_name, proxy_ssl_password_file, proxy_ssl_protocols, proxy_ssl_server_name, proxy_ssl_session_reuse, proxy_ssl_trusted_certificate, proxy_ssl_verify, proxy_ssl_verify_depth, proxy_store, proxy_store_access, proxy_temp_file_write_size, proxy_temp_path
+nginx stream_proxy: proxy_bind, proxy_bind_dynamic, proxy_buffer_size, proxy_connect_timeout, proxy_download_rate, proxy_half_close, proxy_next_upstream, proxy_next_upstream_timeout, proxy_next_upstream_tries, proxy_pass, proxy_protocol, proxy_requests, proxy_responses, proxy_session_drop, proxy_socket_keepalive, proxy_socket_rcvbuf, proxy_socket_sndbuf, proxy_ssl, proxy_ssl_alpn, proxy_ssl_certificate, proxy_ssl_certificate_cache, proxy_ssl_certificate_key, proxy_ssl_ciphers, proxy_ssl_conf_command, proxy_ssl_crl, proxy_ssl_key_log, proxy_ssl_name, proxy_ssl_password_file, proxy_ssl_protocols, proxy_ssl_server_name, proxy_ssl_session_reuse, proxy_ssl_trusted_certificate, proxy_ssl_verify, proxy_ssl_verify_depth, proxy_timeout, proxy_upload_rate
+nginx http_random_index: random_index
+nginx http_realip: real_ip_header, real_ip_recursive, set_real_ip_from
+nginx http_referer: referer_hash_bucket_size, referer_hash_max_size, valid_referers
+nginx stream_return: return
+nginx http_scgi: scgi_allow_upstream, scgi_bind, scgi_bind_dynamic, scgi_buffer_size, scgi_buffering, scgi_buffers, scgi_busy_buffers_size, scgi_cache, scgi_cache_background_update, scgi_cache_bypass, scgi_cache_key, scgi_cache_lock, scgi_cache_lock_age, scgi_cache_lock_timeout, scgi_cache_max_range_offset, scgi_cache_methods, scgi_cache_min_uses, scgi_cache_path, scgi_cache_purge, scgi_cache_revalidate, scgi_cache_use_stale, scgi_cache_valid, scgi_connect_timeout, scgi_force_ranges, scgi_hide_header, scgi_ignore_client_abort, scgi_ignore_headers, scgi_intercept_errors, scgi_limit_rate, scgi_max_temp_file_size, scgi_next_upstream, scgi_next_upstream_timeout, scgi_next_upstream_tries, scgi_no_cache, scgi_param, scgi_pass, scgi_pass_header, scgi_pass_request_body, scgi_pass_request_headers, scgi_read_timeout, scgi_request_buffering, scgi_request_dynamic, scgi_send_timeout, scgi_socket_keepalive, scgi_socket_rcvbuf, scgi_socket_sndbuf, scgi_store, scgi_store_access, scgi_temp_file_write_size, scgi_temp_path
+nginx http_secure_link: secure_link, secure_link_md5, secure_link_secret
+nginx http_session_log: session_log, session_log_format, session_log_zone
+nginx stream_set: set
+nginx stream_realip: set_real_ip_from
+nginx http_slice: slice
+nginx http_split_clients: split_clients
+nginx stream_split_clients: split_clients
+nginx http_ssi: ssi, ssi_last_modified, ssi_min_file_chunk, ssi_silent_errors, ssi_types, ssi_value_length
+nginx http_ssl: ssl, ssl_buffer_size, ssl_certificate, ssl_certificate_cache, ssl_certificate_compression, ssl_certificate_key, ssl_ciphers, ssl_client_certificate, ssl_conf_command, ssl_crl, ssl_dhparam, ssl_early_data, ssl_ecdh_curve, ssl_ech_file, ssl_key_log, ssl_ocsp, ssl_ocsp_cache, ssl_ocsp_responder, ssl_password_file, ssl_prefer_server_ciphers, ssl_protocols, ssl_reject_handshake, ssl_session_cache, ssl_session_ticket_key, ssl_session_tickets, ssl_session_timeout, ssl_stapling, ssl_stapling_file, ssl_stapling_responder, ssl_stapling_verify, ssl_trusted_certificate, ssl_verify_client, ssl_verify_depth
+nginx stream_ssl: ssl_alpn, ssl_certificate, ssl_certificate_cache, ssl_certificate_compression, ssl_certificate_key, ssl_ciphers, ssl_client_certificate, ssl_conf_command, ssl_crl, ssl_dhparam, ssl_ecdh_curve, ssl_ech_file, ssl_handshake_timeout, ssl_key_log, ssl_ocsp, ssl_ocsp_cache, ssl_ocsp_responder, ssl_password_file, ssl_prefer_server_ciphers, ssl_protocols, ssl_reject_handshake, ssl_session_cache, ssl_session_ticket_key, ssl_session_tickets, ssl_session_timeout, ssl_stapling, ssl_stapling_file, ssl_stapling_responder, ssl_stapling_verify, ssl_trusted_certificate, ssl_verify_client, ssl_verify_depth
+nginx stream_ssl_preread: ssl_preread
+nginx http_status: status, status_format, status_zone
+nginx http_stub_status: stub_status
+nginx http_sub: sub_filter, sub_filter_last_modified, sub_filter_once, sub_filter_types
+nginx http_tunnel: tunnel_allow_upstream, tunnel_bind, tunnel_bind_dynamic, tunnel_buffer_size, tunnel_connect_timeout, tunnel_next_upstream, tunnel_next_upstream_timeout, tunnel_next_upstream_tries, tunnel_pass, tunnel_read_timeout, tunnel_send_lowat, tunnel_send_timeout, tunnel_socket_keepalive, tunnel_socket_rcvbuf, tunnel_socket_sndbuf
+nginx http_upstream_conf: upstream_conf
+nginx http_userid: userid, userid_domain, userid_expires, userid_flags, userid_mark, userid_name, userid_p3p, userid_path, userid_service
+nginx http_uwsgi: uwsgi_allow_upstream, uwsgi_bind, uwsgi_bind_dynamic, uwsgi_buffer_size, uwsgi_buffering, uwsgi_buffers, uwsgi_busy_buffers_size, uwsgi_cache, uwsgi_cache_background_update, uwsgi_cache_bypass, uwsgi_cache_key, uwsgi_cache_lock, uwsgi_cache_lock_age, uwsgi_cache_lock_timeout, uwsgi_cache_max_range_offset, uwsgi_cache_methods, uwsgi_cache_min_uses, uwsgi_cache_path, uwsgi_cache_purge, uwsgi_cache_revalidate, uwsgi_cache_use_stale, uwsgi_cache_valid, uwsgi_connect_timeout, uwsgi_force_ranges, uwsgi_hide_header, uwsgi_ignore_client_abort, uwsgi_ignore_headers, uwsgi_intercept_errors, uwsgi_limit_rate, uwsgi_max_temp_file_size, uwsgi_modifier1, uwsgi_modifier2, uwsgi_next_upstream, uwsgi_next_upstream_timeout, uwsgi_next_upstream_tries, uwsgi_no_cache, uwsgi_param, uwsgi_pass, uwsgi_pass_header, uwsgi_pass_request_body, uwsgi_pass_request_headers, uwsgi_read_timeout, uwsgi_request_buffering, uwsgi_request_dynamic, uwsgi_send_timeout, uwsgi_socket_keepalive, uwsgi_socket_rcvbuf, uwsgi_socket_sndbuf, uwsgi_ssl_certificate, uwsgi_ssl_certificate_cache, uwsgi_ssl_certificate_key, uwsgi_ssl_ciphers, uwsgi_ssl_conf_command, uwsgi_ssl_crl, uwsgi_ssl_key_log, uwsgi_ssl_name, uwsgi_ssl_password_file, uwsgi_ssl_protocols, uwsgi_ssl_server_name, uwsgi_ssl_session_reuse, uwsgi_ssl_trusted_certificate, uwsgi_ssl_verify, uwsgi_ssl_verify_depth, uwsgi_store, uwsgi_store_access, uwsgi_temp_file_write_size, uwsgi_temp_path
+nginx http_xslt: xml_entities, xml_external_entities, xslt_last_modified, xslt_param, xslt_string_param, xslt_stylesheet, xslt_types
+nginx stream_zone_sync: zone_sync, zone_sync_buffers, zone_sync_connect_retry_interval, zone_sync_connect_timeout, zone_sync_interval, zone_sync_recv_buffer_size, zone_sync_server, zone_sync_ssl, zone_sync_ssl_certificate, zone_sync_ssl_certificate_key, zone_sync_ssl_ciphers, zone_sync_ssl_conf_command, zone_sync_ssl_crl, zone_sync_ssl_name, zone_sync_ssl_password_file, zone_sync_ssl_protocols, zone_sync_ssl_server_name, zone_sync_ssl_trusted_certificate, zone_sync_ssl_verify, zone_sync_ssl_verify_depth, zone_sync_timeout
+apache core: AcceptPathInfo, AccessFileName, AddDefaultCharset, AllowEncodedSlashes, AllowOverride, AllowOverrideList, CGIMapExtension, CGIPassAuth, CGIVar, ContentDigest, DefaultRuntimeDir, DefaultType, Define, Directory, DirectoryMatch, DocumentRoot, ElseIf, EnableMMAP, EnableSendfile, Error, ErrorDocument, ErrorLog, ErrorLogFormat, ExtendedStatus, FileETag, Files, FilesMatch, FlushMaxPipelined, FlushMaxThreshold, ForceType, GprofDir, HostnameLookups, HttpProtocolOptions, If, IfDefine, IfDirective, IfFile, IfModule, IfSection, Include, IncludeOptional, KeepAliveTimeout, Limit, LimitExcept, LimitInternalRecursion, LimitRequestBody, LimitRequestFieldSize, LimitRequestFields, LimitRequestLine, LimitXMLRequestBody, Location, LocationMatch, LogLevel, MaxKeepAliveRequests, MaxRangeOverlaps, MaxRangeReversals, MaxRanges, MergeSlashes, MergeTrailers, Mutex, Protocol, Protocols, ProtocolsHonorOrder, RLimitCPU, RLimitMEM, RLimitNPROC, RegexDefaultOptions, RegisterHttpMethod, ScriptInterpreterSource, SeeRequestTail, ServerAdmin, ServerAlias, ServerName, ServerPath, ServerRoot, ServerSignature, ServerTokens, SetHandler, SetInputFilter, SetOutputFilter, StrictHostCheck, TimeOut, TraceEnable, UnDefine, UseCanonicalName, UseCanonicalPhysicalPort, VirtualHost
+apache mod_actions: Action, Script
+apache mod_autoindex: AddAlt, AddAltByEncoding, AddAltByType, AddDescription, AddIcon, AddIconByEncoding, AddIconByType, DefaultIcon, HeaderName, IndexHeadInsert, IndexIgnore, IndexIgnoreReset, IndexOptions, IndexOrderDefault, IndexStyleSheet, ReadmeName
+apache mod_mime: AddCharset, AddEncoding, AddHandler, AddInputFilter, AddLanguage, AddOutputFilter, AddType, DefaultLanguage, ModMimeUsePathInfo, MultiviewsMatch, RemoveCharset, RemoveEncoding, RemoveHandler, RemoveInputFilter, RemoveLanguage, RemoveOutputFilter, RemoveType, TypesConfig
+apache mod_info: AddModuleInfo
+apache mod_filter: AddOutputFilterByType, FilterChain, FilterDeclare, FilterProtocol, FilterProvider, FilterTrace
+apache mod_alias: Alias, AliasMatch, AliasPreservePath, Redirect, RedirectMatch, RedirectPermanent, RedirectRelative, RedirectTemp, ScriptAlias, ScriptAliasMatch
+apache mod_access_compat: Allow, Deny, Order
+apache mod_proxy_connect: AllowCONNECT
+apache mod_allowmethods: AllowMethods
+apache mod_authn_anon: Anonymous
+apache event: AsyncRequestWorkerFactor
+apache mod_auth_basic: AuthBasicAuthoritative, AuthBasicFake, AuthBasicProvider, AuthBasicUseDigestAlgorithm
+apache mod_authn_dbd: AuthDBDUserPWQuery, AuthDBDUserRealmQuery
+apache mod_authz_dbm: AuthDBMGroupFile, AuthzDBMType
+apache mod_authn_dbm: AuthDBMType, AuthDBMUserFile
+apache mod_auth_digest: AuthDigestAlgorithm, AuthDigestDomain, AuthDigestNonceLifetime, AuthDigestProvider, AuthDigestQop, AuthDigestShmemSize
+apache mod_auth_form: AuthFormAuthoritative, AuthFormBody, AuthFormDisableNoStore, AuthFormFakeBasicAuth, AuthFormLocation, AuthFormLoginRequiredLocation, AuthFormLoginSuccessLocation, AuthFormLogoutLocation, AuthFormMethod, AuthFormMimetype, AuthFormPassword, AuthFormProvider, AuthFormSitePassphrase, AuthFormSize, AuthFormUsername
+apache mod_authz_groupfile: AuthGroupFile
+apache mod_authnz_ldap: AuthLDAPAuthorizePrefix, AuthLDAPBindAuthoritative, AuthLDAPBindDN, AuthLDAPBindPassword, AuthLDAPCharsetConfig, AuthLDAPCompareAsUser, AuthLDAPCompareDNOnServer, AuthLDAPDereferenceAliases, AuthLDAPGroupAttribute, AuthLDAPGroupAttributeIsDN, AuthLDAPInitialBindAsUser, AuthLDAPInitialBindPattern, AuthLDAPMaxSubGroupDepth, AuthLDAPRemoteUserAttribute, AuthLDAPRemoteUserIsDN, AuthLDAPSearchAsUser, AuthLDAPSubGroupAttribute, AuthLDAPSubGroupClass, AuthLDAPURL
+apache mod_authz_core: AuthMerging, AuthzProviderAlias, AuthzSendForbiddenOnFailure, Require, RequireAll, RequireAny, RequireNone
+apache mod_authn_core: AuthName, AuthType, AuthnProviderAlias
+apache mod_authn_socache: AuthnCacheContext, AuthnCacheEnable, AuthnCacheProvideFor, AuthnCacheSOCache, AuthnCacheTimeout
+apache mod_authnz_fcgi: AuthnzFcgiCheckAuthnProvider, AuthnzFcgiDefineProvider
+apache mod_authn_file: AuthUserFile
+apache mod_authz_dbd: AuthzDBDLoginToReferer, AuthzDBDQuery, AuthzDBDRedirectQuery
+apache mod_proxy: BalancerInherit, BalancerMember, BalancerPersist, NoProxy, Proxy, Proxy100Continue, ProxyAddHeaders, ProxyBadHeader, ProxyBlock, ProxyDomain, ProxyErrorOverride, ProxyIOBufferSize, ProxyMatch, ProxyMaxForwards, ProxyPass, ProxyPassInherit, ProxyPassInterpolateEnv, ProxyPassMatch, ProxyPassReverse, ProxyPassReverseCookieDomain, ProxyPassReverseCookiePath, ProxyPreserveHost, ProxyReceiveBufferSize, ProxyRemote, ProxyRemoteMatch, ProxyRequests, ProxySet, ProxySourceAddress, ProxyStatus, ProxyTimeout, ProxyVia
+apache mod_brotli: BrotliAlterETag, BrotliCompressionMaxInputBlock, BrotliCompressionQuality, BrotliCompressionWindow, BrotliFilterNote
+apache mod_setenvif: BrowserMatch, BrowserMatchNoCase, SetEnvIf, SetEnvIfExpr, SetEnvIfNoCase
+apache mod_log_config: BufferedLogs, CustomLog, LogFormat, TransferLog
+apache mod_buffer: BufferSize
+apache mod_cache: CacheDetailHeader, CacheDisable, CacheEnable, CacheHeader, CacheIgnoreCacheControl, CacheIgnoreHeaders, CacheIgnoreNoLastMod, CacheIgnoreQueryString, CacheIgnoreURLSessionIdentifiers, CacheKeyBaseURL, CacheLastModifiedFactor, CacheLock, CacheLockMaxAge, CacheLockPath, CacheMaxExpire, CacheMinExpire, CacheQuickHandler, CacheStaleOnError, CacheStoreExpired, CacheStoreNoStore, CacheStorePrivate
+apache mod_cache_disk: CacheDirLength, CacheDirLevels, CacheMaxFileSize, CacheMinFileSize, CacheReadSize, CacheReadTime, CacheRoot
+apache mod_file_cache: CacheFile, MMapFile
+apache mod_negotiation: CacheNegotiatedDocs, ForceLanguagePriority
+apache mod_cache_socache: CacheSocache, CacheSocacheMaxSize, CacheSocacheMaxTime, CacheSocacheMinTime, CacheSocacheReadSize, CacheSocacheReadTime
+apache mod_cgid: CGIDScriptTimeout, ScriptSock
+apache mod_cgi: CGIScriptTimeout, ScriptLog, ScriptLogBuffer, ScriptLogLength
+apache mod_charset_lite: CharsetDefault, CharsetOptions, CharsetSourceEnc
+apache mod_speling: CheckBasenameMatch, CheckCaseOnly, CheckSpelling
+apache mod_unixd: ChrootDir, Group, Suexec, User
+apache mod_usertrack: CookieDomain, CookieExpires, CookieHTTPOnly, CookieName, CookieSameSite, CookieSecure, CookieStyle, CookieTracking
+apache mpm_common: CoreDumpDirectory, EnableExceptionHook, GracefulShutdownTimeout, Listen, ListenBackLog, ListenCoresBucketsRatio, ListenTCPDeferAccept, MaxConnectionsPerChild, MaxMemFree, MaxRequestWorkers, MaxSpareThreads, MinSpareThreads, PidFile, ReceiveBufferSize, ScoreBoardFile, SendBufferSize, ServerLimit, StartServers, StartThreads, ThreadStackSize, ThreadsPerChild
+apache mod_dav: DavBasePath, DavDepthInfinity, DavMinTimeout
+apache mod_dav_lock: DavGenericLockDB
+apache mod_dav_fs: DavLockDB, DavLockDBType, DavLockDiscovery
+apache mod_dbd: DBDExptime, DBDInitSQL, DBDKeep, DBDMax, DBDMin, DBDParams, DBDPersist, DBDPrepareSQL, DBDriver
+apache mod_deflate: DeflateAlterETag, DeflateBufferSize, DeflateCompressionLevel, DeflateFilterNote, DeflateInflateLimitRequestBody, DeflateInflateRatioBurst, DeflateInflateRatioLimit, DeflateMemLevel, DeflateWindowSize
+apache mod_dir: DirectoryCheckHandler, DirectoryIndex, DirectoryIndexRedirect, DirectorySlash
+apache mod_privileges: DTracePrivileges, PrivilegesMode, VHostCGIPrivs, VHostGroup, VHostPrivs, VHostSecure, VHostUser
+apache mod_dumpio: DumpIOInput, DumpIOOutput
+apache mod_example_hooks: Example
+apache mod_expires: ExpiresActive, ExpiresByType, ExpiresDefault
+apache mod_ext_filter: ExtFilterDefine, ExtFilterOptions
+apache mod_log_forensic: ForensicLog
+apache mod_http2: H2Direct, H2EarlyHint, H2EarlyHints, H2MaxDataFrameLen, H2MaxHeaderBlockLen, H2MaxSessionStreams, H2MaxStreamErrors, H2MaxWorkerIdleSeconds, H2MaxWorkers, H2MinWorkers, H2ModernTLSOnly, H2OutputBuffering, H2Padding, H2ProxyRequests, H2Push, H2PushDiarySize, H2PushPriority, H2PushResource, H2SerializeHeaders, H2StreamMaxMemSize, H2StreamTimeout, H2TLSCoolDownSecs, H2TLSWarmUpSize, H2Upgrade, H2WebSockets, H2WindowSize
+apache mod_headers: Header, RequestHeader
+apache mod_heartbeat: HeartbeatAddress
+apache mod_heartmonitor: HeartbeatListen, HeartbeatMaxServers, HeartbeatStorage
+apache mod_lbmethod_heartbeat: HeartbeatStorage
+apache mod_ident: IdentityCheckTimeout
+apache mod_version: IfVersion
+apache mod_imagemap: ImapBase, ImapDefault, ImapMenu
+apache mod_sed: InputSed, OutputSed
+apache mod_isapi: ISAPIAppendLogToErrors, ISAPIAppendLogToQuery, ISAPICacheFile, ISAPIFakeAsync, ISAPILogNotSupported, ISAPIReadAheadBuffer
+apache mod_request: KeptBodySize
+apache mod_ldap: LDAPCacheEntries, LDAPCacheTTL, LDAPConnectionPoolTTL, LDAPConnectionTimeout, LDAPLibraryDebug, LDAPOpCacheEntries, LDAPOpCacheTTL, LDAPReferralHopLimit, LDAPReferrals, LDAPRetries, LDAPRetryDelay, LDAPSharedCacheFile, LDAPSharedCacheSize, LDAPTimeout, LDAPTrustedClientCert, LDAPTrustedGlobalCert, LDAPTrustedMode, LDAPVerifyServerCert
+apache mod_so: LoadFile, LoadModule
+apache mod_logio: LogIOTrackTTFB
+apache mod_log_debug: LogMessage
+apache mod_lua: LuaAuthzProvider, LuaCodeCache, LuaHookAccessChecker, LuaHookAuthChecker, LuaHookCheckUserID, LuaHookFixups, LuaHookInsertFilter, LuaHookLog, LuaHookMapToStorage, LuaHookPreTranslate, LuaHookTranslateName, LuaHookTypeChecker, LuaInherit, LuaInputFilter, LuaMapHandler, LuaOutputFilter, LuaPackageCPath, LuaPackagePath, LuaQuickHandler, LuaRoot, LuaScope
+apache prefork: MaxSpareServers, MinSpareServers
+apache mpm_netware: MaxThreads
+apache mod_md: MDActivationDelay, MDBaseServer, MDCACertificateFile, MDCAChallenges, MDCertificateAgreement, MDCertificateAuthority, MDCertificateCheck, MDCertificateFile, MDCertificateKeyFile, MDCertificateMonitor, MDCertificateProtocol, MDCertificateStatus, MDChallengeDns01, MDChallengeDns01Version, MDCheckInterval, MDContactEmail, MDDriveMode, MDExternalAccountBinding, MDHttpProxy, MDHttpProxyCACertificateFile, MDInitialDelay, MDMatchNames, MDMember, MDMembers, MDMessageCmd, MDMustStaple, MDNotifyCmd, MDPortMap, MDPrivateKeys, MDProfile, MDProfileMandatory, MDRenewMode, MDRenewViaARI, MDRenewWindow, MDRequireHttps, MDRetryDelay, MDRetryFailover, MDServerStatus, MDStapleOthers, MDStapling, MDStaplingKeepResponse, MDStaplingRenewWindow, MDStoreDir, MDStoreLocks, MDWarnWindow, MDomain, MDomainSet
+apache mod_socache_memcache: MemcacheConnTTL
+apache mod_cern_meta: MetaDir, MetaFiles, MetaSuffix
+apache mod_mime_magic: MimeMagicFile
+apache mod_dialup: ModemStandard
+apache mod_nw_ssl: NWSSLTrustedCerts, NWSSLUpgradeable, SecureListen
+apache mod_echo: ProtocolEcho
+apache mod_proxy_express: ProxyExpressDBMFile, ProxyExpressDBMType, ProxyExpressEnable
+apache mod_proxy_fcgi: ProxyFCGIBackendType, ProxyFCGISetEnvIf
+apache mod_proxy_ftp: ProxyFtpDirCharset, ProxyFtpEscapeWildcards, ProxyFtpListOnWildcard
+apache mod_proxy_hcheck: ProxyHCExpr, ProxyHCTPsize, ProxyHCTemplate
+apache mod_proxy_html: ProxyHTMLBufSize, ProxyHTMLCharsetOut, ProxyHTMLDocType, ProxyHTMLEnable, ProxyHTMLEvents, ProxyHTMLExtended, ProxyHTMLFixups, ProxyHTMLInterp, ProxyHTMLLinks, ProxyHTMLMaxBufSize, ProxyHTMLMeta, ProxyHTMLStripComments, ProxyHTMLURLMap
+apache mod_proxy_scgi: ProxySCGIInternalRedirect, ProxySCGISendfile
+apache mod_proxy_wstunnel: ProxyWebsocketFallbackToProxyHttp
+apache mod_socache_redis: RedisConnPoolTTL, RedisTimeout
+apache mod_reflector: ReflectorHeader
+apache mod_remoteip: RemoteIPHeader, RemoteIPInternalProxy, RemoteIPInternalProxyList, RemoteIPProxiesHeader, RemoteIPProxyProtocol, RemoteIPProxyProtocolExceptions, RemoteIPTrustedProxy, RemoteIPTrustedProxyList
+apache mod_reqtimeout: RequestReadTimeout
+apache mod_rewrite: RewriteBase, RewriteCond, RewriteEngine, RewriteMap, RewriteOptions, RewriteRule
+apache mod_session: Session, SessionEnv, SessionExclude, SessionExpiryUpdateInterval, SessionHeader, SessionInclude, SessionMaxAge
+apache mod_session_cookie: SessionCookieName, SessionCookieName2, SessionCookieRemove
+apache mod_session_crypto: SessionCryptoCipher, SessionCryptoDriver, SessionCryptoPassphrase, SessionCryptoPassphraseFile
+apache mod_session_dbd: SessionDBDCookieName, SessionDBDCookieName2, SessionDBDCookieRemove, SessionDBDDeleteLabel, SessionDBDInsertLabel, SessionDBDPerUser, SessionDBDSelectLabel, SessionDBDUpdateLabel
+apache mod_env: SetEnv, SetEnvFromFile, UnsetEnv
+apache mod_include: SSIETag, SSIEndTag, SSIErrorMsg, SSILastModified, SSILegacyExprParser, SSIStartTag, SSITimeFormat, SSIUndefinedEcho
+apache mod_ssl: SSLCACertificateFile, SSLCACertificatePath, SSLCADNRequestFile, SSLCADNRequestPath, SSLCARevocationCheck, SSLCARevocationFile, SSLCARevocationPath, SSLCertificateChainFile, SSLCertificateFile, SSLCertificateKeyFile, SSLCipherSuite, SSLCompression, SSLCryptoDevice, SSLEngine, SSLFIPS, SSLHonorCipherOrder, SSLInsecureRenegotiation, SSLOCSPDefaultResponder, SSLOCSPEnable, SSLOCSPNoverify, SSLOCSPOverrideResponder, SSLOCSPProxyURL, SSLOCSPResponderCertificateFile, SSLOCSPResponderTimeout, SSLOCSPResponseMaxAge, SSLOCSPResponseTimeSkew, SSLOCSPUseRequestNonce, SSLOpenSSLConfCmd, SSLOptions, SSLPassPhraseDialog, SSLProtocol, SSLProxyCACertificateFile, SSLProxyCACertificatePath, SSLProxyCARevocationCheck, SSLProxyCARevocationFile, SSLProxyCARevocationPath, SSLProxyCheckPeerCN, SSLProxyCheckPeerExpire, SSLProxyCheckPeerName, SSLProxyCipherSuite, SSLProxyEngine, SSLProxyMachineCertificateChainFile, SSLProxyMachineCertificateFile, SSLProxyMachineCertificatePath, SSLProxyProtocol, SSLProxyVerify, SSLProxyVerifyDepth, SSLRandomSeed, SSLRenegBufferSize, SSLRequire, SSLRequireSSL, SSLSRPUnknownUserSeed, SSLSRPVerifierFile, SSLSessionCache, SSLSessionCacheTimeout, SSLSessionTicketKeyFile, SSLSessionTickets, SSLStaplingCache, SSLStaplingErrorCacheTimeout, SSLStaplingFakeTryLater, SSLStaplingForceURL, SSLStaplingResponderTimeout, SSLStaplingResponseMaxAge, SSLStaplingResponseTimeSkew, SSLStaplingReturnResponderErrors, SSLStaplingStandardCacheTimeout, SSLStrictSNIVHostCheck, SSLUseStapling, SSLUserName, SSLVHostSNIPolicy, SSLVerifyClient, SSLVerifyDepth
+apache mod_substitute: Substitute, SubstituteInheritBefore, SubstituteMaxLineLength
+apache mod_suexec: SuexecUserGroup
+apache mod_macro: UndefMacro, Use
+apache mod_userdir: UserDir
+apache mod_vhost_alias: VirtualDocumentRoot, VirtualDocumentRootIP, VirtualScriptAlias, VirtualScriptAliasIP
+apache mod_xml2enc: xml2EncAlias, xml2EncDefault, xml2StartParse
+haproxy keywords: acl, default_backend, http-request, http-response, http-after-response, tcp-request, tcp-response, use_backend, backlog, balance, bind, capture cookie, capture request header, capture response header, clitcpka-cnt, clitcpka-idle, clitcpka-intvl, compression, cookie, crt, declare capture, default-server, description, disabled, dispatch, email-alert from, email-alert level, email-alert mailers, email-alert myhostname, email-alert to, enabled, error-log-format, errorfile, errorfiles, errorloc, errorloc302, errorloc303, external-check command, external-check path, filter, force-persist, fullconn, guid, hash-balance-factor, hash-preserve-affinity, hash-type, http-check comment, http-check connect, http-check disable-on-404, http-check expect, http-check send, http-check send-state, http-check set-var, http-check unset-var, http-error, http-reuse, http-send-name-header, id, ignore-persist, load-server-state-from-file, log, log-format, log-format-sd, log-steps, log-tag, max-keep-alive-queue, max-session-srv-conns, maxconn, mode, monitor fail, monitor-uri, option abortonclose, option allbackups, option checkcache, option clitcpka, option contstats, option disable-h2-upgrade, option dontlog-normal, option dontlognull, option external-check, option forwarded, option forwardfor, option h1-case-adjust-bogus-client, option h1-case-adjust-bogus-server, option http-buffer-request, option http-drop-request-trailers, option http-drop-response-trailers, option http-ignore-probes, option http-keep-alive, option http-no-delay, option http-pretend-keepalive, option http-restrict-req-hdr-names, option http-server-close, option http-use-proxy-header, option httpchk, option httpclose, option httplog, option httpslog, option idle-close-on-response, option independent-streams, option ldap-check, option log-health-checks, option log-separate-errors, option logasap, option mysql-check, option nolinger, option originalto, option persist, option pgsql-check, option prefer-last-server, option redis-check, option redispatch, option smtpchk, option socket-stats, option splice-auto, option splice-request, option splice-response, option spop-check, option srvtcpka, option ssl-hello-chk, option tcp-check, option tcp-smart-accept, option tcp-smart-connect, option tcpka, option tcplog, option transparent, persist rdp-cookie, rate-limit sessions, redirect, retries, retry-on, server, server-state-file-name, server-template, source, srvtcpka-cnt, srvtcpka-idle, srvtcpka-intvl, stats admin, stats auth, stats enable, stats hide-version, stats http-request, stats realm, stats refresh, stats scope, stats show-desc, stats show-legends, stats show-node, stats uri, stick match, stick on, stick store-request, stick store-response, stick-table, tcp-check comment, tcp-check connect, tcp-check expect, tcp-check send, tcp-check send-binary, tcp-check send-binary-lf, tcp-check send-lf, tcp-check set-var, tcp-check unset-var, timeout check, timeout client, timeout client-fin, timeout client-hs, timeout connect, timeout http-keep-alive, timeout http-request, timeout queue, timeout server, timeout server-fin, timeout tarpit, timeout tunnel, unique-id-format, unique-id-header, use-fcgi-app, use-server
+haproxy quic-initial: accept, dgram-drop, do-log, reject, send-retry
+haproxy tcp-request-connection: accept, do-log, expect-netscaler-cip, reject, sc-add-gpc, sc-inc-gpc, sc-inc-gpc0, sc-inc-gpc1, sc-set-gpt, sc-set-gpt0, set-dst, set-dst-port, set-fc-mark, set-fc-tos, set-src, set-src-port, set-var, set-var-fmt, silent-drop, track-sc0, track-sc1, track-sc2, unset-var
+haproxy tcp-request-session: accept, attach-srv, do-log, reject, sc-add-gpc, sc-inc-gpc, sc-inc-gpc0, sc-inc-gpc1, sc-set-gpt, sc-set-gpt0, set-dst, set-dst-port, set-fc-mark, set-fc-tos, set-src, set-src-port, set-var, set-var-fmt, silent-drop, track-sc0, track-sc1, track-sc2, unset-var
+haproxy tcp-request-content: accept, capture, do-log, do-resolve, reject, sc-add-gpc, sc-inc-gpc, sc-inc-gpc0, sc-inc-gpc1, sc-set-gpt, sc-set-gpt0, send-spoe-group, set-bandwidth-limit, set-bc-mark, set-bc-tos, set-dst, set-dst-port, set-fc-mark, set-fc-tos, set-log-level, set-nice, set-priority-class, set-priority-offset, set-retries, set-src, set-src-port, set-var, set-var-fmt, silent-drop, switch-mode, track-sc0, track-sc1, track-sc2, unset-var, use-service
+haproxy tcp-response-content: accept, close, do-log, reject, sc-add-gpc, sc-inc-gpc, sc-inc-gpc0, sc-inc-gpc1, sc-set-gpt, sc-set-gpt0, send-spoe-group, set-bandwidth-limit, set-fc-mark, set-fc-tos, set-log-level, set-nice, set-var, set-var-fmt, silent-drop, unset-var
+haproxy http-request: add-acl, add-header, allow, auth, cache-use, capture, del-acl, del-header, del-map, deny, disable-l7-retry, do-log, do-resolve, early-hint, normalize-uri, pause, redirect, reject, replace-header, replace-path, replace-pathq, replace-uri, replace-value, return, sc-add-gpc, sc-inc-gpc, sc-inc-gpc0, sc-inc-gpc1, sc-set-gpt, sc-set-gpt0, send-spoe-group, set-bandwidth-limit, set-bc-mark, set-bc-tos, set-dst, set-dst-port, set-fc-mark, set-fc-tos, set-header, set-log-level, set-map, set-method, set-nice, set-path, set-pathq, set-priority-class, set-priority-offset, set-query, set-retries, set-src, set-src-port, set-timeout, set-uri, set-var, set-var-fmt, silent-drop, strict-mode, tarpit, track-sc0, track-sc1, track-sc2, unset-var, use-service, wait-for-body, wait-for-handshake
+haproxy http-response: add-acl, add-header, allow, cache-store, capture, del-acl, del-header, del-map, deny, do-log, pause, redirect, replace-header, replace-value, return, sc-add-gpc, sc-inc-gpc, sc-inc-gpc0, sc-inc-gpc1, sc-set-gpt, sc-set-gpt0, send-spoe-group, set-bandwidth-limit, set-fc-mark, set-fc-tos, set-header, set-log-level, set-map, set-nice, set-status, set-timeout, set-var, set-var-fmt, silent-drop, strict-mode, track-sc0, track-sc1, track-sc2, unset-var, wait-for-body
+haproxy http-after-response: add-header, allow, capture, del-header, del-map, do-log, replace-header, replace-value, sc-add-gpc, sc-inc-gpc, sc-inc-gpc0, sc-inc-gpc1, sc-set-gpt, sc-set-gpt0, set-header, set-log-level, set-map, set-status, set-var, set-var-fmt, strict-mode, unset-var
+caddy directives: abort, acme_server, basic_auth, basicauth, bind, encode, error, file_server, forward_auth, fs, handle, handle_errors, handle_path, header, import, intercept, invoke, log, log_append, log_level, log_name, log_skip, map, method, metrics, php_fastcgi, push, redir, request_body, request_header, respond, reverse_proxy, rewrite, root, route, skip_log, templates, timeouts, tls, tracing, try_files, uri, vars
+nginx others: acme, acme_client, acme_client_path, acme_dns_port, acme_hook, acme_http_port, brotli, brotli_buffers, brotli_comp_level, brotli_min_length, brotli_static, brotli_types, brotli_window, zstd, zstd_buffers, zstd_comp_level, zstd_min_length, zstd_static, zstd_types, more_set_headers, more_clear_headers, more_set_input_headers, more_clear_input_headers, modsecurity, modsecurity_rules, modsecurity_rules_file, modsecurity_rules_remote, modsecurity_transaction_id, dav_ext_methods, dav_ext_lock, dav_ext_lock_zone, geoip2, geoip2_proxy, geoip2_proxy_recursive, sticky, subs_filter, subs_filter_types, set_escape_uri, set_unescape_uri, echo
+# Some lines need more than a word behind their name.
+= haproxy quic-initial accept: quic-initial accept if { src 10.0.0.0/8 }
+= haproxy quic-initial dgram-drop: quic-initial dgram-drop
+= haproxy quic-initial do-log: quic-initial do-log
+= haproxy quic-initial reject: quic-initial reject if { src 10.0.0.0/8 }
+= haproxy quic-initial send-retry: quic-initial send-retry
+= haproxy tcp-request-connection accept: tcp-request connection accept if { src 10.0.0.0/8 }
+= haproxy tcp-request-connection do-log: tcp-request connection do-log
+= haproxy tcp-request-connection expect-netscaler-cip: tcp-request connection expect-netscaler-cip
+= haproxy tcp-request-connection reject: tcp-request connection reject if { src 10.0.0.0/8 }
+= haproxy tcp-request-connection sc-add-gpc: tcp-request connection sc-add-gpc
+= haproxy tcp-request-connection sc-inc-gpc: tcp-request connection sc-inc-gpc
+= haproxy tcp-request-connection sc-inc-gpc0: tcp-request connection sc-inc-gpc0
+= haproxy tcp-request-connection sc-inc-gpc1: tcp-request connection sc-inc-gpc1
+= haproxy tcp-request-connection sc-set-gpt: tcp-request connection sc-set-gpt
+= haproxy tcp-request-connection sc-set-gpt0: tcp-request connection sc-set-gpt0
+= haproxy tcp-request-connection set-dst: tcp-request connection set-dst
+= haproxy tcp-request-connection set-dst-port: tcp-request connection set-dst-port
+= haproxy tcp-request-connection set-fc-mark: tcp-request connection set-fc-mark
+= haproxy tcp-request-connection set-fc-tos: tcp-request connection set-fc-tos
+= haproxy tcp-request-connection set-src: tcp-request connection set-src hdr(x-real-ip)
+= haproxy tcp-request-connection set-src-port: tcp-request connection set-src-port
+= haproxy tcp-request-connection set-var: tcp-request connection set-var(txn.a) path
+= haproxy tcp-request-connection set-var-fmt: tcp-request connection set-var-fmt
+= haproxy tcp-request-connection silent-drop: tcp-request connection silent-drop if { src 10.0.0.0/8 }
+= haproxy tcp-request-connection track-sc0: stick-table type ip size 1m expire 10s store http_req_rate(10s)\n tcp-request connection track-sc0 src
+= haproxy tcp-request-connection track-sc1: tcp-request connection track-sc1
+= haproxy tcp-request-connection track-sc2: tcp-request connection track-sc2
+= haproxy tcp-request-connection unset-var: tcp-request connection unset-var(txn.a)
+= haproxy tcp-request-session accept: tcp-request session accept if { src 10.0.0.0/8 }
+= haproxy tcp-request-session attach-srv: tcp-request session attach-srv
+= haproxy tcp-request-session do-log: tcp-request session do-log
+= haproxy tcp-request-session reject: tcp-request session reject if { src 10.0.0.0/8 }
+= haproxy tcp-request-session sc-add-gpc: tcp-request session sc-add-gpc
+= haproxy tcp-request-session sc-inc-gpc: tcp-request session sc-inc-gpc
+= haproxy tcp-request-session sc-inc-gpc0: tcp-request session sc-inc-gpc0
+= haproxy tcp-request-session sc-inc-gpc1: tcp-request session sc-inc-gpc1
+= haproxy tcp-request-session sc-set-gpt: tcp-request session sc-set-gpt
+= haproxy tcp-request-session sc-set-gpt0: tcp-request session sc-set-gpt0
+= haproxy tcp-request-session set-dst: tcp-request session set-dst
+= haproxy tcp-request-session set-dst-port: tcp-request session set-dst-port
+= haproxy tcp-request-session set-fc-mark: tcp-request session set-fc-mark
+= haproxy tcp-request-session set-fc-tos: tcp-request session set-fc-tos
+= haproxy tcp-request-session set-src: tcp-request session set-src hdr(x-real-ip)
+= haproxy tcp-request-session set-src-port: tcp-request session set-src-port
+= haproxy tcp-request-session set-var: tcp-request session set-var(txn.a) path
+= haproxy tcp-request-session set-var-fmt: tcp-request session set-var-fmt
+= haproxy tcp-request-session silent-drop: tcp-request session silent-drop if { src 10.0.0.0/8 }
+= haproxy tcp-request-session track-sc0: stick-table type ip size 1m expire 10s store http_req_rate(10s)\n tcp-request session track-sc0 src
+= haproxy tcp-request-session track-sc1: tcp-request session track-sc1
+= haproxy tcp-request-session track-sc2: tcp-request session track-sc2
+= haproxy tcp-request-session unset-var: tcp-request session unset-var(txn.a)
+= haproxy tcp-request-content accept: tcp-request content accept if { src 10.0.0.0/8 }
+= haproxy tcp-request-content capture: tcp-request content capture req.hdr(host) len 20
+= haproxy tcp-request-content do-log: tcp-request content do-log
+= haproxy tcp-request-content do-resolve: tcp-request content do-resolve
+= haproxy tcp-request-content reject: tcp-request content reject if { src 10.0.0.0/8 }
+= haproxy tcp-request-content sc-add-gpc: tcp-request content sc-add-gpc
+= haproxy tcp-request-content sc-inc-gpc: tcp-request content sc-inc-gpc
+= haproxy tcp-request-content sc-inc-gpc0: tcp-request content sc-inc-gpc0
+= haproxy tcp-request-content sc-inc-gpc1: tcp-request content sc-inc-gpc1
+= haproxy tcp-request-content sc-set-gpt: tcp-request content sc-set-gpt
+= haproxy tcp-request-content sc-set-gpt0: tcp-request content sc-set-gpt0
+= haproxy tcp-request-content send-spoe-group: tcp-request content send-spoe-group
+= haproxy tcp-request-content set-bandwidth-limit: tcp-request content set-bandwidth-limit
+= haproxy tcp-request-content set-bc-mark: tcp-request content set-bc-mark
+= haproxy tcp-request-content set-bc-tos: tcp-request content set-bc-tos
+= haproxy tcp-request-content set-dst: tcp-request content set-dst
+= haproxy tcp-request-content set-dst-port: tcp-request content set-dst-port
+= haproxy tcp-request-content set-fc-mark: tcp-request content set-fc-mark
+= haproxy tcp-request-content set-fc-tos: tcp-request content set-fc-tos
+= haproxy tcp-request-content set-log-level: tcp-request content set-log-level silent
+= haproxy tcp-request-content set-nice: tcp-request content set-nice 1
+= haproxy tcp-request-content set-priority-class: tcp-request content set-priority-class
+= haproxy tcp-request-content set-priority-offset: tcp-request content set-priority-offset
+= haproxy tcp-request-content set-retries: tcp-request content set-retries
+= haproxy tcp-request-content set-src: tcp-request content set-src hdr(x-real-ip)
+= haproxy tcp-request-content set-src-port: tcp-request content set-src-port
+= haproxy tcp-request-content set-var: tcp-request content set-var(txn.a) path
+= haproxy tcp-request-content set-var-fmt: tcp-request content set-var-fmt
+= haproxy tcp-request-content silent-drop: tcp-request content silent-drop if { src 10.0.0.0/8 }
+= haproxy tcp-request-content switch-mode: tcp-request content switch-mode
+= haproxy tcp-request-content track-sc0: stick-table type ip size 1m expire 10s store http_req_rate(10s)\n tcp-request content track-sc0 src
+= haproxy tcp-request-content track-sc1: tcp-request content track-sc1
+= haproxy tcp-request-content track-sc2: tcp-request content track-sc2
+= haproxy tcp-request-content unset-var: tcp-request content unset-var(txn.a)
+= haproxy tcp-request-content use-service: tcp-request content use-service prometheus-exporter if { path /metrics }
+= haproxy tcp-response-content accept: tcp-response content accept if { src 10.0.0.0/8 }
+= haproxy tcp-response-content close: tcp-response content close
+= haproxy tcp-response-content do-log: tcp-response content do-log
+= haproxy tcp-response-content reject: tcp-response content reject if { src 10.0.0.0/8 }
+= haproxy tcp-response-content sc-add-gpc: tcp-response content sc-add-gpc
+= haproxy tcp-response-content sc-inc-gpc: tcp-response content sc-inc-gpc
+= haproxy tcp-response-content sc-inc-gpc0: tcp-response content sc-inc-gpc0
+= haproxy tcp-response-content sc-inc-gpc1: tcp-response content sc-inc-gpc1
+= haproxy tcp-response-content sc-set-gpt: tcp-response content sc-set-gpt
+= haproxy tcp-response-content sc-set-gpt0: tcp-response content sc-set-gpt0
+= haproxy tcp-response-content send-spoe-group: tcp-response content send-spoe-group
+= haproxy tcp-response-content set-bandwidth-limit: tcp-response content set-bandwidth-limit
+= haproxy tcp-response-content set-fc-mark: tcp-response content set-fc-mark
+= haproxy tcp-response-content set-fc-tos: tcp-response content set-fc-tos
+= haproxy tcp-response-content set-log-level: tcp-response content set-log-level silent
+= haproxy tcp-response-content set-nice: tcp-response content set-nice 1
+= haproxy tcp-response-content set-var: tcp-response content set-var(txn.a) path
+= haproxy tcp-response-content set-var-fmt: tcp-response content set-var-fmt
+= haproxy tcp-response-content silent-drop: tcp-response content silent-drop if { src 10.0.0.0/8 }
+= haproxy tcp-response-content unset-var: tcp-response content unset-var(txn.a)
+= haproxy http-request add-acl: http-request add-acl
+= haproxy http-request add-header: http-request add-header X-A b
+= haproxy http-request allow: http-request allow if { src 10.0.0.0/8 }
+= haproxy http-request auth: http-request auth realm a if { path /a }
+= haproxy http-request cache-use: http-request cache-use c
+= haproxy http-request capture: http-request capture req.hdr(host) len 20
+= haproxy http-request del-acl: http-request del-acl
+= haproxy http-request del-header: http-request del-header X-A
+= haproxy http-request del-map: http-request del-map
+= haproxy http-request deny: http-request deny if { src 10.0.0.0/8 }
+= haproxy http-request disable-l7-retry: http-request disable-l7-retry
+= haproxy http-request do-log: http-request do-log
+= haproxy http-request do-resolve: http-request do-resolve
+= haproxy http-request early-hint: http-request early-hint Link a
+= haproxy http-request normalize-uri: http-request normalize-uri path-merge-slashes
+= haproxy http-request pause: http-request pause
+= haproxy http-request redirect: http-request redirect scheme https if !{ ssl_fc }
+= haproxy http-request reject: http-request reject if { src 10.0.0.0/8 }
+= haproxy http-request replace-header: http-request replace-header X-A a b
+= haproxy http-request replace-path: http-request replace-path /a/(.*) /\1
+= haproxy http-request replace-pathq: http-request replace-pathq /a/(.*) /\1
+= haproxy http-request replace-uri: http-request replace-uri /a/(.*) /\1
+= haproxy http-request replace-value: http-request replace-value X-A a b
+= haproxy http-request return: http-request return status 200 content-type text/plain string ok if { path /a }
+= haproxy http-request sc-add-gpc: http-request sc-add-gpc
+= haproxy http-request sc-inc-gpc: http-request sc-inc-gpc
+= haproxy http-request sc-inc-gpc0: http-request sc-inc-gpc0
+= haproxy http-request sc-inc-gpc1: http-request sc-inc-gpc1
+= haproxy http-request sc-set-gpt: http-request sc-set-gpt
+= haproxy http-request sc-set-gpt0: http-request sc-set-gpt0
+= haproxy http-request send-spoe-group: http-request send-spoe-group
+= haproxy http-request set-bandwidth-limit: http-request set-bandwidth-limit
+= haproxy http-request set-bc-mark: http-request set-bc-mark
+= haproxy http-request set-bc-tos: http-request set-bc-tos
+= haproxy http-request set-dst: http-request set-dst
+= haproxy http-request set-dst-port: http-request set-dst-port
+= haproxy http-request set-fc-mark: http-request set-fc-mark
+= haproxy http-request set-fc-tos: http-request set-fc-tos
+= haproxy http-request set-header: http-request set-header X-A b
+= haproxy http-request set-log-level: http-request set-log-level silent
+= haproxy http-request set-map: http-request set-map
+= haproxy http-request set-method: http-request set-method GET
+= haproxy http-request set-nice: http-request set-nice 1
+= haproxy http-request set-path: http-request set-path /a%[path]
+= haproxy http-request set-pathq: http-request set-pathq /a%[pathq]
+= haproxy http-request set-priority-class: http-request set-priority-class
+= haproxy http-request set-priority-offset: http-request set-priority-offset
+= haproxy http-request set-query: http-request set-query a=1
+= haproxy http-request set-retries: http-request set-retries
+= haproxy http-request set-src: http-request set-src hdr(x-real-ip)
+= haproxy http-request set-src-port: http-request set-src-port
+= haproxy http-request set-timeout: http-request set-timeout server 5s
+= haproxy http-request set-uri: http-request set-uri /a
+= haproxy http-request set-var: http-request set-var(txn.a) path
+= haproxy http-request set-var-fmt: http-request set-var-fmt
+= haproxy http-request silent-drop: http-request silent-drop if { src 10.0.0.0/8 }
+= haproxy http-request strict-mode: http-request strict-mode on
+= haproxy http-request tarpit: http-request tarpit if { src 10.0.0.0/8 }
+= haproxy http-request track-sc0: stick-table type ip size 1m expire 10s store http_req_rate(10s)\n http-request track-sc0 src\n http-request deny deny_status 429 if { sc_http_req_rate(0) gt 20 }
+= haproxy http-request track-sc1: http-request track-sc1
+= haproxy http-request track-sc2: http-request track-sc2
+= haproxy http-request unset-var: http-request unset-var(txn.a)
+= haproxy http-request use-service: http-request use-service prometheus-exporter if { path /metrics }
+= haproxy http-request wait-for-body: http-request wait-for-body time 5s
+= haproxy http-request wait-for-handshake: http-request wait-for-handshake
+= haproxy http-response add-acl: http-response add-acl
+= haproxy http-response add-header: http-response add-header X-A b
+= haproxy http-response allow: http-response allow if { src 10.0.0.0/8 }
+= haproxy http-response cache-store: http-response cache-store c
+= haproxy http-response capture: http-response capture req.hdr(host) len 20
+= haproxy http-response del-acl: http-response del-acl
+= haproxy http-response del-header: http-response del-header X-A
+= haproxy http-response del-map: http-response del-map
+= haproxy http-response deny: http-response deny if { src 10.0.0.0/8 }
+= haproxy http-response do-log: http-response do-log
+= haproxy http-response pause: http-response pause
+= haproxy http-response redirect: http-response redirect scheme https if !{ ssl_fc }
+= haproxy http-response replace-header: http-response replace-header X-A a b
+= haproxy http-response replace-value: http-response replace-value X-A a b
+= haproxy http-response return: http-response return status 200 content-type text/plain string ok if { path /a }
+= haproxy http-response sc-add-gpc: http-response sc-add-gpc
+= haproxy http-response sc-inc-gpc: http-response sc-inc-gpc
+= haproxy http-response sc-inc-gpc0: http-response sc-inc-gpc0
+= haproxy http-response sc-inc-gpc1: http-response sc-inc-gpc1
+= haproxy http-response sc-set-gpt: http-response sc-set-gpt
+= haproxy http-response sc-set-gpt0: http-response sc-set-gpt0
+= haproxy http-response send-spoe-group: http-response send-spoe-group
+= haproxy http-response set-bandwidth-limit: http-response set-bandwidth-limit
+= haproxy http-response set-fc-mark: http-response set-fc-mark
+= haproxy http-response set-fc-tos: http-response set-fc-tos
+= haproxy http-response set-header: http-response set-header X-A b
+= haproxy http-response set-log-level: http-response set-log-level silent
+= haproxy http-response set-map: http-response set-map
+= haproxy http-response set-nice: http-response set-nice 1
+= haproxy http-response set-status: http-response set-status 404
+= haproxy http-response set-timeout: http-response set-timeout server 5s
+= haproxy http-response set-var: http-response set-var(txn.a) path
+= haproxy http-response set-var-fmt: http-response set-var-fmt
+= haproxy http-response silent-drop: http-response silent-drop if { src 10.0.0.0/8 }
+= haproxy http-response strict-mode: http-response strict-mode on
+= haproxy http-response track-sc0: stick-table type ip size 1m expire 10s store http_req_rate(10s)\n http-response track-sc0 src
+= haproxy http-response track-sc1: http-response track-sc1
+= haproxy http-response track-sc2: http-response track-sc2
+= haproxy http-response unset-var: http-response unset-var(txn.a)
+= haproxy http-response wait-for-body: http-response wait-for-body time 5s
+= haproxy http-after-response add-header: http-after-response add-header X-A b
+= haproxy http-after-response allow: http-after-response allow if { src 10.0.0.0/8 }
+= haproxy http-after-response capture: http-after-response capture req.hdr(host) len 20
+= haproxy http-after-response del-header: http-after-response del-header X-A
+= haproxy http-after-response del-map: http-after-response del-map
+= haproxy http-after-response do-log: http-after-response do-log
+= haproxy http-after-response replace-header: http-after-response replace-header X-A a b
+= haproxy http-after-response replace-value: http-after-response replace-value X-A a b
+= haproxy http-after-response sc-add-gpc: http-after-response sc-add-gpc
+= haproxy http-after-response sc-inc-gpc: http-after-response sc-inc-gpc
+= haproxy http-after-response sc-inc-gpc0: http-after-response sc-inc-gpc0
+= haproxy http-after-response sc-inc-gpc1: http-after-response sc-inc-gpc1
+= haproxy http-after-response sc-set-gpt: http-after-response sc-set-gpt
+= haproxy http-after-response sc-set-gpt0: http-after-response sc-set-gpt0
+= haproxy http-after-response set-header: http-after-response set-header X-A b
+= haproxy http-after-response set-log-level: http-after-response set-log-level silent
+= haproxy http-after-response set-map: http-after-response set-map
+= haproxy http-after-response set-status: http-after-response set-status 404
+= haproxy http-after-response set-var: http-after-response set-var(txn.a) path
+= haproxy http-after-response set-var-fmt: http-after-response set-var-fmt
+= haproxy http-after-response strict-mode: http-after-response strict-mode on
+= haproxy http-after-response unset-var: http-after-response unset-var(txn.a)
+= haproxy keywords acl: acl a path_beg /a
+= haproxy keywords default_backend: default_backend b
+= haproxy keywords use_backend: use_backend b if { path_beg /a }
+= haproxy keywords balance: balance roundrobin
+= haproxy keywords cookie: cookie SRV insert indirect nocache
+= haproxy keywords redirect: redirect scheme https if !{ ssl_fc }
+= haproxy keywords stick-table: stick-table type ip size 1m expire 10s store http_req_rate(10s)
+= haproxy keywords errorfile: errorfile 503 /etc/haproxy/503.http
+= haproxy keywords http-request: http-request deny if { src 10.0.0.0/8 }
+= haproxy keywords http-response: http-response set-header X-A b
+= haproxy keywords http-after-response: http-after-response set-header X-A b
+= haproxy keywords tcp-request: tcp-request connection reject if { src 10.0.0.0/8 }
+= haproxy keywords tcp-response: tcp-response content accept
+= haproxy keywords monitor-uri: monitor-uri /up
+= haproxy keywords option-tcp-check: option tcp-check
+= apache mod_proxy ProxyPass: ProxyPass / http://127.0.0.1:3000/
+= apache mod_proxy ProxyPassMatch: ProxyPassMatch ^/(a|b)/(.*)$ http://127.0.0.1:3000/$1/$2
+= apache mod_proxy BalancerMember: <Proxy balancer://a>\n BalancerMember http://127.0.0.1:3000\n</Proxy>\nProxyPass / balancer://a/
+= apache mod_proxy Proxy: <Proxy balancer://a>\n BalancerMember http://127.0.0.1:3000\n</Proxy>\nProxyPass / balancer://a/
+= apache core Location: <Location /a>\n Require all denied\n</Location>
+= apache core LocationMatch: <LocationMatch ^/a>\n Require all denied\n</LocationMatch>
+= apache core SetHandler: <FilesMatch \.php$>\n SetHandler proxy:fcgi://127.0.0.1:9000\n</FilesMatch>
+= apache core If: <If "%{HTTP_HOST} == 'a.test'">\n Require all denied\n</If>
+= apache mod_ssl SSLOptions: SSLOptions +StdEnvVars
+= apache mod_cgi ScriptAlias: ScriptAlias /a /usr/lib/cgi-bin/a
+= apache mod_rewrite RewriteMap: RewriteMap a txt:/etc/a.txt
+= apache mod_mime AddHandler: AddHandler application/x-httpd-php .php
+= caddy directives tls: tls /etc/ssl/a.pem /etc/ssl/a.key
+= nginx http_ssi ssi: ssi on;
+= nginx http_log access_log: access_log /var/log/a.log;

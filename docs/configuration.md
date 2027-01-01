@@ -47,6 +47,18 @@ Fail-Safe Configuration keeps the previous settings in effect if a file contains
 and what to write instead. Run `jetgate words` for a list of directives with examples, or `jetgate words expires` for details about
 one directive. See [Operation and updates](running.md) for other commands.
 
+### How files are delivered
+
+`files /var/www/example` is enough for the following.
+
+- **Changes are visible at once.** A new or changed file is delivered within one second. No reload and no purge is necessary.
+- **Small files come from memory.** jetgate keeps files of up to 256 KB in memory once for all workers, up to 64 MB together with their
+  [compressed versions](compression.md). Larger files are sent directly from the disk.
+- **Downloads continue.** A request for one part of a file receives this part with status 206. A request for several parts at once receives
+  the whole file with status 200.
+- **Unchanged files are not sent again.** Each file has an `ETag` made from the time of its last change and its size. Several servers give the
+  same `ETag` only if the files were copied with their times, for example with `rsync -a` or `cp -p`.
+
 ## How a line is written
 
 Start a line with the directive name. Separate its arguments with spaces. These characters have special meanings.
@@ -95,6 +107,9 @@ use HTTPS with [a certificate that jetgate makes itself](certificates.md#names-i
 `listen` uses the addresses and ports given there, and HTTPS only where the line has the word `tls`: `listen 127.0.0.1:8443 tls`. Use `tcp://` or `tls://` for [TCP services](tcp.md) that forward whole connections.
 Use `udp://` for [UDP services](udp.md) that
 forward datagrams.
+
+A port without TLS also accepts HTTP/2 from a client that begins with it, for example a gRPC client inside your network or
+`curl --http2-prior-knowledge`. No line is necessary.
 
 `listen unix:/run/jetgate/shop.sock` opens a Unix socket for programs on the same machine. Every user who can enter its folder can connect,
 so the permissions of the folder decide who may use it. The folder has to exist before jetgate starts.
@@ -246,7 +261,7 @@ conditions, addresses and log formats, including inside quotation marks. Run `je
 | | `{server.address}`, `{port}`, `{front.address}`, `{front.port}` | Address and port that the connection came to, and those that the visitor reached, also at a server in front |
 | | `{front.client}`, `{front.client.port}` | The visitor as a server in front names it with the PROXY protocol |
 | Encryption | `{tls}`, `{tls.cipher}`, `{tls.group}`, `{tls.quantum}` | For example `TLSv1.3`, the cipher, the key exchange, and `yes` if it is safe from quantum computers |
-| | `{tls.name}`, `{tls.resumed}`, `{tls.early}` | The name given in TLS, `r` for a resumed session, and `1` for a request with the first bytes |
+| | `{tls.name}`, `{tls.resumed}`, `{tls.early}` | The name given in TLS, and `r` for a resumed session. `{tls.early}` is always empty, because jetgate [accepts no early data](certificates.md#fast-and-safe-start-of-a-connection) |
 | | `{tls.client}`, `{tls.client.name}`, `{tls.client.issuer}`, `{tls.client.serial}`, `{tls.client.print}` | The result for the certificate of the visitor, its name, issuer, serial number and fingerprint |
 | Server | `{site}`, `{server.name}`, `{version}`, `{process}` | The first name of the site, the machine, the version of jetgate and the number of its process |
 | | `{root}`, `{root.real}`, `{file}`, `{script}`, `{script.rest}` | The folder of the site, the same with all links followed, the file for the path, the PHP script in the path and what follows it |

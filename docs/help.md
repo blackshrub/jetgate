@@ -34,8 +34,19 @@ In a container, run `docker logs jetgate` to read messages. To run a command ins
 3. **Does the domain point to this server?** `getent hosts shop.example.com` should return the server's address.
 4. **Does it refuse to start?** `jetgate check` names the file, the line and the correction. If another program uses the port,
    `ss -ltnp 'sport = :443'` shows which one.
+   If the program uses only the UDP port, jetgate starts and serves this address without HTTP/3, so visitors receive HTTP/2. The log then names
+   the command that finds the program: `ss -lunp 'sport = :443'`.
+5. **May jetgate read the files?** If its user cannot enter a folder on the way to the files of a site, the log says at the start
+   `Nobody can get the files in FOLDER` and names the closed folder and the remedy. Files of a site belong in a place such as `/srv`, not in
+   `/root` or a home folder.
 
 A mistake in the configuration does not cause this while the server runs: it [changes nothing](running.md#fail-safe-configuration).
+
+If the server has stopped, its log gives the reason in the line that begins with `ending, because`, for example that process 1234 has sent
+`SIGTERM`, or that somebody has used `jetgate stop`.
+
+If the log says `Some workers have not confirmed`, a part of the server has not answered within 10 seconds after a change. `jetgate status`
+shows whether it has recovered.
 
 ## The application does not answer
 

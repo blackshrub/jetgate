@@ -153,6 +153,9 @@ leave as soon as the limit allows. A failed delivery still has to wait for its r
 | `process_threads` | gauge | | Threads of the server. |
 | `process_start_time_seconds` | gauge | | Time at which the server started, in seconds since 1970. |
 
+After a fault, a background job such as the renewal of certificates begins again by itself: after 1 second, then after twice as long each
+time, up to one hour.
+
 ### Labels
 
 - **`site`:** the first name that the configuration gives the site, or `_` for a site without a name. For a [TCP, TLS](tcp.md) or

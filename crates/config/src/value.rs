@@ -138,7 +138,7 @@ values! {
     "tls.group" TlsGroup "The key exchange, such as X25519MLKEM768.",
     "tls.quantum" TlsQuantum "yes if the key exchange is safe from quantum computers, otherwise no.",
     "tls.resumed" TlsResumed "r for a session that goes on, otherwise a dot.",
-    "tls.early" TlsEarly "1 if the request came with the first bytes.",
+    "tls.early" TlsEarly "Always empty, because no request is accepted with the first bytes (0-RTT).",
     "tls.client" TlsClient "Whether the certificate of the visitor was good.",
     "tls.client.name" TlsClientName "The name in that certificate.",
     "tls.client.issuer" TlsClientIssuer "Who has signed it.",

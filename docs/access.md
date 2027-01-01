@@ -251,6 +251,8 @@ htpasswd -B /etc/jetgate/users bob
 - **Hashes:** bcrypt (`$2y$`, `$2b$`, `$2a$`), SHA-512 and SHA-256 crypt (`$6$`, `$5$`), MD5 crypt (`$apr1$`, `$1$`), `{SSHA}`, `{SHA}` and
   `{PLAIN}`. Use bcrypt for new passwords. A line with another hash admits nobody, and `jetgate -t` states the number of the line and the
   command for a new hash.
+  The same applies to a hash whose check would take more than ten seconds: bcrypt with a cost above 17, and `$6$` or `$5$` with more than
+  10,000,000 rounds. `jetgate check` warns of bcrypt with a cost below 8. A password may have up to 511 bytes.
 - **Changes:** a new, changed or removed password takes effect within a second, without a reload.
 - **Responses:** a missing or wrong password is answered with status 401. If the file cannot be read, the status is 403 and the log states
   the reason. An unknown name is rejected after the same time as a wrong password, so the time does not reveal which names exist. If the
@@ -260,6 +262,7 @@ htpasswd -B /etc/jetgate/users bob
   this work, on at most half of the cores, and requests of other clients do not wait for it. A correct password is not checked again for
   five minutes. During this time, jetgate stores a keyed hash of it in memory, and never the password. If more than 256 checks are waiting,
   further ones are answered with status 503.
+  A request waits for its check for at most 30 seconds.
 - **Application:** the application receives the header `Authorization` as the client has sent it.
 - **Cache:** a stored page is delivered only to clients that are admitted. The response to a request with a password is stored only if the
   application permits it with `Cache-Control: public` or `s-maxage`. If a line such as `app-header X-User {user}` tells the application who
@@ -344,6 +347,8 @@ app.example.com {
 - **Keys of an issuer:** they are obtained over HTTPS with a verified certificate and renewed after the period that the issuer states, or
   after one hour. A token with an unknown key causes one additional request, at most every 30 seconds. Until the issuer has answered, the
   client receives status 503 with `Retry-After`.
+  The period counts as at least 5 minutes and at most 24 hours. A key set may have 256 KiB.
+- **Limits:** a token may have 16 KiB, and a longer one is refused. A token that does not name its key (`kid`) is compared with at most 8 keys.
 - **Unavailable issuer:** the previous keys remain in use. They are stored in `/var/lib/jetgate/issuers`, so they are also available after a
   restart. As long as no key has been obtained, no client is admitted.
 - **Claims:** `{token.sub}` contains the claim `sub`, and `{token.address.country}` contains a claim within an object. The name
@@ -440,6 +445,14 @@ to this path, the visitor is asked before the session ends.
 - **Several lines:** lines of a site with the same provider and the same client share one session. It ends after the shortest `keep`.
 - **Security:** the login uses the authorization code flow with PKCE ([RFC 7636](https://www.rfc-editor.org/rfc/rfc7636)). The signature,
   the recipient and the validity of each token are verified. A login that is not completed within 10 minutes has to be repeated.
+- **Names of the cookies:** `__Host-jetgate` followed by a code for the session, and `__Host-jetgate-login-` followed by a code during a login. Both
+  are necessary for the login and contain nothing for advertising or statistics. You can name them in your cookie notice.
+- **Only over HTTPS:** over `http://` nobody can sign in, because the session would be readable on the way.
+- **Clocks:** the clocks of the server and the provider may differ by up to 10 minutes.
+- **Return:** after the login the person sees the page that they wanted. If its address is longer than 2,000 characters, it is the start page.
+- **Several tabs:** one browser can have five logins open at the same time. A further one ends the oldest.
+- **Size of a session:** it has room for 3,500 bytes, including all claims that the configuration uses. If an account has more, for example
+  very many groups, the person sees an error page, and the log names the longest claim.
 - **Unavailable provider:** people who have signed in are not affected. All others see a page that asks them to try again.
 - **Cache:** with [`cache`](cache.md), a page is stored only if the key of the cache contains a claim, such as `{login.email}`.
 - **Caches in front of jetgate:** responses to people who have signed in have the header `Cache-Control: private`, unless the application sends a
@@ -447,6 +460,17 @@ to this path, the visitor is asked before the session ends.
   [`X-Accel-Redirect`](configuration.md#named-blocks-and-internal-paths).
 - **Several servers:** create a file with `openssl rand -hex 32 > /etc/jetgate/sessions.key`, copy it to all servers and name it with
   `key file`. A session then applies to all of them.
+
+If a login fails, the person sees one of these pages. The log contains the exact reason.
+
+| Text on the page | Status | Reason |
+| --- | --- | --- |
+| This sign-in is no longer open | 400 | More than 10 minutes have passed, or the page was opened again from the history. Open the site again. |
+| You are not signed in | 403 | The provider has not admitted the person, or they have cancelled. |
+| The sign-in did not work | 502 | The response of the provider is not valid, for example because of a wrong client secret or a wrong clock. |
+| The sign-in did not work. Your account says more about you than this site can keep | 502 | The claims do not fit into a session. Use fewer of them in the configuration. |
+| The sign-in service does not answer | 502 | The provider cannot be reached. |
+| Too many people are signing in | 502 | The provider is being asked for too many people at the same time. Try again. |
 
 ## Combining address rules and authentication
 
@@ -814,7 +838,8 @@ The same applies to `{login.email}` and the other values of a sign-in, to `{toke
 ### Conditions and internal redirects
 
 A request can continue under another path of the site: through `rewrite`, `try`, `errors`, an index page or the header
-`X-Accel-Redirect` of an application. The access rules and limits in conditions then apply for the first path and for every path after it:
+`X-Accel-Redirect` of an application. The access rules and limits in conditions then apply for the first path and for every path after it.
+After ten such steps the request ends with status 500, because the configuration leads in a circle.
 
 ```jetgate
 example.com {
@@ -939,6 +964,10 @@ When jetgate reads another server's configuration, this protection applies only 
 off or only watches, passwords over `http://`, weak password hashes, uploads without a limit, redirects to an address from the request, and
 keys or configuration files that every user of the machine can read or change.
 
+It also names applications that are reached over TLS although nobody verifies their certificate, folders with PHP scripts for which a `php` line
+is missing, and a folder for certificates that belongs to another user. In its search for forgotten files it looks at up to 10,000 names, two
+folders deep, and shows three of them for each site.
+
 jetgate refuses to start if your configuration uses `trust` for every address, takes an `app` address from the request, uses `files`
 for a system folder such as `/etc`, or stores a password file in the site folder. When reading another server's configuration, jetgate
 reports these settings in a note.
@@ -977,6 +1006,7 @@ example.com {
 | `list off` | Sends no listing. This is the default. |
 
 The page keeps consecutive spaces in file and folder names, so you can tell `a b.txt` from `a  b.txt`.
+If the disk does not deliver the contents of a folder within 30 seconds, the visitor receives status 503. Other visitors do not wait for it.
 
 With `list on`, jetgate uses the weights in `Accept` to choose a format. For example,
 `Accept: text/html;q=0.2, application/json;q=0.8` selects JSON. If the client names both with equal weights, it gets HTML.

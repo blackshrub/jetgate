@@ -29,7 +29,7 @@ sites with errors and certificate issues. Below that, you can see requests per s
 [TCP](tcp.md) and [UDP](udp.md) services have a table of their own with open connections, new connections per second and traffic.
 The "Errors" column counts connections that failed to reach an application during the interval, even if they opened earlier.
 "Refused" counts clients that an access rule kept out.
-Each recent refusal includes a reference number for `jetgate why`. The display covers the last 10 seconds and refreshes every second.
+The last three refusals of the day are listed, each with a reference number for `jetgate why`. The display covers the last 10 seconds and refreshes every second.
 If a refresh shows that a site or service has disappeared or its counters have started over, `top` counts only the new
 requests or connections for it.
 Press `q` or Ctrl+C to quit.
@@ -55,12 +55,15 @@ the file and line and explains how to fix the error. The server keeps its curren
 `-Tq` prints the files without the success message. With `--json` you get only the result in JSON, even with `-q` or `-T`.
 
 For a file named `check`, use `jetgate check check` or `jetgate -t -c check`. Adding `-t` or `-T` to `jetgate check` keeps the file you named.
+To start the server with such a file, write `jetgate ./check`.
 
 Changes to the lines `workers` and `user` take effect with the next `jetgate restart`. If you change either line and run `jetgate reload`, the command tells you to restart.
 
 If several servers run on the machine, name the one you mean by its process ID or its configuration: `jetgate reload 4200` or
 `jetgate reload /etc/jetgate`. All commands for a running server look for servers of root and of the user who runs the command. They address
 the server of another user only if there is no other, or if you name it.
+
+If the server does not answer a command within 10 seconds, the command says so and names its process ID.
 
 ## Returning to an Earlier Configuration
 
@@ -83,6 +86,8 @@ command lists the saved changes for that configuration, even when several server
 With `--try`, `jetgate back` shows what it would alter and leaves everything as it is. If the earlier configuration no longer works,
 for example because a certificate is missing, the command states the reason, all files are as before, and the server continues as before.
 
+If a crash or a power failure interrupts `jetgate back`, the next start completes the return before it reads the configuration. The log says so.
+
 If the files on disk differ from the running configuration, jetgate saves those edits before restoring the selected change.
 This backup can include edits that failed a reload. The command prints `jetgate changes` with the backup number for inspection
 and `jetgate back` with the number of the previous running configuration when available. Both commands include the process ID
@@ -98,6 +103,8 @@ jetgate always keeps the five newest changes. Older entries expire after 90 days
 The history contains the files of the configuration only. Keys, password files and files behind `secret file` are never copied: jetgate
 records only that they changed, and a return leaves them as they are. **A secret written directly into a configuration file is kept with that
 file.** Store it in a file of its own instead. The history is in `/var/lib/jetgate/history`, which only the user that runs jetgate can open.
+`JETGATE_STATE=/another/folder` moves it together with the certificates. If jetgate cannot write there, a new configuration still takes
+effect, and the log says that it was not kept and how to correct this. Behind `sudo`, the column `By` names the person who has logged in.
 
 ## Zero-Loss Upgrades
 
@@ -127,6 +134,8 @@ remains until its last client has received everything.
 **A new version that does not work causes no outage.** If it does not start, the command states the reason, and the old process has answered
 requests without interruption. If it fails within the first ten seconds, the old process takes over again automatically. `jetgate status`
 reports this.
+
+The new version has 60 seconds to start and take over. The ten seconds begin after that.
 
 In a [test of one minute](numbers.md#zero-loss-upgrades-under-load) with 17 takeovers and 51 changes of the configuration, jetgate answered
 1,880,880 requests and lost none.
@@ -205,6 +214,9 @@ docker run --detach --name jetgate --publish 80:80 --publish 443:443 --publish 4
   --volume jetgate-state:/var/lib/jetgate ghcr.io/blackshrub/jetgate:1
 ```
 
+Commands such as `docker exec jetgate jetgate reload` also work in a container with a read-only file system, because jetgate needs no file for
+them.
+
 ### Sites from labels
 
 A container receives its site through a label. This `compose.yaml` requires no configuration file:
@@ -235,16 +247,25 @@ starts, without a reload.
 
 | Label | Meaning | Without the label |
 | --- | --- | --- |
-| `jetgate.site` | The names of the site, separated by commas. For a trial without a certificate: `http://shop.localhost` | The container has no site |
+| `jetgate.site` | The names of the site, separated by commas, also with a wildcard such as `*.example.com`. For a trial without a certificate: `http://shop.localhost` | The container has no site |
 | `jetgate.port` | The port inside the container | The port that the image names, if there is only one |
 | `jetgate.profile` | The application, for the [exceptions of the firewall](firewall.md#application-profiles) | All rules apply |
 
-- **Several containers of one service** share the requests. A container with a health check receives requests when it is healthy.
+- **Several containers of one service** share the requests. A container with a health check receives requests when it is healthy. If
+  none of them is healthy, all receive requests, so that visitors get the response of the application. The containers of a Docker Swarm
+  service on this machine count as one service too.
 - **New versions:** `docker compose up` stops the old container before the new one starts, and visitors receive the error 502 in between.
   Without this gap: `docker compose up --detach --no-recreate --scale shop=2`, then stop the old container.
+- **A container that stops** keeps its site for 60 seconds. A new version that starts within this time takes it over. After that, the site is
+  removed, and the log says so.
+- **Docker does not answer:** the sites stay as they are, and jetgate asks again after 1 second and then at intervals of up to 30 seconds. They
+  are also saved in a file, so they are there after a restart of jetgate before Docker has answered.
+- **Spelling:** a label beginning with `jetgate.` that does not exist, or a profile with an unknown name, is reported in the log together with
+  the names that exist. The site works without it.
 - **Priority:** a name in your configuration files always comes before the same name in a label. If two services ask for one name, the older
   container keeps it. A label that contains an error affects only its own container, and `docker compose logs jetgate` shows the reason.
 - **Networks:** jetgate and the application need a common network, as in every `compose.yaml` without `networks`.
+  A container with `network_mode: host` is reached at 127.0.0.1 if jetgate runs on the machine itself or has the same setting.
 - **Access to the socket:** anyone who can write to the Docker socket controls the entire machine, even if you mount the socket with
   `:ro`. jetgate reads only the container list, and with Podman the port of a container without `jetgate.port`. Threads that handle client
   connections cannot access the socket. For stronger isolation, put a proxy in front of the socket that allows only `GET /containers/json`
@@ -361,6 +382,7 @@ When `jetgate reopen` has finished, nothing is written to the old file any more,
 A `log` line writes one line for each request to a file. It is valid above the sites, in a site and in a path. Without a format, the lines
 have the combined format that Apache and nginx use as well, so existing evaluation programs continue to work.
 In one entry, `{time}`, `{time.iso}` and `{time.unix}` all refer to the same moment, even when a field occurs twice.
+Lines are written together, at least once a second, so `tail -f` can be up to one second late.
 
 Use `log off` to disable the access log. On sites that serve static files, each worker can keep recently requested files
 open for reuse. Even with logging off, it releases idle files after about a minute. This also works if you reload the
@@ -489,6 +511,8 @@ required. If jetgate shares the machine with other programs, for example a datab
 memory 2G
 ```
 
+After a peak, jetgate returns memory that it no longer needs to the system, so the use falls again.
+
 The limit includes the memory of the [caches](cache.md) and what the system keeps for the connections. It has to leave at least 64 MB for
 visitors. jetgate compares what is still available with what it uses without the caches:
 
@@ -548,6 +572,9 @@ finish-within 1h
 
 The line also applies to the old process after `jetgate restart`.
 
+If a certificate is being ordered through [DNS](certificates.md#certificates-through-dns) at that moment, jetgate waits up to 10 seconds more
+to remove its records there.
+
 ## Signals
 
 | Signal | Equivalent command |
@@ -557,6 +584,17 @@ The line also applies to the old process after `jetgate restart`.
 | `USR2` | `jetgate restart` |
 | `QUIT` | `jetgate quit` |
 | `TERM`, `INT` | `jetgate stop`. A second signal ends the server immediately. |
+
+## Environment variables
+
+| Variable | Effect |
+| --- | --- |
+| `JETGATE_STATE=/another/folder` | Keeps certificates, the history and other data of the server there and not in `/var/lib/jetgate`. |
+| `JETGATE_WITHOUT_IO_URING=1` | Uses epoll and not io_uring for the connections. jetgate also does so by itself where io_uring is not available, as in most containers. |
+| `SSL_CERT_FILE=/etc/ssl/own-root.pem` | Trusts the certificate authorities in this file, for example [the one of your own network](certificates.md#certificate-authorities). |
+| `NO_COLOR=1` | Writes the guided commands without colours. |
+
+With systemd, `systemctl edit jetgate` and the lines `[Service]` and `Environment=JETGATE_WITHOUT_IO_URING=1` set a variable.
 
 ## Manual page and shell completion
 
@@ -582,7 +620,7 @@ These lines are valid above the sites.
 
 | Line | Description | Default |
 | --- | --- | --- |
-| `workers 4` | Sets the number of cores to use. | all of them, or as many as the container or service may use (`--cpus`, `CPUQuota=`) |
+| `workers 4` | Sets the number of cores to use. The highest number is 1,024. | all of them, or as many as the container or service may use (`--cpus`, `CPUQuota=`) |
 | `memory 2G` | Limits the [memory](#memory-limit) of the server, including its caches. | as much as the machine or the container provides |
 | `user www-data` | Sets the user of the server after its ports are open, if root has started it. | the first of `jetgate`, `www-data` and `nobody` that exists |
 | `messages json` | Writes each message as [a JSON object](#messages-as-json). | `messages text` |

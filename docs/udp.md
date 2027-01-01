@@ -16,7 +16,9 @@ udp://:53 {
   A [group](applications.md) lets you assign weights, add backup servers and choose other load balancing methods.
 - jetgate identifies a client by its address and port. The first datagram starts a session.
 - If no service is listening on the selected server, jetgate forwards the same datagram to the next server without interrupting the client.
+  For this purpose, it keeps the datagrams of a client for up to one second and up to 64 KB until the server has answered.
 - Replies come from the address the client contacted, even on a machine with several addresses.
+- On a machine without IPv6, `udp://:53` serves IPv4 alone and reports no error.
 
 ## When a session ends
 

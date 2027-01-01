@@ -55,6 +55,7 @@ tls://live.example.com:1936 {
   port 80, or port 443 if the site is there. A website opens port 80. If there is none, add the line `http://live.example.com respond 404`
   beside the site. Connections are accepted as soon as the certificate has been issued.
 - **Your own certificate:** `certificate CHAIN KEY` names the files. A new certificate in the same files is in use within a minute.
+- **Time limit:** a client has 10 seconds to complete the TLS handshake. Then the connection ends.
 - **Several names on one port:** this is possible, also together with HTTPS websites. Each name has its own certificate and its own
   application.
 - **Other names:** a client that requests another name, or none, is rejected before a certificate is shown. Some programs that send video
@@ -140,6 +141,15 @@ jetgate writes a line when a connection has ended:
 
 Each entry records the client, closing time, requested hostname, server, bytes transferred in each direction, duration in seconds
 and reason the connection closed. With `tls://`, jetgate counts bytes after decryption.
+
+If a server does not accept a connection, the error log says `turn.example.com: 127.0.0.1:5349 has not taken a connection` and the reason. There
+is at most one such line a minute for all TCP and UDP sites together, so do not use it to count failures.
+
+If one side breaks a connection off, jetgate breaks off the other side as well and does not close it normally. A transfer that was cut
+therefore never looks complete.
+
+A computer that disappears without a word, for example after a power failure, is noticed within two minutes. Connections that are only quiet
+stay open.
 
 | `end=` | Meaning |
 | --- | --- |

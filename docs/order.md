@@ -19,6 +19,7 @@ compresses the page with gzip.
   the page itself preloads.
 - **Limits:** jetgate announces only files of the same host, 20 at most, and no scripts.
   When a page names more than 20 files, style sheets take precedence over fonts, and fonts over images. Within each group, the first links win.
+  It reads the first 512 KB of a page, skips addresses of more than 500 bytes, and remembers up to 4,096 pages.
 
 For HTML files and pages in the [response cache](cache.md), jetgate can send hints even on the first request.
 While an application generates a page, jetgate uses earlier responses to decide which files to announce.

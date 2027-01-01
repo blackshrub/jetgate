@@ -64,6 +64,8 @@ machine reaches, and requests the same addresses from both:
 - the addresses that visitors requested most, according to the access log,
 - an address that does not exist.
 
+At most 24 addresses are compared for each site, and up to 4 differences are shown. An address may take 10 seconds, and a site 20 seconds.
+
 It compares the status, the headers and the content. Values that change with every response, such as `date` or a session cookie, do not
 count. Pages that differ between two requests to the current server are compared by the parts that stay the same.
 
@@ -122,6 +124,8 @@ seconds and then reverses the move if the difference persists. Raw TCP, TLS and 
   their names, still encrypted. The other server keeps their certificates and sees the address of the visitor. A change in its files is
   live as soon as you save it, if that server finds no mistake in it. If jetgate cannot read the new site list or refuses to reload
   it, the previous list stays in use. Correct the reported error and repeat the `jetgate switch follow` command in the message.
+  For this purpose, the other server reads a copy of its main file with the ending `.jetgate`, which jetgate renews whenever the original files
+  change. Edit only the originals.
   With Apache, HAProxy and OpenResty, all sites move or none.
 - **A site that cannot move is in the list with the reason**, and with the line in its file. With nginx, Angie and Caddy, the others can
   move without it.
@@ -234,7 +238,7 @@ With a file of HAProxy or Caddy, the firewall starts in detection mode as well. 
 
 ## Directives of nginx
 
-Each page of this documentation names the directives that jetgate reads unchanged, and the points that differ.
+[Lines that jetgate reads from other servers](directives.md) lists every directive. The pages in this table name the points that differ.
 For switches such as `autoindex` and `proxy_buffering`, `ON` and `OFF` work the same as `on` and `off`.
 `add_header_inherit MERGE` works like `add_header_inherit merge`. Header values keep their spelling.
 A value in a `map` keeps its spelling.
@@ -430,7 +434,8 @@ Without `/` at the beginning of that value it counts from the folder of the new 
 
 ## Without a counterpart
 
-These functions do not exist in jetgate, and `jetgate check` reports every line that asks for one of them:
+These functions do not exist in jetgate, and `jetgate check` reports every line that asks for one of them. A line that is in none of the
+[tables of directives](directives.md) is reported too.
 
 - programs inside the server: Lua, JavaScript and Perl
 - changes to pictures and XML

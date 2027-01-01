@@ -271,17 +271,22 @@ jetgate includes all the features in this table in one program.
 
 | Area | Functions |
 | --- | --- |
-| [Load balancing](docs/applications.md) | Weights, active health checks, retries on another server, connection limits with a request queue, sticky sessions, servers taken out of a group without a reload |
-| [Web application firewall](docs/firewall.md) | OWASP Core Rule Set 4.32.0, updated automatically, own rules and exclusions in SecRule, the language of the rule set, detection mode, [WebSocket messages](docs/firewall.md#websocket-messages) |
-| [Certificates and TLS](docs/certificates.md) | Issue and renewal by ACME, TLS 1.2 and 1.3, client certificates, quantum-safe key exchange (X25519MLKEM768) |
+| [Websites and files](docs/configuration.md) | Static files with ranges and validation, index pages, [folder listings](docs/access.md#folder-listings), redirects, conditions, values from each request, [header fields, browser caching and character encoding](docs/headers.md) |
+| [Load balancing](docs/applications.md) | Weights, active health checks, retries on another server, connection limits with a request queue, sticky sessions, [a share of the visitors for a new version](docs/applications.md#a-share-of-the-visitors-for-a-new-version), servers taken out of a group without a reload |
+| [Web application firewall](docs/firewall.md) | OWASP Core Rule Set 4.32.0, updated automatically, own rules and exclusions in [SecRule, the language of the rule set](docs/rules.md), also with Lua, [profiles for applications](docs/firewall.md#application-profiles), [counters across requests](docs/firewall.md#counting-across-requests), detection mode, a trial for new rules, an audit log, [WebSocket messages](docs/firewall.md#websocket-messages) |
+| [Certificates and TLS](docs/certificates.md) | Issue and renewal by ACME, also through DNS for wildcard names, certificates for names inside your network, TLS 1.2 and 1.3, client certificates, quantum-safe key exchange (X25519MLKEM768) |
 | [Response cache](docs/cache.md) | In memory and on disk, one request to the application for simultaneous clients, stored responses while the application is unavailable, purging of single pages and whole branches |
-| [Access control](docs/access.md) | Limits on requests, connections, size and time, protection against password guessing, names and passwords from a file, [One-Line Sign-On](docs/access.md#one-line-sign-on) with Keycloak, Entra ID, Google or any other OpenID Connect provider, JSON Web Tokens with the keys of the same providers, external authentication (Authelia, authentik, oauth2-proxy), address lists, links with an expiry date |
-| [Applications](docs/applications.md) | HTTP, HTTPS with certificate verification, WebSocket, [gRPC](docs/applications.md#grpc), also [from web pages](docs/applications.md#calls-from-web-pages), [PHP-FPM, FastCGI, uWSGI and SCGI](docs/php.md), [includes in pages](docs/applications.md#includes), [a copy of each request](docs/copy.md) for a test system |
+| [Access control](docs/access.md) | Limits on requests, connections, size and time, protection against password guessing, names and passwords from a file, [One-Line Sign-On](docs/access.md#one-line-sign-on) with Keycloak, Entra ID, Google or any other OpenID Connect provider, JSON Web Tokens with the keys of the same providers, external authentication (Authelia, authentik, oauth2-proxy), address lists, [countries](docs/access.md#countries), links with an expiry date |
+| [Applications](docs/applications.md) | HTTP, HTTPS with certificate verification, WebSocket, [gRPC](docs/applications.md#grpc), also [from web pages](docs/applications.md#calls-from-web-pages), [PHP-FPM, FastCGI, uWSGI and SCGI](docs/php.md), [includes in pages](docs/applications.md#includes), [changes to responses](docs/applications.md#response-rewriting), pages from memcached, Windows authentication, [a copy of each request](docs/copy.md) for a test system |
 | [Delivery](docs/compression.md) | HTTP/1.1, HTTP/2 and HTTP/3, Zstandard, Brotli and gzip, [prioritised delivery and 103 Early Hints](docs/order.md) |
 | [TCP and TLS forwarding](docs/tcp.md) | Databases, mail and other protocols, by port or by server name |
+| [Containers](docs/running.md#sites-from-labels) | Sites from the labels of Docker and Podman containers, without a configuration file or a reload, and containers as applications by name |
+| [Network drive](docs/drive.md) | A folder of the server as a drive on Windows, macOS and Linux (WebDAV), with locks for office documents |
+| [Behind another server](docs/behind.md) | The address of the visitor from the PROXY protocol or a header, accepted only from servers that you name |
 | [UDP services](docs/udp.md) | DNS, WireGuard and game servers: each client stays with its server, silent servers are left out, and no datagram is lost during an upgrade |
 | [Act-as-One Cluster](docs/cluster.md) | Several servers share their rate limits, their blocked clients, sticky sessions, cache purges and the proofs for certificates, directly and without a database |
-| [Operation](docs/running.md) | Configuration changes and upgrades without interrupting requests, [Prometheus metrics](docs/metrics.md), [error responses](docs/errors.md) for browsers and for programs, return to the previous version if a new one fails |
+| [Operation](docs/running.md) | Configuration changes and upgrades without interrupting requests, [Prometheus metrics](docs/metrics.md), [error responses](docs/errors.md) for browsers and for programs, return to the previous version if a new one fails, [a history of the configuration](docs/running.md#returning-to-an-earlier-configuration) |
+| [Troubleshooting](docs/help.md) | A reason for every refused request, a simulation of any visitor with `jetgate explain`, logs as text or JSON |
 
 <details>
 <summary><b>Comparison with HAProxy, Caddy, Angie, nginx and NGINX Plus</b></summary>
@@ -349,7 +354,8 @@ and nothing on the server changes.
 4. **Return at any time.** You can restart the previous server with its original configuration.
 5. **Convert the files (optional).** `jetgate convert /etc/nginx/nginx.conf` writes everything as one file in jetgate's own language.
 
-[Switching from another web server](docs/switching.md) explains each step and lists the directives.
+[Switching from another web server](docs/switching.md) explains each step, and
+[Lines that jetgate reads from other servers](docs/directives.md) lists every directive.
 [`bench/compare`](bench/compare) requests the same pages from both servers and reports response times and differing answers.
 
 ## Project status

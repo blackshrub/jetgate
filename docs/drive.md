@@ -97,7 +97,8 @@ If `/var/www/share` has a folder for each department, the department folders sta
   old file is still there.
 - **No lost work:** a locked file can only be changed by the person who holds the lock. Locks last up to one hour, and programs renew them.
   They stay valid during an upgrade and a restart of jetgate.
-- **Protected names:** files that begin with `.ht` are neither shown nor changed. The file with the logins cannot be inside the drive.
+- **Protected names:** files that begin with `.ht` are neither shown nor changed. The same applies to names that
+  begin with `.jetgate-`, which are uploads in progress. The file with the logins cannot be inside the drive.
 - **Other blocks:** a path under the drive with its own block and different access rules is inaccessible through the drive. This includes
   the folder itself when a program leaves out the slash at the end. If such a block is a drive too, nobody can lock a folder that contains it.
 - **Conditions about the path:** see the next section.
@@ -133,9 +134,15 @@ copy or move. Whole folders can then not be copied, moved, deleted or locked, an
 
 - `upload 2GB` limits the size of one file. Without this line there is no limit.
 - One request copies, moves or deletes at most 50,000 files, in folders of up to 100 levels.
+- A folder with more than 50,000 files cannot be listed. The program receives status 507, and the log advises to divide the files among several
+  folders.
+- There is room for 10,000 locks, and for 1,000 of each person.
+- If the disk does not respond, a program waits for at most 60 seconds. Copies and other long jobs may take longer.
+- A path that a line `rewrite` has changed can be read and written, but not moved or copied.
 - Programs can store up to 60,000 bytes of properties with a file or folder. Some file systems have less room: ext4 usually allows about 4,000
   bytes. If the room is not enough, the program receives status 507 and the earlier properties stay.
 - Locks apply on one server. In a [cluster](cluster.md), one server should serve the drive. A power failure ends them.
+  They remain after a restart or an upgrade of jetgate.
 - Applications save the data they receive. Keep directives that modify files in transit, such as `includes`, `replace` and
   `charset … from`, out of the drive block.
 - There are no quotas, no older versions of a file, no access rules for single files, and no calendars or contacts.

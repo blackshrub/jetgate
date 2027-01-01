@@ -35,6 +35,7 @@ shop.example.com {
   10 seconds.
 - **Requests that change data:** `GET`, `HEAD` and `OPTIONS` requests can be repeated. A request with another method, such as `POST`, is not
   sent a second time, because the first server may already have processed it.
+  There is one exception: if no connection to the first server could be made, it has received nothing, and the next server gets the `POST`.
 - **Backup servers:** a server marked `backup` receives requests only when no other server in the group is available.
 - **Names:** jetgate looks up the name of a server in DNS again every 10 seconds. When the address changes, for example that of a container,
   no reload is required.
@@ -90,6 +91,18 @@ shop.example.com {
 jetgate requests `/health` from each server every 2 seconds. After two consecutive failures the server receives no more requests, and after
 two consecutive successes it returns to service. If a client request is the first to find that a server cannot be reached, this takes effect
 immediately and for all workers.
+
+After a failed check, jetgate does not wait for the whole interval. It asks again after a quarter of it, and continues at this pace while the
+server is out of service. With `every 2s`, a failure is therefore certain after about 2.5 seconds, and a server that has recovered is back
+soon. A server that is new in the configuration receives no requests from its first failed check on.
+
+The log says why a server is out of service, and when it is back:
+
+```text
+10.0.0.5:8080 in the group shop gets no requests until its checks pass: GET /health was answered with 500
+```
+
+The checks arrive as `GET` with the header `User-Agent: jetgate-check`, so the application can leave them out of its statistics.
 
 - A check succeeds with a status from 200 to 399. `check /health status 200 204` names the accepted codes.
 - `within 1s` allows one second for a response. Without `within`, the time limit equals the interval set by `every`.
@@ -178,6 +191,8 @@ shop.example.com {
   servers with the same addresses on every jetgate server, in any order. Do not use `127.0.0.1` or a `unix:`
   address, because they refer to a different machine on each of them. When the line `cluster` is added or removed, all clients are assigned again.
 - **Visibility:** the cookie is not forwarded to the application server, and scripts in the page cannot read it.
+- **Attributes:** the cookie has `Path=/`, `HttpOnly` and `SameSite=Lax`, and over HTTPS also `Secure`. Browsers do not send such a cookie from
+  a frame on another website. A visitor there is assigned again with each request.
 - **Paused servers:** a paused server continues to serve the clients assigned to it. New clients are assigned to other servers.
   `jetgate pause 10.0.0.5:8080 --end` ends requests in progress there. Its clients reach another server on their next request.
 - **Failed or removed servers:** the clients of a server that fails or is no longer in the group are assigned to another server and receive
@@ -293,6 +308,7 @@ shop.example.com {
 jetgate looks up such a name when the first request needs it. After 10 seconds the next request starts another lookup, even when a
 connection is already open. When the addresses change, new requests go to the new addresses. Requests in progress can finish on the
 old connection. If the lookup fails, jetgate keeps the last answer.
+During a lookup, requests use the known addresses for up to 60 seconds, so they do not wait for the DNS.
 
 Only requests for this name wait for the DNS, and no longer than `timeout connect`. Up to 64 new names are looked up at the same time. A request
 for one more name receives status 502, while names that had an address before keep working.
@@ -557,6 +573,7 @@ example.com {
   HTTP/1.1. All addresses of a group are reached in the same way.
 - **Connections:** requests share a connection, up to the number that the application allows at the same time. If the application closes it
   before it has seen a request, the request is sent again.
+  A connection without requests closes after 60 seconds.
 - **WebSocket:** these connections go to the same address over HTTP/1.1.
 - **Early Hints:** a 103 response of the application is forwarded to the browser.
 
@@ -637,10 +654,10 @@ Each message is forwarded as soon as it arrives. Clients connect over HTTP/2 or 
 | Subject | Behaviour |
 | --- | --- |
 | Load balancing | Each call is distributed separately, also when a client sends all its calls over one connection. The [methods](#load-balancing-methods), [limits and the queue](#connection-limits-and-request-queue) of the group apply. |
-| Connections | Up to 100 concurrent calls share a connection to the application server. |
+| Connections | Up to 100 concurrent calls share a connection to the application server. It closes after 60 seconds without a call. |
 | Retries | If a server cannot be reached or rejects the call before it processes it, the next server of the group receives the call, provided that the request is not larger than 64 KB. |
 | Deadlines | The deadline of the client applies. `timeout answer` applies only if it is in the configuration. |
-| Quiet streams | A stream may remain without messages for hours. jetgate verifies in the background that both sides are still reachable. |
+| Quiet streams | A stream may remain without messages for hours. jetgate verifies in the background that both sides are still reachable: after 20 seconds of silence it asks the application, which has 10 seconds to reply. |
 | Size | `upload 10MB` limits the size of all messages that a call sends. Without this line there is no limit. |
 | Errors | The client receives a gRPC status that its library understands: 14 (`UNAVAILABLE`), 4 (`DEADLINE_EXCEEDED`), 8 (`RESOURCE_EXHAUSTED`) or 13 (`INTERNAL`). The access log contains 502, 504 or 413. |
 | Firewall | The rules inspect the address and the header fields. The messages are binary and are not inspected. |
@@ -658,6 +675,7 @@ A browser does not let a page send gRPC calls. Libraries such as `grpc-web` and 
 needs neither an extension nor another proxy beside it. No line has to be added to the configuration.
 
 - **Forms:** the binary form (`application/grpc-web`) and the text form (`application/grpc-web-text`), over HTTP/1.1, HTTP/2 and HTTP/3.
+  A page can send one form and receive the other: the header `Accept` decides.
 - **Kinds of calls:** single messages and streams from the server, where the page receives each message at once. gRPC-Web has no streams from
   the client.
 - **Requests:** the application receives a request when it is complete. One that cannot be decoded is refused with status 400. `upload` limits

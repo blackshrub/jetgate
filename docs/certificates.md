@@ -21,6 +21,8 @@ Issuing the first certificate takes a few seconds. In the meantime, the site is 
   thirds of the way through its lifetime. Existing connections stay open.
 - **Failed renewals:** the current certificate stays in use. Further attempts follow after 1 minute, 5 minutes, 30 minutes, 2 hours and 6
   hours, and then once a day. For a certificate with a lifetime of 90 days, this leaves more than 30 attempts.
+  After a failed order, jetgate first tries the order at the test server of Let's Encrypt and asks for the real certificate only when that
+  works. Repeated failures therefore do not use up the [limits of Let's Encrypt](https://letsencrypt.org/docs/rate-limits/).
 - **Several names:** if `www.example.com` no longer resolves to this server, the certificate for both names stays in use. Shortly before it
   expires, `example.com` receives a certificate of its own.
 - **Restart:** jetgate saves the certificates and the time of the next attempt, so restarting the server does not trigger new orders.
@@ -49,6 +51,17 @@ obtains the keys of a server today cannot decrypt the tickets of the day before.
 
 No configuration is required. All sites and CPU cores use the same keys, and a new version of jetgate receives them from the previous one, so
 clients can also resume their sessions after an [upgrade](running.md). jetgate does not write the keys to disk.
+
+### Fast and safe start of a connection
+
+The following also works without configuration.
+
+- **First packet:** jetgate sends the first 64 KB of a response in TLS records that each fit into one packet. A browser can display what the
+  first packet contains without waiting for the next ones. Large records follow, which need less work, and after a pause of one second the
+  small ones begin again.
+- **Short handshake:** clients that support it receive the certificate compressed with Brotli or zlib, if that is shorter.
+- **No recorded requests:** TLS 1.3 permits a request in the very first bytes of a connection (early data, 0-RTT). Someone who records such a
+  request can send it again, for example an order. jetgate does not accept early data, so the client sends the request after the handshake.
 
 ## Certificate status
 
@@ -195,6 +208,7 @@ The key has to use `hmac-sha224` or stronger. `tsig-keygen` uses `hmac-sha256` b
 **A program.** jetgate calls it with `add NAME VALUE` and later with `remove NAME VALUE`. `NAME` is the full record name, such as
 `_acme-challenge.example.com`. Two records can share the same name at the same time. The
 program must exit with status 0 on success. jetgate logs its error output.
+It has 2 minutes to add a record and 30 seconds to remove one.
 
 `jetgate check` reports a program that cannot be run, and a file with a token or key that is missing or that every user of the machine can read.
 
@@ -231,6 +245,10 @@ sudo jetgate trust
 ```
 
 `sudo jetgate trust remove` removes the authority from all these lists.
+
+On Linux, the command changes the lists of the browsers with the program `certutil`. It is in the package `libnss3-tools` (Debian, Ubuntu),
+`nss-tools` (Fedora, Red Hat, Alpine), `mozilla-nss-tools` (openSUSE) or `nss` (Arch). LibreWolf is included, and so are browsers that were
+installed with Snap or Flatpak.
 
 **What you trust:** the authority can only sign certificates for the names and addresses above. Browsers reject one that it signs for any
 other name, so it cannot be used to imitate a site on the internet. Its key never leaves the server, where only root can read it.
@@ -291,6 +309,8 @@ jetgate creates itself have no password. They are in a folder that only its own 
 **When the files are replaced, clients receive the new certificate within one minute, without a reload.** jetgate verifies
 the new files first. If the key does not belong to the certificate, the certificate has expired, or it lacks a name that the current one
 contains, the current certificate stays in use. The log and `jetgate certificates` state the reason.
+The same applies to a new certificate that is not valid yet. If you have removed a name on purpose, `jetgate reload` accepts the file as it
+is.
 
 ## Client certificates
 
@@ -382,6 +402,9 @@ Certificates are stored in `/var/lib/jetgate/certificates`, readable only by roo
 The folder must belong to root or to the user who starts jetgate, because its owner can replace the keys. jetgate reports a folder of another
 user when it starts and in `jetgate check`. Files and folders that the server creates there cannot be changed by other users, even if it was
 started with `umask 0`.
+
+If the folder cannot be written, the log says that no certificate can be ordered. Ordering begins by itself as soon as the folder can be
+written again.
 
 **In a container, keep this folder on a volume.** Otherwise each new container orders new certificates, and Let's Encrypt issues only five
 certificates a week for the same names.

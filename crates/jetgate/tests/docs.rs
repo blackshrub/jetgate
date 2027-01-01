@@ -160,7 +160,7 @@ fn every_example_works() {
                 let problems = folder.problems(kind, text);
                 assert!(problems.is_empty(), "{place}: {problems:?}");
             }
-            "sh" | "ini" | "html" | "json" | "logrotate" | "modsecurity" | "text" | "yaml" => return,
+            "sh" | "ini" | "html" | "json" | "logrotate" | "lua" | "modsecurity" | "text" | "yaml" => return,
             other => panic!("{place}: nobody checks examples of \"{other}\""),
         }
         count.fetch_add(1, Ordering::Relaxed);
@@ -182,6 +182,19 @@ fn the_menu_and_cart_example_works_with_and_without_the_cart() {
         let text = String::from_utf8(body).unwrap();
         assert_eq!(text.lines().filter(|line| !line.is_empty()).collect::<Vec<_>>(), ["Menu", cart], "{}", html.place);
     }
+}
+
+#[test]
+fn the_script_for_a_rule_works() {
+    let page = examples("rules.md", include_str!("../../../docs/rules.md"));
+    let script = page.iter().find(|example| example.kind == "lua").unwrap();
+    let rules = "SecRuleEngine On\nSecRuleScript name.lua \"id:1,phase:1,deny,status:403\"\n";
+    let config = "example.org {\nlisten 127.0.0.1:0\nrules own.conf\nfiles www\n}\n";
+    let server = common::Server::with(config, &[("own.conf", rules), ("name.lua", &script.text), ("www/index.html", "Hello")]);
+    for (length, status) in [(40, 200), (41, 403)] {
+        assert_eq!(server.get(&format!("/?name={}", "a".repeat(length))).0, status, "{}", script.place);
+    }
+    assert_eq!(server.get("/").0, 200, "{}", script.place);
 }
 
 #[test]

@@ -29,6 +29,11 @@ Add `cache` to enable these features.
 - **Range and conditional requests** are answered from the complete stored response. If the first client requests a part of a video, the
   application server sends the whole video once, and each client receives the requested part. Requests for content that must not be shared
   are forwarded exactly as the client sent them.
+- **Forced reloads stay harmless:** a client that sends `Cache-Control: no-cache`, for example with Ctrl+F5, still receives the stored
+  response. So nobody can push requests past the cache to the application. `cache-skip` permits it where you need it.
+- **Robots do not empty the cache:** pages that were requested only once fill about a tenth of a full store at most. If a robot reads every
+  page of a shop once, the pages that customers return to remain.
+- **No endless waiting for others:** if the request that others wait for fails twice, the next one goes to the application by itself.
 - **Protection against cache poisoning:** headers that cause an application to return a page other than the one in the address, such as
   `X-Original-URL`, `X-Forwarded-Prefix` or `Forwarded`, are not forwarded if the response is intended for all clients. The firewall checks
   a request before the cache is consulted, and with `rules responses on` a response before it is stored.
@@ -52,6 +57,8 @@ To determine how long a response stays fresh, jetgate uses the first available s
 2. `Cache-Control: s-maxage`, then `max-age`
 3. `Expires`
 4. the `cache` line: `cache 10m` applies to status 200, 301 and 302, and `cache 200 10m 404 1m any 10s` sets the time for each status
+
+`X-Accel-Expires: 600` means 600 seconds from now. With an `@`, the value is a moment in seconds since 1970, as in `@1798761600`.
 
 For `s-maxage`, `max-age` and `Expires`, jetgate accounts for the age of a response when it arrives. For example, a response with
 `max-age=60` and `Age: 20` that takes 900 milliseconds to arrive stays fresh for at most 39.1 more seconds. The `Age` header reports
@@ -111,6 +118,8 @@ differently from jetgate, jetgate does not store the response for others:
 - **Empty values:** a client with an empty value, as in `Cookie: user_id=`, receives the stored response for clients without this value. Its
   own response is not stored. If the key contains the cookie or the parameter, jetgate stores a separate copy instead.
 
+An address can have up to 64 stored responses that differ by `Vary`. A further one replaces the one that was used longest ago.
+
 ## Personalized content
 
 **If your application uses a cookie to identify users without indicating this in its response headers, you must set
@@ -133,6 +142,9 @@ jetgate purge 'https://example.com/news/*'
 A trailing asterisk selects all addresses starting with the given text. `jetgate purge '*'` empties the cache. A purge removes all
 [separate responses](#which-requests-share-a-response) of an address together. It affects every worker and, in an
 [Act-as-One Cluster](cluster.md), every server. The next client receives a fresh response.
+
+If the disk of the cache cannot record a purge within ten seconds, the command fails, and a `PURGE` request receives the status 500. Repeat it
+in this case.
 
 To let an application purge the cache with an HTTP request, add the following line.
 
@@ -192,7 +204,10 @@ contacting the application. After a crash, power failure or restart, jetgate rec
   the server crashes immediately
   afterward.
 - **Damaged files:** each page has a checksum. If the checksum fails when jetgate reads the page from disk, it fetches the page again.
-- **A full disk or a missing folder** does not stop the site. The pages remain in memory, jetgate reports the reason and tries again.
+- **A full disk or a missing folder** does not stop the site. The pages remain in memory, jetgate reports the reason and
+  tries again every 60 seconds, without a reload.
+- **A slow disk** does not slow the site down. If a page does not arrive from the disk within two seconds, jetgate asks the application. If more
+  than 4,096 pages wait to be written, further pages stay in memory only.
 - jetgate removes the oldest files first when a new write needs space or the cache exceeds the disk limit at startup.
   The limit includes the index in each file. A page that would not fit even in an empty disk cache stays in memory only.
 - Pages with a remaining time to live of less than ten seconds are kept in memory only.
@@ -225,7 +240,8 @@ It skips the parts in between. Smaller responses stay in one piece.
   a download, jetgate ends the
   download with an error to avoid mixing versions. The next request receives the new file.
 - **Requirements:** the application server delivers parts of a file on request (`Range`) and sends an `ETag` or `Last-Modified` header, as file
-  servers and object stores do. If the application does not meet these requirements, jetgate handles its responses as if this line were absent.
+  servers and object stores do. A weak `ETag` (`W/"…"`) is not enough, so the application has to send
+  `Last-Modified` with it. If the application does not meet these requirements, jetgate handles its responses as if this line were absent.
 - A file with a compressed form that fits into the store as a whole is stored as a whole, and so is a page in which jetgate
   [replaces text](applications.md#response-rewriting). Larger text files are compressed during delivery.
 - `cache-parts 4MB` sets the size, from 64 KB. A part uses at most a sixteenth of the memory of the store, so a store of less than 1 MB

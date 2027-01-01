@@ -30,6 +30,7 @@ jetgate [compresses](compression.md) responses and can [cache them](cache.md). C
   the target directory to PHP. OPcache sees a new path for each release, so you can leave PHP-FPM running.
 - **Log entries:** if PHP has no `error_log` of its own, jetgate logs the request followed by the PHP message. If the request gets
   no response, the log explains why.
+  Up to 64 KB of messages are kept for each request.
 
   ```text
   php: GET example.com/shop/7: PHP Warning:  Undefined variable $price in /var/www/example/public/shop.php on line 12
@@ -133,6 +134,8 @@ see [Response cache](cache.md).
   gives up such a connection as soon as another request is waiting, so that no client waits for an idle process. Each request on the
   connection has a number of its own, and jetgate ignores what a script sends late for an earlier one.
 - **Slow scripts:** set `timeout answer 5m`, and raise `max_execution_time` in PHP as well.
+- **All processes busy:** if PHP-FPM refuses a request because it is full, the client receives status 503, and the log says that the application
+  has no room for another request. Raise `pm.max_children` in this case.
 - **Large uploads:** set `upload 100MB`, and raise `post_max_size` and `upload_max_filesize` in PHP as well.
 
 ## Values for scripts
@@ -142,6 +145,8 @@ Scripts receive the following values in `$_SERVER`: `SCRIPT_FILENAME`, `SCRIPT_N
 `SERVER_NAME`, `SERVER_ADDR`, `SERVER_PORT` and `SERVER_PROTOCOL`, and each request header as `HTTP_*`. If another server is located in
 front of jetgate, `REMOTE_ADDR` still contains the address of the client, provided that [`trust`](behind.md) names that server.
 
+If a client sends a header several times, the script receives one value with the parts joined by commas, and for cookies by semicolons.
+
 An explicit `param` takes precedence over a request header and over `app-header` in FastCGI, uwsgi and SCGI. For example,
 with `app-header X-Color blue` and `param HTTP_X_COLOR green`, the script gets one `HTTP_X_COLOR` with the value `green`.
 If the parameter has `if-not-empty` and its value is empty, the script gets no variable of that name.
@@ -150,6 +155,8 @@ If the parameter has `if-not-empty` and its value is empty, the script gets no v
 
 Use `fastcgi` for applications other than PHP that support FastCGI. jetgate skips directory and script checks and sends the request
 parameters to the application along with any values you set with `param`.
+
+If the response contains `Location` and no `Status`, the client receives the status 302. Any other response without `Status` has the status 200.
 
 ```jetgate
 example.com {
@@ -185,6 +192,7 @@ example.com {
 
 - **Long requests:** uWSGI accepts 4 KB of values for one request. If it reports `invalid request block size`, start it with
   `--buffer-size 32768`.
+  A single value of more than 65,535 bytes does not fit into the protocol, and the client receives status 431.
 - **Uploads:** both protocols state the length of an upload first. If a client sends one without its length, jetgate receives all of it
   before the application gets the request.
 
