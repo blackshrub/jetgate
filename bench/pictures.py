@@ -240,7 +240,7 @@ def tier(w):
         out += block((right[0], right[1] + step * 3), W, D, step * 3 + H, OWN, JOBS, size=19) + mark(spot(right, W * 0.86, D * 0.6, H), 1, True)
         out += block((14, left[1] + step * 4 + 24), 430, D, H, LIGHT, ("Your application",), size=20)
         height = 614
-    title = "Above: a request passes a load balancer, a cache, a firewall and a web server, and each of them parses it again. Below: the One-Pass Engine of jetgate has all these functions and parses the request once."
+    title = "A load balancer, a cache, a firewall and a web server each parse the request before it reaches the application. The One-Pass Engine in jetgate parses it once for all four functions. jetgate also renews certificates."
     return card(w, height, title, out)
 
 
@@ -475,7 +475,8 @@ def every(w, everything, measure):
     wide, sizes = w == WIDE, everything["sizes"]
     # A load without a comparison in this measure has no row: a steady load, for example, sets the rate itself.
     groups = [group | {"loads": loads} for group in everything["groups"] if (loads := [one for one in group["loads"] if any(verdict(cell, measure) for cell in one["cells"].values())])]
-    high, gap, head = (25, 26, 24) if wide else (32, 34, 30)
+    # On a phone the longer workload titles need the full width above the core counts.
+    high, gap, head, counts = (25, 26, 24, 14) if wide else (32, 24, 54, 38)
     names = {"rate": "Requests per second", "p99": "Response time of 99% of the requests", "p999": "Response time of 99.9% of the requests", "cpu": "Processor time per request", "memory": "Memory"}
     tall = [head + high * len(group["loads"]) + gap for group in groups]
     # Two columns that end at about the same height, in the order of the groups.
@@ -487,9 +488,9 @@ def every(w, everything, measure):
         y, first = top, left + room - cell * len(sizes)
         # Once is enough, and a long title in the second column would run into it.
         if left == columns[0][0]:
-            out += text(first - 8, y + 14, "Cores", 14 if wide else 16, "q", True)
+            out += text(first - 8, y + counts, "Cores", 14 if wide else 16, "q", True)
         for group in part:
-            out += text(left, y + 14, group["title"], 16 if wide else 19, "b") + "".join(middle_text(first + cell * (i + 0.5), y + 14, n, 14 if wide else 16, "q") for i, n in enumerate(sizes))
+            out += text(left, y + 14, group["title"], 16 if wide else 19, "b") + "".join(middle_text(first + cell * (i + 0.5), y + counts, n, 14 if wide else 16, "q") for i, n in enumerate(sizes))
             y += head
             for load in group["loads"]:
                 out += text(left, y + high * 0.68, load["title"], 15 if wide else 17, "q")

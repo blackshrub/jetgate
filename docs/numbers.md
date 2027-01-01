@@ -15,6 +15,10 @@ with the best result from any other server. With at least three clean passes per
 - "99% within" shows how long it took to answer 99 out of every 100 requests at full load. Lower is better.
 - The complete tables, one page for each number of cores, are in [`bench/results/field`](../bench/results/field).
 
+On a phone, use the charts for [throughput](pictures/every-rate-phone.svg), [99th percentile response time](pictures/every-p99-phone.svg),
+[99.9th percentile response time](pictures/every-p999-phone.svg), [processor time](pictures/every-cpu-phone.svg) and
+[memory](pictures/every-memory-phone.svg). Each column shows one core count.
+
 ## Throughput by workload
 
 For each load and core count, we divided jetgate’s request rate by the highest rate among the other servers. The table shows

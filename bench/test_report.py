@@ -5,11 +5,13 @@ import io
 import json
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from common import TRIES
 from evidence import every_sample, evidence, verdict
 from field_summary import summarize
+from pictures import PHONE, every
 from report import field_results, field_samples
 from servers import SERVERS
 
@@ -164,6 +166,18 @@ class Field(unittest.TestCase):
         self.assertEqual(verdict({"servers": servers}, "rate")[2], "level")
         servers["Angie"][0].append(99)
         self.assertEqual(verdict({"servers": servers}, "rate")[2], "ahead")
+
+    def test_the_core_counts_have_a_line_of_their_own_on_phones(self):
+        sizes = [2, 4, 8, 16, 32]
+        title = "Reverse proxy, by connections"
+        cell = {"servers": {"jetgate": [[100]], "Angie": [[100]]}}
+        load = {"title": "1 connection", "cells": dict.fromkeys(sizes, cell)}
+        chart = every(PHONE, {"sizes": sizes, "groups": [{"title": title, "loads": [load]}]}, "rate")
+        labels = {line.text: float(line.get("y")) for line in ET.fromstring(chart).findall(".//{*}text")}
+        for n in sizes:
+            self.assertEqual(labels[str(n)], labels["Cores"])
+            self.assertGreaterEqual(labels[str(n)] - labels[title], 19)
+            self.assertLess(labels[str(n)], labels["1 connection"])
 
 
 if __name__ == "__main__":

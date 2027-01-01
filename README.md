@@ -182,7 +182,7 @@ bench/highest.sh target/learned/jetgate
 <p>
 <picture>
   <source media="(max-width: 600px)" srcset="docs/pictures/tier-phone.svg">
-  <img src="docs/pictures/tier.svg" width="100%" alt="Above: a request passes a load balancer, a cache, a firewall and a web server before it reaches the application, and each of them parses it again. A fifth program renews the certificates. Below: the request passes jetgate, which has all these functions, and is parsed once.">
+  <img src="docs/pictures/tier.svg" width="100%" alt="A load balancer, a cache, a firewall and a web server each parse the request before it reaches the application. The One-Pass Engine in jetgate parses it once for all four functions. jetgate also renews certificates.">
 </picture>
 </p>
 
