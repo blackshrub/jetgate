@@ -669,6 +669,8 @@ fn a_body_that_is_too_short_puts_no_request_out_of_step() {
                 assert_eq!(Client::new(&server).text(path), "in time");
             }
             let mut seen = seen.lock().unwrap().clone();
+            // The server of another test may still look for its application, which had this port before.
+            seen.retain(|line| line != "GET / HTTP/1.1");
             if size > 7 {
                 // It may have heard of a large one before the end was known.
                 seen.retain(|line| line != "POST /first HTTP/1.1");

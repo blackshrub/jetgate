@@ -502,9 +502,14 @@ fn a_hundred_calls_share_a_connection_and_more_get_another() {
     let server = Server::with(&site, &[]);
     let mut callers: Vec<_> = (0..2).map(|_| Caller::new(&server)).collect();
     let open: Vec<Vec<u32>> = callers.iter_mut().map(|caller| (0..75).map(|_| caller.call("/talk", &[])).collect()).collect();
+    // Each call has to be at the application before the first one ends. Otherwise another one could take its place.
     for (caller, open) in callers.iter_mut().zip(&open) {
-        open.iter().for_each(|&call| caller.send(call, b"hello", true));
-        assert!(open.iter().all(|&call| caller.end(call).body == b"hello"));
+        open.iter().for_each(|&call| caller.send(call, b"hello", false));
+        open.iter().for_each(|&call| drop(caller.until(call, |said| said.body == b"hello")));
+    }
+    for (caller, open) in callers.iter_mut().zip(&open) {
+        open.iter().for_each(|&call| caller.send(call, b"", true));
+        assert!(open.iter().all(|&call| has(&caller.end(call), 0)));
     }
     assert_eq!(calls.count("a connection"), 2);
 }

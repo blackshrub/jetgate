@@ -755,7 +755,8 @@ mod tests {
         assert!(why(own(&["127.0.0.1", "127.0.0.2"], "0.0.0.0")).contains("more than one address of the cluster: 127.0.0.1, 127.0.0.2"));
         assert_eq!(own(&["127.0.0.1", "127.0.0.2"], "127.0.0.2"), Ok("127.0.0.2".into()), "the other one shares the machine");
         let mates = mates(&["127.0.0.1", "192.0.2.1"], KEY, 0o600).ok().unwrap();
-        let _before = UdpSocket::bind(mates.members[0].1).unwrap();
+        // If this fails, somebody else has the port, which is the same.
+        let _before = UdpSocket::bind(mates.members[0].1);
         assert_eq!(mates.find(&[]), Ok(()), "the process before still has the port");
     }
 
