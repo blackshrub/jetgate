@@ -2023,8 +2023,10 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], retry_since:
     let r = match http::response(bytes, plan.known.is_head() && !plan.asks_page, &mut fields) {
         Head::Ok(r) => r,
         Head::Partial if bytes.len() < ANSWER_HEAD => return Read::Partial,
-        _ => {
-            Fault::strange(false).log(&plan.known);
+        read => {
+            let is_answer = bytes.starts_with(b"HTTP/1.");
+            let fault = if is_answer { Fault::garbled(matches!(read, Head::Partial)) } else { Fault::strange(false) };
+            fault.log(&plan.known);
             return Read::Stop(plan.failed(app, 502), false);
         }
     };
@@ -2781,6 +2783,7 @@ async fn ask<'s>(
                     }
                     continue;
                 }
+                Err(fastcgi::Error::HeadTooLong) => return Ok(Asked::Nothing(Fault::garbled(true))),
                 Err(_) => {
                     let why = "the script has written something else in front of its headers. Its own log may say what";
                     return Ok(Asked::Nothing(Fault::new(502, why, Reason::Invalid)));

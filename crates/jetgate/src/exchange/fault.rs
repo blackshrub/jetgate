@@ -110,6 +110,17 @@ impl Fault {
         Self::new(502, why, Reason::Invalid)
     }
 
+    /// It is an answer, but nobody can say where it ends or what its lines mean.
+    pub fn garbled(is_too_long: bool) -> Self {
+        let why = match is_too_long {
+            true => "the headers of the answer are longer than 64 KB, which is the most that jetgate reads. Look for a cookie that grows",
+            false => {
+                "the headers of the answer cannot be read: two different lengths, a length that is no number, or a line that is no header"
+            }
+        };
+        Self::new(502, why, Reason::Invalid)
+    }
+
     /// Counts it, and writes down why, with the request that has shown it.
     pub fn log(&self, known: &Known) {
         let Some(member) = &known.reply.member else { return };

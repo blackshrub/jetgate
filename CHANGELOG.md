@@ -276,6 +276,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Moving from another web server
 
+- A `server` of nginx that listens on port 80 alone can have a [pattern as its name](docs/switching.md), such as
+  `server_name ~^(.+)\.example\.com$`. jetgate refused such a file with "is not the name of a site".
 - Each [HAProxy backend](docs/applications.md#migrating-from-haproxy) keeps its own WebSocket idle timeout.
   A `timeout tunnel` on the default backend could shorten the wait on another backend from 15 minutes to five.
 - [Caddy](docs/switching.md#caddy) paths such as `.//books` stay relative to the file that names them. A repeated slash could make
@@ -448,6 +450,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 - An [index page](docs/configuration.md#index-pages) such as `index /welcome.html` now works when the folder and the page share
   a configuration block. Previously, `/` could return 404 even when `/welcome.html` returned 200.
+- **Messages:** if the headers of an application contradict each other, or are longer than 64 KB, the log says so. It used to advise
+  another protocol for the address.
+- A [group](docs/applications.md#server-groups) takes several addresses on one line, with a comma between them.
 - [Folder listings](docs/access.md#folder-listings) and [built-in errors](docs/errors.md#default-responses) now respect the weights in
   `Accept`. A client that prefers JSON to HTML receives JSON even when it lists HTML first.
 - A [cluster server](docs/cluster.md#failures) now remembers a purge that arrives before the first count from its sender.

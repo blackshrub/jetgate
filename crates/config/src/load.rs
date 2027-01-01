@@ -1330,7 +1330,7 @@ impl Loader<'_> {
                     }
                 },
                 ("check", _) => group.check = self.check(line),
-                _ => group.members.extend(self.member(&line.words, None)),
+                _ => items(&line.words).for_each(|words| group.members.extend(self.member(words, None))),
             }
         }
         if group.members.is_empty() {
@@ -1559,9 +1559,15 @@ impl Loader<'_> {
 
     fn host(&mut self, word: &Word) -> Option<Host> {
         let mut host = Host { at: word.at, name: String::new(), pattern: None, port: None, tls: None };
-        if let Some(pattern) = word.text.strip_prefix('~') {
+        // Small and large letters mean different things in a pattern.
+        let (tls, name) = match (word.text.strip_prefix("https://"), word.text.strip_prefix("http://")) {
+            (Some(name), _) => (Some(true), name),
+            (_, Some(name)) => (Some(false), name),
+            _ => (None, &*word.text),
+        };
+        if let Some(pattern) = name.strip_prefix('~') {
             let pattern = self.pattern(&Word { text: pattern.to_owned(), ..word.clone() }, true)?;
-            host.name = word.text.clone();
+            (host.name, host.tls) = (name.to_owned(), tls);
             host.pattern = Some(pattern);
             return Some(host);
         }

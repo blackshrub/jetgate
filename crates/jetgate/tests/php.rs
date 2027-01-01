@@ -756,6 +756,8 @@ fn the_log_says_why_there_is_no_answer() {
         // Far longer than the limit, also when the machine is so busy that the server is late.
         "slow" => vec![vec![]; 50],
         "wrong" => vec![[out("<b>Fatal error</b>\n\n"), end(0)].concat()],
+        "lengths" => vec![[out("Content-Length: 1\r\nContent-Length: 2\r\n\r\nab"), end(0)].concat()],
+        "long" => vec![[out(format!("X-Long: {}\r\n\r\na", "a".repeat(80_000))), end(0)].concat()],
         "nothing" => vec![end(0)],
         _ => vec![],
     });
@@ -783,6 +785,8 @@ fn the_log_says_why_there_is_no_answer() {
         ("/?slow", 504, "no answer within 250ms. If it needs longer, write: timeout answer 1250ms (GET example.org/)".to_owned()),
         ("/?wrong", 502, "the script has written something else in front of its headers".to_owned()),
         ("/?nothing", 502, "the script ended without an answer".to_owned()),
+        ("/?lengths", 502, "the headers of the answer cannot be read: two different lengths".to_owned()),
+        ("/?long", 502, "the headers of the answer are longer than 64 KB".to_owned()),
     ] {
         assert_eq!(server.get(target).0, status, "{target}");
         assert!(server.logged(&why), "{why}");

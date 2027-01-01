@@ -361,7 +361,7 @@ impl Records {
     }
 
     /// Writes the head of the answer as HTTP has it. Returns whether all of it is here.
-    pub fn write_head(&mut self, part: &mut Part, is_head: bool) -> io::Result<bool> {
+    pub fn write_head(&mut self, part: &mut Part, is_head: bool) -> Result<bool, fastcgi::Error> {
         if self.has_head {
             return Ok(true);
         }
@@ -372,7 +372,7 @@ impl Records {
             self.has_head = true;
             return Ok(true);
         }
-        let Some(head) = fastcgi::head(part, ANSWER_HEAD).map_err(|_| ErrorKind::InvalidData)? else { return Ok(false) };
+        let Some(head) = fastcgi::head(part, ANSWER_HEAD)? else { return Ok(false) };
         let mut text = Bytes::new();
         let _ = write!(text, "HTTP/1.1 {} ", head.status);
         text.extend_from_slice(head.reason.unwrap_or(http::reason(head.status).as_bytes()));

@@ -104,3 +104,36 @@ fn a_word_alone_in_a_file_of_nginx_is_still_a_file() {
         assert!(new.contains(line), "{line} is not in\n{new}");
     }
 }
+
+/// Two addresses on one line are as good as two lines, as they are behind "app".
+#[test]
+fn a_group_takes_its_addresses_on_one_line_too() {
+    let members = |lines: &str| {
+        let mut sources = Sources::default();
+        let file = sources.add("jetgate.conf".as_ref(), format!("group all {{ {lines} }}\nexample.com {{\napp all\n}}\n"));
+        let config = load(&parse(&sources, file).ok().unwrap(), Path::new("")).ok().unwrap().0;
+        config.groups[0].members.iter().map(|one| (one.address.to_string(), one.weight)).collect::<Vec<_>>()
+    };
+    let wanted = [("127.0.0.1:1".to_owned(), 2), ("127.0.0.1:2".to_owned(), 1)];
+    assert_eq!(members("127.0.0.1:1 weight 2, 127.0.0.1:2"), wanted);
+    assert_eq!(members("127.0.0.1:1 weight 2; 127.0.0.1:2"), wanted);
+}
+
+/// A site of nginx on port 80 alone is one without HTTPS, and its name may be a pattern.
+#[test]
+fn a_pattern_may_be_the_name_of_a_site_without_https() {
+    let text = "events {}\nhttp {\n  server { listen 80; server_name a.test; return 204; }\n  server { listen 80; \
+                server_name \"~^(?<Sub>[a-z]{2,9})\\.b\\.test$\"; return 200 $Sub; }\n}\n";
+    let folder = std::env::temp_dir().join(format!("jetgate-{}-pattern", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("nginx.conf"), text).unwrap();
+    let checked = check(&folder.join("nginx.conf"));
+    std::fs::remove_dir_all(&folder).unwrap();
+    let ours = check_text("jetgate.conf", checked.converted(Path::new("/etc/nginx")).unwrap(), "");
+    for checked in [checked, ours] {
+        let config = checked.config.as_ref().unwrap();
+        assert!(config.listeners.iter().all(|listener| !listener.tls), "no port for HTTPS");
+        let site = |host: &str| config.listeners[0].hosts.find(host).map(|target| target.site);
+        assert_eq!((site("shop.b.test"), site("x.b.test")), (Some(1), Some(0)));
+    }
+}
