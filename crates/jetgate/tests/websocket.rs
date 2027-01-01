@@ -396,6 +396,37 @@ fn the_built_in_rules_know_attacks_in_messages() {
 }
 
 #[test]
+fn a_long_request_makes_no_short_message_slow() {
+    for has_ring in [true, false] {
+        let (_origin, notes, server) = start("rules on\nrules websocket on", has_ring);
+        let cookies: Vec<_> =
+            (0..300).map(|n| format!("c{n}=abcdefgh-{n}-abcdefgh-abcdefgh-abcdefgh-abcdefgh-abcdefgh-abcdefgh")).collect();
+        let mut stream = server.connect();
+        stream.write_all(request("/chat", &format!("{SOCKET}Cookie: {}\r\n", cookies.join("; "))).as_bytes()).unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") && common::read_line(&mut stream, &mut head) > 0 {}
+        has(&head, &["HTTP/1.1 101"]);
+        let mut visitor = Visitor(stream);
+        assert_eq!(visitor.next(), "81 HI");
+        // When the rules read the request again for each of them, this takes more than a millisecond each.
+        let mut writer = visitor.0.get_ref().try_clone().unwrap();
+        let all: Vec<u8> = (0..5000).flat_map(|n| frame(TEXT, format!("{n}").as_bytes())).collect();
+        let since = Instant::now();
+        let talk = thread::spawn(move || writer.write_all(&all).unwrap());
+        for n in 0..5000 {
+            assert_eq!(visitor.next(), format!("81 {n}"));
+        }
+        assert!(since.elapsed() < Duration::from_secs(3), "{:?}", since.elapsed());
+        talk.join().unwrap();
+        visitor.send(&[frame(TEXT, b"<script>alert(document.cookie)</script>"), frame(TEXT, b"after")].concat());
+        visitor.ends("1008 message refused");
+        notes.wait("/chat is over");
+        assert!(!notes.has("/chat 81 after"));
+    }
+}
+
+#[test]
 fn new_rules_on_trial_refuse_no_message() {
     let (origin, _notes) = talker();
     let server = newer_rules(origin.address, &on_trial());

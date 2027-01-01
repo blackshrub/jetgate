@@ -20,7 +20,7 @@ pub fn prepare_with(what: fn(&mut Command)) {
 
 pub struct Helper(PathBuf);
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Budget {
     calls: u8,
     spent: Duration,

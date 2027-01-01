@@ -91,6 +91,7 @@ impl Span {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Value {
     pub source: Source,
     pub name: Span,
@@ -158,6 +159,7 @@ enum Label {
 }
 
 /// A value that matches the first test of a rule, or may do so.
+#[derive(Clone)]
 struct Hit {
     value: u32,
     /// The text that was tested. `None` when nobody has needed it since.
@@ -169,7 +171,7 @@ const NONE: u32 = u32::MAX;
 const NOWHERE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 
 /// What the filter leaves for the rules to check.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Hits {
     list: Vec<Hit>,
     first: Vec<u32>,
@@ -210,6 +212,7 @@ impl Hits {
 }
 
 /// A rule that matched and is to be logged.
+#[derive(Clone)]
 pub struct Event {
     pub rule: usize,
     pub(crate) message: Span,
@@ -236,6 +239,7 @@ pub struct Worker {
 }
 
 /// Everything known about one request. Meant to be used again for the next one.
+#[derive(Clone)]
 pub struct Inspection {
     pub(crate) arena: Vec<u8>,
     pub(crate) values: Vec<Value>,
@@ -301,7 +305,7 @@ pub struct Inspection {
     /// Why the request was refused without a rule.
     refused: Option<&'static str>,
     body_length: usize,
-    uploads: Vec<tempfile::NamedTempFile>,
+    uploads: Vec<Arc<tempfile::NamedTempFile>>,
     inspections: crate::inspect::Budget,
     script_calls: u8,
     script_error: bool,
@@ -635,8 +639,18 @@ impl Firewall {
     /// let the head of that request through before, so what they find in it again is not told a second time.
     pub fn message(&self, w: &mut Worker, t: &mut Inspection, r: &Request, content: &[u8]) -> Verdict {
         let verdict = self.request_head(w, t, r);
-        if verdict != Verdict::Pass || t.mode == Mode::Off {
-            return verdict;
+        if verdict == Verdict::Pass { self.message_behind(w, t, content) } else { verdict }
+    }
+
+    /// The same for one of many messages that come together. `head` is what `request_head` has made of `r`, once for all of them.
+    pub fn next_message(&self, w: &mut Worker, t: &mut Inspection, head: &Inspection, content: &[u8]) -> Verdict {
+        t.clone_from(head);
+        self.message_behind(w, t, content)
+    }
+
+    fn message_behind(&self, w: &mut Worker, t: &mut Inspection, content: &[u8]) -> Verdict {
+        if t.mode == Mode::Off {
+            return Verdict::Pass;
         }
         t.events.clear();
         t.quiet.clear();
@@ -1585,7 +1599,7 @@ impl Inspection {
                             if s.keep_uploads {
                                 file.keep().map_err(|_| "Cannot keep an upload. Check SecUploadDir")?;
                             } else {
-                                self.uploads.push(file);
+                                self.uploads.push(file.into());
                             }
                         }
                     }
@@ -2739,6 +2753,56 @@ mod tests {
     use super::*;
     use crate::program::load_text;
     use std::path::Path;
+
+    fn head<'a>(headers: &'a [(&'a [u8], &'a [u8])]) -> Request<'a> {
+        Request {
+            method: b"GET",
+            target: b"/chat?room=1",
+            protocol: b"HTTP/1.1",
+            headers,
+            client: NOWHERE,
+            server: NOWHERE,
+            watch: false,
+            purpose: Purpose::Page,
+            is_counted: true,
+        }
+    }
+
+    #[test]
+    fn no_model_reads_a_header_that_its_rules_leave_out() {
+        let rules = "SecRule REQUEST_HEADERS|!REQUEST_HEADERS:Cookie|REQUEST_HEADERS:X-Own \"@detectAttack engine.model sql\" \"id:1,phase:1,deny\"";
+        let place = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/crs/t.conf"));
+        let f = Firewall::new(load_text(&format!("SecRuleEngine On\n{rules}"), place).unwrap_or_else(|e| panic!("{}", e[0])));
+        let attack = b"1' UNION SELECT name, password FROM users-- ";
+        for (name, is_read) in [(&b"Cookie"[..], false), (b"cookie", false), (b"X-Other", true), (b"x-own", true)] {
+            let (mut w, mut t) = (f.worker(), Inspection::default());
+            let verdict = f.request_head(&mut w, &mut t, &head(&[(name, attack)]));
+            assert_eq!((t.work > 0, verdict != Verdict::Pass), (is_read, is_read), "{}", name.escape_ascii());
+        }
+    }
+
+    #[test]
+    fn many_messages_are_judged_as_each_alone() {
+        let rules = "SecRequestBodyAccess On
+            SecRule REQUEST_HEADERS:X-Kind \"@streq strict\" \"id:1,phase:1,pass,nolog,setvar:tx.limit=3\"
+            SecAction \"id:2,phase:1,pass,nolog,setvar:tx.score=1\"
+            SecRule ARGS \"@contains bad\" \"id:3,phase:2,pass,log,msg:'Bad',setvar:tx.score=+1\"
+            SecRule ARGS \"@contains worse\" \"id:4,phase:2,pass,log,msg:'Worse',setvar:tx.score=+1,ctl:ruleRemoveById=5\"
+            SecRule REQUEST_COOKIES|ARGS \"@contains worst\" \"id:5,phase:2,pass,log,msg:'Worst',setvar:tx.score=+2\"
+            SecRule TX:score \"@ge %{tx.limit}\" \"id:6,phase:2,deny,status:403,msg:'Too much'\"";
+        let f = Firewall::new(program(rules));
+        for kind in [&b"strict"[..], b"none"] {
+            let headers = [(&b"Host"[..], &b"a"[..]), (b"X-Kind", kind), (b"Cookie", b"a=1; b=2; c=fine")];
+            let (mut w, mut first, mut alone, mut next) = (f.worker(), Inspection::default(), Inspection::default(), Inspection::default());
+            assert_eq!(f.request_head(&mut w, &mut first, &head(&headers)), Verdict::Pass);
+            for text in ["hello", "bad", "bad worst", "{\"a\":\"worse\",\"b\":\"worst\"}", "hello", "worst bad worse", "", "bad"] {
+                let verdict = f.message(&mut w, &mut alone, &head(&headers), text.as_bytes());
+                assert_eq!(f.next_message(&mut w, &mut next, &first, text.as_bytes()), verdict, "{text}");
+                let ids = |t: &Inspection| t.events.iter().map(|e| f.program.rules[e.rule].id).collect::<Vec<_>>();
+                assert_eq!(ids(&next), ids(&alone), "{text}");
+            }
+        }
+    }
 
     /// The verdicts of the first four phases, the ids of the rules that matched and the inspection.
     fn send(rules: &str, target: &str, body: &[u8], answer: &[u8]) -> (Vec<Verdict>, Vec<u32>, Inspection) {

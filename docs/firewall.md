@@ -235,7 +235,8 @@ rules websocket on
 - **Custom rules:** a message is the body of the request that opened the connection. The values of a JSON document are in `ARGS` under their
   names, for example `ARGS:json.text`, and a plain text is `ARGS:message`.
 - **Detection mode:** with `rules watch`, every message passes, and the log shows which ones would have been refused.
-- **Cost:** the check of a chat message takes about 0.01 ms of one processor core.
+- **Cost:** the check of a chat message takes about 0.01 ms of one processor core. If many arrive together, the firewall
+  reads the request that opened the connection once for all of them, and after a millisecond other visitors have their turn.
 
 Messages from the application to the client are not checked. The only extension of WebSocket that the rules can read is its compression,
 `permessage-deflate`. If the application and the client agree on another one, the client receives status 502.

@@ -1,6 +1,6 @@
 //! Everything is read in pieces, because that is how it comes from the network.
 
-use messages::{Kind, Messages, Next, Packed, Wrong, agreed, close};
+use messages::{Kind, Message, Messages, Next, Packed, Wrong, agreed, close};
 use miniz_oxide::deflate::compress_to_vec;
 use miniz_oxide::deflate::core::{CompressorOxide, TDEFLFlush, compress, create_comp_flags_from_zip_params};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -187,7 +187,7 @@ fn heartbeats_inside_a_message_are_released_exactly_once() {
             let mut waiting = Vec::new();
             for part in [&start[..], &middle[..split], &middle[split..]] {
                 waiting.extend_from_slice(part);
-                let next = messages.read_with_controls(part, &mut |_| panic!("incomplete message"), Some(&mut controls));
+                let next = messages.read_with_controls(part, &mut |_| panic!("incomplete message"), Some(&mut controls), &mut || false);
                 assert_eq!(next.may_go, 0);
                 for range in &controls {
                     sent.extend_from_slice(&waiting[range.clone()]);
@@ -198,15 +198,59 @@ fn heartbeats_inside_a_message_are_released_exactly_once() {
             }
             assert_eq!(sent, middle);
             assert_eq!(waiting, start);
-            let next = messages.read_with_controls(&end, &mut |message| message.content == b"hi!", Some(&mut controls));
+            let next = messages.read_with_controls(&end, &mut |message| message.content == b"hi!", Some(&mut controls), &mut || false);
             assert_eq!(next.may_go, start.len() + end.len());
             assert!(controls.is_empty());
         }
         let whole = [start, middle, end].concat();
         let mut controls = Vec::new();
-        let next = side(client, None, 100).read_with_controls(&whole, &mut |_| true, Some(&mut controls));
+        let next = side(client, None, 100).read_with_controls(&whole, &mut |_| true, Some(&mut controls), &mut || false);
         assert_eq!(next.may_go, whole.len());
         assert!(controls.is_empty());
+    }
+}
+
+#[test]
+fn whoever_stops_between_two_messages_misses_nothing() {
+    let random = Random(Cell::new(0x5709));
+    for _ in 0..200 {
+        let is_client = random.one_in(2);
+        let mut bytes = Vec::new();
+        for number in 0..random.below(12) {
+            let mask = random.mask(is_client);
+            match random.below(5) {
+                0 => frame(&mut bytes, 0x89, &random.bytes(random.below(126)), mask),
+                1 => {
+                    frame(&mut bytes, 0x01, b"two ", mask);
+                    frame(&mut bytes, 0x8a, b"", mask);
+                    frame(&mut bytes, 0x80, b"parts", mask);
+                }
+                _ => frame(&mut bytes, 0x81, format!("message {number}").as_bytes(), mask),
+            }
+        }
+        let refused = random.pick(&["message 3", "nothing"]).as_bytes();
+        let (mut whole, mut found) = (side(is_client, None, 100), Vec::new());
+        let all = whole.read(&bytes, &mut |message| {
+            found.push(message.content.to_vec());
+            message.content != refused
+        });
+        assert_eq!(all.read, bytes.len());
+        let (mut messages, mut heard, mut at, mut went, mut stops) = (side(is_client, None, 100), Vec::new(), 0, 0, 0);
+        loop {
+            // The bytes come in pieces, and after each message it is enough.
+            let end = (at + 1 + random.below(60)).min(bytes.len());
+            let mut judge = |message: Message<'_>| {
+                heard.push(message.content.to_vec());
+                message.content != refused
+            };
+            let next = messages.read_with_controls(&bytes[at..end], &mut judge, None, &mut || true);
+            stops += usize::from(next.read < end - at);
+            (at, went) = (at + next.read, went + next.may_go);
+            if at == bytes.len() {
+                assert_eq!((heard, went, next.is_refused, next.wrong), (found, all.may_go, all.is_refused, all.wrong), "{stops} stops");
+                break;
+            }
+        }
     }
 }
 
@@ -284,7 +328,7 @@ fn every_mistake_has_its_number() {
             let (_, gone, wrong) = read(&mut messages, bytes, size);
             assert_eq!((wrong.map(|wrong| wrong.code), gone), (Some(code), may_go), "{bytes:x?}");
             // It stays wrong.
-            assert_eq!(messages.read(&[0x89, 0], &mut |_| true), Next { may_go: 0, is_refused: false, wrong });
+            assert_eq!(messages.read(&[0x89, 0], &mut |_| true), Next { read: 2, may_go: 0, is_refused: false, wrong });
         }
     }
     let (_, _, wrong) = read(&mut side(true, None, 10), &[0x81, 0], 2);
@@ -310,7 +354,7 @@ fn a_close_frame_completes_the_message_that_it_interrupts() {
     assert_eq!(read(&mut side(false, None, 100), &bytes, 1), expected);
 
     let next = side(false, None, 100).read(&bytes, &mut |_| false);
-    assert_eq!(next, Next { may_go: 0, is_refused: true, wrong: None });
+    assert_eq!(next, Next { read: bytes.len(), may_go: 0, is_refused: true, wrong: None });
 }
 
 #[test]

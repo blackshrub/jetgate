@@ -5,7 +5,7 @@ use crate::{
     numbers,
     part::{Part, Text},
     records, rules,
-    runtime::here,
+    runtime::{give_way, here},
     socket::{End, Socket, pump_both},
     spool::Weight,
 };
@@ -20,7 +20,7 @@ use std::{
     hash::{BuildHasher, RandomState},
     io::{self, ErrorKind},
     mem,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const REFUSED: Wrong = Wrong { code: 1008, reason: "message refused" };
@@ -31,6 +31,9 @@ const TOO_MANY: Wrong = Wrong { code: 1013, reason: "try again later" };
 const GOODBYE: Duration = Duration::from_secs(2);
 /// So much of a message may always wait, however much others have waiting.
 const LITTLE: usize = 16 * 1024;
+
+/// After so long the other visitors have their turn. Two thousand messages can come at once.
+const TURN: Duration = Duration::from_millis(1);
 
 /// Ends each line in the log.
 const NOTE: &str = " (WebSocket message)";
@@ -105,8 +108,14 @@ struct Guarded<'a, 's, E> {
     /// A message may be this long.
     most: usize,
     messages: RefCell<Messages>,
-    /// What has come before the application had agreed.
+    /// What has come and waits for its turn.
     early: Cell<Part>,
+    /// How long the rules have read here since the others had their turn.
+    busy: Cell<Duration>,
+    /// Whether the message that is judged now is not the only one.
+    has_more: Cell<bool>,
+    /// What these rules have made of the head of the request, for the other messages of this piece.
+    heads: RefCell<Vec<(usize, Verdict, Box<Inspection>)>>,
     /// The time that may pass between two pieces, even of one message.
     silence: Cell<Duration>,
     /// The start of a message whose end has not come yet.
@@ -151,6 +160,9 @@ impl<'a, 's, E: End> Guarded<'a, 's, E> {
             // One byte more shows that a message is longer.
             messages: RefCell::new(Messages::of_client(reading.packed, most.saturating_add(1))),
             early: Cell::new(early),
+            busy: Cell::default(),
+            has_more: Cell::default(),
+            heads: RefCell::default(),
             silence: Cell::new(silence),
             waiting: RefCell::default(),
             weight: Weight::default(),
@@ -186,6 +198,7 @@ impl<'a, 's, E: End> Guarded<'a, 's, E> {
             return part;
         }
         let mut controls = Vec::new();
+        let since = Instant::now();
         let next = self.messages.borrow_mut().read_with_controls(
             &part,
             &mut |message| match self.judge(message) {
@@ -196,7 +209,19 @@ impl<'a, 's, E: End> Guarded<'a, 's, E> {
                 }
             },
             (!self.only_watches).then_some(&mut controls),
+            &mut || self.busy.get() + since.elapsed() > TURN,
         );
+        self.busy.set(self.busy.get() + since.elapsed());
+        let is_over = next.read == part.len();
+        let part = if is_over {
+            part
+        } else {
+            let (read, rest) = part.split(next.read);
+            self.early.set(rest);
+            read
+        };
+        self.has_more.set(!is_over);
+        self.known.setup.inspections.borrow_mut().extend(self.heads.borrow_mut().drain(..).map(|head| head.2));
         if let Some(wrong) = next.wrong
             && self.end.replace(Some(wrong)).is_none()
         {
@@ -285,30 +310,47 @@ impl<'a, 's, E: End> Guarded<'a, 's, E> {
             }
         }
         self.count(self.write_down(self.rules.get(), t, !is_fine, NOTE));
+        self.has_more.set(true);
         if is_fine { Ok(()) } else { Err(REFUSED) }
     }
 
     /// Whether these rules let a message pass, and what they have seen.
     fn ask(&self, number: usize, content: &[u8]) -> (bool, Box<Inspection>) {
-        let (known, setup) = (self.known, self.known.setup);
+        let setup = self.known.setup;
         let mut t = setup.inspections.borrow_mut().pop().unwrap_or_default();
+        let (firewall, watch) = setup.firewall(number);
+        let (mut watch, mut heads) = (watch.borrow_mut(), self.heads.borrow_mut());
+        let verdict = if let Some((_, verdict, head)) = heads.iter().find(|head| head.0 == number) {
+            if *verdict == Verdict::Pass { firewall.next_message(&mut watch, &mut t, head, content) } else { verdict.clone() }
+        } else if self.has_more.get() {
+            // The head can be a thousand times as long as the message.
+            let mut head = setup.inspections.borrow_mut().pop().unwrap_or_default();
+            let verdict = self.request(|r| firewall.request_head(&mut watch, &mut head, r));
+            let result = if verdict == Verdict::Pass { firewall.next_message(&mut watch, &mut t, &head, content) } else { verdict.clone() };
+            heads.push((number, verdict, head));
+            result
+        } else {
+            self.request(|r| firewall.message(&mut watch, &mut t, r, content))
+        };
+        (verdict == Verdict::Pass, t)
+    }
+
+    /// Asks the rules about the request that has opened the connection.
+    fn request(&self, ask: impl FnOnce(&engine::Request) -> Verdict) -> Verdict {
         let mut fields = http::Fields::new();
-        let Some(r) = http::request_again(&known.head, &mut fields) else { return (false, t) };
-        let request = engine::Request {
+        let Some(r) = http::request_again(&self.known.head, &mut fields) else { return Verdict::Drop };
+        ask(&engine::Request {
             method: r.method,
             target: r.target,
             protocol: r.version,
             headers: r.headers,
-            client: known.client,
-            server: known.visitor.server,
+            client: self.known.client,
+            server: self.known.visitor.server,
             watch: self.only_watches,
             purpose: Purpose::Page,
             // It was counted when the connection began.
             is_counted: true,
-        };
-        let (firewall, watch) = setup.firewall(number);
-        let verdict = firewall.message(&mut watch.borrow_mut(), &mut t, &request, content);
-        (verdict == Verdict::Pass, t)
+        })
     }
 
     /// Writes down what the rules have found in a message.
@@ -344,6 +386,10 @@ impl<E: End> End for Guarded<'_, '_, E> {
                 return Ok(part);
             }
             let part = self.read(part);
+            if self.busy.get() > TURN {
+                self.busy.take();
+                give_way().await;
+            }
             if !part.is_empty() {
                 return Ok(part);
             }

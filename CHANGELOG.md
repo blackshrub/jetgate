@@ -45,6 +45,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   the text as the application had written it. It contained what `replace` takes away and what a condition in the page hides. jetgate now asks
   the application for [the whole page](docs/applications.md#response-rewriting) and changes it. Files that jetgate serves itself were not affected.
   Responses with some rows of a list, which PostgREST sends with status 206, still arrive, and `replace` now works in them.
+- **WebSocket messages behind a long request:** with `rules websocket on`, the firewall read the request that had opened the connection again for
+  every message. A client with a long `Cookie` header and many short messages could keep all other visitors waiting for seconds. The request
+  is now read once for [messages that arrive together](docs/firewall.md#websocket-messages), and other visitors have their turn in between.
 - **Long compressed downloads:** while jetgate compressed a long response of an application and the client took it quickly, the worker did not
   look for new requests. A few such downloads at once could keep all other visitors waiting for seconds. Only servers that use io_uring were
   affected. Now other requests have [their turn during the compression](docs/compression.md).

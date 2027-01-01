@@ -101,6 +101,7 @@ pub enum Kept {
 }
 
 /// A collection that a request works with.
+#[derive(Clone)]
 pub(crate) struct Opened {
     pub store: Var,
     /// The number of the collection, that of its application, and the key that a rule gave it.
