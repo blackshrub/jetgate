@@ -525,11 +525,16 @@ async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, mut
                 continue;
             }
             Found::Wait(mut ticket) => {
-                hints::tell(client, plan);
-                here().limit(settings.cache.together.unwrap_or_default());
-                let (call, make) = runtime::call();
-                ticket.on_news(make);
-                let has_news = call.wait().await.is_ok();
+                // Look for a page that just arrived, but never join a third fetch after waiting twice in vain.
+                let has_news = if waited < VAIN {
+                    hints::tell(client, plan);
+                    here().limit(settings.cache.together.unwrap_or_default());
+                    let (call, make) = runtime::call();
+                    ticket.on_news(make);
+                    call.wait().await.is_ok()
+                } else {
+                    false
+                };
                 let now = here().time();
                 let is_vain = waited >= VAIN || here().now() - started >= settings.times.answer.as_millis() as u64;
                 if let Some(mut page) = ticket.coming(now) {

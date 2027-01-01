@@ -33,7 +33,8 @@ Add `cache` to enable these features.
   response. So nobody can push requests past the cache to the application. `cache-skip` permits it where you need it.
 - **Robots do not empty the cache:** pages that were requested only once fill about a tenth of a full store at most. If a robot reads every
   page of a shop once, the pages that customers return to remain.
-- **No endless waiting for others:** if the request that others wait for fails twice, the next one goes to the application by itself.
+- **Waiting for the same page.** If the first request fails, one of the waiting requests tries again for the others.
+  If two attempts fail, the remaining requests go to the application without waiting for a third attempt.
 - **Protection against cache poisoning:** headers that cause an application to return a page other than the one in the address, such as
   `X-Original-URL`, `X-Forwarded-Prefix` or `Forwarded`, are not forwarded if the response is intended for all clients. The firewall checks
   a request before the cache is consulted, and with `rules responses on` a response before it is stored.

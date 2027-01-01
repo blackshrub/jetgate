@@ -904,6 +904,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - During a graceful shutdown, jetgate finishes complete HTTP/1.1 requests it has already read on the same connection.
 - An interim response from an application lets an upload continue. If the application sends its final response in parts, the
   remaining headers use the configured response timeout.
+- If two attempts to fill the [cache](docs/cache.md#default-functions) fail, requests for the same page no longer wait for a third.
 - The [large file guide](docs/cache.md#large-files) and `jetgate words cache-parts` now explain why a first request for the middle of a file
   also fetches its first part.
 - A cache purge counts each stored variant once, even when it is present both in memory and on disk.

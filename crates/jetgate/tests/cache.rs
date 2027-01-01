@@ -186,6 +186,67 @@ fn many_at_once_ask_the_application_once() {
 }
 
 #[test]
+fn two_failed_fetches_are_enough_to_wait_for() {
+    for has_ring in [true, false] {
+        for failures in [1, 2] {
+            let (came, next) = mpsc::channel();
+            let (free, hold) = mpsc::channel();
+            let hold = Mutex::new(hold);
+            let origin = Origin::new(move |_, n, stream| {
+                let _ = came.send(n);
+                let _ = hold.lock().unwrap().recv();
+                if n < failures {
+                    reply(stream, 503, "", b"busy");
+                } else {
+                    reply(stream, 200, LONG, b"ready");
+                }
+            });
+            // One worker, so that a round trip to /numbers also lets everyone it woke up run again.
+            let site = format!("listen 127.0.0.1:0\nrules off\nheader X-Cache {{cache}}\ncache 1m\napp {}", origin.address);
+            let config = format!("workers 1\nexample.org {{\n{site}\ncache-together 1m\nretry off\n/numbers {{\nmetrics\n}}\n}}");
+            let server = Server::begin(&config, &[], has_ring);
+            let visitors: Vec<_> = (0..4)
+                .map(|_| {
+                    let mut visitor = server.connect();
+                    visitor.write_all(request("/page", "Connection: close\r\n").as_bytes()).unwrap();
+                    visitor
+                })
+                .collect();
+            // Each failure ends one request. Count those still waiting and the request for the numbers themselves.
+            for n in 0..failures {
+                assert_eq!(next.recv_timeout(PATIENCE).unwrap(), n);
+                let start = Instant::now();
+                let want = format!("jetgate_requests_in_progress{{site=\"example.org\"}} {}", 5 - n);
+                while !ask(&server, "/numbers", "").contains(&want) {
+                    assert!(start.elapsed() < PATIENCE, "{want}");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                free.send(()).unwrap();
+            }
+            // On the first retry the others still wait. After two failures, both remaining visitors can go ahead.
+            next.recv_timeout(PATIENCE).unwrap();
+            if failures == 2 {
+                next.recv_timeout(PATIENCE).unwrap();
+            }
+            drop(free);
+            let mut successes = 0;
+            for mut visitor in visitors {
+                let mut answer = String::new();
+                visitor.read_to_string(&mut answer).unwrap();
+                if answer.ends_with("ready") {
+                    successes += 1;
+                } else {
+                    assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+                }
+            }
+            assert_eq!(successes, 4 - failures);
+            assert_eq!(how(&ask(&server, "/page", "")), "HIT");
+            assert_eq!(origin.count("/page"), if failures == 2 { 4 } else { 2 });
+        }
+    }
+}
+
+#[test]
 fn those_who_wait_get_a_page_while_it_comes() {
     for has_ring in [true, false] {
         let (more, next) = mpsc::channel::<()>();
