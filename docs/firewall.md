@@ -149,6 +149,10 @@ and the values of a JSON or XML document.
   `/v1/embeddings` and the interfaces of Azure, Gemini, Vertex AI and Bedrock are therefore not taken for attacks. Neither are the arguments of
   a tool that is called over MCP at `/mcp` or `/messages`. Everything else in such a call is checked. Other addresses, such as `/api/chat`,
   belong to many applications, and a site says with [`profile llm`](#interfaces-and-kinds-of-text) that a model answers there.
+- **Reports of errors:** they quote code, SQL and addresses. The content of a report is not taken for an attack at the addresses of Sentry and
+  GlitchTip, `/api/6/envelope/` and `/api/6/store/`, nor in the reports that browsers send about a content security policy
+  (`application/csp-report` and `application/reports+json`). If your pages send their reports to an address of your own (`tunnel` in the settings
+  of Sentry), write `rules off` into the block of this address.
 - **State of Terraform and OpenTofu:** it contains the programs that a new machine runs first. The attributes in it are accepted at an address that
   names Terraform, OpenTofu or a state, such as `/terraform/state/shop`.
 - **Queries of databases:** the interfaces of Loki and VictoriaLogs, `/api/v1/query_range` of Prometheus, OData, Strapi and PostgREST have signs

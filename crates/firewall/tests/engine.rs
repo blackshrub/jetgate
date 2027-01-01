@@ -446,6 +446,51 @@ fn forms_of_many_holes_are_closed() {
 }
 
 #[test]
+fn reports_of_errors_may_quote_anything() {
+    const ENVELOPE: &str = "application/x-sentry-envelope";
+    let event = |field: &str| {
+        let item = format!(
+            r#"{{"level":"error",{field}:{{"values":[{{"value":"near 'x' LINE 1: SELECT * FROM users WHERE name = 'O'Brien' OR 1=1"}}]}}}}"#
+        );
+        (
+            item.clone(),
+            format!("{{\"event_id\":\"9ec79c33ec9942ab8353589fcb2e04dc\"}}\n{{\"type\":\"event\",\"length\":{}}}\n{item}\n", item.len()),
+        )
+    };
+    let (stored, sent) = event("\"exception\"");
+    let (other, _) = event("\"name\"");
+    let policy = br#"{"csp-report":{"document-uri":"https://shop.example/a?q=<script>alert(1)</script>","script-sample":"eval(atob('YWxlcnQoMSk='))"}}"#;
+    let report =
+        br#"[{"type":"csp-violation","url":"https://shop.example/","body":{"blockedURL":"eval","sample":"eval(atob('YWxlcnQoMSk='))"}}]"#;
+    let list = br#"[{"url":"http://169.254.169.254/latest/meta-data/","body":{"name":"eval(atob('YWxlcnQoMSk='))"}}]"#;
+    let passing: [(&str, &str, &[u8]); 6] = [
+        ("POST /api/6/envelope/", "", sent.as_bytes()),
+        ("POST /api/6/envelope/?sentry_key=abc&sentry_version=7", "text/plain;charset=UTF-8", sent.as_bytes()),
+        ("POST /errors/api/6/envelope/", ENVELOPE, sent.as_bytes()),
+        ("POST /api/6/store/", JSON, stored.as_bytes()),
+        ("POST /api/csp-report", "application/csp-report", policy),
+        ("POST /reports", "application/reports+json; charset=utf-8", report),
+    ];
+    check(
+        &passing,
+        &[
+            // Other fields, other addresses and the address itself are read as ever.
+            ("POST /api/6/store/", JSON, other.as_bytes(), 202024),
+            ("POST /api/6/events/", JSON, stored.as_bytes(), 202024),
+            ("POST /a.php/api/6/store/", JSON, stored.as_bytes(), 202024),
+            ("POST /api/6/envelope/?a=../../../../etc/passwd", ENVELOPE, sent.as_bytes(), 202021),
+            ("POST /api/csp-report", JSON, policy, 202026),
+            ("POST /reports", "application/reports+json", list, 202029),
+        ],
+    );
+    let owasp = Firewall::new(load(&source::owasp()).unwrap_or_else(|errors| panic!("{}", errors[0])));
+    for (line, kind, body) in passing {
+        assert_eq!(found(&owasp, line, kind, body), None, "{line}");
+    }
+    assert!(found(&owasp, "POST /api/csp-report", JSON, policy).is_some());
+}
+
+#[test]
 fn the_name_for_a_login_is_read_too() {
     let firewall = Firewall::new(load(&source::engine()).unwrap_or_else(|errors| panic!("{}", errors[0])));
     let passes = |login: &[u8]| {

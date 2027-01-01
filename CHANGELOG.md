@@ -320,6 +320,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   ASP.NET with an object that starts a program.
 - **Pages for administrators:** the engine refuses [`/actuator/env`, `/actuator/heapdump`, `/debug/pprof/heap`](docs/firewall.md#what-is-checked)
   and similar pages, which show the settings or the memory of an application.
+- **Reports of errors:** both sets of rules accept [the reports that programs send to Sentry and GlitchTip](docs/firewall.md#what-is-checked), and those
+  that browsers send about a content security policy. Before, a report that quoted code, SQL or an address received status 403.
 - **Fewer requests with an error:** the engine accepts [a `Content-Type` that is sent twice](docs/firewall.md#what-is-checked) for JSON, plain text and
   plain forms, an empty one, and bytes that are called gzip but that no program can unpack. Before, these requests received status 400.
 - **Limit of work:** the engine spends a [limited number of steps](docs/firewall.md#how-the-engine-decides) on each value and each request.
