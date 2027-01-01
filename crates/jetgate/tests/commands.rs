@@ -563,6 +563,8 @@ fn it_explains_itself() {
         // A command that is longer than its column has the explanation below it.
         (&["help"], &["[--force]\n                                  Sends no new requests"]),
         (&["check", "-h"], &["jetgate check [PATH] [-q]", "--json", "even with -q or -T"]),
+        (&["help", "reload"], &["workers", "user", "jetgate restart"]),
+        (&["help", "restart"], &["workers", "user", "jetgate reload", "requests already in progress"]),
         (&["version"], &[concat!("jetgate ", env!("CARGO_PKG_VERSION"))]),
         (&["words", "certificate"], &["certificate"]),
         (&["values", "{host}"], &["The name that the visitor asked for, in small letters.\n    {host}\n"]),

@@ -98,6 +98,7 @@ With a name, only those that have to do with it: jetgate values client",
         "reload",
         "[PATH]",
         "Takes over a changed configuration while visitors stay connected.
+Changes to \"workers\" and \"user\" take effect after \"jetgate restart\".
 If something is wrong with it, this says what, and the server goes on as before.
 PATH is only needed if several servers run: it is the configuration of the one that is meant.",
         |asked| order(asked, "reload"),
@@ -139,9 +140,9 @@ Without a number it lists all exceptions. They stand in \"allowed.rules\" beside
         "restart",
         "[PATH]",
         "Starts the program again, for example a new version, and has it take over from the running one.
-Nobody notices: whoever comes gets the new server, and those who are here get all that they have asked for from the one before.
-If the new one does not start, this says why, and the server goes on as before. It also does so if the new one falls over within
-10 seconds. Nothing is needed for a changed configuration but \"jetgate reload\".",
+The new process accepts new connections. The previous process finishes requests already in progress.
+If the new process cannot start or stops within 10 seconds, the previous one continues.
+Use \"jetgate restart\" after changing \"workers\" or \"user\". Other configuration changes need only \"jetgate reload\".",
         |asked| order(asked, "restart"),
     ),
     (

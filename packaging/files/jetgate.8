@@ -115,6 +115,12 @@ List all commands, or describe one of them.
 Print the version.
 .It Cm reload Op Ar path
 Apply a changed configuration while clients stay connected.
+Changes to
+.Cm workers
+and
+.Cm user
+take effect after
+.Cm restart .
 If the configuration contains a mistake, the command reports it and the server
 continues as before.
 .It Cm changes Oo Ar number Oc Oo Ar path Oc
@@ -159,11 +165,16 @@ takes the first suggestion without a question, and
 .Fl -json
 is intended for scripts.
 .It Cm restart Op Ar path
-Start the program again, for example after an update, and hand the open ports
-and connections over to the new process.
+Start the program again, for example after an update.
+The new process accepts new connections on the same ports.
+The previous process finishes requests already in progress.
 If the new process does not start, or fails within 10 seconds, the server
 continues with the previous one.
-A changed configuration only needs
+Use this command after changing
+.Cm workers
+or
+.Cm user .
+Other configuration changes need only
 .Cm reload .
 .It Cm stop Op Ar path
 Stop the server.

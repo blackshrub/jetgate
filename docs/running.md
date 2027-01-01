@@ -52,7 +52,7 @@ the file and line and explains how to fix the error. The server keeps its curren
 
 For a file named `check`, use `jetgate check check` or `jetgate -t -c check`. Adding `-t` or `-T` to `jetgate check` keeps the file you named.
 
-Changes to the lines `workers` and `user` take effect with the next `jetgate restart`. The command reports when one of them has changed.
+Changes to the lines `workers` and `user` take effect with the next `jetgate restart`. If you change either line and run `jetgate reload`, the command tells you to restart.
 
 If several servers run on the machine, name the one you mean by its process ID or its configuration: `jetgate reload 4200` or
 `jetgate reload /etc/jetgate`. All commands for a running server look for servers of root and of the user who runs the command. They address
