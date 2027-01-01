@@ -131,6 +131,15 @@ fn nothing_is_said_that_was_true_for_the_file() {
 }
 
 #[test]
+fn a_page_that_waits_for_a_part_sees_what_the_fallback_sets() {
+    let origin = application();
+    let page_text = r#"<!--#set var="title" value="Shop" --><!--#block name="alt" -->menu<!--#include virtual="/fallback.html" --><!--#endblock --><!--#include virtual="/app/x" --><!--#include virtual="/app/empty" stub="alt" wait="yes" -->[<!--#echo var="title" -->]"#;
+    let files = [("www/index.html", page_text), ("www/fallback.html", r#"<!--#set var="title" value="Cart" -->"#)];
+    let server = site(&origin, "includes on", &files);
+    assert_eq!(page(&server, "/index.html", ""), "[/app/x]menu[Cart]");
+}
+
+#[test]
 fn parts_of_applications_are_fetched_together_and_keep_their_order() {
     let origin = application();
     let parts: String = (0..6).map(|n| format!("{n}<!--#include virtual=\"/app/slow?{n}\" -->")).collect();

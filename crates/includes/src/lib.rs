@@ -311,6 +311,9 @@ impl<'a> Page<'a> {
             Some(b"yes") => true,
             Some(_) => return Err(r#""wait" is "yes" or "no""#),
         };
+        if set.is_some() && stub.is_some() {
+            return Err(r#""include" cannot keep a part with "set" and show a block with "stub" together. Choose one"#);
+        }
         let set = set.map(variable).transpose()?.map(str::to_owned);
         let stub = match stub {
             None => None,

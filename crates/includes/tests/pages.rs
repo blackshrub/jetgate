@@ -271,6 +271,10 @@ fn mistakes_say_what_is_wrong() {
         ("include virtual='$none'", r#"the address of "include" is empty"#),
         ("include virtual='/a' wait='1'", r#""wait" is "yes" or "no""#),
         ("include virtual='/a' stub='x'", r#""stub" names a block that does not stand before it"#),
+        (
+            "include virtual='/a' stub='x' set='part'",
+            r#""include" cannot keep a part with "set" and show a block with "stub" together. Choose one"#,
+        ),
         ("echo", "the command lacks an attribute"),
         ("echo var=''", "a variable needs a name"),
         ("echo var='one' encoding='base64'", r#""encoding" is "entity", "url" or "none""#),

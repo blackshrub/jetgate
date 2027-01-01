@@ -279,7 +279,7 @@ impl<'s> Walk<'_, '_, 's> {
                 // An application can still be answering when the page changes its variables.
                 let variables = page.variables.snapshot().map(|values| Rc::new(RefCell::new(values)));
                 let errand = self.start(head, target.clone(), Within { variables, ..within });
-                if wish.set.is_none() {
+                if wish.set.is_none() && !wish.wait {
                     let stub = wish.stub.map(|text| Stub {
                         file: own.file.cloned(),
                         modified: own.modified.to_vec(),
@@ -289,10 +289,11 @@ impl<'s> Walk<'_, '_, 's> {
                     });
                     let (mistake, path) = (page.mistake().to_vec(), own.path.to_vec());
                     self.pieces.push_back(Piece::Coming { errand, target, stub, mistake, path });
-                    while wish.wait && !self.pieces.is_empty() {
-                        self.advance().await?;
-                    }
                     return Ok(());
+                }
+                // With wait, the fallback block runs here, in the variables of the page.
+                while wish.set.is_none() && !self.pieces.is_empty() {
+                    self.advance().await?;
                 }
                 self.send_ready().await?;
                 errand.take().await?

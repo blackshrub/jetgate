@@ -434,6 +434,8 @@ encode `<` in the text of their users, because a comment in such a text would be
 - A page shows its visitor only what the visitor may open: `deny`, `login` and `ask` also apply to included addresses. A path with
   `internal` can be included and not be opened.
 - If a part is unavailable, the log names the page, the part and the reason. Without a `stub` or an error message, the part leaves a gap.
+  With `wait="yes"` the page can use the variables set in the replacement block. Choose either `stub` to show a block or `set` to keep
+  a response in a variable. Using both in one `include` gives an error.
 - Without `in`, only the type `text/html` is searched. `includes on in text/html text/xml` selects other types, `in *` all of them.
 - A page with commands has no `ETag` and no `Last-Modified` header, and range requests are not available for it. Compression works.
 - Pages include each other up to 10 deep, with at most 500 parts for one request. A part has up to 8 MB. A page of more than

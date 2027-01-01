@@ -574,6 +574,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   `Accept`. A client that prefers JSON to HTML receives JSON even when it lists HTML first.
 - [Included files](docs/applications.md#includes) now read their own file name and query even when the page inserts them directly.
   An included application response can read variables the page set before including it.
+  A page that waits for a part now sees the variables its replacement block sets. jetgate reports an error if the same command asks
+  for both `set` and `stub`.
 - [`jetgate_cluster_purges_lost_total`](docs/cluster.md#failures) no longer counts other kinds of messages when the queue fills up.
 - A [cluster server](docs/cluster.md#failures) now remembers a purge that arrives before the first count from its sender.
   A change in the order of the messages could cause the server to clear all its caches.
