@@ -6,6 +6,7 @@ use tokens::json::quote;
 const LONGEST: usize = 300;
 /// Of the list in one message, in the units that Telegram counts. It takes 4096 in all.
 const ROOM: usize = 3000;
+const LIMIT: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum State {
@@ -123,14 +124,23 @@ impl Message {
         if self.held > 1 {
             out.push_str(&format!("\n{} messages were held back and are together in this one.", self.held));
         }
+        // Only whole commands are useful. A shorter one may still fit after a long one did not.
+        let mut room = LIMIT.saturating_sub(out.encode_utf16().count());
         let mut commands: Vec<&str> = Vec::new();
         for note in &self.notes {
-            if !note.see.is_empty() && !commands.contains(&note.see.as_str()) && commands.len() < 5 {
-                commands.push(&note.see);
+            let command = note.see.as_str();
+            if command.is_empty() || commands.contains(&command) {
+                continue;
             }
-        }
-        if !commands.is_empty() {
-            out.push_str(&format!("\nTo see more: {}", commands.join(", ")));
+            let separator = if commands.is_empty() { "\nTo see more: " } else { ", " };
+            let Some(left) = room.checked_sub(separator.len() + command.encode_utf16().count()) else { continue };
+            room = left;
+            commands.push(command);
+            out.push_str(separator);
+            out.push_str(command);
+            if commands.len() == 5 {
+                break;
+            }
         }
         out
     }

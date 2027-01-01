@@ -83,6 +83,9 @@ groups:
         for: 1m
 ```
 
+For programs that use the `alerts` crate, a Telegram message can list up to five commands. Only whole commands that fit in the
+[message limit](https://core.telegram.org/bots/api#sendmessage) are included.
+
 ## Reference
 
 `jetgate_requests_total` counts event streams. The request duration histogram excludes application responses with the media type

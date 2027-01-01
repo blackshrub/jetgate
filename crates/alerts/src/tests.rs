@@ -206,6 +206,25 @@ fn many_troubles_fit_into_one_message() {
 }
 
 #[test]
+fn commands_fit_together_with_the_list() {
+    for (name, letter) in [("letters", "b"), ("two-units", "\u{1f600}")] {
+        let place = Place::new(name);
+        let alerts = place.open();
+        for n in 0..10 {
+            let command = format!("jetgate inspect {n} {}", letter.repeat(280));
+            alerts.begins(&format!("site{n}"), &"a".repeat(250), &command);
+        }
+        place.at(30);
+        let message = alerts.due(&["a"]).remove(0);
+        let text = message.text();
+        assert!(text.encode_utf16().count() <= 4096);
+        let (_, commands) = text.split_once("\nTo see more: ").unwrap();
+        assert!(commands.split(", ").all(|command| message.notes.iter().any(|note| note.see == command)));
+        assert_eq!(message.notes.len(), 10);
+    }
+}
+
+#[test]
 fn a_restart_repeats_nothing_and_loses_nothing() {
     let place = Place::new("restart");
     let alerts = place.open();
