@@ -252,6 +252,17 @@ fn a_script_can_live_at_the_root_of_the_application() {
 }
 
 #[test]
+fn an_explicit_script_param_is_sent_only_once() {
+    let scripts = Scripts::start(|_| page("ok"));
+    let server =
+        site(&scripts, " { param HTTP_X_COLOR {host}; param HTTP_X_SIZE large }", "app-header X-Color blue\napp-header X-Size {host}");
+    has(&ask(&server, "/app.php", "X-Color: white\r\nX-Size: small\r\n"), &["HTTP/1.1 200 "]);
+    let told = scripts.last();
+    assert_eq!(told.get("HTTP_X_COLOR"), "example.org");
+    assert_eq!(told.get("HTTP_X_SIZE"), "large");
+}
+
+#[test]
 fn a_script_is_told_what_it_needs() {
     let scripts = Scripts::start(|_| page("hello"));
     let server = site(&scripts, "", "");

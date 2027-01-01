@@ -120,6 +120,25 @@ fn site(program: &Program, protocol: &str, block: &str) -> Server {
 }
 
 #[test]
+fn a_param_takes_the_place_of_a_configured_header() {
+    for protocol in PROTOCOLS {
+        let program = Program::start(protocol, |_| page("ok"));
+        let server = site(
+            &program,
+            protocol,
+            " { param HTTP_X_COLOR green; param HTTP_X_SIZE large; param HTTP_X_OTHER {query} if-not-empty }\n\
+            app-header X-Color blue\napp-header X-Size {host}\napp-header X-Other extra\napp-header X-Style solid",
+        );
+        has(&ask(&server, "/shop", "X-Color: white\r\nX-Size: small\r\n"), &["HTTP/1.1 200 "]);
+        let told = program.last();
+        assert_eq!(told.get("HTTP_X_COLOR"), "green");
+        assert_eq!(told.get("HTTP_X_SIZE"), "large");
+        assert_eq!(told.get("HTTP_X_OTHER"), "-");
+        assert_eq!(told.get("HTTP_X_STYLE"), "solid");
+    }
+}
+
+#[test]
 fn an_application_is_told_what_it_needs() {
     for protocol in PROTOCOLS {
         let program = Program::start(protocol, |told| page(told.get("REQUEST_METHOD")));

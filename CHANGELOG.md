@@ -558,6 +558,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   [accepts and discards the rest of the upload](docs/help.md#an-upload-is-refused) for up to 30 seconds, and both browsers show the response.
 - When an HTTP/2 client accepts data again after a pause, the response with the highest priority goes first. Before, a picture could go before
   a style sheet.
+- [FastCGI, uwsgi and SCGI](docs/php.md#values-for-scripts) send a parameter set with `param` only once, even when
+  `app-header` sets the corresponding header.
 - A request over HTTP/2 or HTTP/3 for a protocol other than WebSocket receives status 501. Before, the application received a `GET` request that
   named this protocol in `upgrade`.
 - During a graceful shutdown, jetgate finishes complete HTTP/1.1 requests it has already read on the same connection.

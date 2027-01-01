@@ -379,6 +379,13 @@ impl Lines {
                 continue;
             }
             ready.replaced.add(name);
+            // An explicit CGI param takes the place of a configured header as well as one from the visitor.
+            if let Some(fcgi) = area.fcgi()
+                && let Some(key) = fastcgi::variable(name.as_bytes(), &mut [0; 128])
+                && fcgi.params.iter().any(|(own, ..)| own.as_bytes() == key)
+            {
+                continue;
+            }
             match value.as_ref().map(|value| (value, value.as_fixed())) {
                 None | Some((_, Some(""))) => {}
                 Some((_, Some(fixed))) => write_field(name.as_bytes(), fixed.as_bytes(), &mut ready.added),

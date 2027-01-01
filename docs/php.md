@@ -142,6 +142,10 @@ Scripts receive the following values in `$_SERVER`: `SCRIPT_FILENAME`, `SCRIPT_N
 `SERVER_NAME`, `SERVER_ADDR`, `SERVER_PORT` and `SERVER_PROTOCOL`, and each request header as `HTTP_*`. If another server is located in
 front of jetgate, `REMOTE_ADDR` still contains the address of the client, provided that [`trust`](behind.md) names that server.
 
+An explicit `param` takes precedence over a request header and over `app-header` in FastCGI, uwsgi and SCGI. For example,
+with `app-header X-Color blue` and `param HTTP_X_COLOR green`, the script gets one `HTTP_X_COLOR` with the value `green`.
+If the parameter has `if-not-empty` and its value is empty, the script gets no variable of that name.
+
 ## Other FastCGI applications
 
 Use `fastcgi` for applications other than PHP that support FastCGI. jetgate skips directory and script checks and sends the request
