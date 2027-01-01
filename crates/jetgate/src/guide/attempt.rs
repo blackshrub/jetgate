@@ -486,7 +486,7 @@ const NEW_EACH_TIME: &[&str] = &["expires", "set-cookie", "request-id", "cache-s
 
 /// A type without what means the same. A text that jetgate itself writes says that it is UTF-8, which it is.
 fn kind(value: &str) -> String {
-    let value = value.to_ascii_lowercase().replace([' ', '"'], "").replace("application/x-javascript", "text/javascript");
+    let value = value.to_ascii_lowercase().replace([' ', '\t', '"'], "").replace("application/x-javascript", "text/javascript");
     value.replace("application/javascript", "text/javascript")
 }
 
@@ -502,11 +502,12 @@ fn differences(old: &Page, again: Option<&Page>, new: &Page, server: &str) -> Ve
     let even = |name: &str, value: &str| if name == "content-type" { kind(value) } else { value.to_owned() };
     for name in old.headers.iter().chain(&new.headers).map(|(name, _)| &**name).filter(|name| counts(name)).collect::<BTreeSet<_>>() {
         match (old.header(name), new.header(name)) {
+            (before, _) if again.is_some_and(|page| page.header(name).is_some() != before.is_some()) => {}
             (Some(value), None) => all.push(format!("the header {name} is missing: {value}")),
             (None, Some(value)) => all.push(format!("the header {name} is new: {value}")),
             (Some(before), Some(now)) if name == "content-type" && format!("{};charset=utf-8", kind(before)) == kind(now) => {}
             (Some(before), Some(now)) if even(name, before) != even(name, now) => {
-                let is_steady = again.is_none_or(|again| again.header(name) == Some(before));
+                let is_steady = again.is_none_or(|page| page.header(name).is_some_and(|value| even(name, value) == even(name, before)));
                 if is_steady && !NEW_EACH_TIME.iter().any(|part| name.contains(part)) {
                     all.push(format!("the header {name} is \"{now}\", {server} says \"{before}\""));
                 }
@@ -667,6 +668,29 @@ mod tests {
     fn page(status: u16, headers: &[(&str, &str)], body: &str) -> Page {
         let headers = headers.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
         Page { status, headers, body: body.into() }
+    }
+
+    #[test]
+    fn a_header_that_comes_and_goes_is_not_a_difference_between_servers() {
+        let present = page(200, &[("x-flavour", "pea")], "same");
+        let changed = page(200, &[("x-flavour", "lime")], "same");
+        let absent = page(200, &[], "same");
+        for (first, again, new) in [(&present, &absent, &absent), (&absent, &present, &present), (&present, &changed, &changed)] {
+            assert!(!differences(first, None, new, "nginx").is_empty());
+            assert!(differences(first, Some(again), new, "nginx").is_empty());
+        }
+        assert_eq!(differences(&present, Some(&present), &absent, "nginx"), ["the header x-flavour is missing: pea"]);
+        assert_eq!(differences(&present, Some(&changed), &absent, "nginx"), ["the header x-flavour is missing: pea"]);
+        let a = page(200, &[("x-request-id", "one")], "same");
+        let b = page(200, &[("x-request-id", "two")], "same");
+        assert_eq!(differences(&a, Some(&b), &absent, "nginx"), ["the header x-request-id is missing: one"]);
+        assert_eq!(differences(&absent, Some(&absent), &present, "nginx"), ["the header x-flavour is new: pea"]);
+        let script = |value: &str| page(200, &[("content-type", value)], "same");
+        let old = script("application/javascript; charset=utf-8");
+        assert!(differences(&old, None, &script("text/javascript;\tcharset=UTF-8"), "nginx").is_empty());
+        assert!(!differences(&old, None, &script("text/javascript;\tcharset=ascii"), "nginx").is_empty());
+        let again = script("text/javascript;\tcharset=UTF-8");
+        assert!(!differences(&old, Some(&again), &script("text/javascript; charset=ascii"), "nginx").is_empty());
     }
 
     #[test]

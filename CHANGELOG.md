@@ -503,6 +503,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - [`jetgate try`](docs/switching.md#try-it-first) shows before the move how jetgate would answer. It starts beside the current server, on
   ports that only this machine reaches, and compares status, headers and content for each site. It changes nothing.
   A missing or empty configuration now gives exit status 1, and `--json` shows which file could not be compared.
+  The comparison skips headers that the current server sends only sometimes. It also treats a tab and a space before
+  `charset` in `Content-Type` alike.
 - [`jetgate switch`](docs/switching.md#change-over) lists the sites it finds on this machine. Choose which ones to move.
   The rest continue to run on nginx, Angie or Caddy behind jetgate. jetgate compares responses before and after the move
   and rolls back if the comparison fails. To return to the previous servers, run `jetgate switch back`.

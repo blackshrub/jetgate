@@ -71,7 +71,9 @@ machine reaches, and requests the same addresses from both:
 At most 24 addresses are compared for each site, and up to 4 differences are shown. An address may take 10 seconds, and a site 20 seconds.
 
 It compares the status, the headers and the content. Values that change with every response, such as `date` or a session cookie, do not
-count. Pages that differ between two requests to the current server are compared by the parts that stay the same.
+count. If the answers differ, jetgate asks the current server again. It skips a header that comes and goes between those two
+requests. A header that the current server sends both times and jetgate omits still counts as a difference.
+For pages that change, jetgate compares the parts that stay the same.
 
 All requests are `GET` requests without cookies. Addresses with a query, and those with words such as `logout`, `delete` or `confirm`, are
 left out, except for files such as images and scripts. The requests appear in the access log of the current server with the name
