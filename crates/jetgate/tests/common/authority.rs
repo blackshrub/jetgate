@@ -151,16 +151,19 @@ pub fn client_with(groups: &[&'static dyn SupportedKxGroup], is_old: bool, own: 
 
 /// The same with all that a client may choose.
 pub fn client_from(provider: CryptoProvider, is_old: bool, own: bool) -> Arc<ClientConfig> {
-    let authority = authority();
+    client_showing(provider, is_old, own.then(|| &authority().signed[2]))
+}
+
+/// The same with this chain and key of its own.
+pub fn client_showing(provider: CryptoProvider, is_old: bool, own: Option<&(String, String)>) -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
-    roots.add(CertificateDer::from_pem_slice(authority.root.as_bytes()).unwrap()).unwrap();
+    roots.add(CertificateDer::from_pem_slice(authority().root.as_bytes()).unwrap()).unwrap();
     let builder = ClientConfig::builder_with_provider(Arc::new(provider));
     let builder = builder.with_protocol_versions(&[if is_old { &TLS12 } else { &TLS13 }]).unwrap();
     let config = builder.with_root_certificates(roots);
-    let (chain, key) = &authority.signed[2];
+    let Some((chain, key)) = own else { return Arc::new(config.with_no_client_auth()) };
     let chain = CertificateDer::pem_slice_iter(chain.as_bytes()).map(Result::unwrap).collect();
-    let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
-    Arc::new(if own { config.with_client_auth_cert(chain, key).unwrap() } else { config.with_no_client_auth() })
+    Arc::new(config.with_client_auth_cert(chain, PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap()).unwrap())
 }
 
 /// The files for a server with two sites.

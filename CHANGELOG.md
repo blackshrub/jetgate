@@ -37,6 +37,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Limits for failed logins:** `limit ... for 401` did not hold back `GET` requests that were sent at the same time. A client could have
   several hundred passwords checked at once before the limit refused it. Each password now takes one of the permitted attempts first. See
   [Brute-force protection](docs/access.md#brute-force-protection).
+- **Client certificates:** a client that resumed an earlier TLS session kept its access after its certificate had expired. The session now
+  [ends with the certificate](docs/certificates.md#client-certificates), and a connection that is open at this time is closed after the
+  next response.
 - **gRPC:** fields that a client sent after the body of a call went on to the application. Applications with the library for Go close the
   connection in that case, which ended up to 100 running calls of other clients. jetgate no longer passes these fields on, because
   [gRPC](docs/applications.md#grpc) does not define any for requests.

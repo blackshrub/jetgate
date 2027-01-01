@@ -3,7 +3,7 @@
 //! All workers and all sites have the same ones, so a visitor can resume anywhere. Every six hours a new key is made from the one
 //! before, and there is no way back: with all that a server holds now, nobody opens what it has sealed yesterday. A server that takes
 //! over from another one gets its seed, and both make the same keys from then on.
-use crate::certificate::time_of;
+use crate::certificate::{expiry, time_of};
 use crate::sites::{Clients, Rules};
 use aws_lc_rs::{
     aead::{AES_256_GCM_SIV, Aad, NONCE_LEN, Nonce, RandomizedNonceKey},
@@ -139,6 +139,33 @@ struct Tickets {
     whose: [u8; 32],
     /// When the first of these lists ends. From then on everybody is checked anew.
     until: Option<SystemTime>,
+    /// Whether they ask for certificates at all.
+    asks: bool,
+}
+
+/// What follows a length in so many bytes, and the rest.
+fn sized<const DIGITS: usize>(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (length, rest) = bytes.split_first_chunk::<DIGITS>()?;
+    rest.split_at_checked(length.iter().fold(0, |length, &digit| length << 8 | usize::from(digit)))
+}
+
+/// The last second in which all certificates are valid that the visitor has shown, from what rustls writes into a ticket
+/// (`ServerSessionValue`). Nothing if it cannot be read. Such a visitor is checked anew, which is slower but never wrong.
+fn valid_until(text: &[u8]) -> Option<u64> {
+    let rest = match text.split_first()? {
+        (1, named) => sized::<1>(named)?.1,
+        (_, rest) => rest,
+    };
+    // Version and cipher, then the secret, and whether that belongs to the whole handshake.
+    let (_, rest) = sized::<1>(rest.get(4..)?)?;
+    let [_, has_shown, rest @ ..] = rest else { return None };
+    let mut shown = if *has_shown == 0 { &[][..] } else { sized::<3>(rest)?.0 };
+    let mut until = u64::MAX;
+    while !shown.is_empty() {
+        let (certificate, others) = sized::<3>(shown)?;
+        (until, shown) = (until.min(expiry(certificate)?), others);
+    }
+    Some(until)
 }
 
 impl ProducesTickets for Tickets {
@@ -158,7 +185,10 @@ impl ProducesTickets for Tickets {
         if self.until.is_some_and(|until| SystemTime::now() >= until) {
             return None;
         }
-        with_keys(|keys| keys.open(&self.whose, ticket)).flatten()
+        let text = with_keys(|keys| keys.open(&self.whose, ticket)).flatten()?;
+        // rustls looks at a certificate only when it is shown, and each ticket leads to a new one.
+        let now = || SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|now| now.as_secs());
+        (!self.asks || valid_until(&text)? >= now()?).then_some(text)
     }
 }
 
@@ -197,7 +227,7 @@ pub(crate) fn ticketer(rules: &Rules) -> Option<impl ProducesTickets + use<>> {
         all.update(part);
     }
     let until = time_of(&rules.revoked).map(|(_, end)| UNIX_EPOCH + Duration::from_secs(end));
-    Some(Tickets { whose: all.finish().as_ref().try_into().ok()?, until })
+    Some(Tickets { whose: all.finish().as_ref().try_into().ok()?, until, asks: kind != 0 })
 }
 
 #[cfg(test)]
@@ -208,7 +238,7 @@ mod tests {
 
     #[test]
     fn a_ticket_ends_with_the_list_of_revoked_certificates() {
-        let tickets = |until| Tickets { whose: [1; 32], until: Some(until) };
+        let tickets = |until| Tickets { whose: [1; 32], until: Some(until), asks: false };
         let ticket = tickets(UNIX_EPOCH).encrypt(b"who").unwrap();
         assert_eq!(tickets(SystemTime::now() + Duration::from_secs(99)).decrypt(&ticket).as_deref(), Some(&b"who"[..]));
         assert_eq!(tickets(SystemTime::now()).decrypt(&ticket), None);

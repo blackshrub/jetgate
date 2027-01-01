@@ -2,6 +2,7 @@
 use crate::{
     certificates::{Stamp, Troubles, stamp},
     clock,
+    runtime::here,
     setup::blocks,
 };
 use certificates::Answers;
@@ -391,6 +392,11 @@ impl Port {
 }
 
 impl Secure {
+    /// Whether the certificate that the visitor has shown has ended since. Nobody who comes now gets in with it.
+    pub fn has_ended(&self) -> bool {
+        self.identity.as_ref().and_then(|shown| shown.until).is_some_and(|until| here().second() > until)
+    }
+
     /// The same for a visitor who speaks HTTP/3, which always has the newest TLS and asks nobody for a certificate.
     pub fn with_quic(found: Found, port: &Port) -> Self {
         Self {

@@ -182,7 +182,7 @@ fn read(path: &Path) -> Result<Vec<u8>, Problem> {
 }
 
 /// The end of the validity, read straight from the DER of a certificate.
-fn expiry(certificate: &[u8]) -> Option<u64> {
+pub(crate) fn expiry(certificate: &[u8]) -> Option<u64> {
     let (_, certificate, _) = element(certificate)?;
     let (_, mut fields, _) = element(certificate)?;
     // An optional version, then serial number, algorithm and issuer come before the validity.

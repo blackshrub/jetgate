@@ -6,7 +6,11 @@ use common::{
     origin::{Origin, check_stays, reply, shop, target},
     *,
 };
-use rustls::{ClientConfig, ClientConnection, StreamOwned, crypto::aws_lc_rs::kx_group, pki_types::ServerName};
+use rustls::{
+    ClientConfig, ClientConnection, StreamOwned,
+    crypto::aws_lc_rs::{self, kx_group},
+    pki_types::ServerName,
+};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -15,7 +19,7 @@ use std::{
     process::Command,
     sync::Arc,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 type Stream = BufReader<StreamOwned<ClientConnection, TcpStream>>;
@@ -219,6 +223,54 @@ fn a_new_list_of_revoked_certificates_needs_no_reload() {
     assert!(ask().is_err());
     let (is_done, said) = server.say("reload");
     assert!(!is_done && said.contains("There is no list of revoked certificates in the file "), "{said}");
+}
+
+#[test]
+fn a_certificate_of_a_visitor_lets_nobody_in_after_its_end() {
+    let server = start("respond 200 a", "client-certificates root.pem\n respond 200 \"{tls.client.name}{tls.resumed}\"", &[]);
+    let second = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let get = |stream: &mut Stream| {
+        stream.get_mut().write_all(b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n").unwrap();
+        answer(stream)
+    };
+    for is_old in [false, true] {
+        // A busy machine may need longer for two visits than the certificate is good.
+        let (own, mut open, end) = [3, 20, 90]
+            .into_iter()
+            .find_map(|seconds| {
+                let begin = second();
+                let shown = signed_for(&["visitor"], -60, seconds);
+                let end = second() + seconds as u64;
+                let own = client_showing(aws_lc_rs::default_provider(), is_old, Some(&shown));
+                let said = ["CN=visitor.", "CN=visitorr"].map(|wanted| {
+                    let mut stream = visit(&server, "other.test", &own);
+                    let sent = stream.get_mut().write_all(b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n");
+                    sent.is_ok().then(|| (answer(&mut stream), wanted, stream))
+                });
+                if second() > begin + seconds as u64 {
+                    return None;
+                }
+                let [_, last] = said.map(|visit| {
+                    let ((status, head, body), wanted, stream) = visit.unwrap();
+                    assert_eq!((status, &*String::from_utf8(body).unwrap()), (200, wanted));
+                    assert!(!head.to_lowercase().contains("connection: close"), "{head}");
+                    stream
+                });
+                Some((own, last, end))
+            })
+            .unwrap();
+        while second() <= end {
+            thread::sleep(Duration::from_millis(50));
+        }
+        // The visitor has a ticket from before, which does not help.
+        let mut late = visit(&server, "other.test", &own);
+        let sent = late.get_mut().write_all(b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n");
+        assert!(sent.and_then(|()| late.read_line(&mut String::new())).is_err(), "{is_old}");
+        // An open connection gets one more answer at most.
+        let (status, head, _) = get(&mut open);
+        assert!(status == 200 && head.to_lowercase().contains("connection: close"), "{head}");
+        assert_eq!(open.read_to_end(&mut Vec::new()).unwrap(), 0);
+    }
 }
 
 #[test]

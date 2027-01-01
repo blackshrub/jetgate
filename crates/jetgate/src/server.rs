@@ -230,9 +230,11 @@ pub fn is_leaving() -> bool {
     IS_LEAVING.load(Relaxed) || is_ending()
 }
 
-/// Whether a visitor has to leave at once if it waits for nothing, because nobody is served any more where it came in.
+/// Whether a visitor has to leave at once if it waits for nothing, because nobody is served any more where it came in, or because its
+/// certificate has ended.
 pub fn is_over(visitor: &Visitor) -> bool {
-    is_ending() || with_worker(|worker| worker.setup.live.door(visitor).is_none()) == Some(true)
+    let has_ended = visitor.secure.as_ref().is_some_and(|secure| secure.has_ended());
+    is_ending() || has_ended || with_worker(|worker| worker.setup.live.door(visitor).is_none()) == Some(true)
 }
 
 /// Whether this answer should be the last one on a connection.
