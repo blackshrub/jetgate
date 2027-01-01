@@ -668,6 +668,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - [Ports on a container](docs/switching.md#nginx-proxy-manager) published for SCTP no longer appear as TCP ports.
 - When a [container](docs/switching.md#nginx-proxy-manager) publishes the same port for UDP and TCP, moving its configuration
   keeps the TCP listener even if the UDP line comes first.
+- The message about the [page of Nginx Proxy Manager](docs/switching.md#nginx-proxy-manager) now names only its TCP port.
 - [`jetgate try` and `jetgate switch`](docs/switching.md#nginx-proxy-manager) read the sites of Nginx Proxy Manager from its container, compare
   them, and move them with their certificates and passwords. `jetgate switch back` starts the container again. A plain nginx in a container
   moves in the same way.

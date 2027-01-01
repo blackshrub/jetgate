@@ -200,7 +200,9 @@ $ sudo jetgate switch
   renews the certificates of Let's Encrypt from then on. For a certificate through DNS, such as `*.example.com`, tell jetgate your DNS
   service with [one line](certificates.md#certificates-through-dns).
 - **Names without a site get 404** in place of the start page of Nginx Proxy Manager.
-- **The page on port 81 ends with the container.** From then on each site is a short file in `/etc/jetgate/sites`. Edit it and run
+- **The page on port 81 ends with the container.** If the container publishes TCP port 81 as port 8181, the message names
+  port 8181. A UDP port with the same number belongs to another service.
+  From then on each site is a short file in `/etc/jetgate/sites`. Edit it and run
   `sudo jetgate reload`.
 - **Symbolic links in the folders of a container are not followed**, because outside the container they can lead to other files.
 - **Nothing is deleted.** The container and its volumes stay. It is stopped, and Docker no longer starts it by itself. Do not run

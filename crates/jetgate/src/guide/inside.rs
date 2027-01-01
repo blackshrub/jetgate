@@ -204,6 +204,11 @@ impl Container {
         self.image.contains("nginx-proxy-manager") || self.image.contains("nginxproxymanager")
     }
 
+    fn page_of_proxy_manager(&self) -> String {
+        let page = self.ports.iter().find(|port| port.inside == 81 && !port.is_udp);
+        page.map_or_else(String::new, |port| format!(" on port {}", port.outside))
+    }
+
     /// How people call what runs in it.
     pub fn server(&self) -> String {
         match self.process {
@@ -280,8 +285,7 @@ impl Container {
         let (text, places) = nginx::write(&lines);
         put(&main, text.as_bytes())?;
         let places = places.into_iter().map(|at| sources.place(at)).collect();
-        let page = self.ports.iter().find(|port| port.inside == 81);
-        let own_page = is_proxy_manager.then(|| page.map_or_else(String::new, |port| format!(" on port {}", port.outside)));
+        let own_page = is_proxy_manager.then(|| self.page_of_proxy_manager());
         Ok(Files { main, look, to, copied, passwords, lost, by_dns, needs_docker, own_page, places })
     }
 
@@ -1059,6 +1063,15 @@ mod tests {
 "#;
         let (new, ..) = rewritten(&container(ABOUT), text);
         assert!(new.contains("proxy_pass $forward_scheme://$server:$port$request_uri;") && new.contains("set $port 80;"), "{new}");
+    }
+
+    #[test]
+    fn the_page_of_proxy_manager_uses_the_tcp_port() {
+        let udp = r#""81/udp":[{"HostIp":"127.0.0.1","HostPort":"9181"}]"#;
+        let tcp = r#""81/tcp":[{"HostIp":"127.0.0.1","HostPort":"8181"}]"#;
+        let page = |ports: &str| container(&ABOUT.replace(tcp, ports)).page_of_proxy_manager();
+        assert_eq!(page(&format!("{udp},{tcp}")), " on port 8181");
+        assert_eq!(page(udp), "");
     }
 
     #[test]
