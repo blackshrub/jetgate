@@ -25,11 +25,9 @@ pub struct Page {
     form: u64,
     text: Vec<u8>,
     pub stored: Arc<Stored>,
-    /// When it was last asked for.
-    used: AtomicU64,
     /// It was asked for again since it came.
     again: AtomicBool,
-    /// Its place in the order. A hit changes only `used`, and the order is put right when room is needed: so a hit
+    /// Its place in the order. A hit records the last use, and the order is put right when room is needed: so a hit
     /// needs the lock only for reading.
     queued: u64,
     regular: bool,
@@ -98,18 +96,14 @@ impl Page {
         Arc::strong_count(&self.stored) > 1 || Arc::strong_count(&self.stored.body) > 1
     }
 
-    pub fn is_idle(&self, now: u64, idle: u64) -> bool {
-        now.saturating_sub(self.used.load(Relaxed)) > idle
-    }
-
-    /// Writes only what changes: many threads may read the same page.
-    pub fn touch(&self, now: u64) {
-        if self.used.load(Relaxed) < now {
-            self.used.store(now, Relaxed);
+    pub fn touch(&self, now: u64, idle: u64) -> bool {
+        if !self.stored.touch(now, idle) {
+            return false;
         }
         if !self.again.load(Relaxed) {
             self.again.store(true, Relaxed);
         }
+        true
     }
 }
 
@@ -130,8 +124,9 @@ impl Shard {
         page.map_or(Look::Nothing, Look::Page)
     }
 
-    pub fn put(&mut self, new: New, now: u64, gone: &mut Gone) {
+    pub fn put(&mut self, new: New, gone: &mut Gone) {
         let New { id, key, form, stored, regular } = new;
+        let now = stored.last_use();
         // Forms that are told apart by other names cannot be found any more.
         if self.entries.get(&id.0).is_some_and(|entry| entry.key != key || entry.names != form.names) {
             self.forget(id.0, gone);
@@ -140,15 +135,14 @@ impl Shard {
         let regular = regular || old.as_ref().is_some_and(|page| page.regular || page.again.load(Relaxed));
         gone.extend(old.map(|page| page.stored));
         let forms = self.entries.get(&id.0).map(|entry| &entry.pages).filter(|pages| pages.len() >= MOST_FORMS);
-        if let Some(least) = forms.and_then(|pages| pages.iter().min_by_key(|page| page.used.load(Relaxed))).map(|page| page.form) {
+        if let Some(least) = forms.and_then(|pages| pages.iter().min_by_key(|page| page.stored.last_use())).map(|page| page.form) {
             gone.extend(self.take((id.0, least)).map(|page| page.stored));
         }
         self.order[usize::from(regular)].insert((now, id.0, id.1));
         if !regular {
             self.budget.newcomers.fetch_add(stored.bytes(), Relaxed);
         }
-        let (used, again) = (AtomicU64::new(now), AtomicBool::new(false));
-        let page = Page { form: id.1, text: form.text, stored, used, again, queued: now, regular };
+        let page = Page { form: id.1, text: form.text, stored, again: AtomicBool::new(false), queued: now, regular };
         let empty = || Entry { key, names: form.names, pages: Vec::with_capacity(1) };
         self.entries.entry(id.0).or_insert_with(empty).pages.push(page);
         self.pages += 1;
@@ -193,14 +187,14 @@ impl Shard {
 
     pub fn list(&self, out: &mut Vec<(u64, PageId)>) {
         let all = self.entries.iter().flat_map(|(number, entry)| entry.pages.iter().map(|page| (*number, page)));
-        out.extend(all.map(|(number, page)| (page.used.load(Relaxed), PageId((number, page.form)))));
+        out.extend(all.map(|(number, page)| (page.stored.last_use(), PageId((number, page.form)))));
     }
 
     pub fn leaving(&self, id: Id) -> Option<Leaving> {
         let entry = self.entries.get(&id.0)?;
         let page = entry.pages.iter().find(|page| page.form == id.1)?;
         let form = Form { names: entry.names.clone(), text: page.text.clone(), number: page.form };
-        let (used, regular) = (page.used.load(Relaxed), page.regular || page.again.load(Relaxed));
+        let (used, regular) = (page.stored.last_use(), page.regular || page.again.load(Relaxed));
         Some(Leaving { id, key: entry.key.clone(), form, stored: page.stored.clone(), used, regular })
     }
 
@@ -242,7 +236,7 @@ impl Shard {
             let Some(&(queued, key, form)) = first else { return Oldest::Nothing };
             let Some(page) = self.page((key, form)) else { return Oldest::Nothing };
             let (busy, stays) = (page.busy(), regular || !page.again.load(Relaxed));
-            let used = if busy { now } else { page.used.load(Relaxed) }.max(queued);
+            let used = if busy { now } else { page.stored.last_use() }.max(queued);
             if used == queued && stays {
                 if !busy {
                     return Oldest::Page(used, (key, form));
@@ -269,7 +263,7 @@ impl Shard {
         for kind in 0..2 {
             for _ in 0..STEPS {
                 let Some(&(_, key, form)) = self.order[kind].first().filter(|place| place.0 < before) else { break };
-                match self.page((key, form)).map(|page| page.used.load(Relaxed)) {
+                match self.page((key, form)).map(|page| page.stored.last_use()) {
                     Some(used) if used >= before => self.requeue((key, form), used),
                     _ => gone.extend(self.take((key, form)).map(|page| page.stored)),
                 }

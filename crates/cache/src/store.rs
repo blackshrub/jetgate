@@ -376,8 +376,7 @@ impl Inner {
         for _ in 0..3 {
             let shard = part.read();
             let names = match shard.look(number, key, form) {
-                Look::Page(page) if page.stored.is_fresh(now) && !page.is_idle(now, self.idle()) => {
-                    page.touch(now);
+                Look::Page(page) if page.stored.is_fresh(now) && page.touch(now, self.idle()) => {
                     let stored = page.stored.clone();
                     drop(shard);
                     self.lane().hits.fetch_add(1, Relaxed);
@@ -464,10 +463,7 @@ impl Errand {
             form = store.form(names.clone(), self.head[..].into());
         }
         let old = match shard.look(self.number, &self.key, &form) {
-            Look::Page(page) if !page.is_idle(now, store.idle()) => {
-                page.touch(now);
-                Some(page.stored.clone())
-            }
+            Look::Page(page) if page.touch(now, store.idle()) => Some(page.stored.clone()),
             _ => None,
         };
         if let Some(page) = old.as_ref().filter(|page| how != How::New && page.is_fresh(now)) {

@@ -90,12 +90,31 @@ fn add<'a>(text: &mut Vec<u8>, name: &[u8], items: impl Iterator<Item = &'a [u8]
     if !name.starts_with(b"accept") {
         return items.for_each(|item| text.extend(item.iter().chain(b",")));
     }
-    let mut items: Vec<_> = items.collect();
-    if name == b"accept-encoding" {
-        items.sort_by(|one, other| small(one).cmp(small(other)));
-        items.dedup_by(|one, other| small(one).eq(small(other)));
+    if name != b"accept-encoding" {
+        return items.for_each(|item| text.extend(small(item).chain(*b",")));
     }
-    items.into_iter().for_each(|item| text.extend(small(item).chain(*b",")));
+    // Most visitors name only a few codings. Only a longer list needs a separate allocation.
+    let mut few = [&[][..]; 8];
+    let mut items = items;
+    for (i, place) in few.iter_mut().enumerate() {
+        let Some(item) = items.next() else { return codings(text, &mut few[..i]) };
+        *place = item;
+    }
+    if let Some(next) = items.next() {
+        let mut many = Vec::from(few);
+        many.push(next);
+        many.extend(items);
+        codings(text, &mut many);
+    } else {
+        codings(text, &mut few);
+    }
+}
+
+fn codings(text: &mut Vec<u8>, items: &mut [&[u8]]) {
+    items.sort_unstable_by(|one, other| small(one).cmp(small(other)));
+    for group in items.chunk_by(|one, other| small(one).eq(small(other))) {
+        text.extend(small(group[0]).chain(*b","));
+    }
 }
 
 /// In small letters, without spaces.

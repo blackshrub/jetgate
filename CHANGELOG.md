@@ -679,6 +679,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   A reply that arrives after `timeout idle` now stays out of the session even if the worker has yet to close it.
 - Each worker now allocates space for the headers and references to [compressed versions of a cached page](docs/cache.md#default-functions)
   only when it needs them.
+- [Cache idle time](docs/cache.md#time-to-live) now counts hits on every worker. A frequently requested page could leave the cache
+  too early, and a worker could keep serving a page past a short idle timeout.
+- The cache compares short lists in [`Accept-Encoding`](docs/cache.md#which-requests-share-a-response) without a separate
+  allocation for the list. It still accounts for every entry in longer lists.
 - The [disk cache](docs/cache.md#cache-on-disk) now observes limits below 1 MiB and makes room before writing a larger file after a reload.
 - Restarting jetgate keeps [cached pages on disk](docs/cache.md#cache-on-disk) that fit within the size limit.
   Previously, a restart could empty a 1 MiB cache even if it held just one small page.

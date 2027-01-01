@@ -10,8 +10,8 @@ use std::sync::Arc;
 /// So many pages at most, in groups. A page may lie anywhere in the group for its key.
 const SLOTS: usize = 1024;
 const GROUP: usize = 4;
-/// So long nobody looks into the store for a page that is here. It has to know now and then that the page is still in use.
-const TRUST: u64 = 1000;
+/// How recently a page must have been requested to earn a slot or keep it.
+const RECENT: u64 = 1000;
 /// A page that finds no room gets that of another one when it was asked for so often and the other not once meanwhile.
 const OFTEN: u32 = 8;
 
@@ -24,9 +24,8 @@ pub struct Held<T> {
     text: Vec<u8>,
     /// How the one said it who brought it here.
     words: Box<[Option<Box<[u8]>>]>,
-    /// The state of its part of the store when it was found there, and the time.
+    /// The state of its part of the store when it was found there, and its last use on this thread.
     changes: Cell<u64>,
-    looked: Cell<u64>,
     used: Cell<u64>,
 }
 
@@ -90,6 +89,7 @@ impl<T: Default> Near<T> {
         if let Some(at) = at
             && let Slot::Held(_, held) = &self.slots.borrow()[group + at]
             && held.is_good(ask, changes, now)
+            && (held.used.get() == now || held.page.touch(now, store.0.idle()))
         {
             held.used.set(now);
             store.count_hit();
@@ -103,12 +103,12 @@ impl<T: Default> Near<T> {
         if let Some(Slot::Held(_, held)) = at.map(|at| &slots[at])
             && Arc::ptr_eq(&held.page, &page)
         {
-            [&held.looked, &held.used].iter().for_each(|time| time.set(now));
+            held.used.set(now);
             held.changes.set(changes);
             return Look::Near(held.clone());
         }
         // What is here takes room in the store for as long as it is here, so once is not enough.
-        let is_wanted = slots.iter().any(|slot| slot.is_of(number) && now.saturating_sub(slot.time()) < TRUST);
+        let is_wanted = slots.iter().any(|slot| slot.is_of(number) && now.saturating_sub(slot.time()) < RECENT);
         // Its own place, or else that of the one that was not asked for the longest.
         let place = |slot: &Slot<T>| (!matches!(slot, Slot::Seen(whose, _) if *whose == number), slot.time());
         let free = || (0..GROUP).filter(|at| slots[*at].is_free(now)).min_by_key(|at| place(&slots[*at]));
@@ -128,8 +128,8 @@ impl<T: Default> Near<T> {
         let words = names.into_iter().flat_map(|names| vary::words(names, ask.head.for_names(names)));
         let words = words.map(|word| word.map(Into::into)).collect();
         let key = ask.key.into();
-        let (changes, looked, used) = (changes.into(), now.into(), now.into());
-        let held = Rc::new(Held { page, more: T::default(), key, text, words, changes, looked, used });
+        let (changes, used) = (changes.into(), now.into());
+        let held = Rc::new(Held { page, more: T::default(), key, text, words, changes, used });
         *slot = Slot::Held(number, held.clone());
         Look::Near(held)
     }
@@ -139,7 +139,7 @@ impl<T: Default> Near<T> {
         let mut is_empty = true;
         for slot in self.slots.borrow_mut().iter_mut() {
             match slot {
-                Slot::Held(_, held) if now.saturating_sub(held.used.get()) < 2 * TRUST => is_empty = false,
+                Slot::Held(_, held) if now.saturating_sub(held.used.get()) < 2 * RECENT => is_empty = false,
                 Slot::Empty => {}
                 _ => *slot = Slot::Empty,
             }
@@ -151,7 +151,7 @@ impl<T: Default> Near<T> {
 impl Rival {
     /// Notes that a page found no room. Returns since when that was so, once it was often enough.
     fn count(&mut self, number: u64, now: u64) -> Option<u64> {
-        if self.number != number || self.asked == OFTEN || now.saturating_sub(self.since) >= TRUST {
+        if self.number != number || self.asked == OFTEN || now.saturating_sub(self.since) >= RECENT {
             *self = Self { number, asked: 0, since: now };
         }
         self.asked += 1;
@@ -174,7 +174,7 @@ impl<T> Slot<T> {
 
     /// Another page may take its place.
     fn is_free(&self, now: u64) -> bool {
-        !matches!(self, Self::Held(..)) || now.saturating_sub(self.time()) >= TRUST
+        !matches!(self, Self::Held(..)) || now.saturating_sub(self.time()) >= RECENT
     }
 }
 
@@ -189,9 +189,6 @@ impl<T> Held<T> {
 
     /// The store would say the same.
     fn is_good(&self, ask: &Ask, changes: u64, now: u64) -> bool {
-        self.changes.get() == changes
-            && now.saturating_sub(self.looked.get()) < TRUST
-            && self.page.is_fresh(now)
-            && !(ask.settings.obey_visitor && rules::wants_new(ask.head.sent))
+        self.changes.get() == changes && self.page.is_fresh(now) && !(ask.settings.obey_visitor && rules::wants_new(ask.head.sent))
     }
 }

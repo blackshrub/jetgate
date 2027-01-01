@@ -3,11 +3,16 @@ use crate::room::Room;
 use crate::rules::{self, Life};
 use crate::vary::{self, Form};
 use crate::{Forms, Settings, Stale, heads};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 /// A kept answer. Whoever sends it holds the `Arc` until the last byte is out: only then its memory is free again.
+// Keep the last use, arrival and freshness together. A hit needs all three.
+#[repr(C)]
 #[derive(Debug)]
 pub struct Stored {
+    /// The last request on any worker. A renewal can share the body, but has its own time.
+    used: AtomicU64,
     pub(crate) front: Front,
     pub(crate) body: Arc<Body>,
     /// None: it is not in the store, only the caller has it.
@@ -15,15 +20,16 @@ pub struct Stored {
 }
 
 /// All but the body.
+#[repr(C)]
 #[derive(Debug, Clone)]
 pub(crate) struct Front {
+    came: u64,
+    life: Life,
+    /// Seconds it had spent in other caches before it came here.
+    older: u64,
     status: u16,
     head: Vec<u8>,
     names: Option<Arc<[u8]>>,
-    came: u64,
-    /// Seconds it had spent in other caches before it came here.
-    older: u64,
-    life: Life,
     /// `X-Accel-Expires` is for us and not for visitors, but the next renewal needs it.
     accel: Option<Box<[u8]>>,
 }
@@ -41,6 +47,27 @@ pub(crate) struct Body {
 pub const IN_PARTS: u16 = 206;
 
 impl Stored {
+    pub(crate) fn new(front: Front, body: Arc<Body>, room: Option<Room>, used: u64) -> Self {
+        Self { front, body, room, used: used.into() }
+    }
+
+    pub(crate) fn last_use(&self) -> u64 {
+        self.used.load(Relaxed)
+    }
+
+    /// Leave an idle page alone. Repeated hits in the same millisecond need only a read.
+    #[inline]
+    pub(crate) fn touch(&self, now: u64, idle: u64) -> bool {
+        let used = self.last_use();
+        if now.saturating_sub(used) > idle {
+            return false;
+        }
+        if now > used {
+            self.used.fetch_max(now, Relaxed);
+        }
+        true
+    }
+
     pub fn status(&self) -> u16 {
         self.front.status()
     }

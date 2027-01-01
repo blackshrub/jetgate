@@ -233,7 +233,7 @@ impl Arrived {
         let (room, body_room) = (store.make_room(head, now), store.make_room(body, now));
         let is_kept = room.is_some() && body_room.is_some();
         let body = Body { pieces, length, room: body_room.filter(|_| is_kept), forms: OnceLock::new() };
-        Some((Stored { front, body: Arc::new(body), room: room.filter(|_| is_kept) }, form))
+        Some((Stored::new(front, Arc::new(body), room.filter(|_| is_kept), now), form))
     }
 }
 
@@ -273,7 +273,7 @@ impl Store {
         let body = length + PIECE * pieces.len() as u64;
         let (Some(room), Some(body_room)) = (inner.budget.take(head), inner.budget.take(body)) else { return false };
         let body = Body { pieces, length, room: Some(body_room), forms: OnceLock::new() };
-        let stored = Stored { front, body: Arc::new(body), room: Some(room) };
+        let stored = Stored::new(front, Arc::new(body), Some(room), used.min(now));
         for (which, bytes) in forms {
             if let Some(room) = inner.budget.take(bytes.len() as u64 + crate::FORMS) {
                 stored.forms().add(which, bytes, room);
@@ -286,7 +286,7 @@ impl Store {
             return false;
         }
         let listener = inner.listener(&key, &form, stored.came());
-        shard.put(New { id, key, form, stored: Arc::new(stored), regular }, used.min(now), &mut gone);
+        shard.put(New { id, key, form, stored: Arc::new(stored), regular }, &mut gone);
         drop(shard);
         inner.tell_page(PageId(id), listener);
         true

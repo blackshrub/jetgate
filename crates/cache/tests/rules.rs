@@ -209,6 +209,20 @@ fn old_pages_when_the_application_fails() {
 }
 
 #[test]
+fn a_long_list_of_codings_names_the_same_form() {
+    let site = Site::new(1 << 20, |_| ());
+    let answer = format!("Vary: Accept-Encoding\r\n{MINUTE}");
+    let short = "Accept-Encoding: br, deflate, gzip, zstd\r\n";
+    site.put("/", short, &answer, b"same", NOW).unwrap();
+    for copies in [2, 3, 10] {
+        let more = "Accept-Encoding: ZSTD, gzip, BR, deflate\r\n".repeat(copies);
+        assert_eq!(kind(&site.ask("/", &more, NOW)), "fresh");
+        let other = more + "Accept-Encoding: identity\r\n";
+        assert_eq!(kind(&site.ask("/", &other, NOW)), "fetch");
+    }
+}
+
+#[test]
 fn a_page_has_a_form_for_each_kind_of_request() {
     let site = Site::new(1 << 20, |_| ());
     let answer = format!("Vary: Accept-Encoding, Cookie\r\nvary: accept-encoding\r\n{MINUTE}");

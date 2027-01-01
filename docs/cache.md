@@ -41,6 +41,10 @@ For example, if only gzip is stored and the client accepts gzip and Zstandard, b
 
 ## Time to live
 
+A hit on any worker resets the `idle` timer for that response. For example, with `cache-store pictures 1GB idle 1m`,
+an image requested every 40 seconds stays in use even when different workers answer.
+The response still expires at its original freshness limit.
+
 To determine how long a response stays fresh, jetgate uses the first available setting in this list.
 
 1. `X-Accel-Expires` from the application server
@@ -92,6 +96,8 @@ do not change the page. If the application responds differently to such a value,
 
 - The application sends `Vary` with the name of the header. The cache then stores one copy for each value of the header that the application
   has received, also if jetgate has set it. Different spellings of `Accept-Encoding` do not create additional copies.
+  For example, `gzip, br` and `BR, gzip, gzip` share a copy. The cache can compare lists of up to eight entries
+  without allocating a separate array for the list. Longer lists work the same way.
 - The key contains the value: `cache-key {host}{uri}{cookie.theme}`. jetgate notes how long each value is, so the page `/` for the theme
   `login` is never delivered as `/login`.
 

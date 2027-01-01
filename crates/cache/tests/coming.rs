@@ -156,6 +156,34 @@ fn a_fill_knows_whether_it_is_worth_the_effort() {
 }
 
 #[test]
+fn a_hit_on_any_thread_keeps_the_page_in_use() {
+    let store = cache::Store::new(1 << 20, std::time::Duration::from_millis(500));
+    let site = Site::with(store, |_| ());
+    let ask = Ask { method: "GET", key: b"/", head: b""[..].into(), settings: &site.settings };
+    site.put("/", "", MINUTE, b"one", NOW).unwrap();
+    let (one, two) = (Near::<()>::default(), Near::<()>::default());
+    for near in [&one, &two] {
+        assert!(matches!(near.find(&site.store, &ask, NOW), Look::Far(Found::Fresh(_))));
+        assert!(matches!(near.find(&site.store, &ask, NOW), Look::Near(_)));
+    }
+    assert!(matches!(one.find(&site.store, &ask, NOW + 500), Look::Near(_)));
+    let pages = site.store.list();
+    assert!(matches!(pages.as_slice(), [(time, _)] if *time == NOW + 500));
+    site.store.sweep(NOW + 501);
+    assert_eq!(site.store.list(), pages);
+    assert!(matches!(two.find(&site.store, &ask, NOW + 900), Look::Near(_)));
+    assert_eq!(kind(&site.ask("/", "", NOW + 1400)), "fresh");
+    assert!(matches!(one.find(&site.store, &ask, NOW + 1901), Look::Far(Found::Fetch(_))));
+    site.store.sweep(NOW + 1901);
+    assert!(site.store.list().is_empty());
+    site.put("/", "", MINUTE, b"two", NOW + 2000).unwrap();
+    let two = Near::<()>::default();
+    assert!(matches!(two.find(&site.store, &ask, NOW + 2000), Look::Far(Found::Fresh(_))));
+    assert!(matches!(two.find(&site.store, &ask, NOW + 2000), Look::Near(_)));
+    assert!(matches!(two.find(&site.store, &ask, NOW + 2501), Look::Far(Found::Fetch(_))));
+}
+
+#[test]
 fn a_thread_keeps_what_it_is_asked_for_again() {
     let site = Site::new(1 << 20, |_| ());
     let near = Near::<u8>::default();

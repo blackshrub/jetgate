@@ -91,7 +91,7 @@ impl Fill {
             // Somebody has taken it out in the meantime.
             return Found::Fetch(self);
         }
-        job.show(&stored, form, now);
+        job.show(&stored, form);
         job.old = Some(stored.clone());
         let usable = stored.good_enough(Stale::Updating, &job.errand.settings, now);
         Found::Renew { old: stored, usable, fill: self }
@@ -147,7 +147,7 @@ impl Fill {
         let same =
             job.old.as_ref().map(|old| &old.body).filter(|old| old.room.is_some() && old.length == length && is_same(&old.pieces, &pieces));
         let new = || Arc::new(Body { pieces: tidy(pieces, length), length, room: Some(body), forms: OnceLock::new() });
-        let stored = Arc::new(Stored { front, body: same.cloned().unwrap_or_else(new), room: Some(room) });
+        let stored = Arc::new(Stored::new(front, same.cloned().unwrap_or_else(new), Some(room), now));
         let is_kept = job.keep(stored.clone(), form, now);
         // Whoever has waited for its end finds it in the store now.
         if let Some(growing) = growing {
@@ -169,7 +169,7 @@ impl Fill {
         // A disk read can serve the current request even when its body did not fit in memory.
         let room = if keep && old.body.room.is_some() { errand.store.make_room(bytes, now) } else { None };
         let keep = room.is_some();
-        let stored = Arc::new(Stored { front, body: old.body.clone(), room });
+        let stored = Arc::new(Stored::new(front, old.body.clone(), room, now));
         match self.job.take_if(|_| keep) {
             Some(job) => _ = job.keep(stored.clone(), form, now),
             None => self.end(End::NotKept),
@@ -317,7 +317,7 @@ impl Job {
         let stopped = shard.stop_for((number, asked));
         shard.note(number, now, errand.store.idle()).alone = false;
         let (form_number, listener) = (form.number, errand.store.listener(&errand.key, &form, stored.came()));
-        shard.put(New { id: (number, form_number), key: errand.key, form, stored, regular: self.regular }, now, &mut gone);
+        shard.put(New { id: (number, form_number), key: errand.key, form, stored, regular: self.regular }, &mut gone);
         drop(shard);
         stopped.iter().for_each(|fetching| fetching.finish(End::Kept));
         errand.store.tell_page(PageId((number, form_number)), listener);
@@ -325,13 +325,13 @@ impl Job {
     }
 
     /// Puts an old page into the store, while this fetch goes on.
-    fn show(&self, stored: &Arc<Stored>, form: Form, now: u64) {
+    fn show(&self, stored: &Arc<Stored>, form: Form) {
         let (errand, number) = (&self.errand, self.place.0);
         let mut gone = Vec::new();
         let mut shard = errand.store.part(number).write();
         if stored.room.is_some() && shard.fetching.contains_key(&self.place) {
             let id = (number, form.number);
-            shard.put(New { id, key: errand.key.clone(), form, stored: stored.clone(), regular: self.regular }, now, &mut gone);
+            shard.put(New { id, key: errand.key.clone(), form, stored: stored.clone(), regular: self.regular }, &mut gone);
         }
     }
 
