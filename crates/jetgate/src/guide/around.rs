@@ -155,14 +155,14 @@ fn name(process: u32) -> String {
     fs::read_to_string(format!("/proc/{process}/comm")).unwrap_or_default().trim().to_owned()
 }
 
-/// Those that may be applications with pages, one for each port.
+/// Those that may be applications with pages, one for each address and port.
 pub fn applications(all: &[Listener]) -> Vec<&Listener> {
     let is_other = |one: &Listener| {
         let is_known = OTHERS.iter().any(|name| one.program == *name || (one.program.len() == 15 && name.starts_with(&one.program)));
         is_known || one.program.starts_with("php-fpm") || OTHER_PORTS.contains(&one.port) || matches!(one.port, 80 | 443)
     };
     let mut found: Vec<&Listener> = all.iter().filter(|one| !is_other(one)).collect();
-    found.dedup_by_key(|one| one.port);
+    found.dedup_by_key(|one| one.destination());
     found
 }
 

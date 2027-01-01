@@ -206,8 +206,14 @@ fn new_site(screen: &Screen, all: &[Listener], words: &[String], is_agreed: bool
 fn ask_what(screen: &Screen, all: &[Listener], name: Option<&str>) -> What {
     let found = around::applications(all);
     let found = &found[..found.len().min(8)];
-    let mut choices: Vec<Choice> =
-        found.iter().map(|one| Choice { what: format!("The application on port {}", one.port), more: around::place(one) }).collect();
+    let mut choices: Vec<Choice> = found
+        .iter()
+        .map(|one| {
+            let shared = found.iter().filter(|other| other.port == one.port).nth(1).is_some();
+            let what = if shared { one.destination().to_string() } else { format!("Port {}", one.port) };
+            Choice { what, more: around::place(one) }
+        })
+        .collect();
     choices.push(Choice { what: "A folder".to_owned(), more: "pages, a finished front end, or PHP like WordPress and Laravel".to_owned() });
     choices.push(Choice { what: "Another application".to_owned(), more: "a port, or an address like 10.0.0.5:8080".to_owned() });
     let at = screen.choose("Shows", "What should it show?", &choices);
@@ -252,14 +258,35 @@ fn site_name(word: &str) -> Result<(Option<String>, String), String> {
     Ok((Some(bare.clone()), bare))
 }
 
+/// The address after an application protocol, and its usual port.
+fn application_address(word: &str) -> Option<(&str, u16)> {
+    let (scheme, address) = word.split_once("://")?;
+    let port = match scheme {
+        "http" | "h2c" | "grpc" => 80,
+        "https" | "h2" | "grpcs" => 443,
+        _ => return None,
+    };
+    Some((address, port))
+}
+
 /// What a port, an address or a folder stands for.
 fn content(word: &str) -> Result<(What, String), String> {
     let app = |address: String| Ok((What::App(address.clone()), format!("the application at {address}")));
     if let Ok(port) = word.trim_start_matches(':').parse::<u16>() {
         return if port == 0 { Err("A port is a number from 1 to 65535.".to_owned()) } else { app(format!("127.0.0.1:{port}")) };
     }
-    if ["http://", "https://", "h2c://", "unix:"].iter().any(|start| word.starts_with(start)) && !word.contains(char::is_whitespace) {
-        return app(word.trim_end_matches('/').to_owned());
+    if !word.contains(char::is_whitespace) {
+        if let Some((address, _)) = application_address(word) {
+            // A final slash in a path is part of the replacement prefix.
+            return app(if address.split_once('/').is_some_and(|(_, path)| path.is_empty()) {
+                word.trim_end_matches('/').to_owned()
+            } else {
+                word.to_owned()
+            });
+        }
+        if word.starts_with("unix:") {
+            return app(word.trim_end_matches('/').to_owned());
+        }
     }
     let is_path = word.starts_with(['/', '.', '~']) || Path::new(word).is_dir();
     if !is_path {
@@ -328,14 +355,18 @@ fn advice() -> String {
 
 /// Whether somebody takes a connection there.
 fn answers(address: &str) -> bool {
-    let bare = ["http://", "https://", "h2c://"].iter().find_map(|start| address.strip_prefix(start)).unwrap_or(address);
-    if let Some(path) = address.strip_prefix("unix:") {
+    let (bare, port) = application_address(address).unwrap_or((address, 80));
+    if let Some(path) = bare.strip_prefix("unix:") {
         return std::os::unix::net::UnixStream::connect(path).is_ok();
     }
     let bare = bare.split('/').next().unwrap_or(bare);
-    let whole =
-        if bare.contains(':') { bare.to_owned() } else { format!("{bare}:{}", if address.starts_with("https") { 443 } else { 80 }) };
-    let all = whole.to_socket_addrs().into_iter().flatten();
+    let all = if bare.contains(':') && !bare.ends_with(']') {
+        bare.to_socket_addrs()
+    } else {
+        (bare.trim_start_matches('[').trim_end_matches(']'), port).to_socket_addrs()
+    }
+    .into_iter()
+    .flatten();
     all.into_iter().any(|address| TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok())
 }
 
@@ -623,6 +654,18 @@ mod tests {
     }
 
     #[test]
+    fn applications_on_the_same_port_can_have_different_addresses() {
+        let all = ["127.0.0.1", "127.0.0.2", "::"].map(|ip| Listener {
+            address: ip.parse().unwrap(),
+            port: 3000,
+            process: 1,
+            program: "node".into(),
+        });
+        let addresses: Vec<_> = around::applications(&all).iter().map(|one| one.destination().to_string()).collect();
+        assert_eq!(addresses, ["127.0.0.1:3000", "127.0.0.2:3000", "[::1]:3000"]);
+    }
+
+    #[test]
     fn what_a_site_shows_needs_one_word() {
         let what = |word: &str| content(word).map(|(what, _)| what);
         for (word, address) in [
@@ -630,6 +673,7 @@ mod tests {
             (":3000", "127.0.0.1:3000"),
             ("app:8080", "app:8080"),
             ("http://10.0.0.5:80/", "http://10.0.0.5:80"),
+            ("https://orders.example.com/api/", "https://orders.example.com/api/"),
         ] {
             assert_eq!(what(word), Ok(What::App(address.to_owned())), "{word}");
         }
@@ -643,6 +687,20 @@ mod tests {
             what: what(folder.to_str().unwrap()).unwrap(),
         };
         assert!(site.text().contains(&format!("example.com, www.example.com {{\n  files \"{}\"\n}}", folder.display())), "{}", site.text());
+    }
+
+    #[test]
+    fn setup_checks_the_application_at_the_address_it_writes() {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        for (scheme, port) in [("http", 80), ("https", 443), ("h2c", 80), ("h2", 443), ("grpc", 80), ("grpcs", 443)] {
+            let address = format!("{scheme}://{}", socket.local_addr().unwrap());
+            assert_eq!(application_address(&format!("{scheme}://shop.example.com")), Some(("shop.example.com", port)));
+            let (what, _) = content(&address).unwrap();
+            assert_eq!(what, What::App(address.clone()));
+            assert!(answers(&address), "{address}");
+            let text = Site { name: None, other: None, what }.text();
+            assert!(config::report::check_text("site.conf", text, "").is_fine(), "{address}");
+        }
     }
 
     /// Every file that it can write is one that jetgate reads.

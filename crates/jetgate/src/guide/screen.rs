@@ -68,6 +68,13 @@ pub struct Choice {
     pub more: String,
 }
 
+/// The picker reads one digit at a time and needs one line for each choice.
+/// A numbered list can show longer labels in full and accept a number like 10.
+fn can_pick(all: &[Choice], columns: usize, rows: usize) -> bool {
+    let room = columns.saturating_sub(5);
+    all.len() < 10 && all.len() < rows && all.iter().all(|one| one.what.width() <= room)
+}
+
 /// A line of a list in which somebody ticks what they want.
 pub struct Row {
     pub what: String,
@@ -308,7 +315,10 @@ impl Screen {
     /// Lets somebody choose one of these, and returns its place.
     pub fn choose(&self, name: &str, question: &str, all: &[Choice]) -> usize {
         self.question(question);
-        let raw = self.keys.as_ref().filter(|_| self.is_able).and_then(|keys| Some((Raw::new(keys).ok()?, keys)));
+        let (width, height) = self.size();
+        let left = height.saturating_sub(self.rows(question, 4));
+        let raw =
+            self.keys.as_ref().filter(|_| self.is_able && can_pick(all, width, left)).and_then(|keys| Some((Raw::new(keys).ok()?, keys)));
         let chosen = match raw {
             Some((raw, keys)) => {
                 print!("\x1b[?25l");
@@ -477,17 +487,26 @@ impl Screen {
 
     /// The same for a terminal that can only write lines.
     fn number(&self, all: &[Choice]) -> usize {
-        all.iter().enumerate().for_each(|(number, Choice { what, more })| println!("    {}  {what}   {more}", number + 1));
+        let mut rows = 0;
+        for (at, Choice { what, more }) in all.iter().enumerate() {
+            let option = format!("    {}  {what}   {more}", at + 1);
+            println!("{option}");
+            rows += self.rows(&option, 0);
+        }
         loop {
             print!("  {} (1) ", self.signs.here);
             let _ = io::stdout().flush();
-            match self.line().trim() {
-                "" => return 0,
-                word => match word.parse::<usize>() {
-                    Ok(number) if (1..=all.len()).contains(&number) => return number - 1,
-                    _ => println!("    Write a number from 1 to {}.", all.len()),
-                },
+            let line = self.line();
+            rows += self.rows(&line, 8);
+            let word = line.trim();
+            let number = if word.is_empty() { Some(1) } else { word.parse::<usize>().ok() };
+            if let Some(n) = number.filter(|n| (1..=all.len()).contains(n)) {
+                self.forget(rows);
+                return n - 1;
             }
+            let why = format!("    Write a number from 1 to {}.", all.len());
+            println!("{why}");
+            rows += self.rows(&why, 0);
         }
     }
 
@@ -669,6 +688,17 @@ fn key(keys: &mut &File) -> Key {
 mod tests {
     use super::*;
     use std::os::fd::OwnedFd;
+
+    #[test]
+    fn every_choice_keeps_its_whole_number_and_address() {
+        let mut choices: Vec<_> = (1..=10).map(|i| Choice { what: format!("Port {i}"), more: String::new() }).collect();
+        assert!(can_pick(&choices[..9], 80, 10));
+        assert!(!can_pick(&choices[..9], 80, 9));
+        assert!(!can_pick(&choices, 80, 24));
+        choices[0].what = "192.168.10.1:8080".to_owned();
+        assert!(!can_pick(&choices[..1], 20, 24));
+        assert!(can_pick(&choices[..1], 32, 24));
+    }
 
     #[test]
     fn names_and_rows_use_terminal_columns() {

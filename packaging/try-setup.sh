@@ -41,7 +41,7 @@ COMMON
 cat >"$work/ask" <<'CASE'
 app 3000
 ask 'domain=>https://Shop.example.com/\r' 'show?=>\r' 'ahead=>\r' -- jetgate setup >/said
-has /said 'The application on port 3000' 'app 127.0.0.1:3000' 'add an A record' 'https://shop.example.com is ready as soon as'
+has /said 'Port 3000' 'app 127.0.0.1:3000' 'add an A record' 'https://shop.example.com is ready as soon as'
 is "$(page shop.example.com)" app
 is "$(systemctl is-active jetgate) $(systemctl is-enabled jetgate)" 'active enabled'
 ask 'domain=>shop\r' 'is no domain=>blog.example.com\r' 'show?=>\x1b[B\r' 'files=>\r' 'ahead=>\r' -- jetgate setup >/said

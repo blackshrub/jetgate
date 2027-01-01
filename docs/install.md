@@ -13,9 +13,9 @@ The script installs the package for your Linux distribution and starts an intera
     For example shop.example.com. Press Enter to go without one: the site then answers on the address of this server.
   › shop.example.com
   ? What should it show?
-  › The application on port 3000   node
-    A folder                       pages, a finished front end, or PHP like WordPress and Laravel
-    Another application            a port, or an address like 10.0.0.5:8080
+  › Port 3000             node
+    A folder              pages, a finished front end, or PHP like WordPress and Laravel
+    Another application   a port, or an address like 10.0.0.5:8080
 
   Write /etc/jetgate/sites/shop.example.com.conf
 
@@ -40,7 +40,16 @@ It asks for confirmation before writing anything. To add another site, run `sudo
 
 When you choose an application from the list, `setup` keeps the address it listens on, such as `127.0.0.2:3000`.
 For an application that listens on all IPv4 or all IPv6 addresses, jetgate uses `127.0.0.1` or `[::1]` respectively.
-When comparing a site, `switch` follows the same rule.
+When comparing a site, `switch` follows the same rule. `setup` lists up to eight applications. If two of them
+listen on the same port, the menu shows both addresses. To enter a different address, include the port. A port alone
+such as `3000` means `127.0.0.1:3000`.
+
+If the choices do not fit on the screen or there are ten or more, `setup` shows a numbered list. Type a number and press Enter.
+For example, when the list shows eight applications, type `10` for **Another application**.
+
+Under **Another application**, you can also enter an [HTTP/2](applications.md#applications-over-http2) address such as
+`h2://app.example.com` or `h2c://127.0.0.1:8080`, or a [gRPC](applications.md#grpc) address with `grpc://` or `grpcs://`.
+If the address includes a path, `setup` keeps its final slash.
 
 Both `setup` and `switch` check that jetgate reads every new site file. If a file is left out, the command undoes its changes.
 For example, if `/etc/jetgate/jetgate.conf` loads only `sites/shop.conf`, replace that line with `include sites/*.conf` and try again.
