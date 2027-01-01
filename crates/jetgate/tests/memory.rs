@@ -5,7 +5,7 @@ use common::{forms::noise, origin::*, *};
 use std::{
     io::{Read, Write},
     net::TcpStream,
-    os::fd::AsRawFd,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -27,6 +27,34 @@ fn start(memory: &str, lines: &str) -> (Origin, Server) {
     let site = format!("listen 127.0.0.1:0\n{lines}\n/file files www\napp http://{}", origin.address);
     let server = Server::with(&format!("workers 1\n{memory}\nexample.org {{\n{site}\n}}"), &[("www/file", &"x".repeat(LONG))]);
     (origin, server)
+}
+
+/// Gives every connection from now on little room for what waits for its client. Without this, the settings of the machine decide how much of
+/// an answer the kernel takes for a client who does not read. That can be some megabytes, and all of it has to get smaller first.
+fn leave_little_room(server: &Server) {
+    let number = server.number;
+    let own = |fd: libc::c_long| {
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: the kernel has just made it, and nobody else knows it.
+        unsafe { OwnedFd::from_raw_fd(fd as i32) }
+    };
+    // SAFETY: the call takes only numbers.
+    let process = own(unsafe { libc::syscall(libc::SYS_pidfd_open, number, 0) });
+    let mut listeners = 0;
+    for entry in std::fs::read_dir(format!("/proc/{number}/fd")).unwrap().flatten() {
+        if !std::fs::read_link(entry.path()).is_ok_and(|to| to.to_string_lossy().starts_with("socket:")) {
+            continue;
+        }
+        let fd: i32 = entry.file_name().to_str().unwrap().parse().unwrap();
+        // SAFETY: the call takes only numbers.
+        let socket = TcpStream::from(own(unsafe { libc::syscall(libc::SYS_pidfd_getfd, process.as_raw_fd(), fd, 0) }));
+        // Connections take this over from the socket that listens.
+        if socket.local_addr().is_ok_and(|address| address == server.address) {
+            hold_little(&socket, libc::SO_SNDBUF);
+            listeners += 1;
+        }
+    }
+    assert!(listeners > 0, "nobody listens");
 }
 
 /// Somebody who asks for something and does not read yet.
@@ -176,6 +204,7 @@ fn nobody_new_gets_in_while_nothing_is_left() {
 #[test]
 fn whoever_takes_nothing_makes_room_for_others_who_want_less() {
     let (_origin, server) = start("", "rules off\ntimeout send 10m");
+    leave_little_room(&server);
     let ask = || visitor(&server, "/", "Accept-Encoding: gzip\r\n");
     let gets_smaller = |mut stream: &TcpStream| {
         let mut head = [0; 400];
