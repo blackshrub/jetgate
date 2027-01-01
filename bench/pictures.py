@@ -198,6 +198,10 @@ def mark(point, words, own=False):
     return f'<circle cx="{x}" cy="{y}" r="15" fill="{fill}" stroke="{edge}" stroke-width="1.5"/><text x="{x}" y="{y + 6}" text-anchor="middle" font-size="17" font-weight="650" style="fill:{ink}">{words}</text>'
 
 
+# The CSS pause in card() does not stop SVG animateMotion. Leave just the dotted paths.
+STILL = "@media(prefers-reduced-motion:reduce){.moving{display:none}}"
+
+
 def way(start, end, time, points, stops=()):
     """The way of a request as a dotted line. It waits in every block that reads it again."""
     path = f"M{start[0]} {start[1]}L{end[0]} {end[1]}"
@@ -210,7 +214,7 @@ def way(start, end, time, points, stops=()):
     keys.append((1, 1))
     times, places = (";".join(f"{key[i]:.3f}" for key in keys) for i in (0, 1))
     for i in range(points):
-        out += f'<circle r="7" fill="{YELLOW}" stroke="#17191c" stroke-width="1.4"><animateMotion dur="{time}s" begin="{-time * i / points:.2f}s" repeatCount="indefinite" calcMode="linear" path="{path}" keyTimes="{times}" keyPoints="{places}"/></circle>'
+        out += f'<circle class="moving" r="7" fill="{YELLOW}" stroke="#17191c" stroke-width="1.4"><animateMotion dur="{time}s" begin="{-time * i / points:.2f}s" repeatCount="indefinite" calcMode="linear" path="{path}" keyTimes="{times}" keyPoints="{places}"/></circle>'
     return out
 
 
@@ -241,7 +245,7 @@ def tier(w):
         out += block((14, left[1] + step * 4 + 24), 430, D, H, LIGHT, ("Your application",), size=20)
         height = 614
     title = "A load balancer, a cache, a firewall and a web server each parse the request before it reaches the application. The One-Pass Engine in jetgate parses it once for all four functions. jetgate also renews certificates."
-    return card(w, height, title, out)
+    return card(w, height, title, out, STILL)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------
@@ -274,7 +278,7 @@ def switching(w):
     out += "".join(text(x, y + i * 24, line, size, "q") for i, line in enumerate(words))
     out += text(x, y + 84, "jetgate switch back", size, "m b y") + text(x + size * 0.602 * 20, y + 84, "returns to nginx" if w == PHONE else "returns to the state before, at any time", size, "q")
     title = "Before: nginx answers for shop.example.com, blog.example.com and intern.example.com. After: jetgate answers for shop and blog. It passes intern, which was not ticked, on to nginx without opening it, and nginx keeps the certificate. jetgate switch back returns to the state before."
-    return card(w, height, title, out)
+    return card(w, height, title, out, STILL)
 
 
 def sign(point, words, kind=""):
@@ -480,7 +484,7 @@ def every(w, everything, measure):
     names = {"rate": "Requests per second", "p99": "Response time of 99% of the requests", "p999": "Response time of 99.9% of the requests", "cpu": "Processor time per request", "memory": "Memory"}
     tall = [head + high * len(group["loads"]) + gap for group in groups]
     # Two columns that end at about the same height, in the order of the groups.
-    half = min(range(1, len(groups)), key=lambda n: max(sum(tall[:n]), sum(tall[n:]))) if wide else len(groups)
+    half = min(range(1, len(groups)), key=lambda n: max(sum(tall[:n]), sum(tall[n:])), default=len(groups)) if wide else len(groups)
     columns = ((24, groups[:half]), (512, groups[half:])) if wide else ((20, groups),)
     room, cell = (464, 48) if wide else (440, 46)
     out, top, foot, said = "", 158 if wide else 252, 0, []

@@ -86,6 +86,7 @@ empty configuration or a difference returns 1, even if another file matched.
 ## Change over
 
 Run the following command to find web servers on this machine and list their sites. Choose which sites to move.
+The dotted line shows which requests still go to nginx. With reduced motion on, the dots stay still.
 
 <p>
 <picture>

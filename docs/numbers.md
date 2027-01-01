@@ -273,6 +273,9 @@ leaves the published results unchanged.
 If workloads have different numbers of passes, the report gives the range at the top and the exact count for each workload.
 If a server has both passes without an answer and passes disturbed by other programs, the report lists both counts.
 
+The chart for a metric shows only workloads with a comparison for that metric. If one group remains, the wide chart puts it
+in the first column. If none remain, the chart shows zero comparisons.
+
 The `pass` column in `all.csv` keeps the number from the sample file.
 If a server first responds on pass 2, its first row for that load is numbered 2. Run `python3 bench/test_report.py`
 to check these cases without running a benchmark.

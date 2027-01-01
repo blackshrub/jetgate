@@ -11,7 +11,7 @@ from pathlib import Path
 from common import TRIES
 from evidence import cases_for, every_sample, evidence, verdict
 from field_summary import summarize
-from pictures import PHONE, every
+from pictures import PHONE, WIDE, every
 from report import field_results, field_samples, field_tables
 from servers import SERVERS
 
@@ -44,6 +44,15 @@ class Field(unittest.TestCase):
         out = io.StringIO()
         every_sample(field_samples(self.root)[2], out)
         return [r["pass"] for r in csv.DictReader(io.StringIO(out.getvalue())) if r["server"] == "Angie" and r["load"] == self.case]
+
+    def test_a_chart_with_one_group_or_no_comparable_loads(self):
+        self.write(1)
+        data = evidence(field_samples(self.root)[2])
+        group, = data["groups"]
+        for width in (WIDE, PHONE):
+            self.assertIn(group["title"], every(width, data, "rate"))
+            empty = every(width, data | {"groups": []}, "rate")
+            self.assertIn("0 ahead, 0 level, 0 behind", empty)
 
     def test_csv_keeps_the_original_pass_after_no_response(self):
         self.write(3)
