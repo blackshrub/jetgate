@@ -38,6 +38,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   it had read the body and kept the connection, it took the body for the next request. Other visitors could receive wrong responses, and a
   stranger could reach pages behind access rules. In version 1.0.0, the firewall refused every attack of this kind that we tried. `Expect`
   and `Trailer` [now end at jetgate](docs/behind.md#what-the-application-learns) over every version of HTTP.
+- **Log of the firewall over HTTP/2 and HTTP/3:** a client could keep its requests out of the file of `rules log` with a `Content-Length` of more
+  than 18 digits, most of them zeros. The firewall refused an attack all the same, and the journal named it. Such a request is now refused,
+  as over HTTP/1.1, and a rule that finds something [leaves its record](docs/firewall.md#audit-log).
 - **Tokens in cookies and in the query:** with `token keys.json { from cookie session }`, a request with a second token under a name such as
   `session ` with a space, or `access.token` beside `access_token`, reached the application with both, although many applications read
   these names as the same. An application that left the signature to jetgate could believe a forged token. Such a request now
