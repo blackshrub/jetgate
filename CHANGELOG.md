@@ -363,6 +363,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 - [`jetgate -V`](docs/install.md#build-from-source) now names the commit that a release build was made of, so a security advisory can be
   compared with the program in use. A build with changes that are not committed says so.
+- The [package repository script](docs/install.md#check-a-package) now stops before copying any packages if one would
+  replace a published file with different contents. It used to report the conflict after overwriting the local copy.
 - The [profile training client](docs/install.md#build-from-source) builds with `--locked` again. Its lockfile now includes
   the local HTTP/3 and handshake dependencies, so Cargo can also prepare the source archive.
 - The [lockfile in `fuzz`](docs/install.md#build-from-source) now includes the shared `lookaround` crate.

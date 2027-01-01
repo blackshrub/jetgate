@@ -28,16 +28,35 @@ if [ -n "$older" ]; then
   gpg --batch --quiet --verify "$to/SHA256SUMS.asc" "$to/SHA256SUMS" 2>/dev/null || stop "The signature of $to/SHA256SUMS is wrong."
   [ "$older" = "$(cat "$to/SHA256SUMS")" ] || stop "The packages in $to are not the ones that $to/SHA256SUMS names. Find out who changed them."
 fi
-cp "$out"/files/*.deb "$to/apt/pool/"
-for cpu in x86_64 aarch64; do
-  mkdir -p "$to/rpm/$cpu" "$to/apk/$cpu" "$to/pacman/$cpu"
-  for file in "$out"/files/*."$cpu".rpm; do [ ! -f "$file" ] || cp "$file" "$to/rpm/$cpu/"; done
-  for file in "$out"/files/*_"$cpu".apk; do
-    # apk looks for a package under the name that its list gives it.
-    [ ! -f "$file" ] || cp "$file" "$to/apk/$cpu/$(basename "$file" | sed "s/^jetgate_\(.*\)_$cpu\.apk$/jetgate-\1.apk/")"
+
+# Check the whole batch before adding anything. A late conflict must leave the previous list usable.
+package() {
+  if [ "$pass" = copy ]; then
+    cp "$1" "$2"
+  elif [ -f "$2" ]; then
+    cmp -s "$1" "$2" || stop "This would replace a package that is published: ./${2#"$to"/}. Give the new build a new version."
+  fi
+}
+
+for pass in check copy; do
+  for file in "$out"/files/*.deb; do
+    [ -f "$file" ] || stop "No Debian packages in $out/files. Build them with packaging/build.sh first."
+    package "$file" "$to/apt/pool/${file##*/}"
   done
-  for file in "$out"/files/*-"$cpu".pkg.tar.zst; do
-    [ ! -f "$file" ] || { cp "$file" "$to/pacman/$cpu/" && sign --detach-sign --output "$to/pacman/$cpu/$(basename "$file").sig" "$file"; }
+  for cpu in x86_64 aarch64; do
+    mkdir -p "$to/rpm/$cpu" "$to/apk/$cpu" "$to/pacman/$cpu"
+    for file in "$out"/files/*."$cpu".rpm; do
+      [ ! -f "$file" ] || package "$file" "$to/rpm/$cpu/${file##*/}"
+    done
+    for file in "$out"/files/*_"$cpu".apk; do
+      # apk looks for a package under the name that its list gives it.
+      [ ! -f "$file" ] || package "$file" "$to/apk/$cpu/$(basename "$file" | sed "s/^jetgate_\(.*\)_$cpu\.apk$/jetgate-\1.apk/")"
+    done
+    for file in "$out"/files/*-"$cpu".pkg.tar.zst; do
+      [ -f "$file" ] || continue
+      package "$file" "$to/pacman/$cpu/${file##*/}"
+      [ "$pass" = check ] || sign --detach-sign --output "$to/pacman/$cpu/$(basename "$file").sig" "$file"
+    done
   done
 done
 

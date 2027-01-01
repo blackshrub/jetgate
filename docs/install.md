@@ -261,6 +261,9 @@ After [building the packages](../packaging/build.sh), run `packaging/try.sh debi
 under load and removal in a fresh Docker container. To check installation from a package repository, use
 `packaging/try-repository.sh FOLDER debian:12` with the folder created by [the repository script](../packaging/repository.sh).
 
+`packaging/repository.sh FOLDER` compares the new packages with those already in the folder before copying any of them.
+If a package has the same file name and different contents, give the new build a new version and run the command again.
+
 The scripts check every target and image name before starting work. Without an image name, `packaging/try.sh` checks the
 distributions for which packages are available. It fails if it finds none. With programs in `$OUT/programs`, it builds a fresh
 upgrade in a temporary folder. A machine without the programs needs both packages in `$OUT/files` and `$OUT/next/files`.
