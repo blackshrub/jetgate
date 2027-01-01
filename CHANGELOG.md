@@ -607,6 +607,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   With `rules websocket on`, a message that took longer than `timeout websocket` could be cut short even as data arrived.
 - [FastCGI, uwsgi and SCGI](docs/php.md#values-for-scripts) send a parameter set with `param` only once, even when
   `app-header` sets the corresponding header.
+- [Early Hints](docs/order.md#predictive-loading) give style sheets and fonts their place even if a page lists 20 images first.
 - A request over HTTP/2 or HTTP/3 for a protocol other than WebSocket receives status 501. Before, the application received a `GET` request that
   named this protocol in `upgrade`.
 - During a graceful shutdown, jetgate finishes complete HTTP/1.1 requests it has already read on the same connection.

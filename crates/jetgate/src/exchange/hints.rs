@@ -163,9 +163,13 @@ impl Hints {
     }
 }
 
+fn order(name: &str) -> usize {
+    ["; as=style", "; as=font"].iter().position(|kind| name.contains(kind)).unwrap_or(2)
+}
+
 /// The style sheets come first, then the fonts. A browser asks in this order, and without the style sheets it shows nothing.
 fn line(mut names: Vec<&str>) -> Option<String> {
-    names.sort_by_key(|name| ["; as=style", "; as=font"].iter().position(|kind| name.contains(kind)).unwrap_or(2));
+    names.sort_by_key(|name| order(name));
     (!names.is_empty()).then(|| format!("link: {}\r\n", names.join(", ")))
 }
 
@@ -470,13 +474,25 @@ impl Head {
             b"image" if is(b"preload") => "image",
             _ => return,
         };
+        if self.named.len() == MOST && kind == "image" {
+            return;
+        }
         let Some(address) = self.address(&href) else { return };
         let name = format!("<{address}>; rel=preload; as={kind}{more}");
         let start = &name[..=name.find('>').unwrap_or_default()];
         // A style sheet is often named twice, for the preload and for the page.
-        if self.named.len() < MOST && !self.named.iter().any(|known| known.starts_with(start)) {
-            self.named.push(name.into());
+        if self.named.iter().any(|known| known.starts_with(start)) {
+            return;
         }
+        if self.named.len() == MOST {
+            // Keep earlier links of the same kind. Make room at the expense of the last, least urgent link.
+            let Some((at, last)) = self.named.iter().enumerate().max_by_key(|(_, known)| order(known)) else { return };
+            if order(&name) >= order(last) {
+                return;
+            }
+            self.named.remove(at);
+        }
+        self.named.push(name.into());
     }
 
     /// How a file of the same host is asked for. Others may depend on who asks.
@@ -612,6 +628,21 @@ mod tests {
         assert_eq!(named(&"<link rel=stylesheet href=/X.css>".repeat(9)).len(), 1);
         let many: String = (0..99).map(|i| format!("<link rel=stylesheet href=/{i}.css>")).collect();
         assert_eq!(named(&many).len(), MOST);
+    }
+
+    #[test]
+    fn the_limit_leaves_room_for_styles_and_fonts() {
+        let mut page: String = (0..MOST).map(|i| format!("<link rel=preload as=image href=/{i}.png>")).collect();
+        page.push_str("<link rel=preload as=font href=/ui.woff2><link rel=stylesheet href=/style.css>");
+        let links = named(&page);
+        assert_eq!(links.len(), MOST);
+        let header = line(links.iter().map(String::as_str).collect()).unwrap();
+        assert!(header.starts_with("link: </style.css>; rel=preload; as=style, </ui.woff2>; rel=preload; as=font, </0.png>"));
+        assert!(header.contains("</17.png>") && !header.contains("</18.png>"));
+        let fonts: String = (0..MOST).map(|i| format!("<link rel=preload as=font href=/{i}.woff2>")).collect();
+        let links = named(&format!("{fonts}<link rel=stylesheet href=/style.css>"));
+        assert_eq!(links.len(), MOST);
+        assert!(links.last().unwrap().starts_with("</style.css>"));
     }
 
     #[test]

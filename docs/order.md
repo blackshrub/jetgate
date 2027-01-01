@@ -18,13 +18,15 @@ compresses the page with gzip.
 - **Order:** all style sheets are announced first, because a browser displays nothing without them, followed by the fonts and images that
   the page itself preloads.
 - **Limits:** jetgate announces only files of the same host, 20 at most, and no scripts.
+  When a page names more than 20 files, style sheets take precedence over fonts, and fonts over images. Within each group, the first links win.
 
 For HTML files and pages in the [response cache](cache.md), jetgate can send hints even on the first request.
 While an application generates a page, jetgate uses earlier responses to decide which files to announce.
 
-- For a page requested before, jetgate announces the files that page needed last time.
+- For a page requested before, jetgate announces the files named in both of its last two responses. It also includes
+  files the last response named if the site had already confirmed them across pages when jetgate read that response.
 - For a new page, jetgate announces the files the last two pages on the same host had in common.
-- After a site update, jetgate announces the old filenames at most once more.
+- After a site update, each page may still announce its old filenames until jetgate sees the new response for that page.
 
 jetgate sends the hints to browsers that open a page over HTTP/2 or HTTP/3. It sends none where
 [`replace`](applications.md#response-rewriting) or [`includes`](applications.md#includes) changes the page. If the application sends a 103
