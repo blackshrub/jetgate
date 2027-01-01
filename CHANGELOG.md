@@ -931,7 +931,8 @@ requires a change to your configuration, as [Versions and compatibility](docs/co
 ### Installation
 
 - The [first site guide](docs/install.md#first-site-by-hand) and the packaged configuration now give the OpenRC command to reload
-  jetgate on Alpine.
+  jetgate on Alpine. The [troubleshooting guide](docs/help.md) and the form for reporting a problem now show where the package
+  writes its messages on Alpine.
 
 `curl -fsSL https://jetgate.io/install.sh | sudo sh` leads from an empty server to a finished HTTPS site. It installs a package for Debian,
 Ubuntu, Red Hat, Rocky, Alma, Fedora, openSUSE, Alpine or Arch Linux, on x86_64 and aarch64, and opens the guided setup.

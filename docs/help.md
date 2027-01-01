@@ -1,16 +1,21 @@
 # When something is wrong
 
 Start with the symptom your visitors see. Each jetgate message explains the cause and, where possible, suggests a fix.
-These four commands answer most troubleshooting questions.
+Read the latest messages with the command for your system.
+
+- On Alpine, run `tail -n 50 /var/log/jetgate/messages.log`.
+- With systemd, run `journalctl -u jetgate -n 50`.
+- In a container, run `docker logs --tail 50 jetgate`. Use the name of your container in place of `jetgate`.
+
+These three commands show what the server is doing.
 
 ```sh
-journalctl -u jetgate -n 50     # the latest messages
 jetgate apps                    # which applications answer
 jetgate certificates            # which certificates are valid, and until when
 jetgate explain https://shop.example.com/cart   # which site and which block answer an address
 ```
 
-In a container, run `docker logs jetgate` to read messages. To run a command inside the container, use `docker exec jetgate jetgate apps`.
+To run a command inside the container, use `docker exec`. For example, `docker exec jetgate jetgate apps` lists the applications.
 
 ## The status tells where to look
 
@@ -28,7 +33,8 @@ In a container, run `docker logs jetgate` to read messages. To run a command ins
 
 ## No page opens at all
 
-1. **Is the server running?** Run `systemctl status jetgate` to check and `jetgate status` to list the ports it listens on.
+1. **Is the server running?** Run `rc-service jetgate status` on Alpine or `systemctl status jetgate` with systemd.
+   Use `jetgate status` to list the ports it listens on.
 2. **Does it respond locally?** Run `curl -I http://localhost` on the server. If it responds, check the network and provider firewalls.
    Open ports 80 and 443 for TCP and port 443 for UDP.
 3. **Does the domain point to this server?** `getent hosts shop.example.com` should return the server's address.

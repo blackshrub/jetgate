@@ -37,5 +37,8 @@ body:
     id: log
     attributes:
       label: Lines of the log
-      description: "With the package: `journalctl -u jetgate -n 50`. In a container: `docker logs --tail 50 NAME`."
+      description: >-
+        On Alpine, run `tail -n 50 /var/log/jetgate/messages.log`.
+        With systemd, run `journalctl -u jetgate -n 50`.
+        In a container, run `docker logs --tail 50 NAME`.
       render: text
