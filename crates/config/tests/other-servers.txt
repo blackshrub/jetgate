@@ -456,7 +456,9 @@ nginx others: acme, acme_client, acme_client_path, acme_dns_port, acme_hook, acm
 = haproxy keywords tcp-request: tcp-request connection reject if { src 10.0.0.0/8 }
 = haproxy keywords tcp-response: tcp-response content accept
 = haproxy keywords monitor-uri: monitor-uri /up
-= haproxy keywords option-tcp-check: option tcp-check
+= haproxy keywords option tcp-check: option tcp-check
+= haproxy keywords retries: retries 2
+= apache mod_http2 H2EarlyHints: H2EarlyHints On
 = apache mod_proxy ProxyPass: ProxyPass / http://127.0.0.1:3000/
 = apache mod_proxy ProxyPassMatch: ProxyPassMatch ^/(a|b)/(.*)$ http://127.0.0.1:3000/$1/$2
 = apache mod_proxy BalancerMember: <Proxy balancer://a>\n BalancerMember http://127.0.0.1:3000\n</Proxy>\nProxyPass / balancer://a/
@@ -466,9 +468,15 @@ nginx others: acme, acme_client, acme_client_path, acme_dns_port, acme_hook, acm
 = apache core SetHandler: <FilesMatch \.php$>\n SetHandler proxy:fcgi://127.0.0.1:9000\n</FilesMatch>
 = apache core If: <If "%{HTTP_HOST} == 'a.test'">\n Require all denied\n</If>
 = apache mod_ssl SSLOptions: SSLOptions +StdEnvVars
-= apache mod_cgi ScriptAlias: ScriptAlias /a /usr/lib/cgi-bin/a
+= apache mod_alias ScriptAlias: ScriptAlias /cgi-bin/ /etc/
 = apache mod_rewrite RewriteMap: RewriteMap a txt:/etc/a.txt
+= apache mod_mime AddCharset: AddCharset us-ascii .ascii .us-ascii
 = apache mod_mime AddHandler: AddHandler application/x-httpd-php .php
 = caddy directives tls: tls /etc/ssl/a.pem /etc/ssl/a.key
 = nginx http_ssi ssi: ssi on;
 = nginx http_log access_log: access_log /var/log/a.log;
+= nginx http_sub sub_filter_last_modified: sub_filter a b; sub_filter_last_modified on;
+= nginx http_gzip_static gzip_static: gzip_static off;
+= nginx others brotli_static: brotli_static off;
+= nginx others zstd_static: zstd_static off;
+= nginx http_proxy proxy_http_version: proxy_http_version 2; proxy_pass http://127.0.0.1:8080;

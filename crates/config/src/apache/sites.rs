@@ -55,7 +55,7 @@ const BY_ITSELF: &str = " secdatadir sectmpdir secauditengine secauditlog secaud
     deflatealteretag deflateinflatelimitrequestbody deflateinflateratiolimit deflateinflateratioburst brotlicompressionquality \
     brotlicompressionwindow brotlicompressionmaxinputblock brotlialteretag brotlifilternote ssietag ssilastmodified ssiaccessenable \
     davlockdb davgenericlockdb davlockdbtype davmintimeout davdepthinfinity davlockdiscovery davbasepath cgipassauth proxyfcgibackendtype \
-    h2copyfiles h2direct h2earlyhint h2earlyhints h2maxdataframelen h2maxheaderblocklen h2maxsessionstreams h2maxstreamerrors h2maxworkeridleseconds \
+    h2copyfiles h2direct h2earlyhint h2maxdataframelen h2maxheaderblocklen h2maxsessionstreams h2maxstreamerrors h2maxworkeridleseconds \
     h2maxworkers h2minworkers h2moderntlsonly h2outputbuffering h2padding h2proxyrequests h2push h2pushdiarysize h2pushpriority \
     h2pushresource h2serializeheaders h2streammaxmemsize h2streamtimeout h2tlscooldownsecs h2tlswarmupsize h2upgrade h2websockets \
     h2windowsize enableexceptionhook listencoresbucketsratio listentcpdeferaccept receivebuffersize sendbuffersize startthreads \
@@ -73,7 +73,7 @@ const NOT_ON_LINUX: &str = " isapiappendlogtoerrors isapiappendlogtoquery isapic
 
 /// What `translate` looks at in its own places.
 pub(super) const DONE: &str = " rewriteengine rewritebase rewritecond rewriterule rewriteoptions secruleengine accessfilename customlog transferlog logformat directoryindex redirect redirectmatch redirectpermanent redirecttemp alias aliasmatch errordocument \
-     virtualhost listen serverroot servername serveralias documentroot sslengine sslcertificatefile \
+     virtualhost listen serverroot servername serveralias documentroot h2earlyhints sslengine sslcertificatefile \
     sslcertificatekeyfile sslcertificatechainfile sslverifyclient sslcacertificatefile sslcacertificatepath \
     sslcarevocationcheck sslcarevocationfile sslcarevocationpath define undefine header requestheader \
     expiresactive expiresdefault expiresbytype limitrequestbody dav timeout keepalivetimeout addtype adddefaultcharset \
@@ -758,10 +758,21 @@ impl<'a> Sites<'a> {
     /// The lines that mean the same above the sites and in one of them.
     fn settings(&mut self, lines: &'a [Line], out: &mut Vec<Line>) {
         self.fronts(lines, out);
-        // Without a line jetgate sends them, and Apache does not.
-        if let Some(line) = all(lines, "h2earlyhints").next_back().filter(|line| values(line).eq_ignore_ascii_case("off")) {
-            out.push(make(line, "early-hints", vec![word(&line.words[1], "off")]));
+        // An explicit On in a virtual host overrides Off in the main file.
+        let mut hints = None;
+        for line in all(lines, "h2earlyhints") {
+            let value = values(line).to_ascii_lowercase();
+            if matches!(value.as_str(), "on" | "off") {
+                hints = Some(make(line, "early-hints", vec![word(&line.words[1], value)]));
+            } else {
+                self.wrong(
+                    line.at(),
+                    format!("expected On or Off in \"{}\"", self.shown(line)),
+                    "Write H2EarlyHints On to send early hints, or H2EarlyHints Off to leave them out",
+                );
+            }
         }
+        out.extend(hints);
         self.logs(lines, out);
         self.answers(lines, Asker { what: "about a header", site: lines, around: &[], is_early: false }, out);
         self.pages(lines, out);

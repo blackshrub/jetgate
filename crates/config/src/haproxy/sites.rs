@@ -367,10 +367,17 @@ impl<'a> Sites<'a> {
         let (kind, name) = if has_kind { (first, second) } else { ("", first) };
         let is_it = |of: &str, names: &str| of == kind && is_in(names, name);
         // What is switched off is off here as well.
-        if is_no || first == "retries" && second == "0" {
+        if is_no {
             return;
         }
         if lists::DONE.iter().any(|(of, names)| is_it(of, names)) {
+            if first == "retries" && attempts(line).is_none() {
+                self.wrong(
+                    line.at(),
+                    format!("\"retries\" needs one whole number from 0 to {} after it", u32::MAX - 1),
+                    "Write retries 2 for two more attempts, or retries 0 to try only once.",
+                );
+            }
             if kind == "timeout" && line.words.get(2).and_then(time).is_none() {
                 self.wrong(
                     line.at(),
@@ -554,15 +561,27 @@ impl<'a> Sites<'a> {
     }
 }
 
+/// HAProxy counts the attempts after the first. jetgate counts them all.
+fn attempts(line: &Line) -> Option<(&Word, u32)> {
+    let [_, count] = line.words.as_slice() else { return None };
+    Some((count, count.text.parse::<u32>().ok()?.checked_add(1)?))
+}
+
 /// When a request goes to another server.
 fn retry(to: &Part) -> Option<Line> {
-    let retries = to.last("retries").filter(|line| line.words.len() > 1);
-    let off = |line: &Line| Some(make(line, "retry", vec![word(&line.words[1], "off")]));
-    let Some(line) = to.last("retry-on").filter(|line| line.words.len() > 1) else {
-        return retries.filter(|line| line.words[1].text == "0").and_then(off);
-    };
+    let retries = to.last("retries");
+    let tries = retries.and_then(attempts);
+    let reasons = to.last("retry-on").filter(|line| line.words.len() > 1);
+    let line = reasons.or(retries)?;
+    let off = |line: &Line| Some(make(line, "retry", vec![word(&line.words[0], "off")]));
+    if matches!(tries, Some((_, 1))) {
+        return off(line);
+    }
     let mut words = Vec::<Word>::new();
-    for reason in &line.words[1..] {
+    if reasons.is_none() {
+        words.push(word(&line.words[0], "failure"));
+    }
+    for reason in reasons.into_iter().flat_map(|line| &line.words[1..]) {
         let ours: &[&str] = match &*reason.text {
             "none" => return off(line),
             "conn-failure" | "empty-response" | "junk-response" => &["failure"],
@@ -577,7 +596,6 @@ fn retry(to: &Part) -> Option<Line> {
             }
         }
     }
-    let tries = retries.map(|line| &line.words[1]).and_then(|word| Some((word, word.text.parse::<u32>().ok()? + 1)));
     words.extend(tries.into_iter().flat_map(|(from, tries)| [word(from, "tries"), word(from, tries.to_string())]));
     Some(make(line, "retry", words))
 }

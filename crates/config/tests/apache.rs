@@ -3166,6 +3166,15 @@ fn a_port_with_the_proxy_protocol_has_it_for_all_its_sites() {
 }
 
 #[test]
+fn a_site_can_enable_early_hints() {
+    let (lines, notes) = said("hints-override", &format!("H2EarlyHints Off\n{}", one_site("H2EarlyHints On\n")));
+    assert!(at(&lines, "/", |settings| settings.early_hints), "{lines}");
+    assert!(notes.is_empty(), "{notes:?}");
+    let (lines, _) = said("hints-inherit", &format!("H2EarlyHints Off\n{}", one_site("")));
+    assert!(!at(&lines, "/", |settings| settings.early_hints), "{lines}");
+}
+
+#[test]
 fn lines_about_the_server_itself() {
     let text = format!(
         "GracefulShutdownTimeout 90\nH2Push on\nH2ModernTLSOnly off\nThreadStackSize 1\n{}",
@@ -3173,10 +3182,12 @@ fn lines_about_the_server_itself() {
     );
     let (lines, notes) = said("server-itself", &text);
     assert_eq!(lines, "finish-within 90s\n\nhttp://example.com {\n    early-hints off\n}\n");
-    let done = "jetgate does this by itself or has no use for it: H2EarlyHints, H2ModernTLSOnly, H2Push, ThreadStackSize";
+    let done = "jetgate does this by itself or has no use for it: H2ModernTLSOnly, H2Push, ThreadStackSize";
     assert_eq!(notes, [done, "only browsers from before 2010 need this: ServerPath"]);
     for (name, line, expected) in [
         ("error", "Error \"Copy the example first\"\n", "the file says itself that something is not right: Copy the example first"),
+        ("hints", "H2EarlyHints Later\n", "expected On or Off"),
+        ("hints-earlier", "H2EarlyHints Later\nH2EarlyHints On\n", "expected On or Off"),
         ("windows", "ISAPIFakeAsync on\n", "Apache does not know \"ISAPIFakeAsync on\" on Linux either"),
         ("name-in-front", "RemoteIPHeader A\nRemoteIPTrustedProxy proxy.internal\n", "\"proxy.internal\" is not an address"),
         ("told", "RemoteIPHeader A\nRemoteIPTrustedProxy 10.0.0.1\nRemoteIPProxiesHeader B\n", "which servers the request came through"),

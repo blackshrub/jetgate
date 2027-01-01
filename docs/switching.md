@@ -292,6 +292,9 @@ on the same line. The comment sign inside the quotation marks is part of the nam
 jetgate reads virtual hosts, folders, access rules, logins, redirects, headers, expiry times, error pages and `.htaccess` files. The
 `.htaccess` files are read together with the configuration, so a change to one of them takes effect with `jetgate reload`.
 
+A virtual host can turn [Early Hints](order.md#predictive-loading) back on with `H2EarlyHints On` even when the main file says
+`H2EarlyHints Off`. A host without that line keeps the choice from the main file.
+
 An `httpd.conf` or `apache2.conf` with only `Listen` and `Include` can point to Apache sites in other files.
 If you keep the file name when you switch to jetgate syntax, a site such as `shop.example.org { files shop }`
 or `shop.example.org files shop` identifies the new format even when it fits on one line. A file with just
@@ -372,6 +375,10 @@ shop.example.com {
 jetgate reads `frontend`, `backend`, `listen` and `defaults`, with `mode http` and with `mode tcp`: servers with their checks and weights,
 conditions (`acl`), redirects, headers, access by address, logins from a `userlist`, limits from a `stick-table`, and cookies that keep a
 visitor with one server. [Migrating from HAProxy](applications.md#migrating-from-haproxy) lists its lines beside those of jetgate.
+
+In an HTTP backend, `retries 2` allows two more attempts after the first. jetgate counts the first one too, so the line becomes
+`retry failure tries 3`. With `retry-on conn-failure 503`, it becomes `retry failure 503 tries 3`. `retries 0` turns retries off.
+In `mode tcp`, jetgate tries each available server once and tells you that `retries` and `retry-on` have no effect.
 
 With `setenv SHOP_PATHS "/api /v2"` in `global`, the condition `acl is_api path_beg "${SHOP_PATHS[*]}"` matches paths beginning
 with either `/api` or `/v2`. A list containing only spaces adds no argument. Without `[*]` the value is one argument,

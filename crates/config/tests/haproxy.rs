@@ -163,6 +163,42 @@ fn defaults_with_a_name_count_where_they_are_named() {
          \x20   timeout answer 1m\n    retry off\n}\n\n\
          * {\n    listen 8081\n    app export\n    timeout answer 2h\n    retry failure 503 tries 3\n}\n"
     );
+    assert!(!said.notes.iter().any(|note| note.contains("retries")), "{:?}", said.notes);
+}
+
+#[test]
+fn retries_count_attempts_after_the_first() {
+    let source = |lines: &str| {
+        format!(
+            "defaults\n mode http\n retries 2\nfrontend shop\n bind :8000\n default_backend pages\nbackend pages\n{lines}\n server page 127.0.0.1:8081\n"
+        )
+    };
+    for (index, (lines, want)) in [
+        ("", "retry failure tries 3"),
+        ("retry-on conn-failure 503", "retry failure 503 tries 3"),
+        ("retries 1\nretry-on response-timeout", "retry timeout tries 2"),
+        ("retry-on conn-failure 503\nretries 0", "retry off"),
+        ("retry-on none", "retry off"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let said = file(&format!("tries-{index}"), &source(lines));
+        assert!(said.problems.is_empty(), "{:?}", said.problems);
+        assert!(!said.notes.iter().any(|note| note.contains("retries")), "{:?}", said.notes);
+        assert!(said.lines.contains(&format!("    {want}\n")), "{}", said.lines);
+    }
+    for (index, line) in ["retries", "retries many", "retries 2 3", "retries 4294967295"].iter().enumerate() {
+        let said = file(&format!("bad-tries-{index}"), &source(line));
+        assert!(said.problems.iter().any(|note| note.contains("retries") && note.contains("whole number")), "{:?}", said.problems);
+    }
+}
+
+#[test]
+fn the_retry_count_of_a_tcp_service_does_not_go_unnoticed() {
+    let said = file("tcp-tries", "defaults\n mode tcp\n retries 0\nlisten data\n bind :8500\n server s 127.0.0.1:11\n");
+    assert!(said.problems.is_empty(), "{:?}", said.problems);
+    assert!(said.notes.iter().any(|note| note.contains("For TCP") && note.ends_with("retries")), "{:?}", said.notes);
 }
 
 #[test]

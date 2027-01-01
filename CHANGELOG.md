@@ -391,6 +391,11 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   `app-proxy` and after 60 seconds without it.
 - [Lines that jetgate reads from other servers](docs/directives.md) lists every directive of nginx, Apache, HAProxy and Caddy that jetgate reads,
   and those that it accepts without effect. A test compares the page with the program.
+- The [configuration tables](docs/directives.md) now check each line separately. Previously a missing import could make an unsupported
+  Caddy directive appear to work, and a single notice for several lines could hide which ones jetgate ignores.
+- An [Apache site](docs/switching.md#apache) can turn Early Hints back on when the main file turns them off.
+  An [HAProxy backend](docs/switching.md#haproxy) keeps its retry count even without a separate `retry-on` line.
+  jetgate no longer describes either setting as unused.
 - [The language of rule files](docs/rules.md) lists everything that a rule file of your own can contain: variables, operators, transformations,
   actions, directives with their defaults, and the functions for Lua scripts.
 - The other pages now also describe what works without a line in the configuration: how [files are delivered](docs/configuration.md#how-files-are-delivered),

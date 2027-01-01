@@ -25,7 +25,7 @@ const REFUSED: [&str; 17] = [
     "asks for it from all or from nobody",
 ];
 /// So much is said about lines that are accepted and have no effect. Some of these notes name several lines at their end.
-const WITHOUT_EFFECT: [&str; 11] = [
+const WITHOUT_EFFECT: [&str; 18] = [
     "is not needed",
     "is left out: the numbers",
     "does this by itself or has no use for it: ",
@@ -37,6 +37,13 @@ const WITHOUT_EFFECT: [&str; 11] = [
     "the lists of folders in its own way",
     "comes without the texts from HEADER",
     "does not say in which language a file is",
+    "the page of a folder shows sizes in kB and MB",
+    "the times in the page of a folder are in UTC",
+    "jetgate still uses precompressed files",
+    "a compressed file is sent only if",
+    "an answer whose text is changed has no Last-Modified",
+    "jetgate says the charset of a whole site or folder",
+    "scripts get HTTPS, and none of the other values",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -65,61 +72,50 @@ fn frame(server: &str, part: &str) -> (&'static str, &'static str, &'static str)
     }
 }
 
-/// Asks about few lines at once, so that one that breaks the file does not hide the others.
-fn ask(folder: &Path, server: &str, part: &str, names: &[&str], sample: Option<&str>) -> Vec<Answer> {
+/// Read each name in its own file. A failed import can hide the rest of a site,
+/// and some readers give one notice for several settings with the same effect.
+fn ask(folder: &Path, server: &str, part: &str, name: &str, sample: Option<&str>) -> Answer {
     let (file, before, after) = frame(server, part);
     let end = if server == "nginx" { ";" } else { "" };
-    let lines: String = sample.map_or_else(
-        || names.iter().map(|name| format!(" {name} on{end}\n")).collect(),
-        |sample| format!(" {}\n", sample.replace("\\n", "\n")),
-    );
-    // A sample can have several lines, and the one that counts is not always the first.
-    let more = lines.lines().count().saturating_sub(names.len()) as u32;
+    let lines = sample.map_or_else(|| format!("{name} on{end}"), |sample| sample.replace("\\n", "\n"));
     let path = folder.join(file);
-    fs::write(&path, format!("{before}{lines}{after}")).unwrap();
+    fs::write(&path, format!("{before} {lines}\n{after}")).unwrap();
     let said = check(&path);
     let first = before.lines().count() as u32 + 1;
-    let is_refused = |line: u32| {
-        said.problems.iter().any(|one| (line..=line + more).contains(&one.at.line) && REFUSED.iter().any(|words| one.text.contains(words)))
-    };
-    let has_no_effect = |line: u32, name: &str| {
-        said.notes.iter().filter(|note| WITHOUT_EFFECT.iter().any(|words| note.text.contains(words))).any(|note| {
-            let named = note.text.rsplit(": ").next().unwrap().split(", ").map(|name| name.trim_matches('"'));
-            (line..=line + more).contains(&note.at.line) || named.into_iter().any(|one| one == name || name.split(' ').next() == Some(one))
-        })
-    };
-    let answer = |(line, name): (u32, &&str)| match line {
-        line if is_refused(line) => Answer::Refused,
-        line if has_no_effect(line, name) => Answer::WithoutEffect,
-        _ => Answer::Read,
-    };
-    (first..).zip(names).map(answer).collect()
+    let here = first..first + lines.lines().count() as u32;
+    if said.problems.iter().any(|one| here.contains(&one.at.line) && REFUSED.iter().any(|words| one.text.contains(words))) {
+        Answer::Refused
+    } else if said.notes.iter().any(|one| here.contains(&one.at.line) && WITHOUT_EFFECT.iter().any(|words| one.text.contains(words))) {
+        Answer::WithoutEffect
+    } else {
+        Answer::Read
+    }
 }
 
 fn tables() -> BTreeMap<&'static str, String> {
     let folder = env::temp_dir().join(format!("jetgate-{}-other-servers", process::id()));
     fs::create_dir_all(&folder).unwrap();
     let mut tables: BTreeMap<&str, String> = BTreeMap::new();
+    let mut samples = BTreeMap::new();
+    for line in NAMES.lines().filter_map(|line| line.strip_prefix("= ")) {
+        let (key, sample) = line.split_once(": ").unwrap();
+        assert!(samples.insert(key, sample).is_none(), "duplicate sample for {key}");
+    }
     for line in NAMES.lines().filter(|line| !line.starts_with(['#', '='])) {
         let (place, names) = line.split_once(": ").unwrap();
         let (server, part) = place.split_once(' ').unwrap();
-        let names: Vec<&str> = names.split(", ").collect();
         let (mut read, mut without_effect) = (Vec::new(), Vec::new());
-        let sample = |name: &str| NAMES.lines().find_map(|line| line.strip_prefix(&format!("= {place} {name}: ")));
-        let (alone, plain): (Vec<&str>, Vec<&str>) = names.iter().partition(|name| sample(name).is_some());
-        let mut asked: Vec<(&[&str], Option<&str>)> = plain.chunks(12).map(|few| (few, None)).collect();
-        asked.extend(alone.chunks(1).map(|one| (one, sample(one[0]))));
-        for (few, sample) in asked {
+        for name in names.split(", ") {
+            let sample = samples.remove(format!("{place} {name}").as_str());
+            let mut answer = ask(&folder, server, part, name, sample);
             // HAProxy takes some lines only before the servers are chosen.
-            let first = ask(&folder, server, &format!("frontend {part}"), few, sample);
-            let answers = ask(&folder, server, part, few, sample).into_iter().zip(first);
-            let best = |(one, other): (Answer, Answer)| if server == "haproxy" { one.min(other) } else { one };
-            for (name, answer) in few.iter().zip(answers.map(best)) {
-                match answer {
-                    Answer::Read => read.push(format!("`{name}`")),
-                    Answer::WithoutEffect => without_effect.push(format!("`{name}`")),
-                    Answer::Refused => {}
-                }
+            if server == "haproxy" && answer != Answer::Read {
+                answer = answer.min(ask(&folder, server, &format!("frontend {part}"), name, sample));
+            }
+            match answer {
+                Answer::Read => read.push(format!("`{name}`")),
+                Answer::WithoutEffect => without_effect.push(format!("`{name}`")),
+                Answer::Refused => {}
             }
         }
         read.sort_unstable();
@@ -129,6 +125,7 @@ fn tables() -> BTreeMap<&'static str, String> {
         }
     }
     fs::remove_dir_all(&folder).unwrap();
+    assert!(samples.is_empty(), "samples without a matching name: {samples:?}");
     tables
 }
 

@@ -458,6 +458,11 @@ impl<'a> Sites<'a> {
 
     /// Servers of connections know less than those of websites.
     fn look_at_group(&mut self, part: &Part<'a>, group: &mut Group) {
+        for name in ["retries", "retry-on"] {
+            if let Some(line) = part.last(name) {
+                self.note(line.at(), "For TCP, jetgate tries each available server once, without these lines", name);
+            }
+        }
         if let Some(line) = group.way.iter().find(|line| line.name() == "app-certificate") {
             let text = "jetgate opens no TLS to a server when it sends connections on";
             let what = "Take \"ssl\" out here and at \"bind\", and the visitors' own TLS goes on as it came.";
