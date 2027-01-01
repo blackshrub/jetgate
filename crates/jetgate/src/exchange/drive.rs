@@ -5,13 +5,13 @@ use super::{
 };
 use crate::{
     clock,
-    drive::{Done, FILES, Judged, LONG, LONGEST, No, Place, QUICK, Said, Wishes, Work, goal},
+    drive::{Done, FILES, Judged, LONG, LONGEST, No, Place, QUICK, RESERVE, Said, Wishes, Work, goal},
     http::{self, Body, write_field},
     known::{Known, clean, encode},
     list::Reach,
     part::Text,
     route::{self, Next},
-    spool::{LOOK, Spool},
+    spool::Spool,
     why,
 };
 use config::model::{Answer, Drive};
@@ -220,8 +220,8 @@ async fn put(client: &mut Client<'_>, plan: &mut Plan<'_>, work: Arc<Work>) -> i
         Err(_) => return Ok(Err(503.into())),
     };
     let Some(file) = coming.file() else { return Ok(Err(500.into())) };
-    let spool = Spool::of(file.clone());
-    let (mut kept, mut size, mut looked) = (Kept::of(plan), 0, LOOK);
+    let spool = Spool::of(file.clone(), RESERVE);
+    let (mut kept, mut size) = (Kept::of(plan), 0);
     plan.is_spent = true;
     loop {
         let mut part = kept.next().await?;
@@ -239,15 +239,7 @@ async fn put(client: &mut Client<'_>, plan: &mut Plan<'_>, work: Arc<Work>) -> i
         if settings.upload > 0 && end > settings.upload {
             return Ok(Err(413.into()));
         }
-        let mut trouble = None;
-        if end > looked {
-            looked = end + LOOK;
-            trouble = coming.has_room(LOOK).err();
-        }
-        if trouble.is_none() {
-            trouble = spool.write(part, size).await.1.map(|(e, _)| e);
-        }
-        if let Some(e) = trouble {
+        if let Some((e, _)) = spool.write(part, size).await.1 {
             return Ok(Err(work.trouble(&e)));
         }
         size = end;

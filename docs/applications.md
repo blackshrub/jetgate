@@ -330,8 +330,8 @@ example.com {
 
 - The temporary files have no name in the file system, so no other user can open them. They are removed when the client disconnects and when
   jetgate ends, also after a crash.
-- Buffers in memory are limited to about 64 MB for each worker, and temporary files leave the last 10 percent of the disk free. When this
-  space is used up, the application server waits for the client, as it would without jetgate.
+- Buffers in memory are limited to about 64 MB for each worker. Temporary files leave the last 10 percent of the disk free, no matter how many
+  clients are slow at the same time. When this space is used up, the application server waits for the client, as it would without jetgate.
 - If jetgate has no write access to the folder, it reports this at startup and in `jetgate -t`, together with the command that corrects it.
 - Event streams (`text/event-stream`) are always forwarded immediately. An application can request the same for any response with the header
   `X-Accel-Buffering: no`.

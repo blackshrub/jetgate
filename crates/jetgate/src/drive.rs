@@ -43,7 +43,7 @@ pub static LONG: Later = Later::wide("jetgate-folders", 5);
 pub const OWN: &[u8] = b".jetgate-";
 
 /// So much of the last tenth of a disk stays free.
-const RESERVE: u64 = 1 << 30;
+pub const RESERVE: u64 = 1 << 30;
 /// So many files of a folder are listed at most.
 const MOST: usize = 50_000;
 /// So many folders may lie in each other: all of them are open at the same time while something happens to them.
@@ -384,11 +384,6 @@ pub struct Coming(Option<Arrival>);
 impl Coming {
     pub fn file(&self) -> Option<&Arc<File>> {
         self.0.as_ref().map(|arrival| &arrival.file)
-    }
-
-    /// Fails if the disk has no room for so much more.
-    pub fn has_room(&self, size: u64) -> io::Result<()> {
-        self.0.as_ref().map_or(Ok(()), |arrival| arrival.has_room(size))
     }
 }
 

@@ -30,6 +30,11 @@ These corrections are in the source code now and in the packages from version 2.
 the features named here, [build jetgate from source](docs/install.md#build-from-source) or apply what the
 [advisory](https://github.com/blackshrub/jetgate/security/advisories) for it recommends for version 1.0.0.
 
+- **Temporary files:** with `buffer requests` or `buffer answers` above 1 MB, with files of nginx, and for uploads to PHP, each temporary
+  file looked only at its own size before it took more of the disk. Some hundred slow visitors at once could fill the last tenth, so
+  databases and other programs on the same disk could not write any more. Now all files count together, and
+  [the last 10 percent stay free](docs/applications.md#slow-clients). The same holds for the space that a [drive](docs/drive.md) leaves
+  free.
 - **WebSocket over HTTP/2 and HTTP/3:** a client could open a WebSocket and announce a body with `Content-Length`. The application received
   this line but no body. If it refused the WebSocket and kept the connection, it took the start of the next request for the body. Other
   visitors could receive wrong responses, and a stranger could reach pages behind `deny` and behind a login. In version 1.0.0, the firewall

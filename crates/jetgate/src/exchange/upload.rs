@@ -5,7 +5,7 @@ use crate::{
     part::{Part, Pieces, Text},
     runtime::here,
     socket::{Either, Socket, first_of},
-    spool::{self, LOOK, Spool, Weight},
+    spool::{self, Spool, Weight},
 };
 use std::{
     future::ready,
@@ -24,19 +24,12 @@ const TOGETHER: usize = 128 * 1024;
 pub struct Filed {
     spool: Spool,
     size: u64,
-    looked: u64,
     /// What came after it when the disk had no more room.
     after: Pieces,
 }
 
 impl Filed {
     async fn write(&mut self, part: Part) -> Option<(io::Error, Part)> {
-        if self.size >= self.looked {
-            self.looked = self.size + LOOK;
-            if let Err(e) = self.spool.has_room() {
-                return Some((e, part));
-            }
-        }
         let (count, trouble) = self.spool.write(part, self.size).await;
         self.size += count;
         trouble
@@ -225,7 +218,7 @@ async fn take_in(client: &mut Client<'_>, plan: &mut Plan<'_>, mut hold: Hold) -
 async fn file(plan: &mut Plan<'_>, part: Part) -> Option<(io::Error, Part)> {
     if plan.filed.is_none() {
         match Spool::new(&plan.known.setup.live.temporary).await {
-            Ok(spool) => plan.filed = Some(Box::new(Filed { spool, size: 0, looked: 0, after: Pieces::default() })),
+            Ok(spool) => plan.filed = Some(Box::new(Filed { spool, size: 0, after: Pieces::default() })),
             Err(e) => return Some((e, part)),
         }
     }
