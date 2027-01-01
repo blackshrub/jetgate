@@ -299,6 +299,9 @@ fn packed_requests_pass() {
             let packed = [message(1, &packed("gzip", r#"{"id":1}"#)), message(1, b""), message(3, &packed("gzip", "{}"))];
             [message(0, br#"{"id":2}"#), packed.concat()].concat()
         }),
+        Sent::new("a message of gRPC-Web", "POST /shop.v1.Items/Add", &["Content-Type: application/grpc-web+json"], {
+            message(0, br#"{"name":"a blue chair"}"#)
+        }),
     ]);
     check(&requests, true);
 }
@@ -379,6 +382,22 @@ fn an_attack_does_not_hide_in_what_cannot_be_unpacked() {
             &[connect, "Connect-Content-Encoding: gzip"],
             message(1, &packed("gzip", "")).repeat(10_001),
         ),
+        // A program that ignores the type reads the document as it is.
+        Sent::new("under the type of a message", "POST /shop.v1.Items/Add", &[connect], attack),
+        Sent::new("as a form under this type", "POST /shop.v1.Items/Add", &[connect], "id=1' UNION SELECT password FROM users-- -"),
+        Sent::new(
+            "behind the last message",
+            "POST /shop.v1.Items/Add",
+            &[connect],
+            [message(0, b"{}"), attack.as_bytes().to_vec()].concat(),
+        ),
+        Sent::new("in a message that is no document", "POST /shop.v1.Items/Add", &[connect], {
+            message(0, b"1' UNION SELECT password FROM users-- -")
+        }),
+        Sent::new("in a message that says it is packed", "POST /shop.v1.Items/Add", &[connect], message(1, attack.as_bytes())),
+        Sent::new("in a message of gRPC-Web", "POST /shop.v1.Items/Add", &["Content-Type: application/grpc-web+json"], {
+            message(0, attack.as_bytes())
+        }),
     ];
     check(&requests, false);
 }

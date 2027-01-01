@@ -35,6 +35,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   worker waiting for the time of the script, and for seconds or minutes with such an expression. Now these rules
   [run on separate threads](docs/firewall.md#custom-rule-limits), and expressions have 250 ms per request. The OWASP rules and the engine
   contain none of them.
+- **Counters in rules of your own:** this concerns rule files that count by `ip` and also open a collection with a key that the client chooses,
+  such as `initcol:session=%{REQUEST_COOKIES.sid}`. Some ten thousand requests with new session numbers filled the memory for collections and
+  erased the counters, so a blocked address could try again. Now [each kind of collection makes room from its own entries](docs/firewall.md#custom-rules-and-exceptions).
 - **Look-around in the configuration:** an expression such as `^/(?!api/)` in a path or an `if` line could take 30 to 160 ms for one long
   address or cookie, and other visitors waited. Now it has [5 ms for each value](docs/access.md#conditions), and a request that needs more
   is refused.

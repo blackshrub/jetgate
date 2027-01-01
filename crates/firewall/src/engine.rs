@@ -1527,22 +1527,12 @@ impl Inspection {
         if !is_whole {
             self.complain(body::TOO_BIG);
         }
+        // A program that ignores the type finds something else in a body that only claims to come in envelopes.
+        let is_in_envelopes = self.processor == Some(Processor::Json) && self.names_envelopes() && self.read_envelopes(p, whole);
         let error = match self.processor {
+            _ if is_in_envelopes => None,
             Some(Processor::UrlEncoded) => {
                 self.read_form(p, body);
-                None
-            }
-            Some(Processor::Json) if self.bytes_of(self.content_type).starts_with(b"application/connect+") => {
-                // Messages in envelopes: a sign, the length in four bytes, and the document.
-                let mut rest = whole;
-                while let [sign, a, b, c, d, more @ ..] = rest {
-                    let (message, next) = more.split_at(more.len().min(u32::from_be_bytes([*a, *b, *c, *d]) as usize));
-                    // The first bit says that this one is packed.
-                    if sign & 1 == 0 {
-                        self.read_loose_json(p, message, false);
-                    }
-                    rest = next;
-                }
                 None
             }
             Some(Processor::Json) => {
@@ -1674,7 +1664,7 @@ impl Inspection {
         self.read_arguments(p, body, Source::BODY);
         // Some send JSON and forget to say so, and some applications read it all the same.
         match guess::guess(body, true) {
-            Guess::Json(text) => self.read_loose_json(p, &text, false),
+            Guess::Json(text) => _ = self.read_loose_json(p, &text, false),
             // The same with XML. In UTF-16 and the like it is noise for whoever looks for a form, so there every mistake counts.
             _ if p.settings.reads_loosely && xml::begins(body) => match self.read_document(p, body) {
                 Err(_) if xml::opens_files(body) => self.complain(xml::OPENS_FILES),
@@ -1766,7 +1756,7 @@ impl Inspection {
                     self.read_text(p, body);
                 }
             }
-            Guess::Json(text) => self.read_loose_json(p, &text, is_outside),
+            Guess::Json(text) => _ = self.read_loose_json(p, &text, is_outside),
             Guess::Xml if body.len() > limit => self.complain(body::TOO_BIG),
             Guess::Xml => match self.read_document(p, body) {
                 Ok(()) => {}
@@ -1830,12 +1820,13 @@ impl Inspection {
     }
 
     /// Reads JSON that nobody has announced. Some applications read the beginning of a text that is not JSON to its end, or JSON in a looser
-    /// way than this, so what follows is one value.
-    fn read_loose_json(&mut self, p: &Program, text: &[u8], is_outside: bool) {
+    /// way than this, so what follows is one value. Returns whether all of it is JSON.
+    fn read_loose_json(&mut self, p: &Program, text: &[u8], is_outside: bool) -> bool {
         let each = &mut |name: &[u8], value: Option<&[u8]>| self.add_argument(p, Source::BODY, name, value);
-        let Err((why, at)) = json::parse_all(text, p.settings.json_depth, p.reads_all, each) else { return };
+        let Err((why, at)) = json::parse_all(text, p.settings.json_depth, p.reads_all, each) else { return true };
         if json::is_too_much(why) {
-            return self.complain(why);
+            self.complain(why);
+            return true;
         }
         if text.starts_with(b"{") && !text.starts_with(b"{{") && !text.starts_with(b"{\\") {
             let rest = &text[at..];
@@ -1848,6 +1839,36 @@ impl Inspection {
         } else if is_outside {
             self.read_text(p, text);
         }
+        false
+    }
+
+    /// Whether the type says that messages in JSON come in envelopes, as Connect and gRPC have them.
+    fn names_envelopes(&self) -> bool {
+        let kind = self.bytes_of(self.content_type);
+        [&b"application/connect+"[..], b"application/grpc"].iter().any(|start| kind.starts_with(start))
+    }
+
+    /// Reads messages in envelopes: a sign, the length in four bytes, and the document. Returns whether the body is made of them and of
+    /// nothing else. Otherwise it is read as if its type said only JSON.
+    fn read_envelopes(&mut self, p: &Program, body: &[u8]) -> bool {
+        let (mut rest, mut is_right) = (body, true);
+        // The first bit says that the message is packed, the second and the last one that it is the end.
+        while let [sign, a, b, c, d, more @ ..] = rest
+            && sign & !0x83 == 0
+        {
+            let length = u32::from_be_bytes([*a, *b, *c, *d]) as usize;
+            let (message, next) = more.split_at(more.len().min(length));
+            is_right &= message.len() == length;
+            // What is packed is no text, whatever its sign says.
+            if sign & 1 == 0 || guess::is_text(message) {
+                is_right &= message.is_empty() || self.read_loose_json(p, message, true);
+            }
+            rest = next;
+        }
+        if !rest.is_empty() && rest.len() < body.len() {
+            self.read_loose_json(p, rest, true);
+        }
+        is_right && rest.is_empty()
     }
 
     /// The length stays 0. The rules take a body with a length for one that came over HTTP, which has to say of what type it is.

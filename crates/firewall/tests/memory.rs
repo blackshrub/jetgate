@@ -206,6 +206,23 @@ fn sessions_users_and_resources_have_keys_of_their_own() {
     assert_eq!(asked.map(|target| site.ask(ONE, target)), [200, 402, 403, 404, 200, 200, 200, 200, 409]);
 }
 
+/// A visitor chooses the numbers of sessions. Many of them must not make the server forget whom it has shut out.
+#[test]
+fn a_flood_of_sessions_does_not_push_out_addresses() {
+    let rules = OPEN.to_owned()
+        + "SecAction \"id:2,phase:1,nolog,pass,setsid:%{ARGS.s},setvar:session.n=+1\"\n"
+        + &on("/login", 3, "setvar:ip.tries=+1")
+        + &when(4, "IP:tries", "@ge 2", 429);
+    let memory = Arc::new(Memory::new(1 << 20));
+    let mut site = Site::new(&rules, Some(&memory));
+    assert_eq!([site.ask(ONE, "/login"), site.ask(ONE, "/login")], [200, 429]);
+    for number in 0..20_000 {
+        site.ask(TWO, &format!("/?s={number}"));
+    }
+    assert!(memory.len() < 10_000, "the flood has filled the memory");
+    assert_eq!(site.ask(ONE, "/"), 429);
+}
+
 #[test]
 fn threads_that_count_at_once_lose_nothing() {
     let rules = OPEN.to_owned()

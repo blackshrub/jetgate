@@ -500,13 +500,18 @@ When a key is a public IPv6 address, its network (the first 64 bits) counts as o
 | `SecCollectionTimeout 3600` | Removes a collection that has not changed for this number of seconds. The default is one hour. |
 | `SecWebAppId shop` | Separates the collections of this rule file from those of other sites. |
 
-All sites share up to 64 MB for their collections. When this memory is used up, the site that holds the most loses the collections that
-expire first, and sites that hold less keep theirs. `SecWebAppId` distinguishes the sites: all sites without it count as one. Collections
+All sites share up to 64 MB for their collections. When this memory is used up, room is made where the most is stored: one kind of collection
+of one site, such as its `session`, loses the entries that expire first. All others keep theirs, so a client that sends many session
+numbers does not erase what `ip` knows about addresses. `SecWebAppId` distinguishes the sites: all sites without it count as one. Collections
 remain after a change of the configuration, an upgrade and a restart. The servers of a [cluster](cluster.md) count separately.
-Without rules, [`limit`](access.md#rate-limits) restricts the number of requests or of failed logins.
 
 A collection has room for 64 variables, with names of up to 256 bytes and values of up to 4 KB. A longer value is cut off. Without room for
 another variable, the change counts for the current request only.
+
+Build the key of a collection that protects something only from values that the client cannot choose, such as `%{REMOTE_ADDR}`. With
+`%{REQUEST_HEADERS.User-Agent}` in the key, each new name starts a new count.
+
+Without rules, [`limit`](access.md#rate-limits) restricts the number of requests or of failed logins.
 
 ## Log
 

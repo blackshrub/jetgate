@@ -38,22 +38,23 @@ pub struct Memory {
 #[derive(Default)]
 struct Shard {
     places: HashMap<Arc<[u8]>, Place>,
-    applications: Vec<Application>,
+    groups: Vec<Group>,
     /// About how many bytes the collections take, and how many they may.
     size: usize,
     most: usize,
     random: u64,
 }
 
-/// What one application has here. Each has a list of its own, so the one that takes too much makes room from it.
-struct Application {
-    /// Its number, as it stands in the keys.
-    number: [u8; 8],
+/// The collections of one kind that one application has here, such as its sessions. Each kind has a list of its own, so the one that takes too
+/// much makes room from it. Visitors choose the numbers of their sessions, and a flood of them must not push out what is known of addresses.
+struct Group {
+    /// The number of the kind and that of the application, as they stand in the keys.
+    start: [u8; 9],
     entries: Vec<Entry>,
     size: usize,
 }
 
-/// An application and one of its collections.
+/// A group and one of its collections.
 type Place = (usize, usize);
 
 /// One collection, such as everything about one address. Times are seconds since 1970.
@@ -119,7 +120,7 @@ pub(crate) struct Facts {
 }
 
 impl Memory {
-    /// Room for about this many bytes. When they are used up, the application that holds the most loses what expires first.
+    /// Room for about this many bytes. When they are used up, the kind of collection that takes the most in one application loses what expires first.
     pub fn new(most: usize) -> Self {
         let hasher = RandomState::new();
         let shards = (0..SHARDS).map(|i| Mutex::new(Shard { most: most / SHARDS, random: hasher.hash_one(i), ..Shard::default() }));
@@ -179,7 +180,7 @@ impl Memory {
                     lasts: e.lasts,
                 })
             };
-            lock(shard).applications.iter().flat_map(|a| &a.entries).filter_map(copy).collect::<Vec<_>>()
+            lock(shard).groups.iter().flat_map(|a| &a.entries).filter_map(copy).collect::<Vec<_>>()
         })
     }
 
@@ -194,7 +195,7 @@ impl Memory {
             return;
         }
         let place = shard.make(&key, now);
-        let e = &mut shard.applications[place.0].entries[place.1];
+        let e = &mut shard.groups[place.0].entries[place.1];
         (e.variables, e.made, e.changed, e.changes, e.lasts) = (from.variables, from.made, from.changed, from.changes, from.lasts);
         shard.has_changed(place);
     }
@@ -224,7 +225,7 @@ impl Memory {
         let now = self.now();
         let shard = self.shard(&at.key);
         let (a, i) = shard.find(&at.key, now)?;
-        let e = &shard.applications[a].entries[i];
+        let e = &shard.groups[a].entries[i];
         e.variables.iter().filter(|v| v.is_left(e.lasts, now)).for_each(|v| each(&v.name, &v.value));
         Some(Facts { made: e.made, changed: e.changed, changes: e.changes })
     }
@@ -238,7 +239,7 @@ impl Memory {
             None if make => shard.make(&at.key, now),
             None => return None,
         };
-        let e = &mut shard.applications[place.0].entries[place.1];
+        let e = &mut shard.groups[place.0].entries[place.1];
         let lasts = e.lasts;
         e.variables.retain(|v| v.is_left(lasts, now));
         let result = f(&mut e.variables, now)?;
@@ -312,23 +313,23 @@ impl Memory {
 
 impl Shard {
     fn find(&self, key: &[u8], now: u64) -> Option<Place> {
-        self.places.get(key).copied().filter(|(a, i)| self.applications[*a].entries[*i].ends > now)
+        self.places.get(key).copied().filter(|(a, i)| self.groups[*a].entries[*i].ends > now)
     }
 
     /// An empty collection, in the place of the expired one with this key or in a new place.
     fn make(&mut self, key: &[u8], now: u64) -> Place {
         let fresh = |key, size| Entry { key, variables: Vec::new(), made: now, changed: now, changes: 0, lasts: 0, ends: 0, size };
         if let Some(place) = self.places.get(key).copied() {
-            let old = &mut self.applications[place.0].entries[place.1];
+            let old = &mut self.groups[place.0].entries[place.1];
             *old = fresh(old.key.clone(), old.size);
             return place;
         }
-        let number = *key[1..].first_chunk().expect("the number of the application is part of every key");
-        let a = self.applications.iter().position(|a| a.number == number).unwrap_or_else(|| {
-            self.applications.push(Application { number, entries: Vec::new(), size: 0 });
-            self.applications.len() - 1
+        let start = *key.first_chunk().expect("every key begins with the numbers of its kind and its application");
+        let a = self.groups.iter().position(|a| a.start == start).unwrap_or_else(|| {
+            self.groups.push(Group { start, entries: Vec::new(), size: 0 });
+            self.groups.len() - 1
         });
-        let entries = &mut self.applications[a].entries;
+        let entries = &mut self.groups[a].entries;
         let (key, place): (Arc<[u8]>, _) = (key.into(), (a, entries.len()));
         entries.push(fresh(key.clone(), 0));
         self.places.insert(key, place);
@@ -337,7 +338,7 @@ impl Shard {
 
     /// Counts a collection anew.
     fn has_changed(&mut self, place: Place) {
-        let own = &mut self.applications[place.0];
+        let own = &mut self.groups[place.0];
         let e = &mut own.entries[place.1];
         // A time from `expirevar` holds also when it is longer than that of the collection.
         e.ends = e.variables.iter().filter_map(|v| v.ends).fold(e.lasts, u64::max);
@@ -348,23 +349,23 @@ impl Shard {
         self.make_room(place);
     }
 
-    /// Takes others away until this one fits, always from the application that holds the most. A flood at one spares all that hold less.
+    /// Takes others away until this one fits, always from the group that holds the most. A flood at one spares all that hold less.
     fn make_room(&mut self, mut stays: Place) {
         while self.size > self.most {
             let spare = |a: &usize| {
-                let own = &self.applications[*a];
+                let own = &self.groups[*a];
                 own.size - if *a == stays.0 { own.entries[stays.1].size } else { 0 }
             };
-            let Some(from) = (0..self.applications.len()).filter(|a| spare(a) > 0).max_by_key(spare) else { return };
+            let Some(from) = (0..self.groups.len()).filter(|a| spare(a) > 0).max_by_key(spare) else { return };
             let mut first = self.other(from, stays);
             for _ in 1..COMPARED {
                 let i = self.other(from, stays);
-                let entries = &self.applications[from].entries;
+                let entries = &self.groups[from].entries;
                 if entries[i].ends < entries[first].ends {
                     first = i;
                 }
             }
-            let own = &mut self.applications[from];
+            let own = &mut self.groups[from];
             let gone = own.entries.swap_remove(first);
             self.places.remove(&gone.key);
             own.size -= gone.size;
@@ -379,11 +380,11 @@ impl Shard {
         }
     }
 
-    /// One of an application by chance, but not the one that stays. There has to be another.
+    /// One of a group by chance, but not the one that stays. There has to be another.
     fn other(&mut self, from: usize, stays: Place) -> usize {
         self.random = self.random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         let is_home = from == stays.0;
-        let i = (self.random >> 32) as usize % (self.applications[from].entries.len() - usize::from(is_home));
+        let i = (self.random >> 32) as usize % (self.groups[from].entries.len() - usize::from(is_home));
         i + usize::from(is_home && i >= stays.1)
     }
 }
