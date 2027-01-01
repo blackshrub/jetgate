@@ -1,6 +1,6 @@
 //! Saves configurations and backups, shows what changed, and restores earlier configurations.
 use super::{Keeper, apps};
-use crate::{clock, commands::Found, numbers, say};
+use crate::{clock, commands::Found, numbers, rights, say};
 use history::{Error, History, Number, Source};
 use std::{
     fmt::Write,
@@ -182,9 +182,10 @@ impl Keeper {
         self.is_open_to_change()?;
         let history = self.history()?;
         let (files, before) = (self.files_now(), format!("{who}, before back {number}"));
-        let restored = history
-            .restore(number, &files.sources(), SystemTime::now(), &before)
-            .map_err(|why| format!("{}The server goes on as before.\n", self.change_error(why)))?;
+        let restored = history.restore(number, &files.sources(), SystemTime::now(), &before).map_err(|why| {
+            let cure = closed_to_us(&why, number);
+            format!("{}The server goes on as before.\n{cure}", self.change_error(why))
+        })?;
         let active = self.active_change.filter(|&previous| {
             previous == restored.before || history.list().is_ok_and(|(changes, _)| changes.iter().any(|change| change.number == previous))
         });
@@ -223,4 +224,15 @@ impl Keeper {
             }
         }
     }
+}
+
+/// What to do if the server may not write where the configuration is, because it does not run as root.
+fn closed_to_us(why: &Error, number: Number) -> String {
+    let Error::Disk(_, path, error) = why else { return String::new() };
+    let Some(folder) = path.parent().filter(|_| error.kind() == ErrorKind::PermissionDenied) else { return String::new() };
+    let (user, folder) = (rights::own_name(), folder.display());
+    format!(
+        "It runs as the user {user}, who may not write in {folder}. See what change {number} altered with \"jetgate changes {number}\", \
+         write it into the files and type: jetgate reload\nOr let this user change them: chown -R {user}: {folder}\n"
+    )
 }

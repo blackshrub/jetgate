@@ -431,13 +431,31 @@ database. If your sites do not need this, type `gpasswd --delete jetgate www-dat
 On Red Hat Enterprise Linux and Fedora, [one line for PHP-FPM](php.md#access-to-the-socket-of-php-fpm) gives this access.
 
 This separation keeps clients away from files that are not intended for them. The threads share their memory, however. If no part of the
-server may have root permissions, add these lines to the systemd unit, and make this user the owner of the certificates and log files:
+server may have root permissions, let systemd start it as the user `jetgate`. Type `systemctl edit jetgate` and add these lines:
 
 ```ini
 [Service]
 User=jetgate
 AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 ```
+
+Then stop the server, make this user the owner of what the server writes and of your private keys, and start it again. Clients cannot
+connect between these commands. Replace `/etc/jetgate/keys` with the folder of your own certificates, or leave it out if jetgate orders all
+of them:
+
+```sh
+systemctl stop jetgate
+chown -R jetgate: /var/lib/jetgate /var/log/jetgate /etc/jetgate/keys
+systemctl start jetgate
+```
+
+- **What works as before:** ports below 1024, also new ones after a reload, `jetgate restart`, log rotation, renewed certificates, and the
+  commands of `jetgate` as root.
+- **What needs one more step:** `jetgate back` writes files of the configuration, which this user may not change. Type
+  `chown -R jetgate: /etc/jetgate` if you want to use it. An attacker who takes over the server can then change the configuration too.
+- **Certificates of certbot:** their private keys can only be read by root. Let jetgate [order the certificates](certificates.md) itself.
 
 ## Memory limit
 

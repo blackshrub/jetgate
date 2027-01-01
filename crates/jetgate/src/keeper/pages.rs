@@ -25,7 +25,7 @@ use crate::{
     later,
     list::short,
     mates::Mates,
-    memory, say,
+    memory, rights, say,
     server::Shared,
     setup::{Live, remembered},
     spool,
@@ -535,16 +535,21 @@ impl Kept {
 
     /// The last thing that a server does if none has taken its place.
     pub fn write(own: Option<Self>, config: &Path, live: &Live) {
-        // Without one, there was no cache when this server began.
-        let Some(own) = own.or_else(|| Self::create(apps::file("cache", config)).ok()) else { return };
-        let Some(all) = All::of(live).filter(|all| !all.is_empty()) else { return own.remove() };
-        match own.fill(&all) {
+        let Some(all) = All::of(live).filter(|all| !all.is_empty()) else { return own.iter().for_each(Self::remove) };
+        let path = apps::file("cache", config);
+        // Without one, there was no cache when this server began, or it could not be made.
+        let written = own.map_or_else(|| Self::create(path.clone()), Ok).and_then(|own| own.fill(&all).inspect_err(|_| own.remove()));
+        match written {
             Ok(0) => {}
             Ok(1) => say::info!("1 page of the cache waits for the next start"),
             Ok(pages) => say::info!("{} of the cache wait for the next start", count(pages, "page")),
             Err(e) => {
-                own.remove();
-                say::warning!("The cache cannot be kept for the next start in {}: {e}.", own.path.display());
+                let folder = path.parent().filter(|folder| e.kind() == io::ErrorKind::PermissionDenied && folder.exists());
+                let cure = folder.map_or_else(String::new, |folder| {
+                    let (user, folder) = (rights::own_name(), folder.display());
+                    format!(" This server runs as the user {user}, who needs this folder: chown -R {user}: {folder}")
+                });
+                say::warning!("The cache cannot be kept for the next start in {}: {e}.{cure}", path.display());
             }
         }
     }

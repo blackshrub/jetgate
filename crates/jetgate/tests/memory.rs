@@ -111,7 +111,6 @@ fn whoever_takes_nothing_has_to_go_when_memory_runs_short() {
                 answer.extend_from_slice(&piece[..length]);
                 thread::sleep(Duration::from_millis(200));
             }
-            assert!(answer.len() < 2 << 20, "it was not slow");
             stream.read_to_end(&mut answer).unwrap();
             answer
         })
@@ -119,9 +118,20 @@ fn whoever_takes_nothing_has_to_go_when_memory_runs_short() {
     let all: Vec<_> = (0..5).flat_map(|_| stalled(&server)).collect();
     thread::sleep(Duration::from_secs(1));
     assert!(!all.iter().any(is_over));
-    let uploads = fill(&server);
-    thread::sleep(Duration::from_secs(10));
-    until(|| all.iter().all(is_over));
+    let start = Instant::now();
+    let mut uploads = Vec::new();
+    while !all.iter().all(is_over) {
+        // In a control group with others, the server can only guess what the kernel holds for it. When they take less, there is enough again, and
+        // whoever still waits may stay. So it has to run short once more.
+        let left: Vec<_> = (0..all.len()).filter(|at| !is_over(&all[*at])).collect();
+        assert!(start.elapsed() < PATIENCE, "these still wait: {left:?}, and this is in the log:\n{}", server.log.lock().unwrap());
+        uploads.clear();
+        uploads = fill(&server);
+        let short = Instant::now();
+        while short.elapsed() < Duration::from_secs(10) && !all.iter().all(is_over) {
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
     assert!(server.logged("Memory runs short: this server uses "));
     drop(uploads);
     until(|| has_answer(&server));

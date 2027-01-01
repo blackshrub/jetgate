@@ -681,9 +681,13 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - [A manual page, and commands and options with the Tab key](docs/running.md#manual-page-and-shell-completion) in bash, zsh and fish.
 - [Colors for the configuration](editors/README.md) in VS Code, Vim and Neovim.
 - `jetgate status` no longer reports 0 visitors for the previous process in the first moment after a restart.
+- If the server [runs without root](docs/running.md#user-and-permissions), `jetgate back` now says which folder it may not write in and what
+  to do. A server that cannot keep its cache for the next start reports that too. Before, only the cached pages were missing.
 
 ### Documentation
 
+- [A server without any root permissions](docs/running.md#user-and-permissions): the page now has all lines for systemd and the commands for the
+  files that the server has written as root. Without them, the cache of the last stop was lost.
 - The [sticky sessions example](docs/applications.md#sticky-sessions) now names the server to pause. The
   [includes example](docs/applications.md#includes) requests the cart from the application and shows a message if it is unavailable.
 
