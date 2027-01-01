@@ -563,6 +563,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   [accepts and discards the rest of the upload](docs/help.md#an-upload-is-refused) for up to 30 seconds, and both browsers show the response.
 - When an HTTP/2 client accepts data again after a pause, the response with the highest priority goes first. Before, a picture could go before
   a style sheet.
+- A [WebSocket connection](docs/applications.md#directive-reference) now stays open while a visitor sends a message in pieces.
+  With `rules websocket on`, a message that took longer than `timeout websocket` could be cut short even as data arrived.
 - [FastCGI, uwsgi and SCGI](docs/php.md#values-for-scripts) send a parameter set with `param` only once, even when
   `app-header` sets the corresponding header.
 - A request over HTTP/2 or HTTP/3 for a protocol other than WebSocket receives status 501. Before, the application received a `GET` request that

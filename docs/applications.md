@@ -659,7 +659,7 @@ For a site or a path:
 | `app 127.0.0.1:3000` | The application server: an address, a group or a Unix socket such as `unix:/run/app.sock`. With `h2c://` or `h2://` in front, it is reached [over HTTP/2](#applications-over-http2). With `grpc://`, it receives [gRPC calls](#grpc). | |
 | `timeout connect 5s` | Maximum time to establish a connection. | `5s` |
 | `timeout answer 5m` | Maximum time without data from the application server before the client receives [an error](errors.md). | `60s` |
-| `timeout websocket 1h` | Maximum time without data in both directions on a WebSocket connection. | the longer of `timeout answer` and `5m` |
+| `timeout websocket 1h` | Maximum time without data in both directions on a WebSocket connection. Each piece of a message counts as data, even while the rules wait for the rest. | the longer of `timeout answer` and `5m` |
 | `timeout half-closed 5s` | Maximum time without data once the client or the application server has closed its side of a WebSocket connection. The connection then ends. | `10s` |
 | `retry failure timeout 502 503` | Conditions for a retry with the next server of the group. `off` disables retries. A server without a page (`404`) stays in use. With `429` and from `500` on, its answer counts as a failure. | `failure timeout` |
 | `retry failure tries 2 within 10s` | `tries` limits the number of attempts, and `within` the time in which a further attempt can begin. | every server once |

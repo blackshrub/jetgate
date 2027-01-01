@@ -107,6 +107,8 @@ struct Guarded<'a, 's, E> {
     messages: RefCell<Messages>,
     /// What has come before the application had agreed.
     early: Cell<Part>,
+    /// The time that may pass between two pieces, even of one message.
+    silence: Cell<Duration>,
     /// The start of a message whose end has not come yet.
     waiting: RefCell<Vec<u8>>,
     /// Counts it as it is, and once more as the rules will read it.
@@ -128,7 +130,7 @@ pub async fn pump<E: End>(
     frames: Frames,
     times: (Duration, Duration),
 ) -> io::Result<()> {
-    let guarded = Guarded::new(visitor, known, &reading, early, frames);
+    let guarded = Guarded::new(visitor, known, &reading, early, frames, times.0);
     let result = pump_both(&guarded, app, times).await;
     match guarded.end.get().filter(|_| !guarded.only_watches) {
         Some(wrong) => guarded.part(wrong, app).await,
@@ -137,7 +139,7 @@ pub async fn pump<E: End>(
 }
 
 impl<'a, 's, E: End> Guarded<'a, 's, E> {
-    fn new(visitor: &'a E, known: &'a Known<'s>, reading: &Reading, early: Part, frames: Frames) -> Self {
+    fn new(visitor: &'a E, known: &'a Known<'s>, reading: &Reading, early: Part, frames: Frames, silence: Duration) -> Self {
         let settings = &known.setup.firewall(reading.number).0.program.settings;
         let most = settings.message_limit;
         Self {
@@ -149,6 +151,7 @@ impl<'a, 's, E: End> Guarded<'a, 's, E> {
             // One byte more shows that a message is longer.
             messages: RefCell::new(Messages::of_client(reading.packed, most.saturating_add(1))),
             early: Cell::new(early),
+            silence: Cell::new(silence),
             waiting: RefCell::default(),
             weight: Weight::default(),
             frames: Cell::new(frames),
@@ -344,6 +347,8 @@ impl<E: End> End for Guarded<'_, '_, E> {
             if !part.is_empty() {
                 return Ok(part);
             }
+            // The pump has seen nothing yet, but the visitor is still speaking.
+            here().limit(self.silence.get());
         }
     }
 
@@ -362,6 +367,7 @@ impl<E: End> End for Guarded<'_, '_, E> {
     }
 
     fn hurry(&self, time: Duration) {
+        self.silence.set(time);
         self.visitor.hurry(time);
     }
 }

@@ -131,6 +131,23 @@ fn a_message_reaches_the_application_only_after_the_rules() {
 }
 
 #[test]
+fn the_timeout_counts_silence_between_pieces_of_one_message() {
+    let (_origin, notes, server) = start("rules own.conf\nrules websocket on\ntimeout websocket 1s", true);
+    let mut visitor = Visitor::new(&server, "/pieces");
+    visitor.say(0x01, "h");
+    for letter in ["e", "l", "l"] {
+        thread::sleep(Duration::from_millis(350));
+        visitor.say(0x00, letter);
+    }
+    thread::sleep(Duration::from_millis(350));
+    assert!(!notes.has("/pieces 1 h"));
+    visitor.say(0x80, "o");
+    for part in ["1 h", "0 e", "0 l", "0 l", "80 o"] {
+        assert_eq!(visitor.next(), part);
+    }
+}
+
+#[test]
 fn messages_come_in_any_pieces() {
     let (_origin, notes, server) = start("rules own.conf\nrules websocket on", true);
     // Ping and Pong can travel between fragments, even while the message itself waits.
