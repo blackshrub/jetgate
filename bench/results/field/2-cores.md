@@ -442,6 +442,8 @@ No measurement at this load, or only disturbed ones: Traefik.
 
 No answer, or connections closed and errors, in two attempts, the second four times as long: Apache (in 1 of 3 passes), Envoy (in 3 of 3 passes), HAProxy (in 3 of 3 passes), OpenLiteSpeed (in 3 of 3 passes).
 
+Only disturbed attempts in some passes: Apache (in 2 of 3 passes).
+
 No measurement at this load, or only disturbed ones: Traefik.
 
 ## 2 cores · Static files · firewall off

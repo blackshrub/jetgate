@@ -293,7 +293,7 @@ def field_round(path, cores, field, clock, topology, reserved, *, rules=None):
     return samples, overloaded, set(pending)
 
 
-def field_tables(cores, field, samples, overloaded):
+def field_tables(cores, field, samples, overloaded, *, count=None):
     """Keep the actual load separate from the requested number of connections. `overloaded` counts the passes without an answer."""
     names = (FIREWALLS if guarded(field) else SERVERS).keys() | {OURS}
     tables = defaultdict(dict)
@@ -307,14 +307,19 @@ def field_tables(cores, field, samples, overloaded):
         if name == OURS and "engine" in rows[0]:
             entries["jetgate (own engine)"] = [row["engine"] for row in rows]
     title = f"## {cores} cores · {FIELDS[field]} · firewall {'on' if guarded(field) else 'off'}"
+    if count is not None:
+        title += f" · {count} {'pass' if count == 1 else 'passes'}"
     out = [title]
     for (case, connections, streams, threads), entries in sorted(tables.items(), key=lambda pair: pair[0][1:]):
         load = f"Connections used {connections:,} · Load threads {threads}"
         if streams > 1:
             load += f" · {streams} streams per connection"
         passes = len(samples[case, OURS])
-        silent = {name: count for (which, name), count in overloaded.items() if which == case}
-        disturbed = {name: passes - len(rows) - silent.get(name, 0) for name, rows in entries.items()}
+        # A retry with no answer has no load of its own. Report it once, with this server's other passes.
+        silent = {name: n for (which, name), n in overloaded.items()
+                  if which == case and (name in entries or (OURS in entries and (case, name) not in samples))}
+        # A server may have one silent pass and one disturbed pass without a single clean reply.
+        disturbed = {name: passes - len(entries.get(name, ())) - silent.get(name, 0) for name in entries.keys() | silent.keys()}
         slow = sorted(name for name, rows in entries.items() if any("second_try_s" in r for r in rows))
         if field in ("curve", "guardedcurve"):
             case = f"Connections requested {int(case.split()[0]):,}"
@@ -456,19 +461,23 @@ def field_samples(root, *, publishing=False):
 def field_results(root, only=None, *, checked=None):
     """All tables of a field run, or those for one number of cores. It leaves the published comparison as it is."""
     passes, clock, measured = checked if checked is not None else field_samples(root)
+    counts = {key: max(map(len, rows.values())) for key, (rows, _) in measured.items() if only is None or key[0] == only}
+    few, most = min(counts.values(), default=passes), max(counts.values(), default=passes)
+    span = str(few) if few == most else f"{few}–{most}"
     result = [
         "# Field measurements" + (f" on {only} cores" if only else ""),
-        f"Passes per workload {passes} · CPU frequency limit {clock:g} MHz",
+        f"Passes per workload {span} · CPU frequency limit {clock:g} MHz",
         "Each table shows medians across clean passes and peak proportional set size (PSS). "
         "Helpers are the load generator and the application. Server CPU below 95% or helper CPU above 90% "
         "can indicate a limit outside the server. The client timer excludes the TLS handshake, so new connections "
         "have no latency column.",
     ]
     try:
-        for cores in sorted({n for n, _ in measured} & ({only} if only else {n for n, _ in measured})):
+        for cores in sorted({n for n, _ in counts}):
             for field in FIELDS:
                 if (cores, field) in measured:
-                    result.append(field_tables(cores, field, *measured[cores, field]))
+                    count = counts[cores, field] if few != most else None
+                    result.append(field_tables(cores, field, *measured[cores, field], count=count))
                 elif field.endswith("handshakes"):
                     result.append(f"## {cores} cores · {FIELDS[field]} · firewall {'on' if guarded(field) else 'off'}\n\nNo handshake measurements at this core count.")
     except (KeyError, TypeError, ValueError) as error:

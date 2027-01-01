@@ -270,6 +270,9 @@ Before replacing any table, the publisher checks the load names, the server resu
 not answer or other programs disturbed every attempt. If a record is missing, the publisher names the server and the load and
 leaves the published results unchanged.
 
+If workloads have different numbers of passes, the report gives the range at the top and the exact count for each workload.
+If a server has both passes without an answer and passes disturbed by other programs, the report lists both counts.
+
 The `pass` column in `all.csv` keeps the number from the sample file.
 If a server first responds on pass 2, its first row for that load is numbered 2. Run `python3 bench/test_report.py`
 to check these cases without running a benchmark.

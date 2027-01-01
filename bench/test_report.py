@@ -9,10 +9,10 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from common import TRIES
-from evidence import every_sample, evidence, verdict
+from evidence import cases_for, every_sample, evidence, verdict
 from field_summary import summarize
 from pictures import PHONE, every
-from report import field_results, field_samples
+from report import field_results, field_samples, field_tables
 from servers import SERVERS
 
 
@@ -65,6 +65,40 @@ class Field(unittest.TestCase):
         table = field_results(self.root)
         self.assertIn("Angie (in 1 of 3 passes)", table)
         self.assertIn("Only disturbed attempts in some passes: Angie", table)
+
+    def test_a_silent_pass_does_not_hide_a_disturbed_one(self):
+        self.rows[1:2] = [self.rows[1] | {"disturbed": True}] * TRIES
+        self.write(2)
+        self.rows[1:1 + TRIES] = [self.failed]
+        self.write(1)
+        table = field_results(self.root)
+        self.assertEqual(table.count("Angie (in 1 of 2 passes)"), 2)
+        self.assertIn("Only disturbed attempts in some passes: Angie", table)
+
+    def test_a_silent_pass_stays_with_its_server_at_a_split_load(self):
+        self.write(1)
+        self.rows[1] = self.failed
+        self.write(2)
+        samples, silent = field_samples(self.root)[2][2, "files"]
+        samples[self.case, "Angie"][0]["connections"] = 60
+        report = field_tables(2, "files", samples, silent)
+        self.assertEqual(report.count("No answer,"), 1)
+        self.assertNotIn("Only disturbed attempts", report)
+        self.assertIn("Angie (in 1 of 2 passes)", report.split("Connections used 60")[1].split("###")[0])
+
+    def test_the_number_of_passes_can_differ_between_workloads(self):
+        self.write(1)
+        rows = self.rows[:1]
+        for case in cases_for("cache", 2):
+            for row in self.rows[1:3]:
+                rows.append(row | {"case": case, "connections": 8 if case.endswith("connections") else 64})
+        (self.root / "2/cache-1.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        self.assertIn("Passes per workload 1 ·", field_results(self.root))
+        self.write(2)
+        table = field_results(self.root, 2)
+        self.assertIn("Passes per workload 1–2 ·", table)
+        self.assertIn("Static files · firewall off · 2 passes", table)
+        self.assertIn("firewall off · 1 pass\n", table)
 
     def test_only_disturbed_attempts_may_stand_among_the_failures(self):
         self.write(1)
