@@ -661,6 +661,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   connection could make another, idle connection appear busy.
 - [`pick least-busy` and `pick fastest`](docs/applications.md#load-balancing-methods) count the requests in progress across all
   workers. Two workers could send requests to the same server while another was idle.
+  When all servers are idle, `pick least-busy` now gives each its share. `pick random` uses the weights in both draws.
+  Workers start at different places, and removing a server with a large weight no longer leaves one server with all the work.
 - The [health check tests](docs/applications.md#self-healing-load-balancing) give gRPC and HTTPS servers time to respond on busy machines.
   The gRPC test also verifies that the expected server returns to service.
 - Conditional requests use entity tags before dates. A client that already has the file can receive a 304 even if its copy is newer than

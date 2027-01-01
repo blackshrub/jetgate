@@ -823,6 +823,7 @@ impl Group {
     /// one that is different now, only what was counted stays. `key` is that of the cluster, for sticky sessions. Without `names`, the
     /// address came with a request.
     pub fn new(group: &model::Group, names: Option<&Names>, key: Option<&hmac::Key>, before: Option<&Self>) -> Self {
+        let turn = before.map_or(0, |old| old.turn.get());
         let mut before = before.map_or_else(Vec::new, |before| before.members.clone());
         let queue = group.members.iter().any(|member| member.limit > 0).then(|| Queue::of(&group.name));
         let members = group.members.iter().map(|member| {
@@ -843,7 +844,7 @@ impl Group {
             members,
             pick: group.pick.clone(),
             available: RefCell::default(),
-            turn: Cell::new(0),
+            turn: Cell::new(turn),
             queue,
             queue_limit: group.queue,
             queue_members: OnceCell::new(),
@@ -854,7 +855,12 @@ impl Group {
     /// Workers take turns independently. Start them at different points in the same sequence so a short burst does not all go to
     /// the first member. Only a new group needs this. On reload the members keep their credit.
     pub fn start_at(&self, worker: usize) {
-        if worker == 0 || self.members.len() < 2 || self.pick != Pick::Turns {
+        if self.pick == Pick::Random {
+            // Workers that start at the same instant need different sequences, even after a reload.
+            self.turn.set((worker as u64).reverse_bits());
+            return;
+        }
+        if worker == 0 || self.members.len() < 2 || !matches!(self.pick, Pick::Turns | Pick::LeastBusy) {
             return;
         }
         let mut all = self.available.borrow_mut();
@@ -982,8 +988,7 @@ impl Group {
     }
 
     fn pick(&self, all: &mut [usize], key: &[u8], now: u64) -> Option<usize> {
-        let cost = |member: &Member, busy: u32| (f64::from(busy) + 1.0) / member.share(now) as f64;
-        self.turn.set(self.turn.get().wrapping_add(1));
+        let load = |member: &Member, busy: u32| f64::from(busy) / member.share(now) as f64;
         match all {
             [] => return None,
             [only] => return Some(*only),
@@ -1004,12 +1009,26 @@ impl Group {
                 all.iter().map(score).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(n, _)| n)
             }
             Pick::Random => {
-                let chosen = |n: u64| {
+                // Draw both candidates in proportion to their weights, then take the less busy one.
+                let share = |n: usize| self.members[n].share(now) as u64;
+                let whole: u64 = all.iter().copied().map(share).sum();
+                let turn = self.turn.get().wrapping_add(1);
+                self.turn.set(turn);
+                let chosen = |draw: u64| {
                     let mut hasher = DefaultHasher::new();
-                    (self.turn.get(), n, now).hash(&mut hasher);
-                    all[hasher.finish() as usize % all.len()]
+                    (turn, draw, now).hash(&mut hasher);
+                    let mut at = hasher.finish() % whole;
+                    for &n in all.iter() {
+                        let weight = share(n);
+                        if at < weight {
+                            return n;
+                        }
+                        at -= weight;
+                    }
+                    // A member can begin its slow start between the two passes.
+                    all[all.len() - 1]
                 };
-                let busy = |member: &Member| cost(member, member.busy.load(Relaxed));
+                let busy = |member: &Member| load(member, member.busy.load(Relaxed));
                 [chosen(0), chosen(1)].into_iter().min_by(|&a, &b| busy(&self.members[a]).total_cmp(&busy(&self.members[b])))
             }
             _ => {
@@ -1023,21 +1042,35 @@ impl Group {
                 let mut count = all.len();
                 if matches!(self.pick, Pick::LeastBusy | Pick::Fastest) {
                     let mut least = f64::INFINITY;
+                    let mut returning = 0;
                     count = 0;
                     for i in 0..all.len() {
                         let n = all[i];
                         let member = &self.members[n];
                         let busy = member.health.busy();
+                        // A server that has just come back can be the only idle one. Let it share the
+                        // work with the least busy of the others until it has its full weight again.
+                        if self.pick == Pick::LeastBusy
+                            && busy == 0
+                            && member.slow_start != 0
+                            && member.share(now) < i64::from(member.weight.max(1)) * 1000
+                        {
+                            all[count] = n;
+                            all.swap(count, returning);
+                            returning += 1;
+                            count += 1;
+                            continue;
+                        }
                         let score = match self.pick {
                             Pick::Fastest => match usual(member) {
                                 // One request to find out. Until it answers, expect the worst time.
                                 None if busy == 0 => 0.0,
-                                time => cost(member, busy) * time.unwrap_or(longest).max(f64::MIN_POSITIVE),
+                                time => (f64::from(busy) + 1.0) / member.share(now) as f64 * time.unwrap_or(longest).max(f64::MIN_POSITIVE),
                             },
-                            _ => cost(member, busy),
+                            _ => load(member, busy),
                         };
                         if score < least {
-                            (least, count) = (score, 0);
+                            (least, count) = (score, returning);
                         }
                         if score == least {
                             all[count] = n;
@@ -1046,12 +1079,17 @@ impl Group {
                     }
                 }
                 // Those that are equal take turns. The first wins a tie in credit.
-                let (mut whole, mut highest, mut best) = (0, i64::MIN, None);
-                for &n in &all[..count] {
+                if count == 1 {
+                    return Some(all[0]);
+                }
+                let tied = &all[..count];
+                let whole: i64 = tied.iter().map(|&n| self.members[n].share(now)).sum();
+                let (mut highest, mut best) = (i64::MIN, None);
+                for &n in tied {
                     let member = &self.members[n];
-                    let share = member.share(now);
-                    whole += share;
-                    let credit = member.credit.get() + share;
+                    // Credit from a much heavier group can be worth hundreds of turns here.
+                    let previous = member.credit.get();
+                    let credit = member.share(now) + if previous.abs() <= whole { previous } else { 0 };
                     member.credit.set(credit);
                     if best.is_none() || credit > highest {
                         (highest, best) = (credit, Some(n));
@@ -1308,21 +1346,81 @@ mod tests {
     }
 
     #[test]
+    fn equally_busy_servers_take_turns_by_weight() {
+        let group = group("least-with-weights", Pick::LeastBusy, &[(3, 0), (1, 0)]);
+        assert_eq!(shares(&group, 8), [6, 2]);
+        let (first, _active) = group.choose(b"", &Tried::default(), None).unwrap();
+        let (second, _next) = group.choose(b"", &Tried::default(), None).unwrap();
+        assert_eq!((first, second), (0, 1));
+    }
+
+    #[test]
+    fn random_draws_respect_the_weights() {
+        for (weight, expected) in [(2, 6667usize), (9, 9000)] {
+            let group = group("random-with-weights", Pick::Random, &[(weight, 0), (1, 0)]);
+            let first = (0..10_000).filter(|_| group.pick(&mut [0, 1], b"", 1_000_000) == Some(0)).count();
+            assert!(first.abs_diff(expected) < 300, "weight {weight}, first {first}");
+        }
+    }
+
+    #[test]
+    fn a_change_of_members_does_not_give_one_of_them_all_the_turns() {
+        for pick in [Pick::LeastBusy, Pick::Turns] {
+            let equal = group("changing", pick.clone(), &[(1000, 0), (1, 0), (1, 0)]);
+            for _ in 0..400 {
+                equal.pick(&mut [0, 1], b"", 1_000_000).unwrap();
+            }
+            let turns = (0..100).filter(|_| equal.pick(&mut [1, 2], b"", 1_000_000) == Some(1)).count();
+            assert_eq!(turns, 50);
+            let weighted = group("smaller", pick, &[(10, 0), (3, 0), (1, 0)]);
+            assert_eq!(weighted.pick(&mut [0, 1, 2], b"", 1_000_000), Some(0));
+            let turns = (0..4).filter(|_| weighted.pick(&mut [1, 2], b"", 1_000_000) == Some(1)).count();
+            assert_eq!(turns, 3);
+        }
+    }
+
+    #[test]
+    fn a_returning_server_shares_the_work_even_when_the_other_one_is_busy() {
+        let group = group("back", Pick::LeastBusy, &[(1, 60_000), (1, 0)]);
+        let health = &group.members[0].health;
+        health.expect_checks(true);
+        health.leave_out("maintenance");
+        let (chosen, _held) = group.choose(b"", &Tried::default(), None).unwrap();
+        assert_eq!(chosen, 1);
+        assert!(health.take_back().is_some());
+        let got = shares(&group, 100);
+        assert!(got[0] <= 2, "{got:?}");
+    }
+
+    #[test]
+    fn workers_do_not_all_draw_the_same_server_in_the_same_millisecond() {
+        let mut got = [0; 2];
+        for worker in 0..32 {
+            let group = group("same-time", Pick::Random, &[(1, 0), (1, 0)]);
+            group.start_at(worker);
+            got[group.pick(&mut [0, 1], b"", 1_000_000).unwrap()] += 1;
+        }
+        assert!(!got.contains(&0), "{got:?}");
+    }
+
+    #[test]
     fn a_burst_across_workers_follows_the_weights() {
-        for (name, weights, expected) in [("equal", [1, 1], [8, 8]), ("weighted", [30, 10], [12, 4])] {
-            let workers: Vec<_> = (0..16)
-                .map(|worker| {
-                    let group = group(name, Pick::Turns, &weights.map(|weight| (weight, 0)));
-                    group.start_at(worker);
-                    group
-                })
-                .collect();
-            for _ in 0..8 {
-                let mut got = [0; 2];
-                for group in &workers {
-                    got[group.choose(b"", &Tried::default(), None).unwrap().0] += 1;
+        for pick in [Pick::Turns, Pick::LeastBusy] {
+            for (name, weights, expected) in [("equal", [1, 1], [8, 8]), ("weighted", [30, 10], [12, 4])] {
+                let workers: Vec<_> = (0..16)
+                    .map(|worker| {
+                        let group = group(name, pick.clone(), &weights.map(|weight| (weight, 0)));
+                        group.start_at(worker);
+                        group
+                    })
+                    .collect();
+                for _ in 0..8 {
+                    let mut got = [0; 2];
+                    for group in &workers {
+                        got[group.choose(b"", &Tried::default(), None).unwrap().0] += 1;
+                    }
+                    assert_eq!(got, expected, "{name}");
                 }
-                assert_eq!(got, expected, "{name}");
             }
         }
     }

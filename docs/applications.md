@@ -57,9 +57,13 @@ shop.example.com {
 
 - Without `pick`, the servers take turns (round robin).
 - `pick least-busy` selects the server with the fewest requests in progress across all workers, in relation to its weight.
+  Servers tied on that count take turns according to their weights. For example, if requests finish one at a time, two servers with
+  weights 3 and 1 receive three requests and one request in every four on one worker. A server in `slow-start` shares the work
+  with the least busy servers even when it is the only idle one.
 - `pick fastest` selects the server that is likely to respond first. It measures the usual response time of each server in the last seconds
   and also counts the requests in progress across all workers.
-- `pick random` selects a server at random.
+- `pick random` draws twice, each time in proportion to the weights. It takes the server with fewer requests in progress on this
+  worker in relation to its weight. The same server can come up twice.
 - `pick by {client}` always selects the same server for the same client address.
 - `failures 3 pause 30s` takes a server out of use for 30 seconds after three consecutive requests without a response.
 - `slow-start 30s`, behind an address, gives a server that returns after a failure or a pause only a few requests at first. After 30 seconds
