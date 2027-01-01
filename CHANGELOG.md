@@ -319,6 +319,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   the local HTTP/3 and handshake dependencies, so Cargo can also prepare the source archive.
 - [Profile training](docs/numbers.md#test-method) now stops if a visitor fails or a comparison reports different answers, errors or
   missing visits. A failure in one worker could previously leave the build running with incomplete counts.
+- The [third-party notices](docs/install.md#check-a-package) in packages, containers and binary archives now include
+  `unicode-normalization` and `tinyvec`.
 - The [source archive](docs/install.md#build-from-source) now includes the exact dependencies of the client used to train the release build.
   Packaging from the extracted archive preserves the commit time without Git.
 - [Fuzz targets](docs/security-testing.md#fuzzing) for cargo-fuzz are in `fuzz/`: HTTP/2, HTTP/3 and QUIC connections, HPACK, QPACK,

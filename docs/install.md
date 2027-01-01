@@ -238,6 +238,8 @@ upgrade in a temporary folder. A machine without the programs needs both package
 By default, `OUT` is `target/packages`.
 
 The container image and the packages carry the same license declaration for the program and the included firewall model.
+For the third-party notices, read `/usr/share/doc/jetgate/LICENSE.dependencies` in a package or container,
+or `LICENSE.dependencies` beside the program in a binary archive.
 
 ## Removal
 
