@@ -522,6 +522,31 @@ fn a_certificate_comes_without_the_port_for_http() {
     assert_eq!(ask(&mut lab.wait(None, 90).0, "a.example.com").0, 200);
 }
 
+/// Whoever stops the server while it orders finds nothing of it in the DNS later.
+#[test]
+#[ignore = "needs Pebble"]
+fn a_server_that_stops_takes_its_records_out_of_the_dns() {
+    let mut lab = Lab::new(true, 7_776_000);
+    let [program, list] = ["dns.sh", "list"].map(|name| lab.folder.join(name));
+    // It takes a while, as with a company that hosts the DNS.
+    let script = format!("#!/bin/sh\n[ $1 = add ] || sleep 0.5\necho $1 $3 >> {}\n", list.display());
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    lab.config = lab.config.replacen("/dir\n", &format!("/dir dns run {}\n", program.display()), 1);
+    let mut server = lab.server();
+    let lines = || fs::read_to_string(&list).unwrap_or_default();
+    let end = Instant::now() + PATIENCE;
+    while lines().is_empty() {
+        assert!(Instant::now() < end, "no record is set");
+        thread::sleep(Duration::from_millis(5));
+    }
+    server.signal(libc::SIGTERM);
+    assert_eq!(server.ended().0, Some(0));
+    let lines = lines();
+    let (added, removed) = lines.trim_end().split_once('\n').expect("the record is still in the DNS");
+    assert_eq!((added.strip_prefix("add "), removed.lines().count()), (removed.strip_prefix("remove "), 1));
+}
+
 /// The names of a cluster lead to all of its servers. Here the issuer only ever asks the one that has not ordered.
 #[test]
 #[ignore = "needs Pebble"]

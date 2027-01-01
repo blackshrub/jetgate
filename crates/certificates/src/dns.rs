@@ -40,7 +40,7 @@ pub enum Way {
 
 /// How long the program may take for one record.
 const RUN: Duration = Duration::from_secs(120);
-/// The same for taking it away. A server that stops waits for this.
+/// The same for taking it away.
 const REMOVE: Duration = Duration::from_secs(30);
 /// How long the name servers may take to show the records.
 const SEEN: Duration = Duration::from_secs(120);
@@ -73,6 +73,7 @@ impl<'a> Records<'a> {
     pub fn add(&mut self, domain: &str, value: String) -> Result<(), String> {
         let name = format!("_acme-challenge.{domain}");
         let (mut place, mut zone) = (None, None);
+        self.control.count_record();
         let unable = |why| format!("The record {name} could not be added. {why}");
         let added = match &self.dns.way {
             Way::Run(program) => run(program, "add", &name, &value, RUN, Some(self.control)),
@@ -110,7 +111,11 @@ impl<'a> Records<'a> {
             };
             Some(format!("Check the DNS record {name} and remove it if it is still there. {}", removed.err()?))
         };
-        mem::take(&mut self.set).into_iter().filter_map(remove).collect()
+        let set = mem::take(&mut self.set);
+        let number = set.len();
+        let left = set.into_iter().filter_map(remove).collect();
+        self.control.forget_records(number);
+        left
     }
 
     /// Waits until the name servers show all records. An issuer that looks too early counts it as a failure.

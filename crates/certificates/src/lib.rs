@@ -150,6 +150,8 @@ struct State {
     hurried: bool,
     /// The connection to an issuer that may be waited for right now.
     socket: Option<TcpStream>,
+    /// How many records are in the DNS, or may be.
+    records: usize,
 }
 
 impl Control {
@@ -193,6 +195,21 @@ impl Control {
         }
         state.socket = Some(socket.try_clone()?);
         Ok(())
+    }
+
+    /// Waits until no record of an order is left in the DNS, but not longer than `most`. For a program that is about to end after `stop`:
+    /// without its thread, nobody would take them away.
+    pub fn wait_for_records(&self, most: Duration) {
+        drop(self.changed.wait_timeout_while(self.state(), most, |state| state.records > 0));
+    }
+
+    fn count_record(&self) {
+        self.state().records += 1;
+    }
+
+    fn forget_records(&self, number: usize) {
+        self.state().records -= number;
+        self.changed.notify_all();
     }
 
     /// Nobody waits for the connection any more.

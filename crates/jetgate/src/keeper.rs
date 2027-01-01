@@ -51,6 +51,8 @@ use std::{
 
 /// How long the last answers may take if somebody wants the server to end soon.
 const SOON: Duration = Duration::from_secs(5);
+/// How long the end waits for records of an order that are still in the DNS. Without one it waits for nothing.
+const RECORDS: Duration = Duration::from_secs(10);
 /// How long it sleeps while the server ends, and while something is left from an old configuration.
 const GLANCE: Duration = Duration::from_millis(20);
 const WHILE: Duration = Duration::from_secs(1);
@@ -1031,6 +1033,7 @@ impl Keeper {
     fn finish(&mut self) -> ! {
         self.mates.take().into_iter().for_each(mates::Running::part);
         self.moving.take().into_iter().for_each(Moving::part);
+        self.certificates.iter().for_each(|running| running.control.wait_for_records(RECORDS));
         self.shared.write_logs();
         why::close();
         self.remove_number();
