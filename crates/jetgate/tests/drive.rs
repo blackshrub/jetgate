@@ -716,6 +716,22 @@ fn a_folder_is_as_closed_without_its_slash() {
         assert_eq!((answer.status, answer.text.contains("name.txt")), (401, false), "{method}");
     }
     assert!(names.iter().all(|name| server.folder.join(name).exists()) && !server.folder.join("www/other").exists());
+    // Nor does a program make such a folder before whoever may do it has.
+    for folder in folders {
+        fs::remove_dir_all(server.folder.join("www").join(folder)).unwrap();
+    }
+    let to = |goal: &str| format!("Authorization: {}\r\nDestination: {goal}\r\n", basic("bob:bobs"));
+    fs::create_dir_all(server.folder.join("www/full")).unwrap();
+    fs::write(server.folder.join("www/full/name.txt"), "text").unwrap();
+    for way in ["COPY /full", "COPY /full/name.txt", "MOVE /empty", "MOVE /full"] {
+        let asked = ["/private", "/closed", "/exact", "/%70rivate"].map(|goal| {
+            fs::create_dir_all(server.folder.join("www/empty")).unwrap();
+            status(&server, way, &to(goal), "")
+        });
+        assert_eq!(asked, [403; 4], "{way}");
+    }
+    assert!(folders.iter().all(|folder| !server.folder.join("www").join(folder).exists()));
+    assert_eq!(status(&server, "COPY /full", &to("/same"), ""), 201);
 }
 
 /// A condition that judges the path by a map or a name also holds for the goal of a file, and for what is in a folder.

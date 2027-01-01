@@ -561,7 +561,9 @@ impl Work {
         if !self.reach.is_own(&path) || route::is_kept_back(&path) {
             return Err(403.into());
         }
-        Ok(Place { on_disk: Self::on_disk(&self.top, self.skip, &path).ok_or(403)?, path })
+        let place = Place { on_disk: Self::on_disk(&self.top, self.skip, &path).ok_or(403)?, path };
+        // A program may leave out the slash of a folder, and another block may answer for what is in it.
+        if self.reach.changes(&place.member(b"", false), b"PUT") { Ok(place) } else { Err(403.into()) }
     }
 
     fn is_top(&self, place: &Place) -> bool {

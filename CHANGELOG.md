@@ -735,6 +735,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - [WebDAV](docs/drive.md#compatibility) reports the character set of a download. File dates before 1970 now survive uploads,
   [folder listings](docs/access.md#folder-listings) and conditional requests. The `dav` crate takes a signed number of seconds in
   `Entry.changed`.
+- **Folders in a [drive](docs/drive.md#security-properties):** if `/private/*` has a block of its own and the folder did not exist yet, anybody with
+  an account for the drive could create it empty with `COPY` or `MOVE`. Nothing could be put into it or read from it. Now this is refused.
 - WebDAV reports all active shared locks. A shallow copy of a folder preserves its properties without copying its children.
 - **Files that change twice within milliseconds:** if both versions had the same length, jetgate could go on sending the first one until the
   file changed again. It now reads a file again until the last change is two seconds old. Two versions in a
