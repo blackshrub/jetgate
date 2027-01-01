@@ -666,6 +666,24 @@ mod tests {
     }
 
     #[test]
+    fn an_application_on_all_addresses_of_both_families_is_one_choice() {
+        let mut all = ["0.0.0.0", "::"].map(|ip| Listener { address: ip.parse().unwrap(), port: 3000, process: 1, program: "node".into() });
+        let addresses =
+            |all: &[Listener]| around::applications(all).into_iter().map(|one| one.destination().to_string()).collect::<Vec<_>>();
+        assert_eq!(addresses(&all), ["127.0.0.1:3000"]);
+        assert_eq!(addresses(&all[1..]), ["[::1]:3000"]);
+        let more = ["0.0.0.0", "127.0.0.2", "::"].map(|ip| Listener {
+            address: ip.parse().unwrap(),
+            port: 3000,
+            process: 1,
+            program: "node".into(),
+        });
+        assert_eq!(addresses(&more), ["127.0.0.1:3000", "127.0.0.2:3000"]);
+        all[1].process = 2;
+        assert_eq!(addresses(&all), ["127.0.0.1:3000", "[::1]:3000"]);
+    }
+
+    #[test]
     fn applications_on_the_same_port_can_have_different_addresses() {
         let all = ["127.0.0.1", "127.0.0.2", "::"].map(|ip| Listener {
             address: ip.parse().unwrap(),

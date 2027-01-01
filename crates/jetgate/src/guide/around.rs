@@ -162,8 +162,37 @@ pub fn applications(all: &[Listener]) -> Vec<&Listener> {
         is_known || one.program.starts_with("php-fpm") || OTHER_PORTS.contains(&one.port) || matches!(one.port, 80 | 443)
     };
     let mut found: Vec<&Listener> = all.iter().filter(|one| !is_other(one)).collect();
+    // Listeners come in port order. There may be other IPv4 addresses between 0.0.0.0 and ::.
+    let mut all_v4 = None;
+    found.retain(|one| {
+        if one.address.is_unspecified() {
+            if one.address.is_ipv4() {
+                all_v4 = Some(*one);
+            } else if let Some(v4) = all_v4
+                && v4.port == one.port
+                && (v4.process == one.process || same_container(one, v4))
+            {
+                return false;
+            }
+        }
+        true
+    });
     found.dedup_by_key(|one| one.destination());
     found
+}
+
+/// Docker can start two processes for one port. Only combine them when both lead to the same application.
+fn same_container(one: &Listener, other: &Listener) -> bool {
+    let target = |one: &Listener| {
+        let args = fs::read_to_string(format!("/proc/{}/cmdline", one.process)).ok()?;
+        container_address(&args)
+    };
+    one.program == "docker-proxy" && other.program == "docker-proxy" && target(one).is_some_and(|address| target(other) == Some(address))
+}
+
+fn container_address(args: &str) -> Option<SocketAddr> {
+    let value = |name: &str| args.split('\0').skip_while(|word| *word != name).nth(1);
+    Some(SocketAddr::new(value("-container-ip")?.parse().ok()?, value("-container-port")?.parse().ok()?))
 }
 
 /// Where a program runs, in words: its folder, or that a container has it.
@@ -464,6 +493,13 @@ mod tests {
         assert_eq!(waiting(line), Some((7, "::1".parse().unwrap(), 8080)));
         assert_eq!(waiting(&line.replace(" 0A ", " 01 ")), None);
         assert_eq!(waiting("  sl  local_address rem_address   st"), None);
+    }
+
+    #[test]
+    fn the_address_in_a_container_includes_its_port() {
+        let line = "docker-proxy\0-host-port\x003000\0-container-ip\x00172.17.0.5\0-container-port\x0080\0";
+        assert_eq!(container_address(line), Some("172.17.0.5:80".parse().unwrap()));
+        assert_eq!(container_address("docker-proxy\0-host-port\x003000"), None);
     }
 
     #[test]
