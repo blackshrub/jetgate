@@ -151,7 +151,8 @@ impl Mail {
         let month = day.get(5..7).and_then(|month| MONTHS.get(month.parse::<usize>().ok()?.checked_sub(1)?)).unwrap_or(&MONTHS[0]);
         let date = format!("{} {month} {} {} +0000", &day[8..], &day[..4], clock(message.at));
         let text = message.text();
-        let (encoding, body) = if text.is_ascii() {
+        // A line of commands can exceed the 1000 bytes that SMTP allows including CR and LF.
+        let (encoding, body) = if text.is_ascii() && text.lines().all(|line| line.len() <= 998) {
             ("7bit", text.replace('\n', "\r\n"))
         } else {
             // Pieces of 57 bytes are lines of 76 letters.
@@ -242,4 +243,25 @@ fn is_address(address: &str) -> bool {
                 && !host.is_empty()
                 && host.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte))
         })
+}
+
+#[test]
+fn long_lines_of_commands_survive_mail_in_one_piece() {
+    let mail = Mail::new("reader@example.org", "smtps://example.org", None).unwrap();
+    let mut message = Message::test("web1", 1_798_527_600);
+    for length in [998, 999] {
+        message.notes[0].see = format!("tail {}", "a".repeat(length - "To see more: tail ".len()));
+        let text = message.text().replace('\n', "\r\n");
+        assert_eq!(text.lines().last().unwrap().len(), length);
+        let letter = mail.write(&message);
+        let (headers, body) = letter.split_once("\r\n\r\n").unwrap();
+        assert!(body.lines().all(|line| line.len() <= 998));
+        if length == 998 {
+            assert!(headers.ends_with("Content-Transfer-Encoding: 7bit"));
+            assert_eq!(body, format!("{text}\r\n"));
+        } else {
+            assert!(headers.ends_with("Content-Transfer-Encoding: base64"));
+            assert_eq!(certificates::from_base64(&body.lines().collect::<String>()).unwrap(), text.as_bytes());
+        }
+    }
 }

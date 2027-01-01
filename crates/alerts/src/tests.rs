@@ -231,6 +231,26 @@ fn many_troubles_fit_into_one_message() {
 }
 
 #[test]
+fn a_long_command_survives_a_restart_whole_or_is_left_out() {
+    let place = Place::new("long-command");
+    let alerts = place.open();
+    let path = format!("/var/log/{}/{}/access.log", "a".repeat(150), "b".repeat(150));
+    alerts.once("one", "First.", &"\u{1f600}".repeat(2049));
+    alerts.begins("two", &"x".repeat(301), &format!(" tail\t{path}\n"));
+    alerts.once("three", "Third.", "jetgate disks");
+    assert!(alerts.due(&["a"]).is_empty());
+    place.at(30);
+    alerts.done(&alerts.due(&["a"])[0], again(None));
+    drop(alerts);
+
+    place.at(90);
+    let message = place.open().due(&["a"]).remove(0);
+    assert!(message.notes[0].see.is_empty());
+    assert_eq!(message.notes[1].text, format!("{}...", "x".repeat(300)));
+    assert!(message.text().ends_with(&format!("\nTo see more: tail {path}, jetgate disks")));
+}
+
+#[test]
 fn commands_fit_together_with_the_list() {
     for (name, letter) in [("letters", "b"), ("two-units", "\u{1f600}")] {
         let place = Place::new(name);

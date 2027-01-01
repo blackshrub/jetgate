@@ -121,7 +121,7 @@ impl Alerts {
             list.is_changed |= was_over;
             return;
         }
-        let (key, text, see) = (key.to_string(), clean(text), clean(see));
+        let (key, text, see) = (key.to_string(), clean(text), message::command(see));
         list.troubles.push(Trouble { key, text, see, since: now, over: None, is_told: false, is_once });
         list.is_changed = true;
     }

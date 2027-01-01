@@ -161,12 +161,25 @@ impl Message {
     }
 }
 
-/// One line without control characters and without signs that turn the direction of the text, and not too long.
-pub fn clean(text: &str) -> String {
+/// One line without control characters and without signs that turn the direction of the text.
+fn line(text: &str) -> String {
     let hidden = |letter: char| {
         letter.is_control() || matches!(letter, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
     };
-    let line: String = text.trim().chars().map(|letter| if hidden(letter) { ' ' } else { letter }).collect();
+    text.trim().chars().map(|letter| if hidden(letter) { ' ' } else { letter }).collect()
+}
+
+/// Keep a command whole. The message checks how much room remains after the list of changes.
+pub(super) fn command(text: &str) -> String {
+    if text.trim().encode_utf16().nth(LIMIT).is_some() {
+        return String::new();
+    }
+    line(text)
+}
+
+/// A short sentence on one line.
+pub fn clean(text: &str) -> String {
+    let line = line(text);
     match line.char_indices().nth(LONGEST) {
         Some((at, _)) => format!("{}...", &line[..at]),
         None => line,

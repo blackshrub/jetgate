@@ -84,7 +84,9 @@ groups:
 ```
 
 For programs that use the `alerts` crate, a Telegram message can list up to five commands. Only whole commands that fit in the
-[message limit](https://core.telegram.org/bots/api#sendmessage) are included.
+[message limit](https://core.telegram.org/bots/api#sendmessage) are included. The library shortens descriptions after 300 characters.
+A command may be longer. If it does not fit, a shorter one can still follow. For email, the library encodes the body in base64
+when a line would exceed the [SMTP limit](https://www.rfc-editor.org/rfc/rfc5321.html#section-4.5.3.1.6).
 
 The library sends at most ten messages to each address in ten minutes. If the clock goes back, the next message in the queue can
 leave as soon as the limit allows. A failed delivery still has to wait for its retry.
