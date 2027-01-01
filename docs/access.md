@@ -592,11 +592,14 @@ conditions about `{path}` that contain such a line.
 | Treat a path with and without a slash at the end alike | `/admin/users/` |
 | Run a script and pass on what follows its name | `/xmlrpc.php/x` runs `/xmlrpc.php` |
 
-The application receives the path as it was sent. Three consequences are visible to visitors:
+The application receives the path as it was sent. Four consequences are visible to visitors:
 
 - `/admin/*` applies to `/admin` too if an application responds there.
 - A request receives 400 if one part leads upwards for some applications only, as in `/open/..;/admin`, or if the path is still encoded after
   three rounds.
+- If only the slash at the end differs, the block for the other form counts if the path leads to it because of the slash. With
+  `location ~ ^/status$` for an application above `location / { deny all; }`, `/status` stays open, because `location /` applies to both
+  forms and the file prefers the first block. With `location /status/ { deny all; }`, `/status` is closed.
 - If two applications in one site differ only by capital letters, as `/Team/*` and `/team/*`, each one keeps its own rules.
 
 A block for exactly one path settles the question for this path. In this example, everybody may open `/team`, and the pages below it

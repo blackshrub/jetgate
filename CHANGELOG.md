@@ -99,7 +99,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   the path without these signs. jetgate compared a rule such as `/admin/* deny all` only with the path as it was written, so these requests
   reached the application. The rules now apply to [other spellings of a path](docs/access.md#other-spellings-of-a-path) too. Before you
   update, check rules like `/admin/*`: they close `/admin` as well if an application responds there. If this path is to stay open, add
-  `/admin allow all`.
+  `/admin allow all`. A path that a block of its own leaves open stays open, also if `location / { deny all; }` closes all others.
 - **Access rules next to `rewrite`:** a path block with `login`, `deny`, `limit` or another access rule and a `rewrite` to another path did not
   apply its rule. `/admin/* { login ./users; rewrite ^/admin/(.*) /index.php }` admitted everybody. The rule of the block now
   [applies first](docs/access.md#conditions-and-internal-redirects). In files of nginx, `rewrite` comes before the access rules, as in nginx.

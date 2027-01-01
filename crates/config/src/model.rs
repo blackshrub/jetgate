@@ -1896,6 +1896,11 @@ impl Site {
         area
     }
 
+    /// Whether a path would lead to one of the blocks as well if the others were not there: each one on the way to it has a name that fits.
+    pub fn may_lead_to(&self, block: &Area, readings: &Readings, spelling: &Spelling) -> bool {
+        self.area.may_lead_to(block, &Alike(readings, spelling))
+    }
+
     /// The block for a script, when something follows its name in the path. Nothing if a block names more of the path than the script itself.
     pub fn find_script<'a>(&'a self, path: &[u8], script: &[u8], each: impl FnMut(&'a Pattern)) -> Option<&'a Arc<Area>> {
         let mut area = &self.area;
@@ -1954,6 +1959,12 @@ impl Compare for &[u8] {
 /// then the one in small letters.
 struct Alike<'a>(&'a Readings, &'a Spelling<'a>);
 
+impl Alike<'_> {
+    fn starts_with(&self, start: &[u8]) -> bool {
+        self.1.path.get(..start.len()).is_some_and(|own| own.eq_ignore_ascii_case(start))
+    }
+}
+
 impl Compare for Alike<'_> {
     fn exact(&self, area: &Area) -> Option<usize> {
         let Self(readings, Spelling { path, small, .. }) = self;
@@ -1962,12 +1973,10 @@ impl Compare for Alike<'_> {
     }
 
     fn start(&self, area: &Area) -> Option<usize> {
-        let path = self.1.path;
-        let is_alike = |start: &[u8]| path.get(..start.len()).is_some_and(|own| own.eq_ignore_ascii_case(start));
-        let first = area.starts.iter().position(|(start, ..)| is_alike(start))?;
+        let first = area.starts.iter().position(|(start, ..)| self.starts_with(start))?;
         let length = area.starts[first].0.len();
         let same = || area.starts[first..].iter().take_while(|(start, ..)| start.len() == length);
-        let place = [path, self.1.small].into_iter().find_map(|path| same().position(|(start, ..)| path.starts_with(start)));
+        let place = [self.1.path, self.1.small].into_iter().find_map(|path| same().position(|(start, ..)| path.starts_with(start)));
         Some(first + place.unwrap_or_default())
     }
 
@@ -1987,6 +1996,16 @@ impl Area {
         let is_same =
             |area: &Self| area.answer == Answer::Files && area.settings.asks_like(settings) && !area.steps.iter().any(Step::turns_away);
         is_same(self) && self.cases.iter().all(|case| is_same(case))
+    }
+
+    fn may_lead_to(&self, block: &Self, path: &Alike) -> bool {
+        let is_named = |below: usize| {
+            path.exact(self) == Some(below)
+                || self.starts.iter().any(|(start, number, _)| *number == below && path.starts_with(start))
+                || self.patterns.iter().any(|(pattern, number)| *number == below && path.is_match(pattern))
+        };
+        let mut below = self.below.iter().enumerate();
+        self.number == block.number || below.any(|(n, below)| below.may_lead_to(block, path) && is_named(n))
     }
 
     /// An exact or pattern match settles the choice. A prefix alone can still yield to a pattern one level up.
