@@ -875,6 +875,7 @@ fn a_new_version_that_does_not_work_harms_nobody() {
 struct Notes {
     name: String,
     heard: mpsc::Receiver<String>,
+    reader: Option<thread::JoinHandle<()>>,
 }
 
 impl Notes {
@@ -885,13 +886,14 @@ impl Notes {
         let ear = UnixDatagram::bind_addr(&Local::from_abstract_name(&name).unwrap()).unwrap();
         let (tell, heard) = mpsc::channel();
         // A new network has only ten places for what nobody has read yet, and the server waits for one while a test waits for the server.
-        thread::spawn(move || {
+        let reader = thread::spawn(move || {
             let mut text = [0; 500];
             while let Ok(count) = ear.recv(&mut text)
+                && count != 0
                 && tell.send(String::from_utf8_lossy(&text[..count]).into_owned()).is_ok()
             {}
         });
-        Self { name, heard }
+        Self { name, heard, reader: Some(reader) }
     }
 
     fn place(&self) -> String {
@@ -913,6 +915,34 @@ impl Notes {
                 return next;
             }
             assert!(start.elapsed() < PATIENCE, "only signs of life have come");
+        }
+    }
+}
+
+impl Drop for Notes {
+    fn drop(&mut self) {
+        // Wake the reader even when the server has already sent its last message.
+        if let Ok(at) = Local::from_abstract_name(&self.name)
+            && UnixDatagram::unbound().and_then(|socket| socket.send_to_addr(&[], &at)).is_ok()
+            && let Some(reader) = self.reader.take()
+        {
+            let _ = reader.join();
+        }
+    }
+}
+
+#[test]
+fn the_notification_reader_releases_its_address() {
+    let notes = Notes::new();
+    let at = Local::from_abstract_name(&notes.name).unwrap();
+    drop(notes);
+    // A child of another test can hold the socket until it calls exec.
+    let start = Instant::now();
+    loop {
+        match UnixDatagram::bind_addr(&at) {
+            Ok(_) => break,
+            Err(error) if error.kind() == ErrorKind::AddrInUse && start.elapsed() < PATIENCE => thread::sleep(Duration::from_millis(1)),
+            Err(error) => panic!("notification address still in use: {error}"),
         }
     }
 }
