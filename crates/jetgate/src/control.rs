@@ -289,6 +289,16 @@ mod tests {
         Server::with(named, is_of_others, Duration::from_millis(milliseconds)).into_iter().map(|server| server.path).collect()
     }
 
+    /// A program starting in another test can still hold the listener until it has started.
+    fn gone() {
+        let (number, start) = (process::id().to_string(), Instant::now());
+        while Server::listed().iter().any(|server| server.number == number) {
+            assert!(start.elapsed() < PATIENCE, "a listener for process {number} is still open");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(here(false, 50), []);
+    }
+
     /// Does this while the server answers.
     fn answered<T: Send>(control: &Control, work: impl FnOnce() -> T + Send) -> T {
         thread::scope(|scope| {
@@ -325,7 +335,7 @@ mod tests {
         assert_eq!(here(false, 50), [Err(SILENT)]);
         assert_eq!(answered(&control, || here(false, 60_000)), [Ok("/etc/jetgate/jetgate.conf".to_owned())]);
         drop(control);
-        assert_eq!(here(false, 50), []);
+        gone();
     }
 
     #[test]
@@ -354,6 +364,6 @@ mod tests {
         drop(control);
         assert_eq!(here(false, 50), [Err(SILENT)]);
         drop(all);
-        assert_eq!(here(false, 50), []);
+        gone();
     }
 }
