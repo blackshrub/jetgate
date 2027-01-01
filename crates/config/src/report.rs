@@ -138,6 +138,7 @@ fn is_apache(path: &Path, text: &str) -> bool {
 fn is_nginx(text: &str) -> bool {
     let (mut depth, mut semicolons, mut others) = (0, 0, 0);
     let (mut quote, mut position, mut own) = (None, 0, false);
+    let (mut condition, mut other_block) = (false, false);
     for raw in text.split_inclusive('\n') {
         let rest = &text[position..];
         position += raw.len();
@@ -175,7 +176,17 @@ fn is_nginx(text: &str) -> bool {
                         return true;
                     }
                 }
-                '{' => depth += 1,
+                '{' => {
+                    if depth == 0 && value::braced_name(&line[at + 1..]).is_none() {
+                        let head = line[start..at].trim_start();
+                        if head.strip_prefix("if").is_some_and(|rest| rest.trim_start().starts_with('(')) {
+                            condition = true;
+                        } else {
+                            other_block = true;
+                        }
+                    }
+                    depth += 1;
+                }
                 _ => {}
             }
         }
@@ -183,6 +194,11 @@ fn is_nginx(text: &str) -> bool {
             semicolons += i32::from(line.ends_with(';'));
             others += i32::from(!line.ends_with([';', '{', '}']));
         }
+    }
+    // A condition in nginx syntax can also be a mistake above a jetgate site.
+    // In that case let the jetgate reader show how to move it into the site.
+    if condition && !other_block {
+        return !own;
     }
     // Both languages allow a semicolon after a setting. A site in our own words can follow it.
     !own && semicolons > others && !(text.contains('{') && tree::has_block(text))

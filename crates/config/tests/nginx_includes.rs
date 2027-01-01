@@ -78,6 +78,9 @@ fn a_file_can_begin_with_a_table_or_a_group_and_have_no_site() {
         "map\n ${host}\n $name\n { default shop; }",
         "split_clients \"$remote_addr\" $store { 50% a; * b; }",
         "pid app.pid; map $host $name\n{ default shop; }",
+        "oidc_provider accounts {\n issuer https://id.example.org/;\n}\n",
+        "if ($request_method = POST) {\n return 204;\n}\nadd_header X-Shop yes;\n",
+        "proxy_set_header Host $host;\nlimit_except GET POST PUT {\n deny all;\n}\n",
         "user nobody;",
         "expires 1d;",
     ] {
@@ -90,6 +93,10 @@ fn a_file_can_begin_with_a_table_or_a_group_and_have_no_site() {
         "upstream { respond 204 }",
         "location\n{ respond 204 }",
         "geo { respond 204 }",
+        "match { respond 204 }",
+        "metrics { respond 204 }",
+        "mgmt { # our site\n respond 204; }",
+        "otel_exporter { / { respond 204 } }",
         "header X-Example 'one; two'; # shared header\na.test { respond 204 }",
         "expires 1d; header X-Shop yes;\na.test { respond 204 }",
         "expires 1d;\na.test { respond 204 }",
@@ -111,8 +118,14 @@ fn the_first_setting_in_a_folder_decides_its_language() {
     fs::write(folder.join("00-notes.conf"), "# Add local settings here\r\n\r\n").unwrap();
     let upstream = "upstream shop\n{ server 127.0.0.1:3000; }";
     let proxy = "server { listen 8080; location / { proxy_pass http://shop; } }";
+    let shop = "server { listen 8080; server_name shop.example.org; return 204; }";
     for (first, second, kind) in [
         (upstream, proxy, Kind::Nginx),
+        ("otel_exporter {\n endpoint localhost:4317;\n}\notel_trace on;\n", shop, Kind::Nginx),
+        ("resolver 127.0.0.1:53;\nacme_issuer letsencrypt {\n uri https://acme-v02.api.letsencrypt.org/directory;\n}\n", shop, Kind::Nginx),
+        ("charset_map windows-1251 utf-8 {\n 80 E282AC;\n C0 D090;\n}", shop, Kind::Nginx),
+        ("match good\n# success\n{\n status 200;\n}", shop, Kind::Nginx),
+        ("mgmt {\n license_token /etc/nginx/license.jwt;\n}", shop, Kind::Nginx),
         ("map $host $choice { default 1; }", "server { listen 8080; return 204; }", Kind::Nginx),
         ("", "server { listen 8080; return 204; }", Kind::Nginx),
         ("", "example.org:8080 { respond 204 }", Kind::Own),

@@ -458,6 +458,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Moving from another web server
 
+- An [nginx folder](docs/switching.md#directives-of-nginx) can start with a file that describes an exporter,
+  a certificate issuer or a health check. Its sites now load in either file order.
 - A file with just an [nginx group or table](docs/switching.md#directives-of-nginx) is recognised across line breaks.
   In a folder, an empty file or one with only comments no longer hides the language of the next file.
   A jetgate site named `upstream`, `location` or `geo` is no longer taken for an nginx block.

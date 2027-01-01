@@ -165,25 +165,39 @@ pub(super) fn only_ours(name: &str) -> bool {
     matches!(place(name), Some(Place::Top | Place::Anywhere)) && name != "include" && !is_in(MAIN, name) && !is_a_line(name)
 }
 
+fn after_comments(mut text: &str) -> &str {
+    text = text.trim_start();
+    while text.starts_with('#') {
+        let Some((_, more)) = text.split_once('\n') else { return "" };
+        text = more.trim_start();
+    }
+    text
+}
+
 /// An nginx block may stand in a file of its own. Look as far as its opening brace, across comments and line breaks.
 pub(super) fn opens_block(text: &str, after_line: bool) -> bool {
     let text = text.trim_start_matches([' ', '\t', '\r']);
-    let name = text.split([' ', '\t', '\r', '\n', ';', '{', '}']).next().unwrap_or("");
+    let separators = [' ', '\t', '\r', '\n', ';', '{', '}'];
+    let name = text.split(separators).next().unwrap_or("");
     let (least, most) = match name {
-        "server" | "http" | "events" | "stream" | "mail" | "types" => (0, 0),
-        "upstream" => (1, 1),
+        "server" | "http" | "events" | "stream" | "mail" | "types" | "mgmt" | "otel_exporter" => (0, 0),
+        "upstream" | "match" | "acme_issuer" | "oidc_provider" => (1, 1),
+        "limit_except" => (1, usize::MAX),
         "location" | "geo" => (1, 2),
-        "map" | "split_clients" => (2, 2),
+        "map" | "split_clients" | "charset_map" => (2, 2),
         _ => return false,
     };
     let mut rest = &text[name.len()..];
     for count in 0..=most {
-        rest = rest.trim_start();
-        while rest.starts_with('#') {
-            let Some((_, more)) = rest.split_once('\n') else { return false };
-            rest = more.trim_start();
-        }
+        rest = after_comments(rest);
         if let Some(body) = rest.strip_prefix('{') {
+            // A site can be called mgmt. Let its first setting tell the two apart.
+            if matches!(name, "mgmt" | "otel_exporter") {
+                let first = after_comments(body).split(separators).next().unwrap_or("");
+                if first.is_empty() || first.starts_with('/') || first != "include" && crate::words::place(first).is_some() {
+                    return false;
+                }
+            }
             // A log format such as `{method};http{status}` has a value here, not a block.
             return count >= least && (!after_line || value::braced_name(body).is_none());
         }
