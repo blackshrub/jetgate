@@ -354,7 +354,7 @@ lines! {
     ("cache-together", Anywhere, "cache-together 5s", "Lets those who want the same wait for one of them."),
     ("cache-ignore", Anywhere, "cache-ignore Set-Cookie", "Headers of the application that the cache does not listen to."),
     ("cache-uses", Anywhere, "cache-uses 2", "Keeps an answer only once it was asked for so often."),
-    ("cache-parts", Anywhere, "cache-parts 1MB", "Keeps larger files in parts of this size, and fetches only those that somebody wants."),
+    ("cache-parts", Anywhere, "cache-parts 1MB", "Fetches the first part for the file size and version, then each part as needed."),
     (
         "cache-purge",
         Anywhere,

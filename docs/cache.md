@@ -195,8 +195,9 @@ example.com {
 }
 ```
 
-For files larger than 1 MB, jetgate fetches and stores only the 1 MB parts clients request. A viewer who jumps to the middle of a
-video can start watching without waiting for the first half to download. Smaller responses stay in one piece.
+For a file larger than 1 MB, jetgate reads the first part to learn the file size and version. It fetches the remaining parts on demand.
+For example, when the first viewer jumps to the middle of a video, jetgate fetches the first 1 MB and the parts the viewer requests.
+It skips the parts in between. Smaller responses stay in one piece.
 
 - **One request per part.** Any number of clients can request the same file at the same time. The application server delivers each part once.
 - **One version per file.** All parts must belong to the version that was current when the download began. If the file changes during
@@ -243,7 +244,7 @@ as the time and space limits allow.
 | `cache-together 5s` | Maximum time for which requests wait for another request that fetches the same page. | `5s` |
 | `cache-ignore Set-Cookie` | Response headers that the cache disregards. The cookie itself is never stored. `X-Accel-Redirect`, `X-Accel-Limit-Rate` and `X-Accel-Buffering` then have no effect at all, [also without a cache](configuration.md#named-blocks-and-internal-paths). | |
 | `cache-uses 2` | Number of requests for a page after which it is stored. | `1` |
-| `cache-parts on` | Stores [large files](#large-files) in parts of 1 MB and fetches only the parts that are requested. A size sets the parts, from `64KB`. | `off` |
+| `cache-parts on` | Stores [large files](#large-files) in parts of 1 MB. Fetches the first part and those requested. Set a size from `64KB`. | `off` |
 | `cache-skip {query.fresh}` | With one of these values, the request is sent to the application server, and the new response is stored for all clients. | |
 | `cache-leave-out {cookie.session}` | With one of these values, the response is not stored. A response that is already stored is still delivered. | |
 | `cache-purge from private` | Addresses that may remove pages with the method `PURGE`. | `PURGE` is forwarded to the application server |

@@ -127,7 +127,7 @@ fn an_old_file_is_there_while_the_new_one_is_fetched() {
 }
 
 #[test]
-fn only_the_parts_are_fetched_that_somebody_wants() {
+fn a_seek_fetches_the_first_part_and_the_requested_parts() {
     let all = body(40 * PART);
     let held = Held::new("one", LONG, all.clone());
     let origin = Origin::with(&held);
@@ -135,7 +135,7 @@ fn only_the_parts_are_fetched_that_somebody_wants() {
     let (from, to) = (30 * PART + 10, 31 * PART + 20);
     assert_eq!(get(&server, "/film", &format!("Range: bytes={from}-{to}\r\n")).2, all[from..=to]);
     assert_eq!(asked(&origin, "/film"), [range(0, all.len()), range(30, all.len()), range(31, all.len())]);
-    // Whoever has the file already, or asks only for its head, needs no part of it.
+    // Whoever has the file already, or asks only for its head, needs nothing beyond the first part.
     assert_eq!(get(&server, "/other", "If-None-Match: \"one\"\r\n").0, 304);
     server.send("HEAD /third HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n");
     assert_eq!((asked(&origin, "/other"), asked(&origin, "/third")), (vec![range(0, all.len())], vec![range(0, all.len())]));
