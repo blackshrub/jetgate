@@ -31,10 +31,13 @@ impl Values for Server {
         format!("{format} {}", if is_local { "here" } else { "GMT" }).into()
     }
 
-    fn is_match(&mut self, pattern: &[u8], text: &[u8]) -> bool {
+    fn is_match(&mut self, pattern: &[u8], text: &[u8]) -> Result<bool, &'static str> {
+        if pattern == b"unknown" {
+            return Err("nobody can tell");
+        }
         self.pattern = Some(pattern.to_vec());
         let letters: Vec<u8> = pattern.iter().copied().filter(|sign| !b"^$\\".contains(sign)).collect();
-        !letters.is_empty() && text.windows(letters.len()).any(|part| part == letters)
+        Ok(!letters.is_empty() && text.windows(letters.len()).any(|part| part == letters))
     }
 }
 
@@ -307,7 +310,7 @@ fn a_page_cannot_ask_for_too_much() {
     let page = format!(
         "{echo}a{echo}b{echo}c{echo}d{echo}<!--#if expr='$one'-->e{echo}<!--#else-->f<!--#endif--><!--#block name='x'-->g<!--#endblock-->h"
     );
-    assert_eq!(send(&page, Limits { commands: 3, ..Limits::default() }), "1a1b1c{!}dfh");
+    assert_eq!(send(&page, Limits { commands: 3, ..Limits::default() }), "1a1b1c{!}dh");
 
     // 16 bytes that double each time: 64 KiB after twelve times, and no more.
     let doubled = |times| format!("<!--#set var='a' value='0123456789abcdef'-->{}", "<!--#set var='a' value='$a$a'-->".repeat(times));
@@ -316,6 +319,39 @@ fn a_page_cannot_ask_for_too_much() {
     // One MiB for all variables and their names: 15 of these.
     let many: String = (0..20).map(|n| format!("<!--#set var='b{n}' value='$a'-->")).collect();
     assert_eq!(send(&(doubled(12) + &many), Limits::default()), "{!}".repeat(6));
+}
+
+/// What a visitor sends can be the reason that nobody can tell. Then no part of the condition is sent, also not with `!=` or `else`.
+#[test]
+fn a_condition_that_nobody_can_decide_shows_nothing() {
+    for condition in ["$one = /unknown/", "$one != /unknown/", "!($one = /unknown/)", "$none || $one != /unknown/"] {
+        let page = format!("a<!--#if expr='{condition}'-->b<!--#elif expr='$one'-->c<!--#else-->d<!--#endif-->e");
+        assert_eq!(send(&page, Limits::default()), "a{!}e", "{condition}");
+    }
+    // What does not count is not asked for.
+    let page = "<!--#if expr='$one || $one != /unknown/'-->a<!--#endif--><!--#if expr='$none'-->b<!--#else-->c<!--#endif-->";
+    assert_eq!(send(page, Limits::default()), "ac");
+}
+
+/// Seven signs of a page name a variable of 64 KiB twice.
+#[test]
+fn conditions_compare_only_so_much() {
+    let long = format!("<!--#set var='a' value='{}'-->", "x".repeat(60_000));
+    let all = |times: usize| format!("<!--#if expr='{}$a'-->yes<!--#else-->no<!--#endif-->", "$a=$a&&".repeat(times));
+    assert_eq!(send(&(long.clone() + &all(100)), Limits::default()), "yes");
+
+    let start = Instant::now();
+    assert_eq!(send(&(long.clone() + &all(100_000)), Limits::default()), "{!}");
+    // Shorter conditions count together, and so do those of a page that is included.
+    assert_eq!(send(&(long.clone() + &all(50).repeat(5)), Limits::default()), "yesyes{!}{!}{!}");
+    let (mut server, text) = (Server::default(), long + &all(100));
+    let mut outer = Page::new(text.as_bytes(), Limits::default());
+    while outer.next(&mut server).is_some() {}
+    let text = all(100);
+    let mut inner = Page::new(text.as_bytes(), Limits::default());
+    inner.variables = mem::take(&mut outer.variables);
+    assert!(matches!(inner.next(&mut server), Some(Step::Failed { why, .. }) if why.contains("more than 16 MB")));
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
 }
 
 /// The same numbers for the same seed.

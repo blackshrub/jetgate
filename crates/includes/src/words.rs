@@ -171,13 +171,25 @@ impl Known<'_> {
     }
 }
 
+/// Bytes that the conditions of a page and of all pages in it fill in and compare at most.
+const MOST_COMPARED: usize = 16 * 1024 * 1024;
+
+/// The mistake in the writing of a condition, if it has one. Nothing is filled in for this, so no visitor can bring one about.
+pub fn check(text: &[u8], known: Known<'_>) -> Result<(), &'static str> {
+    decide(text, false, known).map(|_| ())
+}
+
 /// Whether the text of a condition holds. An empty one does not.
 pub fn holds(text: &[u8], known: Known<'_>) -> Result<bool, &'static str> {
+    decide(text, true, known)
+}
+
+fn decide(text: &[u8], counts: bool, known: Known<'_>) -> Result<bool, &'static str> {
     if text.trim_ascii().is_empty() {
         return Ok(false);
     }
     let mut condition = Condition { rest: text, open: 0, known };
-    let holds = condition.either(true)?;
+    let holds = condition.either(counts)?;
     if condition.rest.trim_ascii().is_empty() { Ok(holds) } else { Err(CONDITION) }
 }
 
@@ -240,7 +252,7 @@ impl<'c> Condition<'c, '_> {
                 Some(text).filter(|text| !text.is_empty()).ok_or(CONDITION)?
             }
         };
-        let left = if counts { self.known.fill(left)? } else { Vec::new() };
+        let left = if counts { self.fill(left)? } else { Vec::new() };
         let is_turned = self.takes(b"!=");
         if !(is_turned || self.takes(b"==") || self.takes(b"=")) {
             return Ok(!left.is_empty());
@@ -254,13 +266,21 @@ impl<'c> Condition<'c, '_> {
             (None, [b'/', behind @ ..]) if !self.is_over(behind.trim_ascii_start()) => {
                 let pattern = self.take_pattern()?;
                 return Ok(counts && {
-                    let pattern = self.known.fill(pattern)?;
-                    self.known.values.is_match(&pattern, &left) != is_turned
+                    let pattern = self.fill(pattern)?;
+                    self.known.values.is_match(&pattern, &left)? != is_turned
                 });
             }
             (None, _) => self.take_text(),
         };
-        Ok(counts && (self.known.fill(right)? == left) != is_turned)
+        Ok(counts && (self.fill(right)? == left) != is_turned)
+    }
+
+    /// A side of a comparison with its variables. Few signs of a page can name a long one again and again.
+    fn fill(&self, raw: &[u8]) -> Result<Vec<u8>, &'static str> {
+        let text = self.known.fill(raw)?;
+        let compared = self.known.set.compared.get() + text.len();
+        self.known.set.compared.set(compared);
+        if compared > MOST_COMPARED { Err("the conditions of the page compare more than 16 MB") } else { Ok(text) }
     }
 
     /// Takes `/pattern/`. A `/` ends it when the comparison is over behind it, and belongs to the pattern otherwise.

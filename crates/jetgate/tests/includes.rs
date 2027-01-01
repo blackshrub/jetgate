@@ -40,6 +40,12 @@ fn application() -> Origin {
             "/app/large" => reply(stream, 200, HTML, &body_of(9 << 20)),
             "/app/values" => reply(stream, 200, HTML, br#"<!--#set var="from-app" value="yes" -->"#),
             "/app/page" => reply(stream, 200, HTML, br#"(<!--#include virtual="/menu.txt" -->|<!--#echo var="arg_x" -->)"#),
+            // Compares 12 MB if the page around it has set a variable of 60,000 bytes, and sets one of its own otherwise.
+            "/app/compares" => {
+                let long = format!("<!--#if expr='$a' --><!--#else --><!--#set var='a' value='{}' --><!--#endif -->", "x".repeat(60_000));
+                let text = format!("{long}<!--#if expr='{}$a' -->yes<!--#else -->no<!--#endif -->", "$a=$a&&".repeat(100));
+                reply(stream, 200, HTML, text.as_bytes());
+            }
             "/app/again" => reply(stream, 200, HTML, br#"x<!--#include virtual="/app/again" -->"#),
             "/app/kept" => reply(stream, 200, &format!("{HTML}Cache-Control: max-age=60\r\n"), br#"<!--#echo var="cookie_name" -->"#),
             _ => reply(stream, 200, HTML, format!("[{target}]").as_bytes()),
@@ -388,6 +394,45 @@ fn what_a_visitor_writes_stays_in_its_place() {
     for name in ["http://127.0.0.1/", "//127.0.0.1/", "/../users", "/%2e%2e/users", "/secret/key.txt", "/%73ecret/key.txt", "/%00"] {
         assert_eq!(page(&server, &format!("/path.html?name={name}"), ""), "", "{name}");
     }
+}
+
+/// Patterns have only so much to compare. A visitor who sends just so much must not be taken for somebody else behind that.
+#[test]
+fn a_long_cookie_does_not_turn_a_condition() {
+    let origin = application();
+    let themes: String = (0..40).map(|n| format!("<!--#if expr=\"$http_cookie = /theme={n};/\" -->{n}<!--#endif -->")).collect();
+    let hidden = "[<!--#if expr=\"$remote_addr != /^127/\" -->hidden<!--#endif -->\
+                  <!--#if expr=\"$remote_addr = /^127/\" -->open<!--#else -->hidden<!--#endif -->]";
+    let wrong = "[<!--#if expr=\"$remote_addr != /^127(/\" -->hidden<!--#endif -->\
+                 <!--#if expr=\"$remote_addr != /^$arg_who/\" -->hidden<!--#endif -->]";
+    let server = site(&origin, "includes on", &[("www/index.html", &(themes + hidden)), ("www/wrong.html", wrong)]);
+    assert_eq!(page(&server, "/", "Cookie: theme=5;\r\n"), "5[open]");
+    // So many signs leave less than the patterns behind them need.
+    for more in 29_930..29_960 {
+        let text = page(&server, "/", &format!("Cookie: a={}\r\n", "x".repeat(more)));
+        assert!(!text.contains("hidden"), "a cookie with {more} signs: {text}");
+    }
+    assert!(server.logged("more than 1 MB to compare"));
+
+    assert_eq!(page(&server, "/wrong.html?who=127", ""), "[]");
+    assert!(server.logged("not a regular expression"));
+    assert_eq!(page(&server, &format!("/wrong.html?who={}", "1".repeat(1100)), ""), "[]");
+    assert!(server.logged("more than 1,024 bytes"));
+}
+
+/// Parts that an application sends are fetched beside each other. They count together with the page around them.
+#[test]
+fn the_conditions_of_all_parts_count_together() {
+    let origin = application();
+    let parts = "<!--#include virtual='/app/compares' -->,".repeat(5);
+    let long = format!("<!--#set var='a' value='{}' -->", "x".repeat(60_000));
+    let server = site(&origin, "includes on", &[("www/with.html", &(long + &parts)), ("www/without.html", &parts)]);
+    for path in ["/with.html", "/without.html"] {
+        let text = page(&server, path, "");
+        assert_eq!(text.matches("yes").count(), 1, "{path}: {text}");
+        assert!(!text.contains("no"), "{path}: {text}");
+    }
+    assert!(server.logged("more than 16 MB"));
 }
 
 #[test]

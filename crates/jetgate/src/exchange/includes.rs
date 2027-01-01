@@ -277,7 +277,7 @@ impl<'s> Walk<'_, '_, 's> {
                     self.advance().await?;
                 }
                 // An application can still be answering when the page changes its variables.
-                let variables = page.variables.snapshot().map(|values| Rc::new(RefCell::new(values)));
+                let variables = Some(Rc::new(RefCell::new(page.variables.clone())));
                 let errand = self.start(head, target.clone(), Within { variables, ..within });
                 if wish.set.is_none() && !wish.wait {
                     let stub = wish.stub.map(|text| Stub {
@@ -464,22 +464,26 @@ impl Values for Names<'_, '_> {
         clock::written(format, here().second(), is_local)
     }
 
-    fn is_match(&mut self, pattern: &[u8], text: &[u8]) -> bool {
+    fn is_match(&mut self, pattern: &[u8], text: &[u8]) -> Result<bool, &'static str> {
         thread_local!(static KEPT: RefCell<HashMap<Vec<u8>, Option<Rc<Small>>>> = RefCell::default());
-        let compared = self.compared.get() + pattern.len() + text.len();
-        if pattern.len() > LONGEST_PATTERN || compared > MOST_COMPARED {
-            return false;
+        if pattern.len() > LONGEST_PATTERN {
+            return Err("a pattern in a condition has more than 1,024 bytes");
         }
+        let compared = self.compared.get() + pattern.len() + text.len();
         self.compared.set(compared);
+        if compared > MOST_COMPARED {
+            return Err("the patterns of the page have more than 1 MB to compare");
+        }
         let found = KEPT.with_borrow_mut(|kept| {
             if kept.len() >= 256 && !kept.contains_key(pattern) {
                 kept.clear();
             }
             kept.entry(pattern.to_vec()).or_insert_with(|| Small::new(pattern).map(Rc::new)).clone()
         });
-        let Some(groups) = found.as_ref().and_then(|small| small.groups(text)) else { return false };
+        let Some(small) = found else { return Err("a pattern in a condition is not a regular expression, or is too large") };
+        let Some(groups) = small.groups(text) else { return Ok(false) };
         *self.groups = groups.into_iter().map(<[u8]>::to_vec).collect();
-        true
+        Ok(true)
     }
 }
 

@@ -444,6 +444,9 @@ encode `<` in the text of their users, because a comment in such a text would be
 - A page with commands has no `ETag` and no `Last-Modified` header, and range requests are not available for it. Compression works.
 - Pages include each other up to 10 deep, with at most 500 parts for one request. A part has up to 8 MB. A page of more than
   1 MB is sent as it is.
+- The conditions of a page and of all pages in it compare up to 16 MB together. Patterns compare up to 1 MB of that, counted anew
+  for each part that an application sends. A pattern has up to 1,024 bytes.
+  Of a condition beyond these limits, or with a wrong pattern, no part is sent, not even the one behind `else`. The log names the reason.
 - A page cannot start programs: `exec` is refused.
 
 ## Redirects and cookies

@@ -38,6 +38,12 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   `session ` with a space, or `access.token` beside `access_token`, reached the application with both, although many applications read
   these names as the same. An application that left the signature to jetgate could believe a forged token. Such a request now
   [receives status 400](docs/access.md#json-web-tokens).
+- **Conditions with patterns in pages with includes:** the [patterns of a page](docs/applications.md#includes) compare up to 1 MB. Behind this
+  limit, a pattern counted as one that does not fit, so `<!--#if expr="$remote_addr != /^10\./" -->` showed its part to everybody. A client
+  could reach the limit with a long cookie if the page compares one in many conditions. The same happened with a wrong pattern. Now no part
+  of such a condition is sent, and the log names the reason.
+- **Conditions with long variables:** an author of pages with includes could keep a thread of the server busy for 0.7 seconds with one page of 1 MB.
+  The [conditions of a page](docs/applications.md#includes) now compare up to 16 MB.
 - **Slow limits for failed logins:** `limit 10/d per client for 401` never refused anybody, and neither did any other limit with `for` that allows
   more attempts at once than its rate gives back in an hour, such as `1/h burst 5`. Rates below 3.6 requests an hour were also rounded up:
   `3/d` gave back 86 attempts a day. Every limit now takes effect at the number in its line. See
