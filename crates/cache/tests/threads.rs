@@ -2,7 +2,7 @@
 mod common;
 use cache::{Fill, Found, Stored};
 use common::{Dice, Site};
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -40,9 +40,7 @@ impl Worker<'_> {
     }
 
     /// One visitor, until it has a page or was sent to the application.
-    fn visit(&mut self, page: u8) {
-        let accept = ["", "Accept: a\r\n"][self.dice.roll(2) as usize];
-        let mut found = self.site.ask(&format!("/{}/{page}", page % 3), accept, self.now());
+    fn visit(&mut self, page: u8, mut found: Found) {
         loop {
             found = match found {
                 Found::Fresh(stored) | Found::Stale(stored) => return self.check(page, &stored),
@@ -68,7 +66,9 @@ impl Worker<'_> {
         while goes_on() {
             let page = self.dice.roll(200) as u8;
             // Half of all visits are for a few pages, so that many want the same.
-            self.visit(if page < 100 { page % 5 } else { page });
+            let wanted = if page < 100 { page % 5 } else { page };
+            let accept = ["", "Accept: a\r\n"][self.dice.roll(2) as usize];
+            self.visit(wanted, self.site.ask(&format!("/{}/{wanted}", wanted % 3), accept, self.now()));
             match self.dice.roll(300) {
                 0 => _ = self.site.store.purge_all(),
                 1 => _ = self.site.store.purge_beginning(b"/1/"),
@@ -86,24 +86,36 @@ fn the_limit_holds_and_nobody_is_forgotten() {
     let site = Site::new(LIMIT, |settings| settings.together = Some(Duration::from_secs(1 << 40)));
     let empty = site.store.numbers().bytes;
     let (clock, waits, start) = (AtomicU64::new(1), AtomicU64::new(0), Instant::now());
-    // Three seconds, and more where so many threads seldom meet, because others want the processors too.
-    let goes_on = || start.elapsed() < Duration::from_secs(if waits.load(SeqCst) > 100 { 3 } else { 60 });
+    // Start with a burst for one page so that even a busy machine sees the waiters race the end of a fetch.
+    let first = site.fetch("/0/0", "", 1);
+    let ready = &AtomicBool::new(false);
+    let goes_on = || start.elapsed() < Duration::from_secs(if ready.load(SeqCst) { 3 } else { 60 });
     thread::scope(|scope| {
         let (site, clock, waits, goes_on) = (&site, &clock, &waits, &goes_on);
         let watcher = scope.spawn(move || {
             let mut most = 0;
             while goes_on() {
-                most = most.max(site.store.numbers().bytes);
+                let numbers = site.store.numbers();
+                most = most.max(numbers.bytes);
+                if most > LIMIT / 2 && waits.load(SeqCst) > 100 && numbers.hits > 100 && numbers.stale > 0 {
+                    ready.store(true, SeqCst);
+                }
             }
             most
         });
         let start = |seed: u64| {
+            let pending: Vec<_> = (0..10).map(|_| site.ask("/0/0", "", 1)).collect();
             scope.spawn(move || {
                 let dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                Worker { site, clock, dice, waits }.work(goes_on);
+                let mut worker = Worker { site, clock, dice, waits };
+                for found in pending {
+                    worker.visit(0, found);
+                }
+                worker.work(goes_on);
             })
         };
         let workers: Vec<_> = (1..=12).map(start).collect();
+        common::complete(first, 200, common::MINUTE, &[0], 1).unwrap();
         let most = watcher.join().unwrap();
         assert!(most <= LIMIT && most > LIMIT / 2, "{most}");
         workers.into_iter().for_each(|worker| worker.join().unwrap());
