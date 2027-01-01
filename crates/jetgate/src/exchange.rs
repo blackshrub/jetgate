@@ -40,7 +40,7 @@ use config::{
 use firewall::{
     body::guess::is_text,
     engine::{self, Inspection, Purpose, Verdict},
-    program::{Program, Rule},
+    program::{PHASES, Program, Rule},
     template::Piece,
 };
 use messages::Frames;
@@ -56,7 +56,7 @@ use std::{
     ptr,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     task::Poll,
@@ -694,8 +694,10 @@ fn needs_login(text: &value::Text, config: &Config) -> bool {
 /// Has the rules judge a request, as far as it is here. What can take long is left to `inspect_slowly`.
 fn inspect_head<'s>(plan: &mut Plan<'s>, r: &http::Request) -> Option<Next<'s>> {
     let settings = plan.settings();
-    let (firewall, _) = plan.known.setup.firewall(settings.rules?);
-    if firewall.is_slow(1) || r.body == Body::NONE && firewall.is_slow(2) {
+    let (number, setup) = (settings.rules?, plan.known.setup);
+    let (firewall, _) = setup.firewall(number);
+    let is_trial_slow = setup.trial(number).is_some_and(|trial| is_ever_slow(setup, trial.before));
+    if firewall.is_slow(1) || r.body == Body::NONE && firewall.is_slow(2) || is_trial_slow {
         plan.owes_head = Some((settings, purpose(&plan.known, || grpc::is_call(r))));
         return None;
     }
@@ -709,28 +711,12 @@ async fn inspect_slowly<'s>(plan: &mut Plan<'s>) -> Option<Next<'s>> {
     let (head, mut fields) = (plan.known.head.clone(), http::Fields::new());
     let Some(mut r) = http::request_again(&head, &mut fields) else { return Some(Next::Refuse(400)) };
     r.body = if plan.known.gets { Body::NONE } else { plan.body };
-    let (known, watch, is_whole) = (&plan.known, settings.watch, r.body == Body::NONE);
-    let owned = |(name, value): &(Cow<[u8]>, &[u8])| (name.to_vec(), value.to_vec());
-    let both: Vec<_> = with_both_names(known, settings, r.headers).iter().map(owned).collect();
-    let (client, server, head, judge) = (known.client, known.visitor.server, head.to_vec(), known.setup.live.judge(number));
-    let is_counted = is_counted(known, number);
+    let (known, is_whole) = (&plan.known, r.body == Body::NONE);
+    let (shown, judge) =
+        (Shown::new(known, settings, &r, purpose, settings.watch, is_counted(known, number)), known.setup.live.judge(number));
     let mut t = known.setup.inspections.borrow_mut().pop().unwrap_or_default();
     let work = move |worker: &mut engine::Worker| {
-        let mut fields = http::Fields::new();
-        let Some(r) = http::request_again(&head, &mut fields) else { return (Verdict::Drop, t) };
-        let headers: Vec<_> = both.iter().map(|(name, value)| (&**name, &**value)).collect();
-        let request = engine::Request {
-            method: r.method,
-            target: r.target,
-            protocol: r.version,
-            headers: if both.is_empty() { r.headers } else { &headers },
-            client,
-            server,
-            watch,
-            purpose,
-            is_counted,
-        };
-        let mut verdict = judge.firewall().request_head(worker, &mut t, &request);
+        let mut verdict = shown.to(judge.firewall(), worker, &mut t);
         if verdict == Verdict::Pass && is_whole {
             verdict = judge.firewall().request_body(worker, &mut t, b"");
         }
@@ -740,7 +726,97 @@ async fn inspect_slowly<'s>(plan: &mut Plan<'s>) -> Option<Next<'s>> {
         plan.is_spent = true;
         return Some(Next::Refuse(503));
     };
-    go_by_head(plan, settings, (number, t), purpose, verdict, is_whole)
+    plan.remember(settings, (number, t), purpose);
+    let verdict = second_elsewhere(plan, verdict, is_whole, |_, _, _| Verdict::Pass).await;
+    plan.follow(&verdict)
+}
+
+/// The head of a request, for rules that judge it on another thread.
+struct Shown {
+    head: Vec<u8>,
+    /// The headers with both names, if there are some with underscores.
+    both: Vec<(Vec<u8>, Vec<u8>)>,
+    client: std::net::SocketAddr,
+    server: std::net::SocketAddr,
+    watch: bool,
+    purpose: Purpose,
+    is_counted: bool,
+}
+
+impl Shown {
+    fn new(known: &Known, settings: &Settings, r: &http::Request, purpose: Purpose, watch: bool, is_counted: bool) -> Self {
+        let owned = |(name, value): &(Cow<[u8]>, &[u8])| (name.to_vec(), value.to_vec());
+        let both = with_both_names(known, settings, r.headers).iter().map(owned).collect();
+        Self { head: known.head.to_vec(), both, client: known.client, server: known.visitor.server, watch, purpose, is_counted }
+    }
+
+    fn to(&self, firewall: &engine::Firewall, worker: &mut engine::Worker, t: &mut Inspection) -> Verdict {
+        let mut fields = http::Fields::new();
+        let Some(r) = http::request_again(&self.head, &mut fields) else { return Verdict::Drop };
+        let headers: Vec<_> = self.both.iter().map(|(name, value)| (&**name, &**value)).collect();
+        let request = engine::Request {
+            method: r.method,
+            target: r.target,
+            protocol: r.version,
+            headers: if headers.is_empty() { r.headers } else { &headers },
+            client: self.client,
+            server: self.server,
+            watch: self.watch,
+            purpose: self.purpose,
+            is_counted: self.is_counted,
+        };
+        firewall.request_head(worker, t, &request)
+    }
+}
+
+/// Whether any of these rules can take long.
+fn is_ever_slow(setup: &Setup, number: usize) -> bool {
+    (1..=PHASES).any(|phase| setup.firewall(number).0.is_slow(phase))
+}
+
+/// Like `Plan::second_opinion`, where the code can wait. If the rules before can take long, or the body is a long one, another thread asks them.
+async fn second_elsewhere(
+    plan: &mut Plan<'_>,
+    verdict: Verdict,
+    is_whole: bool,
+    answer: impl FnOnce(&engine::Firewall, &mut engine::Worker, &mut Inspection) -> Verdict + Send + 'static,
+) -> Verdict {
+    let setup = plan.known.setup;
+    let trial = plan.inspection.as_ref().filter(|_| verdict != Verdict::Pass).and_then(|(number, _)| setup.trial(*number));
+    let Some(before) = trial.map(|trial| trial.before) else { return verdict };
+    if !is_ever_slow(setup, before) && !(is_whole && plan.is_long()) {
+        return plan.second_opinion(verdict, is_whole, |_, firewall, watch, t| answer(firewall, watch, t));
+    }
+    let shown = {
+        let (known, mut fields) = (&plan.known, http::Fields::new());
+        let Some(r) = http::request_again(&known.head, &mut fields) else { return verdict };
+        Shown::new(known, &known.area.settings, &r, purpose(known, || grpc::is_call(&r)), false, true)
+    };
+    let (judge, packed, (body, is_read_back)) = (setup.live.judge(before), plan.packed.clone(), plan.lend());
+    let mut t = setup.inspections.borrow_mut().pop().unwrap_or_default();
+    let work = move |worker: &mut engine::Worker| {
+        let firewall = judge.firewall();
+        let mut second = shown.to(firewall, worker, &mut t);
+        if second == Verdict::Pass && is_whole {
+            second = judge_body(firewall, worker, &mut t, &body, &packed);
+        }
+        if second == Verdict::Pass {
+            second = answer(firewall, worker, &mut t);
+        }
+        (second, t, body)
+    };
+    let Some((second, t, body)) = elsewhere(plan.known.client.ip(), work).await else {
+        // The body is gone, so nobody else can have it.
+        plan.is_spent = true;
+        return verdict;
+    };
+    plan.take_back(body, is_read_back);
+    if second == Verdict::Pass && plan.ends_slowly() {
+        // What comes now counts for the one that goes on.
+        plan.inspection.iter_mut().for_each(|(_, first)| first.is_counted = true);
+        end_slowly(plan).await;
+    }
+    plan.end_second(verdict, before, second, t)
 }
 
 fn inspect_at_once<'s>(plan: &mut Plan<'s>, r: &http::Request) -> Option<Next<'s>> {
@@ -780,9 +856,7 @@ fn go_by_head<'s>(
     verdict: Verdict,
     is_whole: bool,
 ) -> Option<Next<'s>> {
-    (plan.inspection, plan.records) = (Some((number, t)), plan.known.setup.records(number, settings));
-    plan.is_call = purpose == Purpose::Call;
-    plan.known.read_by = Some((number, purpose, settings.watch));
+    plan.remember(settings, (number, t), purpose);
     let verdict = plan.second_opinion(verdict, is_whole, |_, _, _, _| Verdict::Pass);
     plan.follow(&verdict)
 }
@@ -813,6 +887,28 @@ fn purpose(known: &Known, is_call: impl FnOnce() -> bool) -> Purpose {
 }
 
 impl<'s> Plan<'s> {
+    /// Keeps what the rules have seen in a head.
+    fn remember(&mut self, settings: &Settings, (number, t): (usize, Box<Inspection>), purpose: Purpose) {
+        (self.inspection, self.records) = (Some((number, t)), self.known.setup.records(number, settings));
+        self.is_call = purpose == Purpose::Call;
+        self.known.read_by = Some((number, purpose, settings.watch));
+    }
+
+    /// Gives away what the rules read of the body, for another thread. And says whether it has been read back.
+    fn lend(&mut self) -> (Vec<u8>, bool) {
+        let read_back = self.read_back.take();
+        let is_read_back = read_back.is_some();
+        (read_back.unwrap_or_else(|| mem::replace(&mut self.held, Part::EMPTY).into_bytes()), is_read_back)
+    }
+
+    fn take_back(&mut self, body: Vec<u8>, is_read_back: bool) {
+        if is_read_back {
+            self.read_back = Some(body);
+        } else {
+            self.held = Text::from(body).into();
+        }
+    }
+
     /// Asks the rules before, if new ones on trial refuse something. They see all of it from the start: the request, with its body if
     /// it is whole, and what `answer` shows them. What they let pass, passes, and they judge the rest of it as well.
     fn second_opinion(
@@ -837,6 +933,11 @@ impl<'s> Plan<'s> {
     /// What the rules read of the body.
     fn seen(&self) -> &[u8] {
         self.read_back.as_deref().unwrap_or(&self.held)
+    }
+
+    /// Whether it takes long to read the body, or to unpack it.
+    fn is_long(&self) -> bool {
+        self.seen().len() > AT_ONCE || self.packed.is_packed()
     }
 
     /// Shows the head of the request to the rules before, if there are some and the new ones refuse it.
@@ -869,6 +970,12 @@ impl<'s> Plan<'s> {
     fn end_second(&mut self, verdict: Verdict, before: usize, second: Verdict, mut t: Box<Inspection>) -> Verdict {
         let (known, setup) = (&self.known, self.known.setup);
         let passes = second == Verdict::Pass;
+        if passes && self.inspection.is_none() {
+            // The new ones had no time to end their work. Those before go on all the same.
+            t.is_counted = false;
+            self.inspection = Some((before, t));
+            return second;
+        }
         if let Some((number, first)) = self.inspection.as_mut().filter(|_| passes) {
             mem::swap(first, &mut t);
             // What comes now counts for the one that goes on.
@@ -913,7 +1020,10 @@ impl<'s> Plan<'s> {
     }
 
     /// Has the rules end their work, and writes down what they have found.
-    fn conclude(&mut self) -> Option<numbers::Verdict> {
+    async fn conclude(&mut self) -> Option<numbers::Verdict> {
+        if self.ends_slowly() {
+            Reused::beside(|| end_slowly(self)).await;
+        }
         if let Some((number, mut t)) = self.inspection.take() {
             let setup = self.known.setup;
             let verdict = conclude(setup, number, &mut t, &self.known, self.is_judged, "");
@@ -923,6 +1033,16 @@ impl<'s> Plan<'s> {
             setup.inspections.borrow_mut().push(t);
         }
         self.verdict
+    }
+
+    /// Whether the rules can take long after the answer.
+    fn ends_slowly(&self) -> bool {
+        self.inspection.as_ref().is_some_and(|(number, _)| self.known.setup.firewall(*number).0.is_slow(5))
+    }
+
+    /// Whether the rules want the body of the answer.
+    fn wants_answer(&self) -> bool {
+        self.inspection.as_ref().is_some_and(|(_, t)| t.wants_response_body())
     }
 
     /// Whether new rules on trial judge this request.
@@ -1327,7 +1447,7 @@ fn choose<'s>(plan: &mut Plan<'s>, r: &http::Request) -> Next<'s> {
 /// question, by the word of an application, or as the page for an error.
 async fn judge_here<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, next: Next<'s>) -> io::Result<Next<'s>> {
     // Those that have read it before are done.
-    plan.conclude();
+    plan.conclude().await;
     let head = plan.known.head.clone();
     let mut fields = http::Fields::new();
     let Some(mut r) = http::request_again(&head, &mut fields) else { return Ok(Next::Refuse(400)) };
@@ -1441,7 +1561,7 @@ pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Re
         result = client.flush().await;
     }
     let counting = plan.counting.take().map(|counting| (counting.time(), counting));
-    let verdict = plan.conclude();
+    let verdict = plan.conclude().await;
     if has_logs || counting.is_some() {
         note_end(client, &mut plan.known, result.is_ok());
     }
@@ -1799,6 +1919,26 @@ fn offer_quic(known: &Known, head: &mut Vec<u8>) {
     }
 }
 
+/// Has rules that can take long judge the request as a whole, on a thread where no other visitor waits for it. If there is no time for it,
+/// what was found before is written down all the same.
+async fn end_slowly(plan: &mut Plan<'_>) {
+    let Some((number, t)) = plan.inspection.take() else { return };
+    let (judge, kept) = (plan.known.setup.live.judge(number), Arc::new(Mutex::new(Some(t))));
+    let theirs = kept.clone();
+    let work = move |worker: &mut engine::Worker| {
+        let mut t = theirs.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+        judge.firewall().finish(worker, &mut t);
+        Some(t)
+    };
+    let ended = elsewhere(plan.known.client.ip(), work).await.flatten();
+    let t = ended.or_else(|| {
+        let mut t = kept.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+        t.is_over = true;
+        Some(t)
+    });
+    plan.inspection = t.map(|t| (number, t));
+}
+
 /// Lets the rules judge the request as a whole, and writes down what they found, with a note at the end of each line.
 fn conclude(setup: &Setup, number: usize, t: &mut Inspection, known: &Known, is_judged: bool, note: &str) -> numbers::Verdict {
     let (firewall, watch) = setup.firewall(number);
@@ -1871,21 +2011,14 @@ thread_local! {
 async fn judge(plan: &mut Plan<'_>, number: usize, mut t: Box<Inspection>) -> Option<(Verdict, Box<Inspection>)> {
     let setup = plan.known.setup;
     let (firewall, watch) = setup.firewall(number);
-    if (plan.seen().len() <= AT_ONCE && !plan.packed.is_packed() || !t.wants_request_body()) && !firewall.is_slow(2) {
+    if !(plan.is_long() && t.wants_request_body() || firewall.is_slow(2)) {
         let verdict = judge_body(firewall, &mut watch.borrow_mut(), &mut t, plan.seen(), &plan.packed);
         return Some((verdict, t));
     }
-    let (judge, packed) = (setup.live.judge(number), plan.packed.clone());
-    let read_back = plan.read_back.take();
-    let is_read_back = read_back.is_some();
-    let body = read_back.unwrap_or_else(|| mem::replace(&mut plan.held, Part::EMPTY).into_bytes());
+    let (judge, packed, (body, is_read_back)) = (setup.live.judge(number), plan.packed.clone(), plan.lend());
     let work = move |worker: &mut engine::Worker| (judge_body(judge.firewall(), worker, &mut t, &body, &packed), t, body);
     let (verdict, t, body) = elsewhere(plan.known.client.ip(), work).await?;
-    if is_read_back {
-        plan.read_back = Some(body);
-    } else {
-        plan.held = Text::from(body).into();
-    }
+    plan.take_back(body, is_read_back);
     Some((verdict, t))
 }
 
@@ -2062,14 +2195,7 @@ async fn inspect_body(client: &mut Client<'_>, plan: &mut Plan<'_>) -> io::Resul
         return Ok(());
     };
     plan.inspection = Some((number, t));
-    let verdict = match plan.begin_second(&verdict) {
-        Some((before, Verdict::Pass, t)) => match judge(plan, before, t).await {
-            Some((second, t)) => plan.end_second(verdict, before, second, t),
-            None => verdict,
-        },
-        Some((before, second, t)) => plan.end_second(verdict, before, second, t),
-        None => verdict,
-    };
+    let verdict = second_elsewhere(plan, verdict, true, |_, _, _| Verdict::Pass).await;
     if let Some(next) = plan.follow(&verdict) {
         plan.next = next;
     }
@@ -2271,7 +2397,30 @@ enum Read<'s> {
     Again(bool),
     /// Something else is answered. Says whether this answer is complete, so that its connection can be used again.
     Stop(Next<'s>, bool),
+    /// The rules judge the head of this answer on another thread before it goes on.
+    Judge(Box<Unjudged>),
     Answer(Reused<Answer>),
+}
+
+/// What is known of an answer when the rules get to judge its head.
+struct Told {
+    /// The head that the whole page would have had, if this is only its start.
+    start: Option<Text>,
+    /// The number is there if more of the page is left.
+    start_of: Option<u64>,
+    used: usize,
+    body: Body,
+    reusable: bool,
+    is_whole: bool,
+}
+
+/// An answer that waits for rules that can take long.
+struct Unjudged {
+    told: Told,
+    headers: Vec<(Vec<u8>, Vec<u8>)>,
+    packing: Vec<Packing>,
+    status: u16,
+    has_body: bool,
 }
 
 /// In a call of its own, because the list of the lines of a head is large, and nobody needs it while the answer goes on.
@@ -2358,27 +2507,87 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], retry_since:
         if !packing.is_empty() {
             headers.to_mut().retain(|(name, _)| is_for_rules(name, &packing));
         }
-        let is_read = |t: &Inspection| t.wants_response_body() && r.body != Body::NONE && !upgrades;
-        let judge = |firewall: &engine::Firewall, watch: &mut engine::Worker, t: &mut Inspection| match firewall.response_head(
-            watch,
-            t,
-            b"HTTP/1.1",
-            r.status,
-            &headers,
-        ) {
-            Verdict::Pass if !is_read(t) => firewall.response_body(watch, t, None),
-            verdict => verdict,
+        let has_body = r.body != Body::NONE && !upgrades;
+        let before = setup.trial(*number).map(|trial| trial.before);
+        if firewall.is_slow(3) || firewall.is_slow(4) || before.is_some_and(|before| is_ever_slow(setup, before)) {
+            let headers = headers.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect();
+            let (status, told) = (r.status, Told { start, start_of, used, body, reusable, is_whole });
+            return Read::Judge(Box::new(Unjudged { told, headers, packing, status, has_body }));
+        }
+        let judge = |firewall: &engine::Firewall, watch: &mut engine::Worker, t: &mut Inspection| {
+            judge_answer(firewall, watch, t, r.status, &headers, has_body)
         };
         let verdict = judge(firewall, &mut watch.borrow_mut(), t);
         let verdict = plan.second_opinion(verdict, true, |_, firewall, watch, t| judge(firewall, watch, t));
-        is_watched = verdict == Verdict::Pass && plan.inspection.as_ref().is_some_and(|(_, t)| is_read(t));
+        is_watched = verdict == Verdict::Pass && has_body && plan.wants_answer();
         if let Some(next) = plan.follow(&verdict) {
             plan.keep_nothing();
             return Read::Stop(next, is_whole);
         }
     }
+    go_on_with(plan, app, bytes, &r, &Told { start: None, start_of, used, body, reusable, is_whole }, is_watched, packing)
+}
+
+/// Shows the head of an answer to the rules. Those for its body have their turn now if they do not get one.
+fn judge_answer(
+    firewall: &engine::Firewall,
+    watch: &mut engine::Worker,
+    t: &mut Inspection,
+    status: u16,
+    headers: &[http::Field],
+    has_body: bool,
+) -> Verdict {
+    match firewall.response_head(watch, t, b"HTTP/1.1", status, headers) {
+        Verdict::Pass if !(has_body && t.wants_response_body()) => firewall.response_body(watch, t, None),
+        verdict => verdict,
+    }
+}
+
+/// Has rules that can take long judge the head of an answer, on a thread where no other visitor waits for it.
+async fn judge_answer_slowly<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], unjudged: Unjudged) -> Read<'s> {
+    let Unjudged { told, headers, packing, status, has_body } = unjudged;
+    let headers = Arc::new(headers);
+    let judge = move |firewall: &engine::Firewall, watch: &mut engine::Worker, t: &mut Inspection| {
+        let headers: Vec<_> = headers.iter().map(|(name, value)| (&**name, &**value)).collect();
+        judge_answer(firewall, watch, t, status, &headers, has_body)
+    };
+    if let Some((number, mut t)) = plan.inspection.take() {
+        let (rules, first) = (plan.known.setup.live.judge(number), judge.clone());
+        let work = move |worker: &mut engine::Worker| (first(rules.firewall(), worker, &mut t), t);
+        let Some((verdict, t)) = elsewhere(plan.known.client.ip(), work).await else {
+            plan.keep_nothing();
+            return Read::Stop(Next::Refuse(503), told.is_whole);
+        };
+        plan.inspection = Some((number, t));
+        let verdict = second_elsewhere(plan, verdict, true, judge).await;
+        if let Some(next) = plan.follow(&verdict) {
+            plan.keep_nothing();
+            return Read::Stop(next, told.is_whole);
+        }
+    }
+    let is_watched = has_body && plan.wants_answer();
+    let (mut fields, start) = (http::Fields::aside(), told.start.as_ref());
+    // It was read before, and it still says the same.
+    match http::response(start.map_or(bytes, |start| start), start.is_none() && plan.known.is_head() && !plan.asks_page, &mut fields) {
+        Head::Ok(r) => go_on_with(plan, app, bytes, &r, &told, is_watched, packing),
+        _ => Read::Stop(plan.failed(app, 502), false),
+    }
+}
+
+/// Goes on with an answer whose head may pass.
+fn go_on_with<'s>(
+    plan: &mut Plan<'s>,
+    app: &'s App,
+    bytes: &[u8],
+    r: &http::Response,
+    told: &Told,
+    is_watched: bool,
+    packing: Vec<Packing>,
+) -> Read<'s> {
+    let Told { start_of, used, body, reusable, is_whole, .. } = *told;
+    let (settings, upgrades) = (plan.settings(), r.status == 101);
     let rules = plan.inspection.as_ref().filter(|_| upgrades).map(|(number, _)| *number);
-    let Ok(reading) = Reading::of(&plan.known, rules, plan.upgrade.as_deref(), &r) else {
+    let Ok(reading) = Reading::of(&plan.known, rules, plan.upgrade.as_deref(), r) else {
         Fault::new(502, websocket::STRANGE, Reason::Invalid).log(&plan.known);
         return Read::Stop(plan.failed(app, 502), false);
     };
@@ -2402,7 +2611,7 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], retry_since:
         plan.known.extra = lines;
         return Read::Stop(Next::Inside(to.to_vec()), is_whole);
     }
-    if is_replaced(&mut plan.known, &r) {
+    if is_replaced(&mut plan.known, r) {
         match plan.fill.take() {
             // The next one who asks for it gets the same without the application.
             Some(fill) if is_whole && !is_watched => cached::keep(fill, &bytes[used..]),
@@ -2415,16 +2624,16 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], retry_since:
     let speed = speed.and_then(|said| str::from_utf8(said).ok()?.trim().parse().ok());
     if start_of.is_some() {
         // The visitor gets it out of the store.
-        let answer = Answer { used, body, reusable, is_watched, packing, start_of, speed, ..Answer::with(Sender::NOBODY, &r, 0) };
+        let answer = Answer { used, body, reusable, is_watched, packing, start_of, speed, ..Answer::with(Sender::NOBODY, r, 0) };
         return Read::Answer(Reused::room().fill(answer));
     }
     let shape = Shape { is_page: plan.asks_page, is_kept: plan.fill.is_some(), age: None };
-    match shape.apply(&mut plan.known, app, &r, None) {
+    match shape.apply(&mut plan.known, app, r, None) {
         Ok(sender) => {
-            let ahead = if is_whole || upgrades { 0 } else { ahead::wanted(settings, &r) };
-            let learner = Learner::new(&plan.known, &r);
+            let ahead = if is_whole || upgrades { 0 } else { ahead::wanted(settings, r) };
+            let learner = Learner::new(&plan.known, r);
             Read::Answer(Reused::room().fill(Answer {
-                offer: bound::offer(&r).filter(|_| app.fcgi().is_none()),
+                offer: bound::offer(r).filter(|_| app.fcgi().is_none()),
                 sender,
                 speed: Some(speed.unwrap_or(settings.speed)),
                 used,
@@ -3087,7 +3296,11 @@ async fn ask<'s>(
             }
         }
         let is_missing = records.as_ref().is_some_and(|records| records.is_missing());
-        match read_answer(plan, app, &part, retry_since) {
+        let mut read = read_answer(plan, app, &part, retry_since);
+        if let Read::Judge(unjudged) = read {
+            read = Reused::beside(|| judge_answer_slowly(plan, app, &part, *unjudged)).await;
+        }
+        match read {
             // Without a page, the visitor gets the one of this server, or what the line "errors" names.
             Read::Answer(_) if is_missing => {
                 return Ok(Asked::Stop(Next::Refuse(404), records.is_some_and(|records| records.is_free())));
@@ -3114,6 +3327,7 @@ async fn ask<'s>(
                 }
             }
             Read::Partial => {}
+            Read::Judge(_) => unreachable!("judged above"),
         }
         link.confirm();
         // A reply can start while the upload is still using its own timeout.
@@ -3257,7 +3471,7 @@ async fn deliver<'s>(
         let own = &plan.settings().times;
         let times = (own.websocket.unwrap_or_else(|| time.max(SILENCE)), own.half_closed);
         // This may go on for days, and the rules have seen all of the request.
-        plan.conclude();
+        plan.conclude().await;
         let reading = reading.map(|reading| (reading, &plan.known));
         busy.unless_over(pin!(Reused::beside(|| tunnel(client, head, part, &link, times, reading)))).await?;
         return Ok(None);
@@ -3486,7 +3700,7 @@ async fn inspect_answer<'s>(
         text = Some(inner);
     }
     let seen = text.as_deref().unwrap_or(part);
-    let verdict = if firewall.is_slow(4) {
+    let mut verdict = if firewall.is_slow(4) {
         let (number, mut t, seen, judge) = (*number, mem::take(t), seen.to_vec(), setup.live.judge(*number));
         let client = plan.known.client.ip();
         let work = move |worker: &mut engine::Worker| (judge.firewall().response_body(worker, &mut t, Some(&seen)), t);
@@ -3500,16 +3714,21 @@ async fn inspect_answer<'s>(
     } else {
         firewall.response_body(&mut watch.borrow_mut(), t, Some(seen))
     };
-    let verdict = plan.second_opinion(verdict, true, |known, firewall, watch, t| {
-        let lines = known.reply.lines.split(|&byte| byte == b'\n');
-        let colons = lines.filter_map(|line| Some((line, line.iter().position(|&byte| byte == b':')?)));
-        let headers = colons.map(|(line, at)| (&line[..at], line[at + 1..].trim_ascii()));
-        let headers: Vec<_> = headers.filter(|(name, _)| is_for_rules(name, packing)).collect();
-        match firewall.response_head(watch, t, b"HTTP/1.1", known.reply.status, &headers) {
-            Verdict::Pass => firewall.response_body(watch, t, Some(seen)),
-            verdict => verdict,
-        }
-    });
+    if verdict != Verdict::Pass && plan.is_on_trial() {
+        let reply = &plan.known.reply;
+        let colons = reply.lines.split(|&byte| byte == b'\n').filter_map(|line| Some((line, line.iter().position(|&byte| byte == b':')?)));
+        let fields = colons.map(|(line, at)| (line[..at].to_vec(), line[at + 1..].trim_ascii().to_vec()));
+        let fields: Vec<_> = fields.filter(|(name, _)| is_for_rules(name, packing)).collect();
+        let (status, seen) = (reply.status, seen.to_vec());
+        let answer = move |firewall: &engine::Firewall, watch: &mut engine::Worker, t: &mut Inspection| {
+            let headers: Vec<_> = fields.iter().map(|(name, value)| (&**name, &**value)).collect();
+            match firewall.response_head(watch, t, b"HTTP/1.1", status, &headers) {
+                Verdict::Pass => firewall.response_body(watch, t, Some(&seen)),
+                verdict => verdict,
+            }
+        };
+        verdict = second_elsewhere(plan, verdict, true, answer).await;
+    }
     let next = plan.follow(&verdict);
     if next.is_some() {
         plan.keep_nothing();

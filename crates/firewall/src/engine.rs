@@ -254,6 +254,8 @@ pub struct Inspection {
     trial: bool,
     /// What rules keep of this request is kept already, by the inspection of another firewall.
     pub is_counted: bool,
+    /// The rules have nothing more to say about it.
+    pub is_over: bool,
     pub(crate) hits: Hits,
     /// Rules that a `ctl` action turned off.
     removed: Bits,
@@ -357,6 +359,7 @@ impl Default for Inspection {
             loose: false,
             trial: false,
             is_counted: false,
+            is_over: false,
             hits: Hits::default(),
             removed: Bits::default(),
             hidden: Vec::new(),
@@ -604,7 +607,7 @@ impl Firewall {
         if r.watch {
             t.mode = Mode::DetectionOnly;
         }
-        t.is_counted = r.is_counted;
+        (t.is_counted, t.is_over) = (r.is_counted, false);
         t.read_head(&self.program, r);
         let others: &[usize] = match r.purpose {
             Purpose::Page => &[],
@@ -702,9 +705,11 @@ impl Firewall {
         self.phase(w, t, 4)
     }
 
-    /// Runs phase 5, after the response was sent.
+    /// Runs phase 5, after the response was sent. Another thread may have done that already.
     pub fn finish(&self, w: &mut Worker, t: &mut Inspection) {
-        self.phase(w, t, 5);
+        if !std::mem::replace(&mut t.is_over, true) {
+            self.phase(w, t, 5);
+        }
         t.uploads.clear();
     }
 

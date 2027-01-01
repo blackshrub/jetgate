@@ -687,16 +687,20 @@ pub fn guarded(address: impl std::fmt::Display) -> String {
 
 /// Starts a server that finds this state of the OWASP rules, and the newer ones with the version 4.99.0.
 pub fn newer_rules(address: impl std::fmt::Display, state: &str) -> Server {
+    newer_rules_beside(&guarded(address), "SecResponseBodyAccess On\n", state)
+}
+
+/// The same with a configuration and a file `own.conf` of its own.
+pub fn newer_rules_beside(config: &str, own_rules: &str, state: &str) -> Server {
     let own = Path::new(env!("CARGO_MANIFEST_DIR")).join("../firewall/crs");
     let rules = fs::read_dir(own.join("rules")).unwrap().map(|file| format!("rules/{}", file.unwrap().file_name().to_str().unwrap()));
-    let mut files =
-        vec![("state/rules/state".to_owned(), state.to_owned()), ("own.conf".to_owned(), "SecResponseBodyAccess On\n".to_owned())];
+    let mut files = vec![("state/rules/state".to_owned(), state.to_owned()), ("own.conf".to_owned(), own_rules.to_owned())];
     for name in ["crs-setup.conf.example".to_owned(), "jetgate.conf".to_owned()].into_iter().chain(rules) {
         let more = if name == "jetgate.conf" { NEWER } else { "" };
         files.push((format!("state/rules/4.99.0/{name}"), fs::read_to_string(own.join(&name)).unwrap() + more));
     }
     let files: Vec<_> = files.iter().map(|(name, text)| (&**name, &**text)).collect();
-    Server::with(&guarded(address), &files)
+    Server::with(config, &files)
 }
 
 /// The state in which the newer rules are on trial since now.

@@ -146,7 +146,7 @@ pub async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, question: &'s
     let mut aside = Aside::default();
     let mut listener = if question.is_short { Client::Nobody } else { Client::Aside(&mut aside) };
     let result = answer(&mut listener, &mut asked).await;
-    asked.conclude();
+    asked.conclude().await;
     let (known, asked) = (&mut plan.known, &mut asked.known);
     known.learn(asked);
     for (slot, text) in &question.sets {
@@ -381,6 +381,6 @@ async fn send(
     };
     // What goes wrong with the second application is in the log already, and nobody else is told.
     let _ = pattern::alone(pin!(answer(&mut Client::Nobody, &mut plan))).await;
-    plan.conclude();
+    plan.conclude().await;
     mem::drop(plan);
 }

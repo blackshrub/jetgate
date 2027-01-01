@@ -1,6 +1,6 @@
 //! Answers that are kept for the next ones who ask for the same.
 use super::{
-    Changes, Client, Plan, Read, Sender, Shape, bound, codings_for, conclude, forward, hints, is_replaced,
+    Changes, Client, Plan, Read, Sender, Shape, bound, codings_for, forward, hints, is_replaced,
     parts::{self, Section},
     prepare_as, send_smaller, tell_forms, write_path,
 };
@@ -9,7 +9,6 @@ use crate::{
     known::{CONDITIONS, Known, Reading, bare, encode},
     own::Own,
     part::{Part, Shared, Text},
-    records,
     reuse::Reused,
     route::Next,
     runtime::{self, here},
@@ -708,11 +707,9 @@ pub fn renew(
             // If that fails, there is still the old page, and the next visitor who asks for it tries again.
             let _ = pattern::alone(pin!(forward(&mut Client::Nobody, &mut plan, app))).await;
         }
-        if let Some((number, mut inspection)) = plan.inspection.take() {
-            if plan.is_judged {
-                conclude(&setup, number, &mut inspection, &plan.known, true, "");
-                records::write(&setup, &setup.firewall(number).0.program, &inspection, &plan.known, plan.records);
-            }
+        if plan.is_judged {
+            plan.conclude().await;
+        } else if let Some((_, inspection)) = plan.inspection.take() {
             setup.inspections.borrow_mut().push(inspection);
         }
     });
