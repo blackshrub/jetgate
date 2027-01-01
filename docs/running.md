@@ -253,7 +253,8 @@ starts, without a reload.
 
 - **Several containers of one service** share the requests. A container with a health check receives requests when it is healthy. If
   none of them is healthy, all receive requests, so that visitors get the response of the application. The containers of a Docker Swarm
-  service on this machine count as one service too.
+  service on this machine count as one service too. Keep the first name in `jetgate.site` the same across
+  replicas. You can list the other names in any order.
 - **New versions:** `docker compose up` stops the old container before the new one starts, and visitors receive the error 502 in between.
   Without this gap: `docker compose up --detach --no-recreate --scale shop=2`, then stop the old container.
 - **A container that stops** keeps its site for 60 seconds. A new version that starts within this time takes it over. After that, the site is

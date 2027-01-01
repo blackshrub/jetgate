@@ -676,6 +676,8 @@ fn wish<'a>(
     if names.is_empty() {
         return Err("the label jetgate.site has no name. It needs one like shop.example.com".to_owned());
     }
+    // The first name identifies the site. A different order of its aliases is still the same site.
+    names[1..].sort_unstable();
     let port = match label("jetgate.port") {
         Some(text) => match text.parse::<u16>() {
             Ok(port @ 1..) => u64::from(port),
@@ -888,6 +890,26 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         let ipv6 = r#""NetworkSettings":{"Networks":{"shop":{"NetworkID":"n1","IPAddress":"","GlobalIPv6Address":"fd00::3"}}}"#;
         assert_eq!(read(&[container("web", SITE, ipv6)]).0, "shop.example.com {\n  app [fd00::3]:3000\n}\n");
+    }
+
+    #[test]
+    fn the_order_of_aliases_does_not_split_a_service() {
+        for service in
+            [r#""com.docker.compose.project":"shop","com.docker.compose.service":"web""#, r#""com.docker.swarm.service.name":"shop_web""#]
+        {
+            let one = |name, address, names| {
+                let labels = format!(r#""jetgate.site":"{names}",{service}"#);
+                container(name, &labels, &at(address))
+            };
+            let first = one("a", "172.18.0.3", "shop.test, www.test, buy.test");
+            let second = one("b", "172.18.0.4", "shop.test, buy.test, www.test");
+            let (text, warnings) = read(&[first.clone(), second]);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(text, "shop.test, buy.test, www.test {\n  app 172.18.0.3:3000, 172.18.0.4:3000\n}\n");
+            let other = one("b", "172.18.0.4", "www.test, shop.test, buy.test");
+            let (text, warnings) = read(&[first, other]);
+            assert!(!text.contains("172.18.0.4") && warnings.len() == 3, "{text} {warnings:?}");
+        }
     }
 
     #[test]
