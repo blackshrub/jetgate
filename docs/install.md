@@ -108,11 +108,8 @@ shop.example.com {
 }
 ```
 
-Apply it while clients stay connected:
-
-```sh
-systemctl reload jetgate
-```
+Apply the change while clients stay connected. On Alpine, run `rc-service jetgate reload`. On systems with systemd, run
+`systemctl reload jetgate`. Both commands check the configuration first.
 
 The start page is the site `:80` in `/etc/jetgate/jetgate.conf`: remove it when your own sites are ready.
 
