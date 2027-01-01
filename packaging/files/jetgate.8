@@ -25,8 +25,11 @@
 .Nm
 serves files and forwards requests to applications over HTTP/1.1, HTTP/2 and
 HTTP/3.
-It inspects every request with the OWASP Core Rule Set, and it obtains and
-renews TLS certificates.
+It obtains and renews TLS certificates.
+By default its own firewall inspects requests.
+To use the OWASP Core Rule Set instead, write
+.Cm rules owasp
+in the configuration.
 .Pp
 Without a command,
 .Nm

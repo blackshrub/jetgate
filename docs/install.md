@@ -219,6 +219,20 @@ command from the root of the extracted archive. It works offline and leaves both
 cargo metadata --frozen --manifest-path bench/compare/Cargo.toml --format-version 1 >/dev/null
 ```
 
+### Check a package
+
+For example, `packaging/build.sh programs x86_64-gnu` builds the program for Linux on x86-64 with glibc.
+After [building the packages](../packaging/build.sh), run `packaging/try.sh debian:12` to check installation, an upgrade
+under load and removal in a fresh Docker container. To check installation from a package repository, use
+`packaging/try-repository.sh FOLDER debian:12` with the folder created by [the repository script](../packaging/repository.sh).
+
+The scripts check every target and image name before starting work. Without an image name, `packaging/try.sh` checks the
+distributions for which packages are available. It fails if it finds none. With programs in `$OUT/programs`, it builds a fresh
+upgrade in a temporary folder. A machine without the programs needs both packages in `$OUT/files` and `$OUT/next/files`.
+By default, `OUT` is `target/packages`.
+
+The container image and the packages carry the same license declaration for the program and the included firewall model.
+
 ## Removal
 
 `apt-get remove jetgate`, `dnf remove jetgate` and the like stop the server and keep the configuration you have changed, certificates and logs.

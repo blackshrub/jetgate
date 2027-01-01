@@ -13,9 +13,10 @@ license: LGPL-3.0-only AND LicenseRef-jetgate-model
 description: |
   Web server, load balancer, cache, firewall and TLS certificates in one program.
   jetgate serves files and forwards requests to applications over HTTP/1.1,
-  HTTP/2 and HTTP/3. The web application firewall with the OWASP Core Rule Set
-  is active from the first request, and certificates are obtained and renewed
-  automatically. New versions and configurations take over while requests run.
+  HTTP/2 and HTTP/3. The built-in web application firewall checks requests
+  by default. To use the OWASP Core Rule Set instead, write "rules owasp".
+  jetgate obtains and renews certificates automatically. New versions and
+  configurations take over while requests run.
 contents:
   - src: ${PROGRAM}
     dst: /usr/bin/jetgate

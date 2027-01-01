@@ -6,8 +6,30 @@
 set -eu
 cd "$(dirname "$0")/.."
 root=$(pwd)
+[ -n "${1:-}" ] || { echo "Give the folder or URL of the package repository." >&2; exit 2; }
 from=$1
 shift
+images='debian:12 apt-get update -qq && apt-get install -qq -y curl ca-certificates
+debian:13 apt-get update -qq && apt-get install -qq -y curl ca-certificates
+ubuntu:24.04 apt-get update -qq && apt-get install -qq -y curl ca-certificates
+ubuntu:26.04 apt-get update -qq && apt-get install -qq -y curl ca-certificates
+rockylinux:9 true
+rockylinux/rockylinux:10 true
+fedora:44 true
+opensuse/leap:15.6 true
+opensuse/leap:16.0 true
+archlinux:latest true
+alpine:3.22 true
+alpine:3.24 true'
+for requested do
+  while read -r image _; do
+    [ "$requested" != "$image" ] || continue 2
+  done <<LIST
+$images
+LIST
+  echo "Unknown image '$requested'. Choose an image from packaging/try-repository.sh, for example debian:12." >&2
+  exit 1
+done
 net="jetgate-try-$$"
 work=$(mktemp -d)
 chmod 755 "$work"
@@ -54,19 +76,8 @@ while read -r image before; do
   number=$((number + 1))
   try "$image" "$before" "$number" </dev/null &
   waiting="$waiting $!"
-done <<'LIST'
-debian:12 apt-get update -qq && apt-get install -qq -y curl ca-certificates
-debian:13 apt-get update -qq && apt-get install -qq -y curl ca-certificates
-ubuntu:24.04 apt-get update -qq && apt-get install -qq -y curl ca-certificates
-ubuntu:26.04 apt-get update -qq && apt-get install -qq -y curl ca-certificates
-rockylinux:9 true
-rockylinux/rockylinux:10 true
-fedora:44 true
-opensuse/leap:15.6 true
-opensuse/leap:16.0 true
-archlinux:latest true
-alpine:3.22 true
-alpine:3.24 true
+done <<LIST
+$images
 LIST
 failed=0
 for one in $waiting; do wait "$one" || failed=1; done

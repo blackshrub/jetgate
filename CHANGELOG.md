@@ -505,6 +505,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### On the command line
 
+- [Package builds and checks](docs/install.md#check-a-package) reject unknown targets and images before starting work.
+  Upgrade checks use fresh packages when the programs are available and report missing packages.
+  The container image lists both licenses. The manual and package description name the default firewall.
 - Commands such as [`jetgate changes`](docs/running.md#returning-to-an-earlier-configuration) now find the running server with or
   without a final slash on the configuration folder.
 - [A manual page, and commands and options with the Tab key](docs/running.md#manual-page-and-shell-completion) in bash, zsh and fish.

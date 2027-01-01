@@ -7,17 +7,17 @@ set -eu
 cd "$(dirname "$0")/.."
 root=$(pwd)
 out=${OUT:-$root/target/packages}
-next=$out/next
+case $out in /*) ;; *) out=$root/$out ;; esac
+stop() { echo "$*" >&2; exit 1; }
 fail() { echo "FAILED on $image: $*" >&2; docker logs "$box" 2>&1 | tail -n 20 >&2; exit 1; }
 within() { docker exec "$box" sh -c "$1" >"$work/said" 2>&1 || { cat "$work/said" >&2; fail "$1"; }; }
 processes() { docker top "$box" -eo pid,comm | sed -n 's/ *jetgate$//p'; }
 status() { curl -s -o "$work/page" -w '%{http_code}' --max-time 5 "http://$address$1" || true; }
 
-# The same program again with a higher number, for the update.
-if [ ! -d "$next/files" ]; then
-  mkdir -p "$next" && ln -sfn "$out/programs" "$next/programs"
-  RELEASE=2 OUT=$next packaging/build.sh packages >/dev/null 2>&1
-fi
+has_package() {
+  [ "$#" = 1 ] || stop "Several packages match $image. Keep one file matching $pattern in ${1%/*}."
+  [ -f "$1" ]
+}
 
 try() {
   image=$1 install=$2 remove=$3
@@ -72,27 +72,30 @@ try() {
   docker rm --force "$box" >/dev/null && box=''
 }
 
-# All at the same time, each with a folder and a container of its own.
-waiting=''
+# Check every selection before building upgrades or starting any container.
+temp=$(mktemp -d)
+trap 'rm -rf "$temp"' EXIT
+trap 'exit 1' INT TERM
+cpu=$(uname -m)
+[ "$cpu" != arm64 ] || cpu=aarch64
 while read -r image pattern install remove; do
   [ $# = 0 ] || case " $* " in *" $image "*) ;; *) continue ;; esac
   # The list names the packages for x86_64. A machine with aarch64 tries its own, and Arch Linux has no container for it.
-  case $(uname -m) in
-    aarch64 | arm64)
-      [ "$image" != archlinux:latest ] || continue
-      pattern=$(echo "$pattern" | sed 's/amd64/arm64/; s/x86_64/aarch64/')
-      ;;
-  esac
+  if [ "$cpu" = aarch64 ]; then
+    if [ "$image" = archlinux:latest ]; then
+      [ $# = 0 ] && continue
+      stop "Run $image on x86_64. There is no ARM image."
+    fi
+    pattern=$(echo "$pattern" | sed 's/amd64/arm64/; s/x86_64/aarch64/')
+  fi
   # shellcheck disable=SC2086
-  ls $out/files/$pattern >/dev/null 2>&1 || { echo "$image: left out, there is no package" >&2; continue; }
-  (
-    work=$(mktemp -d) box=''
-    trap '[ -z "$box" ] || docker rm --force "$box" >/dev/null 2>&1; rm -rf "$work"' EXIT
-    trap 'exit 1' INT TERM
-    try "$image" "$(echo "$install" | tr '+' ' ')" "$(echo "$remove" | tr '+' ' ')" "$pattern"
-  ) </dev/null &
-  waiting="$waiting $!"
-done <<'LIST'
+  if ! has_package "$out/files"/$pattern; then
+    [ $# = 0 ] || stop "No package for $image. Put a file matching $pattern in $out/files."
+    echo "$image: left out, there is no package" >&2
+    continue
+  fi
+  echo "$image $pattern $install $remove"
+done >"$temp/jobs" <<'LIST'
 debian:12 *_amd64.deb dpkg+-i dpkg+-r+jetgate
 debian:13 *_amd64.deb dpkg+-i dpkg+-P+jetgate
 ubuntu:24.04 *_amd64.deb dpkg+-i dpkg+-P+jetgate
@@ -106,6 +109,39 @@ archlinux:latest *-x86_64.pkg.tar.zst pacman+-U+--noconfirm pacman+-R+--noconfir
 alpine:3.22 *_x86_64.apk apk+add+--allow-untrusted apk+del+jetgate
 alpine:3.24 *_x86_64.apk apk+add+--allow-untrusted apk+del+jetgate
 LIST
+for requested do
+  while read -r image _; do
+    [ "$requested" != "$image" ] || continue 2
+  done <"$temp/jobs"
+  stop "Unknown image '$requested'. Try packaging/try.sh debian:12."
+done
+[ -s "$temp/jobs" ] || stop "No packages to test on $cpu. Check $out/files."
+
+# Build fresh upgrades when we have the programs. Other machines can use prebuilt pairs.
+next=$out/next
+for program in "$out/programs/$cpu"-*/jetgate; do
+  [ -f "$program" ] || continue
+  next=$temp
+  ln -s "$out/programs" "$next/programs"
+  RELEASE=2 OUT=$next packaging/build.sh packages >/dev/null
+  break
+done
+while read -r image pattern _; do
+  # shellcheck disable=SC2086
+  has_package "$next/files"/$pattern || stop "No upgrade for $image. Build a RELEASE=2 package matching $pattern."
+done <"$temp/jobs"
+
+# All at the same time, each with a folder and a container of its own.
+waiting=''
+while read -r image pattern install remove; do
+  (
+    work=$(mktemp -d) box=''
+    trap '[ -z "$box" ] || docker rm --force "$box" >/dev/null 2>&1; rm -rf "$work"' EXIT
+    trap 'exit 1' INT TERM
+    try "$image" "$(echo "$install" | tr '+' ' ')" "$(echo "$remove" | tr '+' ' ')" "$pattern"
+  ) </dev/null &
+  waiting="$waiting $!"
+done <"$temp/jobs"
 failed=0
 for one in $waiting; do wait "$one" || failed=1; done
 exit $failed

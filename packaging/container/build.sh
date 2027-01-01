@@ -7,8 +7,9 @@ set -eu
 cd "$(dirname "$0")/../.."
 out=${OUT:-$(pwd)/target/packages}
 image=ghcr.io/blackshrub/jetgate
-value() { sed -n "s/^$1 = \"\(.*\)\"/\1/p" Cargo.toml | head -n 1; }
-version=$(value version)
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+license=$(sed -n 's/^license: //p' packaging/nfpm.yaml)
+[ -n "$license" ] || { echo "Set the package license in packaging/nfpm.yaml before building the image." >&2; exit 1; }
 
 # Docker has names of its own for the processors.
 platforms=
@@ -19,7 +20,7 @@ done
 build() {
   # Registries would show a statement about the build as an image for an unknown processor.
   docker buildx build --quiet --provenance=false --file packaging/container/Dockerfile --build-context "programs=$out/programs" \
-    --build-arg "VERSION=$version" --build-arg "LICENSE=$(value license)" "$@" .
+    --build-arg "VERSION=$version" --build-arg "LICENSE=$license" "$@" .
 }
 
 # 1.4.2 is also 1.4, 1 and latest.

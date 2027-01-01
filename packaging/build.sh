@@ -96,6 +96,14 @@ keep() {
 case ${1:-} in
   programs)
     shift
+    for requested do
+      while read -r name _; do
+        [ "$name" != "$requested" ] || continue 2
+      done <<LIST
+$(programs)
+LIST
+      stop "Unknown program '$requested'. For example, run packaging/build.sh programs x86_64-musl."
+    done
     programs | while read -r name kind oldest; do
       [ $# = 0 ] || case " $* " in *" $name "*) ;; *) continue ;; esac
       if [ -n "${LEARNED:-}" ]; then learned "$name" </dev/null; else build "$name" "$kind" "$oldest"; fi
