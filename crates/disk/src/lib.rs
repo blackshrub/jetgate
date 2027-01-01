@@ -79,6 +79,8 @@ struct Segment {
 #[derive(Default)]
 struct Writer {
     now: Option<Growing>,
+    /// The room made for this segment. A larger segment has to ask for room again.
+    reserved: u64,
     /// Whether the folder has the name of the present segment for good.
     named: bool,
     next: u32,
@@ -103,7 +105,7 @@ impl Disk {
         let mut disk = Self {
             folder: folder.to_owned(),
             most: most.into(),
-            full: full.min(LARGEST).into(),
+            full: full.min(most).min(LARGEST).into(),
             own: Name { number: 0, process: process::id(), started },
             list: RwLock::default(),
             writer: Mutex::default(),
@@ -124,18 +126,27 @@ impl Disk {
 
     /// From now on this is the most, with segments of this size. What is too much goes when the next segment begins.
     pub fn resize(&self, most: u64, full: u64) {
+        let mut writer = self.writer();
+        let full = full.min(most).min(LARGEST);
+        writer.reserved = if most < self.most() { 0 } else { writer.reserved.min(full) };
         self.most.store(most, Relaxed);
-        self.full.store(full.min(LARGEST), Relaxed);
+        self.full.store(full, Relaxed);
     }
 
     /// None: it is larger than a segment may be.
     pub fn write(&self, label: &[u8], body: &[&[u8]]) -> io::Result<Option<Place>> {
         let length = body.iter().map(|piece| piece.len() as u64).sum();
-        if segment::needs(label, length) > self.full() {
+        let needed = segment::needs(label, length);
+        if needed > self.full() {
             return Ok(None);
         }
         let record = Fresh::new(segment::RECORD, label, body, length);
-        self.append(&mut self.writer(), &record).map(Some)
+        let mut writer = self.writer();
+        // The limit may have fallen while the checksum was being calculated.
+        if needed > self.full() {
+            return Ok(None);
+        }
+        self.append(&mut writer, &record).map(Some)
     }
 
     /// Something that holds for the records before it, for example that some of them are gone. It is on the disk
@@ -154,7 +165,7 @@ impl Disk {
             // As many as go into the same segment.
             while let Some((next, more)) = rest.split_first() {
                 let fresh = Fresh::new(segment::NOTE, next.as_ref(), &[], 0);
-                if !writer.now.as_ref().is_some_and(|now| now.fits(&fresh, self.full())) {
+                if !writer.now.as_ref().is_some_and(|now| now.fits(&fresh, writer.reserved)) {
                     break;
                 }
                 self.append_note(&mut writer, next.as_ref())?;
@@ -269,7 +280,7 @@ impl Disk {
 
     fn append(&self, writer: &mut Writer, record: &Fresh<'_>) -> io::Result<Place> {
         let mut now = match writer.now.take() {
-            Some(now) if now.fits(record, self.full()) => now,
+            Some(now) if now.fits(record, writer.reserved) => now,
             full => {
                 if let Some(full) = full {
                     self.end(full);
@@ -292,6 +303,7 @@ impl Disk {
         let (name, file) = self.create(number)?;
         let (id, file) = (writer.id(), Arc::new(file));
         writer.named = false;
+        writer.reserved = self.full();
         self.list_mut().push(Segment { id, name, size: 0, file: Some(file.clone()) });
         Ok(Growing::new(id, file))
     }
@@ -408,7 +420,7 @@ impl Drop for Disk {
 
 /// The usual size of a segment.
 pub fn usual(most: u64) -> u64 {
-    (most / 64).max(SMALLEST)
+    (most / 64).max(SMALLEST).min(most)
 }
 
 /// The name of a segment. The number grows, the rest tells the servers apart that use the folder.

@@ -423,7 +423,7 @@ fn the_folder_may_go_while_the_store_is_open() {
 fn sizes_and_rights() {
     let folder = Folder::new("sizes");
     let mut told = 0;
-    let disk = Disk::open(&folder.0, 1, &mut |_| told += 1).unwrap();
+    let disk = Disk::open(&folder.0, 1 << 20, &mut |_| told += 1).unwrap();
     // Two starts, the one of the table, its last sixteen bytes, and the label twice.
     let largest = vec![5; (1 << 20) - 3 * 32 - 16 - 2 * 10];
     let pieces: Vec<&[u8]> = largest.chunks(300).flat_map(|piece| [piece, &[]]).collect();
@@ -439,6 +439,41 @@ fn sizes_and_rights() {
     disk.note(&[]).unwrap();
     let rights = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!((rights(&folder.0), rights(&folder.0.join(&folder.files()[0]))), (0o700, 0o600));
+}
+
+#[test]
+fn the_limit_includes_the_table_even_in_a_small_folder() {
+    let folder = Folder::new("small");
+    let disk = Disk::open(&folder.0, SEGMENT, &mut |_| ()).unwrap();
+    let large = vec![1; SEGMENT as usize];
+    assert_eq!(disk.write(b"a", &[&large]).unwrap(), None);
+    let place = disk.write(b"a", &[b"small"]).unwrap().unwrap();
+    disk.close();
+    assert!(folder.size() <= SEGMENT);
+    assert_eq!(disk.read(place).unwrap().unwrap(), b"small");
+    drop(disk);
+    let mut count = 0;
+    let disk = Disk::open_with(&folder.0, SEGMENT, SEGMENT * 4, &mut |_| count += 1).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(disk.write(b"a", &[&large]).unwrap(), None);
+    disk.resize(1, SEGMENT);
+    assert_eq!(disk.write(b"", &[]).unwrap(), None);
+    assert_eq!(disk.note(b"").unwrap_err().kind(), ErrorKind::InvalidInput);
+}
+
+#[test]
+fn a_larger_segment_needs_room_of_its_own() {
+    let folder = Folder::new("larger");
+    let (disk, _) = open(&folder, 2 * SEGMENT);
+    let body = vec![1; (3 * SEGMENT / 4) as usize];
+    for _ in 0..2 {
+        disk.write(b"a", &[&body]).unwrap().unwrap();
+    }
+    disk.resize(2 * SEGMENT, 2 * SEGMENT);
+    let last = disk.write(b"a", &[&body]).unwrap().unwrap();
+    disk.close();
+    assert!(folder.size() <= 2 * SEGMENT);
+    assert_eq!(disk.read(last).unwrap().unwrap(), body);
 }
 
 #[test]
