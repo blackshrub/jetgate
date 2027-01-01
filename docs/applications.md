@@ -163,6 +163,9 @@ shop.example.com {
 
 - **Assignment:** `pick` selects the server for a new client. The response sets a cookie named `shop-server`, which is valid for 1 hour.
   After that, the client is assigned again. Without a time, the cookie ends with the browser session.
+- **Replicas:** the cookie selects one entry in the group. If one name points to several servers, any of them can answer. For a cart
+  kept in memory, list each server separately. For example, list the [containers](running.md#containers-as-applications)
+  `shop-web-1:3000` and `shop-web-2:3000` on separate lines in place of `web:3000`.
 - **Content of the cookie:** the cookie contains a keyed hash, which does not reveal the address of the server. The key is stored in
   `/var/lib/jetgate/sticky.key`, so assignments remain valid after a restart.
 - **Several jetgate servers:** in an [Act-as-One Cluster](cluster.md), the key is derived from the key file of the cluster, and
@@ -379,7 +382,8 @@ example.com {
 ```
 
 - Without `in`, only responses of the type `text/html` are changed. `in *` selects all types.
-- The search is not case-sensitive.
+- The search ignores case for the letters `A` to `Z`. Other bytes must match exactly.
+  For example, `café` matches `CAFé`. To match `CAFÉ` as well, add a second `replace` line for `CAFÉ`.
 - The new text can contain variables such as `{client}`, which are filled in for each client. The cache stores the response as the
   application server sent it.
 - Rewriting also applies to files and works with compression: jetgate requests an uncompressed response from the application server and

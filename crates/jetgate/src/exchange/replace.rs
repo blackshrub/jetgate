@@ -221,6 +221,8 @@ mod tests {
             (&[("a", "1", true), ("b", "2", false)], "abab", "12a2"),
             (&[("ab", "", false)], "abcab", "c"),
             (&[("\u{e9}", "e", false)], "caf\u{e9}", "cafe"),
+            (&[("caf\u{e9}", "shop", false)], "CAF\u{e9} CAF\u{c9}", "shop CAF\u{c9}"),
+            (&[("caf\u{e9}", "shop", false), ("caf\u{c9}", "shop", false)], "CAF\u{e9} CAF\u{c9}", "shop shop"),
         ] {
             for first in 0..=text.len() {
                 for second in first..=text.len() {

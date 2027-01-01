@@ -711,6 +711,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Documentation
 
+- The [sticky sessions guide](docs/applications.md#sticky-sessions) shows how to keep a client on one replica.
+- [Response rewriting](docs/applications.md#response-rewriting) shows how to match both cases of accented letters with `replace`.
 - [A server without any root permissions](docs/running.md#user-and-permissions): the page now has all lines for systemd and the commands for the
   files that the server has written as root. Without them, the cache of the last stop was lost.
 - The [sticky sessions example](docs/applications.md#sticky-sessions) now names the server to pause. The
