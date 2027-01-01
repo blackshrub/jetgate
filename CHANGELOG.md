@@ -387,7 +387,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   and go with their containers, without a reload. `docker` in the configuration switches this on, and in the container image it is enough
   to mount the socket of Docker.
 - **`app shop:3000`** also finds a [container by its name](docs/running.md#containers-as-applications), without a label and without a published
-  port, and follows it to its new address.
+  port, and follows it to its new address. A command started with `docker compose run` no longer receives requests for the
+  service.
 
 ### Nginx Proxy Manager
 

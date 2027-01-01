@@ -517,6 +517,11 @@ impl Networks {
     }
 }
 
+/// "docker compose run" gives a container for one command the labels of its service.
+fn is_one_off(labels: &Value) -> bool {
+    labels.get("com.docker.compose.oneoff").text().is_some_and(|text| text.trim().eq_ignore_ascii_case("true"))
+}
+
 /// The addresses of all containers by name. The name of a service in a file of Compose counts too, unless two projects have it.
 fn names(list: &Value, own: Option<&Networks>) -> BTreeMap<String, Vec<IpAddr>> {
     let mut names = BTreeMap::new();
@@ -527,7 +532,11 @@ fn names(list: &Value, own: Option<&Networks>) -> BTreeMap<String, Vec<IpAddr>> 
         for name in container.get("Names").list().iter().filter_map(Value::text) {
             names.insert(name.trim_start_matches('/').to_owned(), vec![address]);
         }
-        let label = |name: &str| container.get("Labels").get(name).text();
+        let labels = container.get("Labels");
+        if is_one_off(labels) {
+            continue;
+        }
+        let label = |name: &str| labels.get(name).text();
         if let (Some(service), Some(project)) = (label("com.docker.compose.service"), label("com.docker.compose.project")) {
             let (first, addresses, is_clear) = services.entry(service).or_insert((project, Vec::new(), true));
             *is_clear &= *first == project;
@@ -634,8 +643,7 @@ fn wish<'a>(
 ) -> Result<Option<Wish<'a>>, String> {
     let labels = container.get("Labels");
     let label = |name: &str| labels.get(name).text().map(str::trim).filter(|text| !text.is_empty());
-    // "docker compose run" gives a container for one command the labels of its service.
-    if label("com.docker.compose.oneoff").is_some_and(|text| text.eq_ignore_ascii_case("true")) {
+    if is_one_off(labels) {
         return Ok(None);
     }
     if let Value::Object(all) = labels {
@@ -861,6 +869,11 @@ mod tests {
         assert_eq!(app(&[one("b", "172.18.0.4", "Up 1 second (health: starting)")]), "172.18.0.4:3000");
         // One command in a container of its own is no part of the service.
         let once = container("run", &format!(r#"{service},"com.docker.compose.oneoff":"True""#), "");
+        let regular = one("a", "172.18.0.9", "Up 2 hours (healthy)");
+        let list = Value::read(format!("[{regular},{once}]").as_bytes()).unwrap();
+        let known = names(&list, None);
+        assert_eq!(known["web"], ["172.18.0.9".parse::<IpAddr>().unwrap()]);
+        assert_eq!(known["run"], ["172.18.0.3".parse::<IpAddr>().unwrap()]);
         assert_eq!(read(&[once]), (String::new(), Vec::new()));
     }
 

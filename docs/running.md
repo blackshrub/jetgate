@@ -249,6 +249,10 @@ jetgate looks for a container with this name first, then for a service of Docker
 go to the new address as soon as the container has been replaced. If two Compose projects have a service with the same name, write the full
 name of the container, as in `web-shop-1`.
 
+A command started with `docker compose run` has its own container. For example, while `docker compose run shop migrate`
+updates the database, requests for `shop:3000` still go only to the service. You can address the temporary container by its
+own name.
+
 ### With a configuration file
 
 For everything that a label cannot say, mount a folder with a configuration. The application of this example listens on port 3000 of its
