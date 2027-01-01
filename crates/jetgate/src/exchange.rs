@@ -1,5 +1,6 @@
 //! What happens to a request, whichever protocol brought it.
 use crate::{
+    account,
     application::{self, Busy, Connected, Contact, Group, Member, Refused, Secured, Tried, sticky},
     buffers::Kind,
     clock, errors,
@@ -31,7 +32,10 @@ use crate::{
 };
 use cache::{Fill, Stale, Stored};
 use compress::{Codings, Packing, Then};
-use config::model::{App, Config, Dialect, Fits, Hosts, IN_MEMORY, Limit, NewPath, Settings, Site, Target, To};
+use config::{
+    model::{App, Config, Dialect, Fits, Hosts, IN_MEMORY, Limit, NewPath, Settings, Site, Target, To},
+    value::{self, Value},
+};
 use firewall::{
     body::guess::is_text,
     engine::{self, Inspection, Purpose, Verdict},
@@ -181,6 +185,8 @@ struct Judges<'s> {
     is_open: bool,
     /// The counters that have judged it, in a site where the visitor may get to another block once it is known who they are.
     counted: Vec<usize>,
+    /// Those that count by a field of the form wait until the rules have read it.
+    by_form: Vec<&'s Limit>,
 }
 
 impl Judges<'_> {
@@ -270,6 +276,7 @@ impl<'s> Plan<'s> {
                 later: Vec::new(),
                 is_open: false,
                 counted: Vec::new(),
+                by_form: Vec::new(),
             },
             places: Vec::new(),
             attempts: Vec::new(),
@@ -529,18 +536,27 @@ fn limit_in<'s>(plan: &mut Plan<'s>, settings: &'s Settings, is_open: bool) -> O
 /// Refuses a request that is over a limit, or notes how long it has to wait.
 fn limit<'s>(plan: &mut Plan<'s>, settings: &'s Settings, limits: Limits) -> Option<Next<'s>> {
     let setup = plan.known.setup;
-    let is_meant = |text| match limits {
+    // A name whose password was wrong is known to nobody afterwards, so attempts count by the one that is tried.
+    let is_tried = |limit: &Limit, text: &value::Text| !limit.statuses.is_empty() && text.values().any(|value| *value == Value::User);
+    let is_meant = |limit: &Limit, text: &value::Text| match limits {
         Limits::All => true,
         Limits::None => false,
-        Limits::BeforeLogin => !needs_login(text, setup.config()),
-        Limits::OfLogin => needs_login(text, setup.config()),
+        Limits::BeforeLogin => is_tried(limit, text) || !needs_login(text, setup.config()),
+        Limits::OfLogin => !is_tried(limit, text) && needs_login(text, setup.config()),
     };
     for limit in &settings.limits {
-        let (counter, text) = (&setup.live.counters[limit.counter], &setup.config().counters[limit.counter].key);
-        if !is_meant(text) || !plan.judges.leave(&plan.known, limit) {
+        let text = &setup.config().counters[limit.counter].key;
+        if !is_meant(limit, text) || !plan.judges.leave(&plan.known, limit) {
             continue;
         }
-        let mut key = plan.known.filled(text);
+        if text.values().any(|value| matches!(value, Value::Form(_))) {
+            plan.judges.by_form.push(limit);
+            continue;
+        }
+        let mut key = match limits {
+            Limits::BeforeLogin if is_tried(limit, text) => plan.known.as_tried(|known| known.filled(text)),
+            _ => plan.known.filled(text),
+        };
         if key.is_empty() && !plan.known.named_methods().is_empty() {
             // The limit may be for the method that the visitor names for the application.
             key = plan.known.with_named(|known| known.filled(text));
@@ -552,41 +568,97 @@ fn limit<'s>(plan: &mut Plan<'s>, settings: &'s Settings, limits: Limits) -> Opt
         if plan.known.site.asks_who {
             plan.judges.counted.push(limit.counter);
         }
-        if counter.counts_connections() {
-            match counter.enter(&key, limit.burst) {
-                Some(place) => plan.places.push(Place(counter, place)),
-                None => return Some(turn_away(plan, limit)),
-            }
-            continue;
-        }
-        if !limit.statuses.is_empty() {
-            let (key, came, is_deed) = (counter.number(&key), here().now(), !matches!(plan.known.sent(), b"GET" | b"HEAD" | b"OPTIONS"));
-            let has_place = match counter.attempt(key, limit.burst, is_deed, came) {
-                limits::Verdict::Pass => is_deed,
-                limits::Verdict::Wait(_) => false,
-                limits::Verdict::Refuse => return Some(turn_away(plan, limit)),
-            };
-            plan.attempts.push(Attempt { counter, limit, key, came, is_deed, has_place, is_bad: is_deed });
-            continue;
-        }
-        match counter.request(&key, limit.burst, limit.waiting, here().now()) {
-            limits::Verdict::Pass => {}
-            limits::Verdict::Wait(time) => plan.wait = plan.wait.max(time),
-            limits::Verdict::Refuse => return Some(turn_away(plan, limit)),
+        if let Some(refusal) = count(plan, limit, &key) {
+            return Some(refusal);
         }
     }
     None
 }
 
+/// Counts a request for a limit by this key, and refuses it if it is over the limit.
+fn count<'s>(plan: &mut Plan<'s>, limit: &'s Limit, key: &[u8]) -> Option<Next<'s>> {
+    let counter: &Counter = &plan.known.setup.live.counters[limit.counter];
+    if counter.counts_connections() {
+        match counter.enter(key, limit.burst) {
+            Some(place) => plan.places.push(Place(counter, place)),
+            None => return Some(turn_away(plan, limit)),
+        }
+        return None;
+    }
+    if !limit.statuses.is_empty() {
+        let (key, came, is_deed) = (counter.number(key), here().now(), !matches!(plan.known.sent(), b"GET" | b"HEAD" | b"OPTIONS"));
+        let has_place = match counter.attempt(key, limit.burst, is_deed, came) {
+            limits::Verdict::Pass => is_deed,
+            limits::Verdict::Wait(_) => false,
+            limits::Verdict::Refuse => return Some(turn_away(plan, limit)),
+        };
+        plan.attempts.push(Attempt { counter, limit, key, came, is_deed, has_place, is_bad: is_deed });
+        return None;
+    }
+    match counter.request(key, limit.burst, limit.waiting, here().now()) {
+        limits::Verdict::Pass => {}
+        limits::Verdict::Wait(time) => plan.wait = plan.wait.max(time),
+        limits::Verdict::Refuse => return Some(turn_away(plan, limit)),
+    }
+    None
+}
+
+/// Goes by the limits that count by a field of the form, as soon as the rules have read it. If the field is there several times, each value
+/// counts, because nobody knows which one the application takes.
+fn limit_by_form<'s>(plan: &mut Plan<'s>) -> Option<Next<'s>> {
+    plan.inspection.as_ref()?;
+    for limit in mem::take(&mut plan.judges.by_form) {
+        let text = &plan.known.setup.config().counters[limit.counter].key;
+        let field = text.values().find_map(|value| if let Value::Form(name) = value { Some(&**name) } else { None }).unwrap_or_default();
+        let sent = plan.inspection.iter().flat_map(|(_, t)| t.sent());
+        let values =
+            sent.filter(|(place, ..)| *place == engine::Place::Value).flat_map(|(_, name, value)| account::meant(name, value, field));
+        let mut names: Vec<_> = values.map(account::same).filter(|name| !name.is_empty()).collect();
+        // While the rules watch, a form that they cannot read goes on to the application. All of these count as one name.
+        if plan.inspection.as_ref().is_some_and(|(_, t)| !t.has_read_body()) {
+            names.push(vec![0]);
+        }
+        // Always in the same order, so that two requests with the same names do not wait for each other.
+        names.sort_unstable();
+        names.dedup();
+        if names.len() > MOST_NAMES {
+            return Some(turn_away(plan, limit));
+        }
+        for name in names {
+            let mut key = Vec::new();
+            for piece in &text.0 {
+                match piece {
+                    value::Piece::Fixed(text) => key.extend_from_slice(text.as_bytes()),
+                    value::Piece::Value(Value::Form(_)) => key.extend_from_slice(&name),
+                    value::Piece::Value(value) => plan.known.value(value, &mut key),
+                }
+            }
+            if let Some(refusal) = count(plan, limit, &key) {
+                return Some(refusal);
+            }
+        }
+    }
+    None
+}
+
+/// The same for a request whose body is here, which then waits until it is its turn.
+async fn go_by_form<'s>(client: &Client<'_>, plan: &mut Plan<'s>) -> io::Result<Option<Next<'s>>> {
+    if let Some(refusal) = limit_by_form(plan) {
+        plan.wait = Duration::ZERO;
+        return Ok(Some(refusal));
+    }
+    sleep(mem::take(&mut plan.wait)).await;
+    if plan.waits_for_others() { queue(client.gone(), plan).await } else { Ok(None) }
+}
+
 /// Whether a value says who has logged in, or may do so.
-fn needs_login(text: &config::value::Text, config: &Config) -> bool {
-    use config::value::{Text, Value};
+fn needs_login(text: &value::Text, config: &Config) -> bool {
     fn is_one(value: &Value, config: &Config, depth: usize) -> bool {
         match value {
             Value::User | Value::Login(_) => true,
             Value::Map(number) => config.maps.get(*number).filter(|_| depth > 0).is_none_or(|map| {
                 let texts = [&map.from, &map.other].into_iter().chain(&map.values);
-                texts.flat_map(Text::values).any(|value| is_one(value, config, depth - 1))
+                texts.flat_map(value::Text::values).any(|value| is_one(value, config, depth - 1))
             }),
             _ => false,
         }
@@ -1025,6 +1097,8 @@ impl<'a> Client<'a> {
     }
 }
 
+/// Whoever sends more names of accounts in one form than this is over every limit that counts by them.
+const MOST_NAMES: usize = 8;
 /// Whoever has closed its side of a connection gets what the application says within this time.
 const LAST_WORDS: Duration = Duration::from_secs(1);
 
@@ -1177,7 +1251,10 @@ impl<'s> Plan<'s> {
         judges.flat_map(|block| &block.limits).filter(move |limit| {
             let is_new = !seen.contains(&limit.counter);
             seen.push(limit.counter);
-            let is_waiting = || self.attempts.iter().any(|attempt| attempt.limit.counter == limit.counter);
+            let is_waiting = || {
+                self.judges.by_form.iter().any(|other| other.counter == limit.counter)
+                    || self.attempts.iter().any(|attempt| attempt.limit.counter == limit.counter)
+            };
             is_new && (is_waiting() || self.known.setup.live.counters[limit.counter].has_counted())
         })
     }
@@ -1202,6 +1279,13 @@ pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Re
     if result.is_ok() && plan.body != Body::NONE && !plan.is_judged && plan.inspection.is_some() {
         // Few requests have a body, and the others should not carry the memory for it.
         result = Reused::beside(|| inspect_body(client, &mut plan)).await;
+    }
+    if result.is_ok() && !plan.judges.by_form.is_empty() && !plan.is_judged {
+        match Reused::beside(|| go_by_form(client, &mut plan)).await {
+            Ok(Some(refusal)) => plan.next = refusal,
+            Ok(None) => {}
+            Err(e) => result = Err(e),
+        }
     }
     if result.is_ok() {
         let gone = client.gone();
@@ -1253,6 +1337,12 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
         }
         if !plan.is_withheld(&next) && plan.is_unread(&next) {
             next = Reused::beside(|| judge_here(client, plan, next)).await?;
+        }
+        if !plan.judges.by_form.is_empty()
+            && !plan.is_judged
+            && let Some(refusal) = Reused::beside(|| go_by_form(client, plan)).await?
+        {
+            next = refusal;
         }
         if plan.is_withheld(&next) {
             // This is the way to the page for an error, and the visitor reads about that error without it.

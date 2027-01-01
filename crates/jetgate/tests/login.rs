@@ -118,6 +118,119 @@ fn nobody_guesses_faster_than_the_limit() {
     }
 }
 
+/// The status for somebody from this address who sends a form or a document.
+fn send_form(server: &Server, target: &str, from: usize, kind: &str, body: &str) -> u16 {
+    let more =
+        format!("X-Forwarded-For: 203.0.113.{from}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+    let text = request(target, &more).replacen("GET", "POST", 1) + body;
+    parts(&server.send(&text)).0
+}
+
+const FORM: &str = "application/x-www-form-urlencoded";
+
+#[test]
+fn guesses_for_one_name_count_together_from_all_addresses() {
+    let lines = "listen 127.0.0.1:0\nrules off\ntrust 127.0.0.0/8 from X-Forwarded-For\nlogin ./users\nlimit 3/h per {user} for 401\nrespond 200 in";
+    let users = format!("{SLOW}bob:{{PLAIN}}bobs\n");
+    let server = Server::with(&format!("example.org {{\n{lines}\n}}\n"), &[("users", &users)]);
+    let guess = |from: usize, who: &str| {
+        let more = format!("X-Forwarded-For: 203.0.113.{from}\r\nAuthorization: {}\r\n", basic(who));
+        parts(ask(&server, "/", &more).as_bytes()).0
+    };
+    let all: Vec<u16> = (1..=6).map(|from| guess(from, &format!("alice:{from}"))).collect();
+    assert_eq!(all, [401, 401, 401, 429, 429, 429]);
+    // The right one tells nothing either, a name that does not exist looks the same, and others come in.
+    assert_eq!(guess(7, "alice:secret"), 429);
+    assert_eq!((1..=4).map(|from| guess(from, "nobody:x")).collect::<Vec<_>>(), [401, 401, 401, 429]);
+    assert_eq!((1..=6).map(|from| guess(from, "bob:bobs")).collect::<Vec<_>>(), [200; 6]);
+}
+
+#[test]
+fn a_form_is_counted_by_the_name_in_it() {
+    let lines = "listen 127.0.0.1:0\nrules on\ntrust 127.0.0.0/8 from X-Forwarded-For
+        /login { limit 3/h per {form.log} for 200 as names; respond 200 wrong }
+        /in { limit 3/h per {form.log} for 200 as names; respond 302 https://example.org/ }
+        /json { limit 2/h per {form.user.name} for 401; respond 401 wrong }
+        /many { limit 3/h per {form.log} for 200; respond 200 wrong }
+        /mail { limit 1/h per {form.mail} burst 1; respond 200 sent }
+        /office { limit 1/h per {form.log} for 200; respond 200 wrong; if {client} is 203.0.113.200/29 { limit none } }
+        /from/* { try {path} @later }
+        @later { limit 1/h per {form.log} for 200; respond 200 wrong }";
+    let server = Server::with(&format!("example.org {{\n{lines}\n}}\n"), &[]);
+    let form = |target: &str, from: usize, body: &str| send_form(&server, target, from, FORM, body);
+    // Good ends cost nothing.
+    assert_eq!((1..=6).map(|from| form("/in", from, "log=admin&pwd=right")).collect::<Vec<_>>(), [302; 6]);
+    // The same account, written in another way each time.
+    let spellings = ["admin", "Admin", "%3Cx%3Eadmin", "%C3%A1dmin", "ad%E2%80%8Bmin"];
+    let all: Vec<u16> = (1..).zip(spellings).map(|(from, name)| form("/login", from, &format!("log={name}&pwd={from}"))).collect();
+    assert_eq!(all, [200, 200, 200, 429, 429]);
+    assert_eq!((form("/in", 9, "log=admin&pwd=right"), form("/in", 9, "log=anna&pwd=right")), (429, 302));
+    // Nobody knows which of several names the application takes, or how it reads the name of a field.
+    for body in
+        ["log=x1&log=admin", "log=admin&log=x2", "+log=admin", "log%00x=admin", "LOG=admin", "log[]=admin", "log[0]=admin", "x=1;log=admin"]
+    {
+        assert_eq!(form("/login", 10, body), 429, "{body}");
+    }
+    for body in ["{\"log\":\"admin\"}", "{\"log\":[\"admin\"]}", "{\"log\":[[\"admin\"]]}"] {
+        assert_eq!(send_form(&server, "/login", 10, "application/json", body), 429, "{body}");
+    }
+    let parts_of_form = "--b\r\nContent-Disposition: form-data; name=\"log\"\r\n\r\nadmin\r\n--b--\r\n";
+    assert_eq!(send_form(&server, "/login", 10, "multipart/form-data; boundary=b", parts_of_form), 429);
+    for query in ["log=admin", "x=1;log=admin", "log=admin;x=1"] {
+        assert_eq!(parts(ask(&server, &format!("/login?{query}"), "").as_bytes()).0, 429, "{query}");
+    }
+    let names = (0..9).map(|number| format!("log=n{number}")).collect::<Vec<_>>().join("&");
+    assert_eq!(form("/many", 10, &names), 429);
+    // Without a name nobody guesses.
+    assert_eq!((form("/login", 10, "pwd=x"), form("/login", 10, "log=&pwd=x"), form("/login", 10, "")), (200, 200, 200));
+    let json = |from: usize| send_form(&server, "/json", from, "application/json", "{\"user\":{\"name\":\"anna\"},\"password\":\"x\"}");
+    assert_eq!((1..=4).map(json).collect::<Vec<_>>(), [401, 401, 429, 429]);
+    assert_eq!((1..=4).map(|from| form("/mail", from, "mail=anna@example.org")).collect::<Vec<_>>(), [200, 200, 429, 429]);
+    // Some addresses can always come in.
+    assert_eq!([1, 2, 201, 201].map(|from| form("/office", from, "log=admin")), [200, 429, 200, 200]);
+    // Also if another block leads there.
+    assert_eq!((1..=3).map(|from| form("/from/x", from, "log=admin")).collect::<Vec<_>>(), [200, 429, 429]);
+}
+
+#[test]
+fn names_in_forms_that_nobody_can_read_count_together() {
+    let lines = "listen 127.0.0.1:0\nrules watch\ntrust 127.0.0.0/8 from X-Forwarded-For
+        /login { limit 2/h per {form.log} for 401; respond 401 wrong }
+        /in { limit 2/h per {form.log} for 401; respond 200 in }";
+    let server = Server::with(&format!("example.org {{\n{lines}\n}}\n"), &[]);
+    let hidden = "--b\r\nContent-Disposition: form-data; name*=utf-8''log\r\n\r\nadmin\r\n--b--\r\n";
+    let long = format!("x={}&log=admin", "a".repeat(9_000_000));
+    let parts = "multipart/form-data; boundary=b";
+    assert_eq!((1..=4).map(|from| send_form(&server, "/in", from, parts, hidden)).collect::<Vec<_>>(), [200; 4]);
+    let all = [(parts, hidden), (FORM, &*long), (parts, hidden), (FORM, &*long)];
+    let all: Vec<u16> = (1..).zip(all).map(|(from, (kind, body))| send_form(&server, "/login", from, kind, body)).collect();
+    assert_eq!(all, [401, 401, 429, 429]);
+    // Everybody else goes on.
+    assert_eq!(send_form(&server, "/login", 9, FORM, "log=anna&pwd=x"), 401);
+}
+
+#[test]
+fn many_guesses_at_once_for_one_name_get_no_further() {
+    let house = Origin::new(|_, _, stream| {
+        thread::sleep(Duration::from_millis(300));
+        reply(stream, 200, "", b"wrong");
+    });
+    let lines = format!("trust 127.0.0.0/8 from X-Forwarded-For\napp {}\n/login limit 2/h per {{form.log}} for 200", house.address);
+    for protocol_lines in ["rules on", "rules watch"] {
+        let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\n{protocol_lines}\n{lines}\n}}\n"), &[]);
+        let mut all: Vec<u16> = thread::scope(|scope| {
+            let send = |from| {
+                let server = &server;
+                scope.spawn(move || send_form(server, "/login", from, FORM, "log=admin&pwd=x"))
+            };
+            let threads: Vec<_> = (1..=8).map(send).collect();
+            threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+        });
+        all.sort_unstable();
+        assert_eq!(all, [200, 200, 429, 429, 429, 429, 429, 429], "{protocol_lines}");
+    }
+}
+
 #[test]
 fn guesses_from_one_network_do_not_keep_others_out() {
     let config = "example.org {\nlisten 127.0.0.1:0\nrules off\ntrust 127.0.0.0/8 from X-Forwarded-For\nlogin ./users\nrespond 200 in\n}\n";

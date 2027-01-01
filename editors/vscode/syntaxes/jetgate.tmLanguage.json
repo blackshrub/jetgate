@@ -201,7 +201,7 @@
         },
         {
           "name": "variable.language.named-value.jetgate",
-          "match": "\\{(?:header|cookie|query|answer|app\\.header|login|token|token-header|ask|defined)\\.[^\\s{}]+\\}"
+          "match": "\\{(?:header|cookie|query|form|answer|app\\.header|login|token|token-header|ask|defined)\\.[^\\s{}]+\\}"
         },
         {
           "name": "variable.language.group.jetgate",

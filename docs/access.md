@@ -497,7 +497,8 @@ example.com {
   `X-Accel-Redirect`. No limit counts the same request twice.
 - **Status code:** `limit-status 503` replaces the status 429.
 - **Passwords:** next to `login`, a limit is applied before the password is checked, so a client over the limit cannot test any further
-  passwords. A limit with `per {user}` is applied after the check, because the name is certain only then.
+  passwords. A limit with `per {user}` is applied after the check, because the name is certain only then. With `for`, it counts the name
+  that the client tries, as described in [Attempts on one account](#attempts-on-one-account-from-many-addresses).
 - **IPv6:** a connection receives a whole network of addresses, and a client could send each request from another one. All addresses of a
   network with 64 bits therefore count as one client. `per {client}` counts each address separately.
 - **Invented values:** a client can send another API key with each request, or none. Next to `per {header.x-api-key}`, therefore add a
@@ -536,6 +537,45 @@ example.com {
 - **Refusals by the firewall** count as well: `limit 5/m per client for 403` also turns away a client whose attacks were refused five times.
 - **Scope:** all workers share the counters, and a reload keeps them. In an [Act-as-One Cluster](cluster.md), all servers share them.
 - **Restriction:** `wait` cannot be combined with `for`, because the status code is not known before the response.
+
+### Attempts on one account from many addresses
+
+An attacker with many addresses stays below every limit `per client`. A second line counts the failed attempts on each account, whichever
+address they come from:
+
+```jetgate
+example.com {
+  app 127.0.0.1:8080
+  /wp-login.php {
+    if {method} is POST {
+      limit 5/m per client for 200
+      limit 30/h per {form.log} for 200
+    }
+  }
+}
+
+intern.example.com {
+  app 127.0.0.1:3000
+  login /etc/jetgate/users
+  limit 30/h per {user} for 401
+}
+```
+
+- **`{form.log}`** is the field `log` of the form, in which WordPress sends the name. Use the name of the field in your login form, for example
+  `{form.email}`. The field can also be in a JSON document: `{form.user.name}` finds `{"user": {"name": "anna"}}`. Names in a list, as in
+  `log[]=anna` or `{"log": ["anna"]}`, count too.
+- **`per {user}`** next to `login` counts the name that the client tries.
+- **Spellings:** in `{form.…}`, capital letters, accents, spaces and invisible characters make no difference, because many applications take
+  `Admin` and `ádmin` for the same account. HTML tags and sequences such as `%41` are ignored, as in WordPress. If a form contains the field
+  several times, every value counts. A form with more than eight different names is refused.
+- **Forms that the firewall cannot read**, for example because they are too long, are refused with `rules on` and `rules owasp`. With
+  `rules watch` they reach the application, and all of them count as one account.
+- **The owner of the account** is refused as well while the account is over the limit, even with the correct password. An attacker can cause
+  this on purpose. Choose a number that a person does not reach, and exclude the addresses that must always be able to log in:
+  `if {client} is 198.51.100.0/24 { limit none }`.
+- **Names and e-mail addresses** have separate counts if an application accepts both for the same account.
+- **Firewall:** it reads the form, so the block needs `rules on`, `rules owasp` or `rules watch`. With `rules off`, `jetgate check` reports the
+  line as a mistake.
 
 ## Restrictions by request method
 

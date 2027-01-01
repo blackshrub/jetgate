@@ -20,6 +20,8 @@ macro_rules! values {
             Header(String),
             Cookie(String),
             Field(String),
+            /// A field of the form, or of the JSON document, that the visitor sends.
+            Form(String),
             /// A header of the answer, and of the application's answer.
             Answer(String),
             AppHeader(String),
@@ -187,6 +189,10 @@ pub const NAMED_VALUES: &[(&str, &str)] = &[
         "A cookie. Its name is written exactly as it is. With * at its end, as in {cookie.wordpress_logged_in_*}, any that begins so.",
     ),
     ("query.page", "A field of the query. Its name is written exactly as it is."),
+    (
+        "form.username",
+        "A field of a form or of JSON that the visitor sends. Only a limit can use it, as in: limit 20/h per {form.username} for 401. A dot leads into an object.",
+    ),
     ("answer.content-type", "A header of the answer."),
     ("app.header.content-type", "A header of the application's answer."),
     ("login.email", "What the provider of a login says about the visitor, by the name of the claim."),
@@ -207,10 +213,11 @@ pub fn value(name: &str, known: &dyn Fn(&str) -> Option<Value>) -> Option<Value>
     }
     let small = |rest: &str| rest.to_ascii_lowercase();
     type Make = fn(String) -> Value;
-    let starts: [(&str, Make); 8] = [
+    let starts: [(&str, Make); 9] = [
         ("header.", Value::Header),
         ("cookie.", Value::Cookie),
         ("query.", Value::Field),
+        ("form.", Value::Form),
         ("answer.", Value::Answer),
         ("app.header.", Value::AppHeader),
         ("login.", Value::Login),
@@ -224,7 +231,7 @@ pub fn value(name: &str, known: &dyn Fn(&str) -> Option<Value>) -> Option<Value>
                 return None;
             }
             // Names of cookies, query fields and claims are exact.
-            return Some(make(if matches!(start, "cookie." | "query." | "login." | "token." | "token-header.") {
+            return Some(make(if matches!(start, "cookie." | "query." | "form." | "login." | "token." | "token-header.") {
                 rest.to_owned()
             } else {
                 small(rest)
@@ -362,6 +369,7 @@ impl fmt::Display for Value {
             Self::Header(name) => write!(f, "{{header.{name}}}"),
             Self::Cookie(name) => write!(f, "{{cookie.{name}}}"),
             Self::Field(name) => write!(f, "{{query.{name}}}"),
+            Self::Form(name) => write!(f, "{{form.{name}}}"),
             Self::Answer(name) => write!(f, "{{answer.{name}}}"),
             Self::AppHeader(name) => write!(f, "{{app.header.{name}}}"),
             Self::Login(name) => write!(f, "{{login.{name}}}"),

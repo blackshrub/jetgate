@@ -300,6 +300,8 @@ struct Loader<'s> {
     passes_on: bool,
     /// Only reads a line that is about to be offered to somebody.
     trial: bool,
+    /// The text that is being read may fill in a field of the form, because nobody needs it before the form is here.
+    may_read_form: bool,
     /// How many texts so far fill in a part that a pattern has found.
     parts: usize,
 }
@@ -835,6 +837,14 @@ impl Loader<'_> {
                             let name = value.to_string();
                             let at = word.part(self.sources, word.text.find(&name).unwrap_or(0), name.len());
                             self.config.places.push((at, value.clone()));
+                        }
+                        Value::Form(name) if !self.may_read_form => {
+                            let text = format!(
+                                "{{form.{name}}} is not known here. The form arrives after the head of the request, and only a limit waits for it"
+                            );
+                            let fix =
+                                format!("Count the attempts for each name with a line such as: limit 20/h per {{form.{name}}} for 401");
+                            self.wrong(word.at, text, Fix::Do(fix));
                         }
                         _ => {}
                     }
@@ -2902,6 +2912,19 @@ impl Loader<'_> {
                 RuleSet { responses, is_logged, profiles: settings.profiles.clone(), ..self.sets[number].clone() },
             )
         });
+        if settings.rules.is_none() {
+            for limit in &settings.limits {
+                let reads_form = |value: &Value| matches!(value, Value::Form(_));
+                let key = &self.config.counters[limit.counter].key;
+                if key.values().any(reads_form) && !self.problems.iter().any(|problem| problem.at == limit.at.0) {
+                    let text = format!(
+                        "the firewall reads the form for this limit, and its rules are off here, so \"per {key}\" would count nobody"
+                    );
+                    let fix = "Write \"rules on\" into this block. With \"rules watch\" the firewall reads the form and refuses nothing.";
+                    self.problems.push(Problem::new(limit.at.0, text, Fix::Do(fix.to_owned())));
+                }
+            }
+        }
         for profile in &settings.profiles {
             let is_used = settings.rules.is_some();
             match self.profiles.iter_mut().find(|(at, _)| *at == profile.at) {
@@ -4102,7 +4125,13 @@ impl Loader<'_> {
                 ("per", Some(next), _) if next.text == "client" => {}
                 ("per", Some(next), _) => {
                     let fix = "Write \"per client\", or a value as in: per {header.x-api-key}. If one limit for all is meant, put the text in quotes.";
+                    self.may_read_form = true;
                     key = self.key(next, "visitors, so they would share one limit", fix);
+                    self.may_read_form = false;
+                    if key.values().filter(|value| matches!(value, Value::Form(_))).count() > 1 {
+                        let text = "a limit can count by one field of the form, and this names several";
+                        return self.wrong(next.at, text, Fix::Do("Write a line of its own for each field.".to_owned()));
+                    }
                 }
                 ("burst", _, Some(number)) if rate > 0 => limit.burst = number,
                 ("wait", _, Some(number)) if rate > 0 => (limit.waiting, waits) = (number, Some(at - 2)),

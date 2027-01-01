@@ -2502,6 +2502,11 @@ impl Inspection {
         })
     }
 
+    /// Whether all of the body could be read, so that nothing in it is missing in `sent`.
+    pub fn has_read_body(&self) -> bool {
+        self.body_error.is_none()
+    }
+
     /// The parts of the request in which a rule has found something, for example `ARGS:comment`.
     pub fn fields(&self, e: &Event) -> impl Iterator<Item = &[u8]> {
         self.arena[e.fields.range()].split(|&c| c == b'\n').filter(|name| !name.is_empty())

@@ -450,6 +450,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - In a [quoted argument](docs/configuration.md#how-a-line-is-written), `jetgate check` marks and corrects the value at its original
   position, including after escaped quotes, backslashes and line breaks.
 - `jetgate explain` preserves milliseconds in the [idle timeout](docs/tcp.md#directives). It used to show `500ms` as `0s`.
+- **Attempts on one account from many addresses:** a limit can count by a field of the login form or of a JSON document, for example
+  `limit 30/h per {form.email} for 401`. All spellings that applications take for the same account
+  [count as one](docs/access.md#attempts-on-one-account-from-many-addresses). Next to `login`, `limit 30/h per {user} for 401` now counts the
+  name that a client tries. Before, such a line did not count failed attempts.
 - [Configuration checks](docs/running.md#fail-safe-configuration) keep a file named `check` when `-t` or `-T` follows the command.
   Before, the check could report success for a different file. The same fix keeps the topic in `jetgate help help --help`.
 - [Shell completion](docs/running.md#manual-page-and-shell-completion) offers files for `try` and `switch`, and suggests `back` after

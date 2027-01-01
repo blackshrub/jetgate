@@ -137,6 +137,15 @@ impl<'s> Known<'s> {
         start.done_for.is_none()
     }
 
+    /// Does something with the name that comes with the request, before anybody has checked it.
+    pub fn as_tried<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        let name = self.header(b"authorization").next().and_then(credentials).map(|(name, _)| name);
+        let before = mem::replace(&mut self.user, name.unwrap_or_default());
+        let result = work(self);
+        self.user = before;
+        result
+    }
+
     /// Does such a step. With nginx, that is before anybody has checked the name that comes with the request.
     pub fn as_late<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
         let is_late = self.start.as_mut().is_some_and(|start| mem::replace(&mut start.is_late, true));

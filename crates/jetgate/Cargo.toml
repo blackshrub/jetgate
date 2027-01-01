@@ -31,6 +31,7 @@ rules = { path = "../rules" }
 tls = { path = "../tls" }
 signin = { path = "../signin" }
 tokens = { path = "../tokens" }
+unicode-normalization = { version = "0.1.26", default-features = false }
 
 [dev-dependencies]
 brotli-decompressor = { version = "5", default-features = false, features = ["std"] }

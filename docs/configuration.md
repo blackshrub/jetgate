@@ -226,6 +226,7 @@ conditions, addresses and log formats, including inside quotation marks. Run `je
 | | `{method}`, `{scheme}`, `{protocol}`, `{https}`, `{http2}`, `{http3}` | For example `GET`, `https` and `HTTP/2.0`. The last three are `on`, `h2` and `h3`, or nothing |
 | | `{request}`, `{request.size}`, `{id}` | The first line of the request, its size in bytes, and its own number with 32 characters |
 | | `{header.user-agent}`, `{cookie.session}`, `{query.page}` | A header, a cookie and a field of the query by name |
+| | `{form.username}` | A field of a form or of a JSON document that the client sends. Only [a limit](access.md#attempts-on-one-account-from-many-addresses) can use it |
 | | `{1}` to `{9}` | What the round brackets of the last pattern have matched. `(?<year>[0-9]+)` names it `{year}` |
 | Visitor | `{client}`, `{client.port}`, `{client.network}` | The address, its port, and the address reduced to its network of 64 bits for IPv6 |
 | | `{client.country}`, `{client.country-name}`, `{client.continent}`, `{client.region}`, `{client.region-name}`, `{client.city}`, `{client.postcode}` | For example `ID`, `Indonesia`, `AS`, `JK`, the name of this region, the city and the postcode. This row and the next one require the line `countries` |
