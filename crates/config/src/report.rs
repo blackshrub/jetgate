@@ -207,6 +207,12 @@ fn is_nginx(text: &str) -> bool {
 fn files_of(folder: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
     files.retain(|file| file.is_file() && file.extension().is_some_and(|end| end == "conf"));
+    if files.is_empty() {
+        let main = folder.join(nginx::IN_PREFIX);
+        if main.is_file() {
+            files.push(main);
+        }
+    }
     files.sort();
     files
 }

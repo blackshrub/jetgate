@@ -21,6 +21,7 @@ use crate::{
 };
 use config::{
     model::Address,
+    nginx::IN_PREFIX,
     report::{self, Checked, Own},
     tree::{At, Fix, Problem, nearest},
 };
@@ -607,13 +608,13 @@ impl Asked {
             "nginx" => (!Path::new(usual).exists(), Path::new("/usr/local/nginx")),
             name => (name == "openresty", Path::new("/usr/local/openresty/nginx")),
         };
-        if is_built && file.is_none() && built.join(INNER).exists() {
+        if is_built && file.is_none() && built.join(IN_PREFIX).exists() {
             folder = folder.or(Some(built.to_path_buf()));
         }
         let path = match (file, &folder) {
             (Some(file), Some(folder)) => folder.join(file),
             (Some(file), None) => whole(file),
-            (None, Some(folder)) => Some(folder.join(INNER)).filter(|file| file.exists()).unwrap_or_else(|| folder.clone()),
+            (None, Some(folder)) => Some(folder.join(IN_PREFIX)).filter(|file| file.exists()).unwrap_or_else(|| folder.clone()),
             (None, None) => PathBuf::from(usual),
         };
         Place { path, folder, given: self.given.clone() }
@@ -866,9 +867,6 @@ fn give(server: &Server, word: &str) -> bool {
         Err(e) => fail(format_args!("The server with the process {} has not answered: {e}", server.number())),
     }
 }
-
-/// Where nginx has its configuration if it was built from its sources.
-const INNER: &str = "conf/nginx.conf";
 
 const ALL: &str = "See all with: jetgate help";
 

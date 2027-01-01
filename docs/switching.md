@@ -34,6 +34,10 @@ line number. If jetgate cannot apply a directive, it reports an error so no site
 | HAProxy | `jetgate check /etc/haproxy/haproxy.cfg` |
 | Caddy | `jetgate check /etc/caddy/Caddyfile` |
 
+For OpenResty or an nginx built from source, you can also pass the installation folder, as in
+`jetgate check /usr/local/openresty/nginx`. If jetgate finds no other main file or `.conf` files at the top level,
+it reads `conf/nginx.conf`. The same applies to `jetgate convert`. Relative includes start in the folder of the main file.
+
 The check also names what is risky in the existing configuration, for example a database copy in the folder of a site. jetgate sends the
 [source of PHP scripts](access.md#files-that-stay-closed) in no case. After the change to the language of jetgate, backups and keys stay closed
 too.

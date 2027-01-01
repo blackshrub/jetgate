@@ -458,6 +458,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Moving from another web server
 
+- When you name an [OpenResty or nginx installation folder](docs/switching.md#check-the-existing-configuration),
+  jetgate now finds `conf/nginx.conf` even when there are no configuration files at the top level.
 - An [nginx folder](docs/switching.md#directives-of-nginx) can start with a file that describes an exporter,
   a certificate issuer or a health check. Its sites now load in either file order.
 - A file with just an [nginx group or table](docs/switching.md#directives-of-nginx) is recognised across line breaks.

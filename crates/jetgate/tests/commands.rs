@@ -283,6 +283,26 @@ fn connections_whose_tls_ends_here_need_no_certificate_from_files() {
 }
 
 #[test]
+fn a_folder_can_have_its_main_file_in_conf() {
+    let folder = Folder::with(&[
+        ("conf/nginx.conf", "events {} http { include site.conf; }"),
+        ("conf/site.conf", "server { listen 8080; server_name shop.example.com; return 204; }"),
+    ]);
+    for command in ["check", "convert"] {
+        let (end, out, errors) = folder.run(&[command, "."]);
+        assert_eq!(end, 0, "{errors}");
+        has(&out, &["shop.example.com"]);
+    }
+
+    // A configuration in the folder itself still comes first.
+    fs::write(folder.0.join("local.conf"), "http://local.example.com respond 202\n").unwrap();
+    let (end, out, errors) = folder.run(&["check", "."]);
+    assert_eq!(end, 0, "{errors}");
+    has(&out, &["local.example.com"]);
+    assert!(!out.contains("shop.example.com"), "{out}");
+}
+
+#[test]
 fn files_of_nginx_are_read_as_nginx_does() {
     let folder = Folder::with(&[("nginx.conf", NGINX), ("more/site.conf", MORE), ("logs/other.log", "")]);
     let (end, out, errors) = folder.run(&["-t", "-c", "nginx.conf"]);

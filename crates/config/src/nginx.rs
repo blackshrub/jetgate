@@ -276,9 +276,12 @@ fn end_of_lua(text: &[u8], mut at: usize) -> Option<usize> {
 /// Files that come with nginx. Everybody knows what is in them.
 const STANDARD: &[&str] = &["mime.types", "fastcgi_params", "fastcgi.conf", "proxy_params", "uwsgi_params", "scgi_params"];
 
+/// The main file under an OpenResty or nginx installation prefix.
+pub const IN_PREFIX: &str = "conf/nginx.conf";
+
 /// Reads a file, or the main file of a folder, with everything that it includes.
 pub fn read(sources: &mut Sources, path: &Path) -> Result<Vec<Line>, Problem> {
-    let mains = ["nginx.conf", "angie.conf", "conf/nginx.conf"];
+    let mains = ["nginx.conf", "angie.conf", IN_PREFIX];
     let main = mains.iter().map(|name| path.join(name)).find(|path| path.is_file());
     let files = match main {
         Some(main) => vec![main],
