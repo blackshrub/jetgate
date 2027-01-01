@@ -138,6 +138,7 @@ version, and [what to do when you update from version 1](compatibility.md#from-v
 ## Installation by hand
 
 To reproduce the installation script in a configuration management system, follow the steps for your distribution.
+[Keys of the packages](../SECURITY.md#keys-of-the-packages) lists the fingerprints, so that you can check the key before you install it.
 
 **Debian and Ubuntu**
 
@@ -177,7 +178,7 @@ apk add --update-cache jetgate
 
 ```sh
 curl -fsSL https://jetgate.io/packages/jetgate.asc | pacman-key --add -
-pacman-key --lsign-key "jetgate packages"
+pacman-key --lsign-key 577E9004746E496AA747974865A4017EA3FFFDFB
 printf '[jetgate]\nServer = https://jetgate.io/packages/pacman/$arch\n' >>/etc/pacman.conf
 pacman -Sy jetgate
 ```
@@ -189,8 +190,14 @@ on any Linux distribution. Files marked `linux` use the system C library and req
 
 ```sh
 curl -fsSLO https://github.com/blackshrub/jetgate/releases/latest/download/SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS
+curl -fsSLO https://github.com/blackshrub/jetgate/releases/latest/download/SHA256SUMS.asc
+curl -fsSL https://jetgate.io/packages/jetgate.asc | gpg --import
+gpg --verify SHA256SUMS.asc SHA256SUMS && sha256sum --check --ignore-missing SHA256SUMS
 ```
+
+`gpg` has to report `Good signature` and the fingerprint `577E 9004 746E 496A A747  9748 65A4 017E A3FF FDFB`. It also warns that the key is
+not certified. This is normal for a key that you have not signed yourself. If the fingerprint differs, do not use the files and
+[report it](../SECURITY.md#reporting-a-vulnerability).
 
 The program runs without installation: `./jetgate /var/www/shop` shows the files of a folder on `http://localhost:8080`.
 [Operation with systemd](running.md#operation-with-systemd) describes the service.

@@ -22,6 +22,18 @@ Tell us if you would like credit in the advisory.
 For a confirmed vulnerability that someone can exploit remotely, we aim to release a fix within seven days.
 Everyone gets the fix at the same time. See [Versions and compatibility](docs/compatibility.md) for what can change in an update.
 
+## Keys of the packages
+
+The package lists and the file `SHA256SUMS` of each release are signed. Compare a key that you have downloaded with this table.
+
+| Key | Used for | Fingerprint |
+| --- | --- | --- |
+| [`jetgate.asc`](https://jetgate.io/packages/jetgate.asc), also as `jetgate.gpg` | apt, dnf, zypper, pacman, `SHA256SUMS` | `577E 9004 746E 496A A747  9748 65A4 017E A3FF FDFB` |
+| [`jetgate.rsa.pub`](https://jetgate.io/packages/jetgate.rsa.pub) | apk | SHA-256 `efa7b322d212f8f9f27b88715f4235fd214582620da68d7f1213275ce50ff33c` |
+
+`gpg --show-keys --with-fingerprint jetgate.asc` and `sha256sum jetgate.rsa.pub` show the values of your copy.
+[Program without a package](docs/install.md#program-without-a-package) shows how to check a download from GitHub.
+
 ## Scope
 
 - The program itself: parsing of requests, the firewall, TLS, the cache, access control, and the translation of the configurations of other
