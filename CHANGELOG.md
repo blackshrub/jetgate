@@ -304,6 +304,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   [passes the engine](docs/firewall.md#what-is-checked) without a profile.
 - **Names of uploaded files:** the engine refuses a file whose [name leads out of its folder](docs/firewall.md#what-is-checked), such as
   `../../a.txt`, and a program behind a name such as `a.asp;.jpg`.
+- **Fewer requests with an error:** the engine accepts [a `Content-Type` that is sent twice](docs/firewall.md#what-is-checked) for JSON, plain text and
+  plain forms, an empty one, and bytes that are called gzip but that no program can unpack. Before, these requests received status 400.
 - **Limit of work:** the engine spends a [limited number of steps](docs/firewall.md#how-the-engine-decides) on each value and each request.
 - **Large and binary bodies:** the limit of 8 MB no longer applies to a raw upload that is no text, with `rules owasp` either. Calls of Google Web
   Toolkit are checked text by text.
@@ -399,6 +401,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Reliability and HTTP
 
+- **Long addresses and cookies:** the headers of a request [can have 48 KB in total](docs/errors.md#size-of-the-request-headers) instead of 32 KB.
 - **HTTP/3 with a QUIC implementation of our own:** the server needs 67% less processor time for a new connection, 25% less for a response of
   1 MB, 19% less for an upload of 1 MB and 11% to 15% less for a response of 1 KB. A quiet connection takes 7.4 KB of memory, before it was
   24.7 KB. On a line that loses 1% of the packets, downloads are 35% faster. Your configuration stays as it is.

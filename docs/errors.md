@@ -90,7 +90,7 @@ with `GET` and without a body.
 
 ## Size of the request headers
 
-The headers of a request can have a total size of 32 KB, including the address and all cookies. Beyond this limit, jetgate responds with
+The headers of a request can have a total size of 48 KB, including the address and all cookies. Beyond this limit, jetgate responds with
 status 414 if the address is too long, and with status 431 in all other cases.
 
 ## Directive reference

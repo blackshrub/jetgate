@@ -114,6 +114,9 @@ and the values of a JSON or XML document.
   repository such as `/raw/main/db/schema.sql`, pass.
 - **Unreadable bodies:** the engine reads a body that is not what its `Content-Type` says, such as a broken JSON document, as a text and
   checks this text. With `rules owasp`, such a body receives status 400.
+- **A type that is sent twice:** some pages set `Content-Type` twice, and browsers join both, as in `application/json, application/json`. The engine
+  accepts that for JSON, plain text and plain forms, and reads the body in every one of these ways. A list with any other type receives status
+  400. An empty `Content-Type` counts as none.
 - **Ambiguous forms:** applications read some forms with uploads in different ways, for example one with two names for the same field. Such a
   form receives status 400. Browsers and common libraries do not send any.
 - **gRPC calls:** the address and the header fields are inspected. The [messages](applications.md#grpc) are binary and are not. A form or a
@@ -146,7 +149,8 @@ and the values of a JSON or XML document.
 - **Compressed bodies:** a body in gzip, deflate, Brotli or Zstandard is unpacked for the check, up to 32 MB. The application receives it
   exactly as it was sent. Many applications ignore `Content-Encoding` and read the compressed bytes themselves, so jetgate checks these bytes as
   well. A compressed form (`application/x-www-form-urlencoded` or `multipart/…`) receives status 415. Send forms uncompressed, as browsers do.
-  A body that is damaged or that jetgate cannot unpack completely receives status 400, because an application could find more in it. Compressed
+  A body that is damaged or that jetgate cannot unpack completely receives status 400, because an application could find more in it. Bytes that
+  are only called gzip and that no program can unpack, such as encrypted ones, are checked as they are and pass. Compressed
   messages of Connect RPC are unpacked one by one. Of a method that jetgate does not know, such as Snappy, only the bytes as sent are checked.
 - **Files for a drive:** the content of files that [WebDAV](drive.md) stores is not inspected.
 

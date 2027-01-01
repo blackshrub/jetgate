@@ -7,6 +7,7 @@ use common::{Random, Server, chunked, content, packed, parts, read_line};
 use std::{
     fmt::Write as _,
     io::{BufReader, Write},
+    iter,
     net::{SocketAddr, TcpListener},
     thread,
 };
@@ -302,6 +303,33 @@ fn packed_requests_pass() {
     check(&requests, true);
 }
 
+/// Some applications say gzip of bytes that are encrypted, or write packed ones as if they were letters. Nobody can unpack these, so nothing hides
+/// in them.
+#[test]
+fn bytes_that_are_not_packed_pass_whatever_they_say() {
+    let (text, mut rng, mut requests) = (letters(200_000), Random(5), Vec::new());
+    let gzip = "Content-Encoding: gzip";
+    for (number, kind) in
+        ["application/json", "application/vnd.chrome.uma", "text/plain;charset=UTF-8", ""].iter().cycle().take(200).enumerate()
+    {
+        let from = rng.below(100_000);
+        let bytes = packed("gzip", &format!(r#"{{"id":{number},"text":"{}"}}"#, &text[from..from + rng.below(1 << (number % 14))]));
+        let name = format!("{number}: packed bytes written as letters, {kind}");
+        requests.push(Sent::new(&name, "POST /collect", &[&format!("Content-Type: {kind}"), gzip], as_letters(&bytes)));
+    }
+    for number in 0..200 {
+        // It does not begin like a file of gzip.
+        let noise: Vec<u8> = iter::once(0x7a).chain((0..rng.below(3000) + 40).map(|_| rng.below(256) as u8)).collect();
+        requests.push(Sent::new(&format!("{number}: encrypted bytes"), "POST /collect", &[JSON, gzip], noise));
+    }
+    check_with("rules on", &requests, true);
+}
+
+/// What comes from a program that takes each byte for a letter.
+fn as_letters(bytes: &[u8]) -> Vec<u8> {
+    bytes.iter().map(|byte| char::from(*byte)).collect::<String>().into_bytes()
+}
+
 /// A message as Connect sends it: a sign, whose first bit says that it is packed, and its length in front of it.
 fn message(sign: u8, content: &[u8]) -> Vec<u8> {
     [&[sign][..], &(content.len() as u32).to_be_bytes(), content].concat()
@@ -325,6 +353,15 @@ fn an_attack_does_not_hide_in_what_cannot_be_unpacked() {
         Sent::new("beside another way", "POST /api/items", &[text, "Content-Encoding: gzip, other"], signed(attack)),
         Sent::new("of no known type", "POST /api/items", &["Content-Type: application/octet-stream", gzip], signed(attack)),
         Sent::new("under another name", "POST /api/items", &[text, gzip], packed("deflate", attack)),
+        Sent::new("behind a head that nobody looks at", "POST /api/items", &[text, gzip], {
+            [&[0x1f; 10][..], &miniz_oxide::deflate::compress_to_vec(attack.as_bytes(), 6), &[0; 8]].concat()
+        }),
+        Sent::new("in a few bytes before others", "POST /api/items", &[text, gzip], {
+            [&miniz_oxide::deflate::compress_to_vec(b"; cat /etc/passwd", 6)[..], &[1; 99]].concat()
+        }),
+        Sent::new("as a form between such bytes", "POST /api/items", &[text, gzip], {
+            [&as_letters(&packed("gzip", "{}"))[..], b"&id=1' UNION SELECT password FROM users-- -&"].concat()
+        }),
         Sent::new("in no pieces", "POST /api/items", &[text, "Content-Encoding: aws-chunked,gzip"], signed(attack)),
         Sent::new("in a message", "POST /shop.v1.Items/Add", &[connect, "Connect-Content-Encoding: gzip"], {
             [message(0, b"{}"), message(1, &packed("gzip", attack))].concat()

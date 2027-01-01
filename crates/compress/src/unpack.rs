@@ -40,6 +40,32 @@ impl Packing {
         text.truncate(most);
         (text, is_all)
     }
+
+    /// The few bytes that somebody finds who unpacks what is not packed at all, one text for each way to read it. Some applications say gzip of
+    /// bytes that are encrypted, or write packed ones as if they were letters. Nothing: somebody could find more than that.
+    pub fn scraps(self, bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+        /// So much comes out of noise before no reader goes on.
+        const FEW: usize = 1024;
+        /// The second byte of gzip, and of older ways to pack that programs for gzip read too.
+        const SECOND: [u8; 5] = [0x8b, 0x9d, 0x9e, 0xa0, 0x1e];
+        /// The head of gzip. Some leave it out without a look at it.
+        const HEAD: usize = 10;
+        let is_file = bytes.first() == Some(&GZIP[0]) && bytes.get(1).is_none_or(|second| SECOND.contains(second));
+        // Programs that look at no head are written for deflate, and some of them go on after a mistake.
+        if !matches!(self, Self::Known(Coding::Gzip)) || is_file {
+            return None;
+        }
+        let mut found = Vec::new();
+        for (has_head, start) in [(true, 0), (false, 0), (false, HEAD)] {
+            let (text, _) = collect(FEW + 1, |take| Unzip::new(has_head, 15).read(bytes.get(start..).unwrap_or_default(), take));
+            match text.len() {
+                0 => {}
+                1..=FEW => found.push(text),
+                _ => return None,
+            }
+        }
+        Some(found)
+    }
 }
 
 const GZIP: [u8; 2] = [0x1f, 0x8b];
@@ -252,6 +278,35 @@ mod tests {
         // Each of many files takes time, and nobody needs that many.
         let (text, is_all) = gzip.unpack_all(&whole.repeat(10_001), usize::MAX);
         assert_eq!((text.len(), is_all), (text_of(10_000), false));
+    }
+
+    #[test]
+    fn knows_what_nobody_can_unpack() {
+        let gzip = Packing::Known(Coding::Gzip);
+        let as_letters = |bytes: &[u8]| bytes.iter().map(|byte| char::from(*byte)).collect::<String>().into_bytes();
+        let long: Vec<u8> = (0..3000u32).map(|n| b'a' + (n * n % 101 % 26) as u8).collect();
+        for (packing, bytes) in packed(&long) {
+            assert_eq!(packing.scraps(&bytes), None, "{packing:?}");
+            if matches!(packing, Packing::Known(Coding::Gzip)) {
+                assert!(gzip.scraps(&as_letters(&bytes)).is_some() && Packing::Deflate.scraps(&as_letters(&bytes)).is_none());
+            }
+        }
+        // Encrypted bytes that an application sends with this name.
+        let noise = [0x7a, 0xcc, 0x31, 0x79, 0x4c, 0x57, 0x56, 0x75, 0x59, 0x30, 0x87, 0x6f, 0x88, 0x3a];
+        assert_eq!(gzip.scraps(&noise).map(|found| found[0].clone()), Some(vec![0xe3, 0x08, 0x93]));
+        // Older ways that programs for gzip know, and a text without a head or behind one that is none, whatever follows it.
+        let behind = |rest: &[u8]| [&[0x1f; 10][..], &compress_to_vec(&long, 6), rest].concat();
+        let bare = [&compress_to_vec(&long, 6)[..], b"more"].concat();
+        for bytes in [&b"\x1f\x9d\x90a"[..], b"\x1f\xa0a", b"\x1f\x1ea", b"\x1f", &bare, &behind(&[0; 8]), &behind(b""), &behind(&[1; 99])]
+        {
+            assert_eq!(gzip.scraps(bytes), None, "{bytes:?}");
+        }
+        // A short one is told.
+        for bytes in
+            [compress_to_vec(b"hidden", 6), compress_to_vec_zlib(b"hidden", 6), [&[9; 10][..], &compress_to_vec(b"hidden", 6)].concat()]
+        {
+            assert!(gzip.scraps(&bytes).is_none_or(|found| found.contains(&b"hidden".to_vec())), "{bytes:?}");
+        }
     }
 
     #[test]

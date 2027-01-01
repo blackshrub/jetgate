@@ -1498,7 +1498,7 @@ pub enum Checked {
 
 /// The head of a request may be this long: its first line and all its headers. It is the same for every version of HTTP, so that a page
 /// does not depend on it.
-pub const REQUEST_HEAD: usize = 32 << 10;
+pub const REQUEST_HEAD: usize = 48 << 10;
 
 /// What an application says to the server in front of it, and about the software that it runs on. That is nothing for visitors, and
 /// useful for whoever looks for a version with a known hole.

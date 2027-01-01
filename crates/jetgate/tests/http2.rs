@@ -640,7 +640,7 @@ fn rules_and_limits_hold() {
     let stream = client.get("/");
     assert_eq!(client.answer(stream).status(), "421");
     client.host = "example.org".to_owned();
-    let stream = client.ask("GET", "/", &[("x-long", &"x".repeat(40_000)[..])], true);
+    let stream = client.ask("GET", "/", &[("x-long", &"x".repeat(50_000)[..])], true);
     assert_eq!(client.answer(stream).status(), "431");
     // An application may read a form that nobody has called one.
     for (body, status) in [(&b"q=attack"[..], "403"), (b"q=hello", "200")] {

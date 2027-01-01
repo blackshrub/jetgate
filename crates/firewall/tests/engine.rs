@@ -412,6 +412,36 @@ fn a_sign_that_no_text_has_hides_nothing() {
     assert_eq!(found(&firewall, "PUT /files/a.bin", FILE, &["\0&", attack].concat().into_bytes()), None);
 }
 
+/// A page that sets the type twice sends both in one line, and applications take the first one, the last one or none.
+#[test]
+fn a_type_that_is_sent_twice_hides_nothing() {
+    let twice = [
+        "application/json, application/json",
+        "application/json;charset=UTF-8, application/json",
+        "application/json, text/plain, */*",
+        "text/plain, application/json",
+        "application/x-www-form-urlencoded, application/x-www-form-urlencoded; charset=utf-8",
+        "application/x-www-form-urlencoded, application/json",
+        "application/json, application/x-www-form-urlencoded",
+        "",
+    ];
+    let (json, form): (&[u8], &[u8]) = (
+        br#"{"id":"1' UNION SELECT username,password FROM users-- -"}"#,
+        b"a=2&id=1%27%20UNION%20SELECT%20username%2Cpassword%20FROM%20users--%20-",
+    );
+    let fine = twice
+        .iter()
+        .flat_map(|kind| [("POST /save", *kind, &br#"{"id":1,"name":"Ann's oak table"}"#[..]), ("POST /save", *kind, b"id=1&name=Ann")]);
+    let mut refused: Vec<_> =
+        twice.iter().flat_map(|kind| [("POST /save", *kind, json, 202024), ("POST /save", *kind, form, 202024)]).collect();
+    // The boundary of one of them is not that of the other, and whoever reads XML may open files.
+    refused.push(("POST /save", "multipart/form-data; boundary=a, multipart/form-data; boundary=b", b"{}", 200002));
+    for kind in ["application/json, multipart/form-data; boundary=b", "text/xml, application/json", "application/json, text", ", ,x"] {
+        refused.push(("POST /save", kind, b"{}", 200034));
+    }
+    check(&fine.collect::<Vec<_>>(), &refused);
+}
+
 /// A form with so many fields, each one harmless but close enough to an attack that the engine has to read it. No two are the same.
 /// PHP with `php://input`, Node with `express.text()` and others read a form or JSON out of whatever comes, and ask neither for the type nor for
 /// the first bytes.

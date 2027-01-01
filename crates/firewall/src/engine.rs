@@ -1480,6 +1480,10 @@ impl Inspection {
                         let begins = matches!(first, Some(b'{' | b'[' | b'"'));
                         if !begins {
                             self.read_form_in_noise(p, whole);
+                            // Encrypted bytes, for example. Under any other type they are no text either.
+                            if !self.is_one_value(whole) {
+                                return;
+                            }
                         }
                         let rest = &text[if begins { at } else { 0 }..];
                         let is_inside = first == Some(&b'{') && !rest.starts_with(b"{");

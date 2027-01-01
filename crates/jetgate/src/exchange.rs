@@ -1662,7 +1662,7 @@ fn judge_body(firewall: &engine::Firewall, watch: &mut engine::Worker, t: &mut I
         return firewall.request_body(watch, t, body);
     }
     let most = firewall.program.settings.request_limit_without_files.saturating_mul(PACKED);
-    let (layers, has_secrets) = packed.unpack(body, most);
+    let Unpacked { layers, scraps, has_secrets } = packed.unpack(body, most);
     // Most applications never ask whether a body is packed, and some ask only once.
     let mut all: Vec<_> = iter::once(body).chain(layers.iter().map(Vec::as_slice)).collect();
     let mut text = all.pop().unwrap_or_default();
@@ -1670,7 +1670,19 @@ fn judge_body(firewall: &engine::Firewall, watch: &mut engine::Worker, t: &mut I
     if text.len() > most && !layers.is_empty() {
         (text, is_cut) = (&text[..most], true);
     }
+    all.extend(scraps.iter().map(Vec::as_slice));
     firewall.unpacked_body(watch, t, &engine::Unpacked { text, is_cut, has_secrets, packed: &all })
+}
+
+/// What is in a packed body.
+#[derive(Default)]
+struct Unpacked {
+    /// What comes out of it with each layer, the text last. No layer if it is not packed, whatever it says.
+    layers: Vec<Vec<u8>>,
+    /// The few bytes that somebody finds who unpacks it although it is not packed.
+    scraps: Vec<Vec<u8>>,
+    /// Whether somebody else could find more in it.
+    has_secrets: bool,
 }
 
 /// How a body is packed.
@@ -1704,26 +1716,30 @@ impl Packed {
         !self.ways.is_empty() || self.messages.is_some()
     }
 
-    /// What comes out of this body with each layer, the text last, and whether somebody else could find more in it. No layer if it is not
-    /// packed, whatever it says. Of a longer text comes one byte more than `most`.
-    fn unpack(&self, body: &[u8], most: usize) -> (Vec<Vec<u8>>, bool) {
-        let (mut layers, mut has_secrets) = (Vec::<Vec<u8>>::new(), false);
+    /// Of a longer text comes one byte more than `most`.
+    fn unpack(&self, body: &[u8], most: usize) -> Unpacked {
+        let mut all = Unpacked::default();
         for way in self.ways.iter().take(LAYERS) {
-            let outer = layers.last().map_or(body, Vec::as_slice);
+            let outer = all.layers.last().map_or(body, Vec::as_slice);
             let (inner, is_all) = way.unpack_all(outer, most.saturating_add(1));
             // Some say that a text is packed, and it is not. Nobody finds anything else in that.
-            has_secrets |= !is_all && !is_text(outer) && !(self.is_in_pieces && starts_with_length(outer));
+            if !is_all && !is_text(outer) && !(self.is_in_pieces && starts_with_length(outer)) {
+                match way.scraps(outer) {
+                    Some(scraps) => all.scraps.extend(scraps),
+                    None => all.has_secrets = true,
+                }
+            }
             if inner.is_empty() && !is_all {
                 break;
             }
-            layers.push(inner);
+            all.layers.push(inner);
         }
         if let Some(way) = self.messages {
-            let (messages, is_all) = unpack_messages(layers.last().map_or(body, Vec::as_slice), way, most.saturating_add(1));
-            has_secrets |= !is_all;
-            layers.push(messages);
+            let (messages, is_all) = unpack_messages(all.layers.last().map_or(body, Vec::as_slice), way, most.saturating_add(1));
+            all.has_secrets |= !is_all;
+            all.layers.push(messages);
         }
-        (layers, has_secrets)
+        all
     }
 }
 

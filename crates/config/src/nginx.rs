@@ -4803,7 +4803,7 @@ server {
         assert_eq!(problems.len(), 3, "{problems:?}");
         assert!(problems.iter().any(|text| text.contains("does not know the line \"proxy_pas\"")), "{problems:?}");
         assert!(problems.iter().any(|text| text.contains("no value $remote_adr")), "{problems:?}");
-        for wanted in ["\"sendfile\" is not needed", "the headers of a request may have 32 KB here, all of them together"] {
+        for wanted in ["\"sendfile\" is not needed", "the headers of a request may have 48 KB here, all of them together"] {
             assert!(notes.iter().any(|text| text == wanted), "{notes:?}");
         }
         assert_eq!(say("server { large_client_header_buffers 4 8k; }").2[0], "\"large_client_header_buffers\" is not needed");

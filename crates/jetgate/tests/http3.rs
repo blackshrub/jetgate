@@ -582,7 +582,7 @@ fn rules_and_limits_hold() {
         let stream = client.get("/");
         assert_eq!(client.answer(stream).status(), "421");
         client.host = "site.test".to_owned();
-        let stream = client.ask("GET", "/", &[("x-long", &"x".repeat(40_000)[..])], true);
+        let stream = client.ask("GET", "/", &[("x-long", &"x".repeat(50_000)[..])], true);
         assert_eq!(client.answer(stream).status(), "431");
         let form = [("content-type", "application/x-www-form-urlencoded")];
         let stream = client.ask("POST", "/echo", &form, false);
@@ -869,7 +869,14 @@ fn a_connection_outlives_a_change_and_ends_with_its_answers() {
         // It comes back at the same port.
         let (is_done, said) = server.change(&site("", "four"));
         assert!(is_done, "{said}");
-        assert!(told(&server, "site.test", &["site.test"])[0].is_some());
+        // Another program may have taken the free port for a moment.
+        let mut left = 200;
+        while told(&server, "site.test", &["site.test"])[0].is_none() {
+            assert!(left > 0, "the port does not come back");
+            left -= 1;
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(server.change(&site("", "four")).0);
+        }
         let (mut client, mut idle) = (Client::new(&server), Client::new(&server));
         assert_eq!((client.text("/"), idle.text("/")), ("four".to_owned(), "four".to_owned()));
 

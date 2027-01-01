@@ -176,9 +176,9 @@ fn heads_follow_the_rules() {
     for lengths in ["Content-Length: 3\r\nTransfer-Encoding: chunked\r\n", "Content-Length: 3\r\nContent-Length: 3\r\n"] {
         assert_eq!(parts(&server.send(&request("/smuggled", lengths))).0, 400);
     }
-    let (endless, longest) = (format!("GET /long HTTP/1.1\r\nX: {}", "x".repeat(32 << 10)), format!("GET /long{}", "x".repeat(32 << 10)));
-    assert_eq!(parts(&server.send(&endless[..32 << 10])).0, 431);
-    assert_eq!(parts(&server.send(&longest[..32 << 10])).0, 414);
+    let (endless, longest) = (format!("GET /long HTTP/1.1\r\nX: {}", "x".repeat(48 << 10)), format!("GET /long{}", "x".repeat(48 << 10)));
+    assert_eq!(parts(&server.send(&endless[..48 << 10])).0, 431);
+    assert_eq!(parts(&server.send(&longest[..48 << 10])).0, 414);
     assert!(!application.saw("/smuggled") && !application.saw("/long"));
     // Somebody with very many cookies.
     let cookies = (0..300).map(|i| format!("cookie-{i}={}", "x".repeat(90))).collect::<Vec<_>>().join("; ");

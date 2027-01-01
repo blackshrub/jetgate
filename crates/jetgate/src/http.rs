@@ -238,6 +238,9 @@ const OWN: [&[u8]; 10] = [
 
 const OWN_MARKS: u64 = marks(&OWN);
 
+/// A line may become this much longer when it is written again: `a:b` becomes `a: b`.
+const _: () = assert!(config::model::REQUEST_HEAD + 4 * (MAX_HEADERS + 1) < u16::MAX as usize);
+
 /// Where the header lines of a head start, and where the last one ends. No head is longer than such a number can say.
 #[derive(Debug, Clone, Copy)]
 pub struct Places {
