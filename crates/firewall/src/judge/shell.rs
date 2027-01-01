@@ -1821,9 +1821,11 @@ fn is_idle(name: &[u8], rest: &[Word]) -> bool {
     /// These neither show, run, move nor fetch what a word names: "which of.them, he/she *or* they"
     const TALKING: [&[u8]; 14] =
         [b"du", b"free", b"groups", b"history", b"jobs", b"last", b"make", b"man", b"route", b"su", b"users", b"which", b"who", b"yes"];
-    /// Nor do these with an address: "more: https://a.example/b"
-    const TELLING: [&[u8]; 14] =
-        [b".", b"cat", b"cut", b"echo", b"file", b"find", b"less", b"link", b"look", b"more", b"paste", b"print", b"source", b"write"];
+    /// Nor do these with an address: "more: https://a.example/b", "go to http://a.example/ and sign in"
+    const TELLING: [&[u8]; 22] = [
+        b".", b"cat", b"cut", b"echo", b"file", b"find", b"go", b"head", b"host", b"join", b"less", b"link", b"look", b"mail", b"more",
+        b"open", b"paste", b"print", b"service", b"source", b"watch", b"write",
+    ];
     /// Folders of the system that are not in `FOLDERS`
     const OTHERS: [&[u8]; 5] = [b"home", b"sys", b"boot", b"media", b"data"];
     let is_talking = TALKING.contains(&name);
@@ -2160,6 +2162,11 @@ mod tests {
     #[test]
     fn knows_a_sentence_about_a_command() {
         for text in [
+            "go to http://192.168.1.1/ and sign in",
+            "open http://example.com/a and sign in",
+            "watch http://example.com/a first",
+            "host http://example.com/ is down",
+            "mail: http://example.com/",
             "curl is not working with proxy",
             "nmap tutorial for beginners",
             "wget command not found",

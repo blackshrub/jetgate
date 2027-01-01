@@ -66,7 +66,7 @@ const ASKING: [&str; 26] = [
 ];
 
 /// Names under which clouds, containers and testers answer, with everything in front of them.
-const HIDDEN: [&str; 19] = [
+const HIDDEN: [&str; 23] = [
     "metadata.packet.net",
     "metadata.platformequinix.com",
     "metadata.google.internal",
@@ -75,6 +75,8 @@ const HIDDEN: [&str; 19] = [
     "metadata.oraclecloud.com",
     "instance-data",
     "instance-data.ec2.internal",
+    "rancher-metadata",
+    "service.consul",
     "kubernetes.default",
     "kubernetes.default.svc",
     "kubernetes.default.svc.cluster.local",
@@ -86,6 +88,8 @@ const HIDDEN: [&str; 19] = [
     "vcap.me",
     "1u.ms",
     "rbndr.us",
+    "rebind.it",
+    "rebind.network",
 ];
 
 /// Servers that tell a tester who has asked them.
@@ -226,6 +230,7 @@ fn leads_somewhere(s: &[u8], with_programs: bool) -> bool {
     let last_blank = s.trim_ascii_end().iter().rposition(|c| *c == b' ');
     let mut files = Files { s: s.trim_ascii_end(), length: s.len(), end: None, point: None };
     is_bare(s)
+        || is_masked(s)
         || is_share(s)
         || asks_tester(s)
         || effort::tries(memchr_iter(b':', s)).any(|at| {
@@ -275,7 +280,7 @@ fn leads_somewhere(s: &[u8], with_programs: bool) -> bool {
                 return true;
             }
             let is_page = || ["http", "https", "ftp"].iter().any(|word| scheme.eq_ignore_ascii_case(word.as_bytes()));
-            if is_page() && is_whole() && leads_to_neighbour(address) {
+            if is_page() && is_whole() && is_written_oddly(address) {
                 return true;
             }
             // Another page may look which services answer on the computer of the visitor, and browsers report it.
@@ -292,6 +297,69 @@ fn begins(s: &[u8], word: &str) -> bool {
 
 fn is_way(scheme: &[u8]) -> bool {
     WAYS.iter().any(|way| scheme.eq_ignore_ascii_case(way.as_bytes()))
+}
+
+/// Whether the whole value is an address that is written so that people or a check take it for another one: `https://www.example.com@evil.example/`,
+/// `/\/evil.example`, `/%09/evil.example`, `//evil.example/%2f..`
+fn is_masked(s: &[u8]) -> bool {
+    /// What the name of a site ends with, and hardly the name of a person who signs in.
+    const ENDINGS: [&str; 6] = [".com", ".net", ".org", ".edu", ".gov", ".info"];
+    let s = s.trim_ascii();
+    let is_page = ["http:", "https:"].iter().find(|scheme| begins(s, scheme));
+    if s.len() > 2048 || is_page.is_none() && !matches!(s.first(), Some(b'/' | b'\\' | b'%')) || memchr(b' ', s).is_some() {
+        return false;
+    }
+    let s = &s[is_page.map_or(0, |scheme| scheme.len())..];
+    // The signs in front of the name.
+    let (mut at, mut slashes, mut backslashes, mut is_coded) = (0, 0, 0, false);
+    while let [first, rest @ ..] = &s[at..] {
+        let code = if *first == b'%' { rest.get(..2) } else { None };
+        match (first, code) {
+            (b'/', _) => slashes += 1,
+            (b'\\', _) => backslashes += 1,
+            (b'\t' | b'\r' | b'\n', _) => is_coded = true,
+            // https:%2F%2Fwww.example.com is a value that some browsers write like this.
+            (_, Some([b'2', b'f' | b'F'])) => (slashes, is_coded) = (slashes + 1, is_coded || is_page.is_none()),
+            (_, Some([b'5', b'c' | b'C'])) => (backslashes, is_coded) = (backslashes + 1, true),
+            (_, Some([b'0', b'0' | b'9' | b'a' | b'A' | b'd' | b'D'])) => is_coded = true,
+            _ => break,
+        }
+        at += if code.is_some() { 3 } else { 1 };
+    }
+    let Address { server, name, path, .. } = authority(&s[at..]);
+    let is_server = || {
+        let end = server.iter().rposition(|c| *c == b'.').map_or(0, |n| n + 1);
+        end > 1
+            && server.len() > end + 1
+            && server[end..].iter().all(u8::is_ascii_alphabetic)
+            && server.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+    };
+    // \/favicon.ico is /favicon.ico for a script.
+    let is_mixed = slashes > 0 && backslashes > 0 && &s[..at] != b"\\/";
+    let hides_slashes = slashes + backslashes > 1 && (is_coded || is_mixed || slashes > 2);
+    if hides_slashes && (is_server() || name.is_some() && !server.is_empty()) {
+        return true;
+    }
+    let is_short = is_page.is_none() && s.starts_with(b"//") && at == 2;
+    if !(is_short || is_page.is_some() && at == 2) {
+        return false;
+    }
+    // Who signs in has a name, and not that of a site.
+    let is_site = |name: &[u8]| {
+        memchr(b':', name).is_none()
+            && name.iter().all(|c| c.is_ascii_alphanumeric() || b"-._@".contains(c))
+            && (begins(name, "www.")
+                || memchr(b'@', name).is_some()
+                || ENDINGS.iter().any(|end| name.len() > end.len() && begins(&name[name.len() - end.len()..], end)))
+    };
+    // http://evil.example\@www.example.com
+    let has_other = || path.strip_prefix(b"\\").is_some_and(|rest| rest.starts_with(b"@") || begins(rest, "www."));
+    let climbs = || {
+        let rest = &path[1..];
+        let rest = if begins(rest, "%2f") { &rest[3..] } else { rest };
+        [&b".."[..], b"%2e%2e", b"%2E%2E"].iter().any(|dots| rest.strip_prefix(*dots).is_some_and(|rest| matches!(rest, [] | [b'/', ..])))
+    };
+    name.is_some_and(is_site) || has_other() || path.starts_with(b"/") && is_server() && climbs()
 }
 
 /// Whether an address leads to a program on a machine without a name, or has a question mark at its end, which takes what somebody else writes behind it:
@@ -337,28 +405,25 @@ impl<'a> Files<'a> {
     }
 }
 
-/// Whether the whole value is an address of a machine in the network of the server, by its number: `http://192.168.1.1/`. Nobody means a page with it,
-/// as with `http://192.168.1.20/plan.html`. Or one that nobody reads as
-/// what it is: `http://0xd8.0x3a.0xd6.0xce/`, and a way out of the folder that does not even begin in one: `http://example.com/../a`
-fn leads_to_neighbour(address: &[u8]) -> bool {
-    let Address { server, port, path, .. } = authority(address);
-    let is_private = || {
-        number(server).is_some_and(|(address, _)| address.is_private() || address.is_link_local())
-            && port.is_none_or(|port| SERVICES.contains(&port))
-            && matches!(path, b"" | b"/")
-    };
-    server.first().is_some_and(|c| c.is_ascii_digit() || *c == b'[') && (is_private() || is_disguised(server))
+/// Whether the whole value is an address that nobody reads as what it is: `http://0xd8.0x3a.0xd6.0xce/`. Or a way out of the folder that does not even
+/// begin in one: `http://example.com/../a`. Whether a plain `http://192.168.1.1/` belongs in a request depends on the site, so a rule decides that.
+fn is_written_oddly(address: &[u8]) -> bool {
+    let Address { server, path, .. } = authority(address);
+    server.first().is_some_and(|c| c.is_ascii_digit() || *c == b'[') && is_disguised(server)
         || !server.is_empty() && (path.starts_with(b"/../") || path.starts_with(b"\\..\\"))
 }
 
 /// Whether the number of a server is written as no person and no program writes it: `0330.072.0326.0316`, `0xd83ad6ce`, `3627734734`,
-/// `[::ffff:216.58.214.206]`
+/// `[::ffff:216.58.214.206]`, `472.314.470.462`
 fn is_disguised(server: &[u8]) -> bool {
     if let Some(six) = server.strip_prefix(b"[") {
         let six = six.strip_suffix(b"]").unwrap_or(six);
         return (six.starts_with(b"::ffff:") || six.starts_with(b"::")) && six.iter().filter(|c| **c == b'.').count() == 3;
     }
+    // 472.314.470.462: a system that keeps the last eight bits of each number goes to 216.58.214.206.
+    let is_too_large = |part: &[u8]| part.len() < 6 && std::str::from_utf8(part).is_ok_and(|part| part.parse().is_ok_and(|n: u32| n > 255));
     number(server).is_some_and(|(_, is_plain)| !is_plain)
+        || server.iter().filter(|c| **c == b'.').count() == 3 && server.split(|c| *c == b'.').all(is_too_large)
 }
 
 /// The folder that Windows shares with those who administer a machine: `\\server\c$\users`, also behind the slash of an address
@@ -393,7 +458,10 @@ fn is_bare(s: &[u8]) -> bool {
     let is_start = s.first().is_some_and(|c| c.is_ascii_digit() || *c == b'[')
         || INSIDE.iter().chain(&HIDDEN).chain(&TESTERS).any(|name| begins(s, name));
     let address = authority(s);
-    let is_plain = || address.server.iter().filter(|c| **c == b'.').count() == 3 || !address.server.first().is_some_and(u8::is_ascii_digit);
+    let is_plain = || {
+        memchr(b'%', address.server).is_none()
+            && (address.server.iter().filter(|c| **c == b'.').count() == 3 || !address.server.first().is_some_and(u8::is_ascii_digit))
+    };
     // A number alone is a number, and 127.0.0.1 the address of some visitor.
     let is_visitor = || (s.starts_with(b"0.0.0.0") || s.starts_with(b"127.")) && address.port.is_none();
     is_start && is_plain() && !is_visitor() && leads(&address)
@@ -408,25 +476,40 @@ fn is_inside(address: &[u8]) -> bool {
 
 fn leads(address: &Address) -> bool {
     let path = &address.path[address.path.iter().take_while(|c| matches!(c, b'/' | b'\\')).count()..];
+    // http://unix:/var/run/docker.sock:/containers/json
+    if address.server.eq_ignore_ascii_case(b"unix") && leads_to_system(path) {
+        return true;
+    }
     match host(address.server) {
         Host::Hidden => true,
         // A program that waits for an answer on somebody's own computer never has the port of the web.
         Host::Inside => {
-            address.is_signed
+            address.name.is_some()
+                || address.has_odd_port
                 || (address.server.starts_with(b"127.") || address.server == b"[::1]") && address.port.is_none()
                 || address.port.is_some_and(|port| SERVICES.contains(&port))
                 || PATHS.iter().chain(&KEYS).any(|known| begins(path, known))
         }
-        Host::Outside => !address.server.is_empty() && KEYS.iter().any(|known| begins(path, known)),
+        Host::Outside => {
+            // http://redis:6379: a name without a point is one of the own network.
+            let is_neighbour = || {
+                address.port.is_some_and(|port| SERVICES.contains(&port) && !matches!(port, 80 | 443))
+                    && address.server.first().is_some_and(u8::is_ascii_alphabetic)
+                    && address.server.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            };
+            !address.server.is_empty() && KEYS.iter().any(|known| begins(path, known)) || is_neighbour()
+        }
     }
 }
 
 struct Address<'a> {
     server: &'a [u8],
     port: Option<u16>,
+    /// Something that is no number stands where the port belongs: `localhost:+11211a`
+    has_odd_port: bool,
     path: &'a [u8],
-    /// Somebody's name stands in front of the server: `name@server`
-    is_signed: bool,
+    /// What stands in front of the server: `name@server`
+    name: Option<&'a [u8]>,
 }
 
 fn authority(s: &[u8]) -> Address<'_> {
@@ -441,15 +524,19 @@ fn authority(s: &[u8]) -> Address<'_> {
         .unwrap_or(s.len());
     effort::spend(end / 4);
     let (all, path) = s.split_at(end);
-    let name = all.iter().rposition(|c| *c == b'@').map_or(0, |at| at + 1);
-    let all = &all[name..];
+    let (name, all) = match all.iter().rposition(|c| *c == b'@') {
+        Some(at) => (Some(&all[..at]), &all[at + 1..]),
+        None => (None, all),
+    };
     let length = if all.starts_with(b"[") {
         all.iter().position(|c| *c == b']').map_or(all.len(), |n| n + 1)
     } else {
         all.iter().position(|c| *c == b':').unwrap_or(all.len())
     };
-    let port = all[length..].strip_prefix(b":").and_then(|port| std::str::from_utf8(port).ok()?.parse().ok());
-    Address { server: &all[..length], port, path, is_signed: name > 0 }
+    let port = all[length..].strip_prefix(b":").unwrap_or_default();
+    let has_odd_port = matches!(port, [b'+' | b'0'..=b'9', ..]) && !port.iter().all(|c| c.is_ascii_digit() || *c == b':');
+    let port = std::str::from_utf8(port).ok().and_then(|port| port.parse().ok());
+    Address { server: &all[..length], port, has_odd_port, path, name }
 }
 
 /// Who answers under this name.
@@ -473,6 +560,14 @@ fn host(name: &[u8]) -> Host {
             who
         };
     }
+    // loc%61lhost, and evil.example%23.example.com, where only some programs see the end of the name
+    let first = memchr(b'%', name).and_then(|at| {
+        let code = std::str::from_utf8(name.get(at + 1..at + 3)?).ok()?;
+        Some((u8::from_str_radix(code, 16).ok()?, name.get(at + 3) == Some(&b'.')))
+    });
+    if first.is_some_and(|(c, is_end)| c.is_ascii_alphanumeric() || c < b' ' || is_end && c != b'/') {
+        return Host::Hidden;
+    }
     // ①②⑦.⓪.⓪.① and 127。0。0。1 are read like the plain signs.
     if name.windows(2).any(|two| matches!(two, [0xe2, 0x91..=0x93]))
         || name.windows(3).any(|three| matches!(three, [0xe3, 0x80, 0x82] | [0xef, 0xbc, 0x8e | 0x90..=0x99]))
@@ -493,7 +588,11 @@ fn named(name: &[u8]) -> Host {
             && (name.len() == known.len() || name[name.len() - known.len() - 1] == b'.')
     };
     // The address stands in front of these: 127.0.0.1.nip.io. They are sites of their own as well.
-    let is_alone = || ["nip.io", "sslip.io", "xip.io", "1u.ms", "rbndr.us"].iter().any(|known| name.eq_ignore_ascii_case(known.as_bytes()));
+    let is_alone = || {
+        ["nip.io", "sslip.io", "xip.io", "1u.ms", "rbndr.us", "rebind.it", "rebind.network"]
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known.as_bytes()))
+    };
     if HIDDEN.iter().chain(&TESTERS).any(|known| is_of(known)) && !is_alone() {
         Host::Hidden
     } else if INSIDE.iter().any(|known| is_of(known)) || is_of("svc.cluster.local") {
@@ -551,6 +650,7 @@ fn number(name: &[u8]) -> Option<(Ipv4Addr, bool)> {
     for (n, part) in name.split(|c| *c == b'.').enumerate() {
         let (digits, base) = match part {
             [b'0', b'x' | b'X', digits @ ..] => (digits, 16),
+            [b'0', b'o' | b'O', digits @ ..] => (digits, 8),
             [b'0', digits @ ..] if !digits.is_empty() => (digits, 8),
             _ => (part, 10),
         };
@@ -610,8 +710,6 @@ mod tests {
     fn finds_what_leads_inside() {
         let missed = [
             "oast.fun/a",
-            "http://192.168.1.1/",
-            "http://10.0.0.7",
             "http://evil.example:8001/../include",
             "http://[::ffff:216.58.214.206]/",
             "http://0xd8.0x3a.0xd6.0xce/",
@@ -709,6 +807,28 @@ mod tests {
             "http://abc.oast.fun",
             "http://10.0.0.1.nip.io/",
             "http://0.0.0.0/",
+            "https://www.example.com@evil.example/",
+            "//example.com@evil.example",
+            "http://ann@example.com@evil.example/",
+            "/\\/evil.example",
+            "\\/\\/evil.example/a",
+            "/%09/evil.example",
+            "/\t/evil.example",
+            "//%5cevil.example",
+            "%2f%2fevil.example",
+            "///evil.example",
+            "https:///evil.example",
+            "//evil.example/%2f..",
+            "//evil.example/%2e%2e",
+            "https://evil.example\\@www.example.com",
+            "http://loc%61lhost/",
+            "http://evil.example%23.example.com",
+            "http://472.314.470.462/",
+            "http://0o177.0.0.1/",
+            "http://localhost:+11211a",
+            "http://redis:6379",
+            "http://unix:/var/run/docker.sock:/containers/json",
+            "http://rancher-metadata/latest/",
         ]
         .into_iter()
         .filter(|text| !leads_inside(text.as_bytes()));
@@ -747,6 +867,9 @@ mod tests {
             "http://[::1]:51004/",
             "capacitor://localhost",
             "ionic://localhost",
+            "http://192.168.1.1/",
+            "http://10.0.0.7",
+            "http://[fd00::1]/",
             "http://192.168.1.20/index.html",
             "http://10.0.0.5:8080/app",
             "http://myapp.localhost:3000/",
@@ -798,6 +921,20 @@ mod tests {
             "https://sslip.io",
             "Version 00.00.00.01",
             "0.0.1.5",
+            "https://ann.lee@example.com/",
+            "https://ann:secret@example.com/",
+            "https://medium.com/@ann/a",
+            "https:%2F%2Fwww.example.com",
+            "\\/favicon.ico",
+            "\\\\server\\share\\a.docx",
+            "//cdn.example.com/a.js",
+            "//*[@id=\"a\"]/div[2]",
+            "37282.37284.37277.37278",
+            "8%16%12%17@T",
+            "https://example.com/a/../b",
+            "http://example.com%2Fa%2Eb",
+            "https://a:443/",
+            "redis:6379",
         ]
         .into_iter()
         .filter(|text| leads_inside(text.as_bytes()));

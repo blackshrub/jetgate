@@ -929,8 +929,9 @@ fn is_of_document(s: &[u8]) -> bool {
 // Templates
 
 /// The brackets in which templates have code, and how they close.
-const BRACKETS: [(&[u8], &[u8]); 12] = [
+const BRACKETS: [(&[u8], &[u8]); 16] = [
     (b"{{", b"}}"),
+    (b"{!!", b"!!}"),
     (b"{%", b"%}"),
     (b"${", b"}"),
     (b"#{", b"}"),
@@ -942,6 +943,9 @@ const BRACKETS: [(&[u8], &[u8]); 12] = [
     (b"<%", b"%>"),
     (b"[[", b"]]"),
     (b"[#", b"]"),
+    (b"[=", b"]"),
+    (b"[%", b"%]"),
+    (b"<#", b">"),
 ];
 
 /// What the libraries of Java ask for a value in ${env:NAME}.
@@ -1039,6 +1043,9 @@ pub fn in_template(s: &[u8]) -> bool {
     }) {
         return true;
     }
+    if is_of_template(s) {
+        return true;
+    }
     // <%@ page import="java.io.*" %>
     let is_directive = |s: &[u8]| {
         among(
@@ -1069,8 +1076,8 @@ pub fn in_template(s: &[u8]) -> bool {
         let known = BRACKETS.iter().find(|(open, _)| s[from..].starts_with(open)).copied().or(is_not.then_some((b"{!", b"}")));
         let Some((open, close)) = known else { continue };
         let inside = &s[from + open.len()..];
-        // {{= and {{- of some languages
-        let inside = &inside[inside.iter().take_while(|c| b"=-#!~&@".contains(c)).count()..];
+        // {{=, {{- and {{: of some languages
+        let inside = &inside[inside.iter().take_while(|c| b"=-#!~&@:".contains(c)).count()..];
         // Whatever stands around these words: nobody writes them into a text.
         if let Some(end) = effort::find(inside, close)
             && [&b"constructor"[..], b"__class__", b"__globals__", b"__init__", b"getRuntime", b"T(java", b"__import__"]
@@ -1104,9 +1111,10 @@ pub fn in_template(s: &[u8]) -> bool {
             // What only few languages have around their code has to look like code.
             let is_code = matches!(open, b"{{" | b"{%" | b"${" | b"<%" | b"<%=" | b"[[") || !text.iter().any(|c| b"`?!;~^\\".contains(c));
             let has_text = is_code && has_words(text);
-            let is_sum = text.iter().all(|c| c.is_ascii_digit() || b" +-*/%^().".contains(c))
-                && text.first().is_some_and(|c| c.is_ascii_digit() || *c == b'(')
-                && acts.computes;
+            let is_sum = acts.computes && is_sum(without_start(text));
+            if matches!(open, b"[=" | b"[%" | b"<#") && !is_sum {
+                continue;
+            }
             // ${UIPID()} and {{ a.b }} are places that a program fills. {{config}} shows what the program knows.
             let first = text.iter().take_while(|c| is_name(**c)).count();
             // {% config %} says what to do and not what to show.
@@ -1117,7 +1125,7 @@ pub fn in_template(s: &[u8]) -> bool {
             // ${request} and <%= param.x %>, while {{ request.id }} is a field of somebody's own.
             let shows = shows
                 || among(&text[..first], &["request", "response"]) && first == text.len()
-                || among(&text[..first], &["request", "response", "param", "header", "cookie"])
+                || among(&text[..first], &["request", "response", "param", "header", "cookie", "session"])
                     && (first == text.len() && open == b"${" || !matches!(open, b"{{" | b"{%" | b"${"));
             // {{ price | currency }}
             let is_binding = open == b"{{" && !acts.calls && is_binding(text);
@@ -1128,6 +1136,125 @@ pub fn in_template(s: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// Whether there is nothing but numbers and what one does with them: `7*7`, `(1+2)/3 == 1`
+fn is_sum(text: &[u8]) -> bool {
+    text.iter().all(|c| c.is_ascii_digit() || b" +-*/%^().=<>!".contains(c))
+        && text.first().is_some_and(|c| c.is_ascii_digit() || *c == b'(')
+        && text.windows(2).any(|two| b"+-*/%^".contains(&two[0]) || b"+-*/%^".contains(&two[1]))
+}
+
+/// What a language wants to be worked out, without the word in front of it: `7*7` of `if 7*7`, `set x = 7*7` and `assign x=7*7`
+fn without_start(text: &[u8]) -> &[u8] {
+    let length = |s: &[u8]| s.iter().take_while(|c| is_name(**c)).count();
+    let word = length(text);
+    if among(&text[..word], &["if", "elif", "elseif", "print"]) {
+        return after_blanks(&text[word..]);
+    }
+    if among(&text[..word], &["set", "assign", "global", "local", "var", "let"]) {
+        let rest = after_blanks(&text[word..]);
+        let value = after_blanks(&rest[length(rest)..]);
+        if let Some(value) = value.strip_prefix(b"=") {
+            return after_blanks(value);
+        }
+    }
+    text
+}
+
+/// Whether there is code that only the templates of one language have: `#set($x = 7*7)`, `${.data_model}`, `{$smarty.version}`, `@(7*7)`,
+/// `@php … @endphp`, `{{printf "%s" .}}`, `{% debug %}`.
+fn is_of_template(s: &[u8]) -> bool {
+    let length = |s: &[u8]| s.iter().take_while(|c| is_name(**c)).count();
+    // The value that stands in a bracket which opens before it.
+    let in_bracket = |rest: &[u8]| {
+        let end = effort::find(&rest[..rest.len().min(256)], b")")?;
+        Some(rest[..end].trim_ascii().to_vec())
+    };
+    // Velocity: #set($x = 7*7), #foreach($i in [1..3])
+    places(s, b"#").any(|at| {
+        let rest = &s[at + 1..];
+        let word = length(&rest[..rest.len().min(16)]);
+        among(&rest[..word], &["set", "foreach", "evaluate", "define"])
+            && after_blanks(&rest[word..]).strip_prefix(b"(").map(after_blanks).and_then(|rest| rest.strip_prefix(b"$")).is_some_and(|rest| {
+                let rest = after_blanks(&rest[length(rest)..]);
+                rest.starts_with(b"in ") || rest.strip_prefix(b"=").and_then(in_bracket).is_some_and(|value| is_sum(&value))
+            })
+    })
+        // ColdFusion: <cfset a = 1>
+        || places(s, b"<cf").any(|at| {
+            let rest = &s[at + 3..];
+            among(
+                &rest[..length(rest)],
+                &["output", "set", "query", "execute", "include", "file", "dump", "script", "http", "object", "invoke", "module", "directory", "registry"],
+            )
+        })
+        // A style for a document that asks more than the document: <xsl:value-of select="system-property('xsl:vendor')"/>
+        || places(s, b"<xsl:").next().is_some()
+            && [&b"system-property("[..], b"document(", b"unparsed-text(", b"php:function", b"xsl:include", b"xsl:import", b"msxsl:script"]
+                .iter()
+                .any(|word| places(s, word).next().is_some())
+        // FreeMarker: ${.data_model}, <#list .globals?keys as k>
+        || [&b"${."[..], b"[=.", b"<#list .", b"<#assign ."].iter().any(|start| {
+            places(s, start).any(|at| {
+                let rest = &s[at + start.len()..];
+                among(&rest[..length(rest)], &["data_model", "globals", "main", "version", "vars", "namespace", "locals", "current_template_name"])
+            })
+        })
+        // Smarty and Latte: {$smarty.version}, {math equation="…"}, {=7*7}, {$x=7*7}
+        || places(s, b"{").any(|at| {
+            let rest = &s[at + 1..];
+            let value = rest.strip_prefix(b"$").map_or(rest, |rest| &rest[length(rest)..]);
+            rest.strip_prefix(b"$smarty.").is_some_and(|rest| {
+                among(&rest[..length(rest)], &["version", "template", "template_object", "current_dir", "server", "env", "const"])
+            }) || rest.starts_with(b"math equation=")
+                || (at == 0 || !b"$#*@~%{".contains(&s[at - 1]))
+                    && effort::find(&value[..value.len().min(64)], b"}").is_some_and(|end| {
+                        value[..end].strip_prefix(b"=").is_some_and(|text| {
+                            // {='id'|exec}
+                            let filter = memchr::memrchr(b'|', text).map(|at| text[at + 1..].trim_ascii());
+                            is_sum(text.trim_ascii()) || filter.is_some_and(|name| PHP_CALLS.has(name))
+                        })
+                            // {7*7} alone
+                            || at == 0 && end + 2 == s.len() && value.len() == rest.len() && is_sum(&value[..end]) && value[..end].contains(&b'*')
+                    })
+        })
+        // Razor: @(7*7), @DateTime.Now, and @php … @endphp of Blade
+        || places(s, b"@").any(|at| {
+            let rest = &s[at + 1..];
+            let is_start = at == 0 || !is_name(s[at - 1]) && s[at - 1] != b'.';
+            let word = length(&rest[..rest.len().min(16)]);
+            is_start
+                && (rest.strip_prefix(b"(").and_then(in_bracket).is_some_and(|value| is_sum(&value))
+                    || ["DateTime", "Environment", "AppDomain", "Assembly"].iter().any(|name| rest[..word] == *name.as_bytes())
+                        && matches!(rest[word..], [b'.', letter, ..] if letter.is_ascii_uppercase())
+                    || rest.starts_with(b"php") && word == 3 && effort::find(rest, b"@endphp").is_some())
+        })
+        // Go: {{printf "%s" .}}, {{.System "id"}}, and what shows all that Django and Tornado know
+        || [&b"{{"[..], b"{%"].iter().any(|open| {
+            places(s, open).any(|at| {
+                let rest = after_blanks(s[at + 2..].strip_prefix(b"-").unwrap_or(&s[at + 2..]));
+                let is_method = rest.starts_with(b".") && rest.get(1).is_some_and(u8::is_ascii_uppercase);
+                let word = if is_method { 1 + length(&rest[1..]) } else { length(rest) };
+                let behind = &rest[word..];
+                let value = after_blanks(behind);
+                let has_value = behind.len() > value.len() && matches!(value, [b'"' | b'`', ..]);
+                if *open == b"{%" {
+                    let word = &rest[..word];
+                    word == b"debug" && value.starts_with(b"%}")
+                        || word == b"get_admin_log"
+                        || word == b"include" && (value.starts_with(b"request.") || value.starts_with(b"url"))
+                        || word == b"raw" && value.starts_with(b"handler.")
+                } else {
+                    has_value && (is_method || among(&rest[..word], &["printf", "print", "println", "html", "js", "urlquery", "call"]))
+                        || rest.starts_with(b"handler.settings")
+                        || rest.starts_with(b"handler.application")
+                        || rest.starts_with(b"messages.storages.")
+                        // All that the page has been given
+                        || s.len() < 12 && at == 0 && rest.starts_with(b".") && after_blanks(&rest[1..]) == b"}}"
+                }
+            })
+        })
 }
 
 /// Whether the text chooses elements of a page by an attribute, as in a name that Tailwind makes: `.\[\&\[src\^\=\'data\:image\/bmp\'\]\]`
@@ -1520,6 +1647,7 @@ fn in_tag(s: &[u8]) -> bool {
                     || acts.calls
                     || acts.computes
                     || is_result && code.len() > 4
+                    || [&b"echo "[..], b"print "].iter().any(|word| code.trim_ascii_start().starts_with(word))
                     || !code.trim_ascii_start().starts_with(b"#") && names_variable(code))
         })
     }) || effort::tries(memchr::memchr2_iter(b'[', b'{', s)).any(|at| {
@@ -1784,6 +1912,34 @@ mod tests {
             "${${lower:j}ndi:${lower:l}dap://example.com/a}",
             "${${::-j}${::-n}${::-d}${::-i}:rmi://example.com/a}",
             "x${${env:A:-j}n${env:A:-d}i:dns://example.com}",
+            "#set($x = 7*7)$x",
+            "#foreach($i in [1..3])$i#end",
+            "<#assign x=7*7>",
+            "${.data_model}",
+            "<#list .globals?keys as k>${k}</#list>",
+            "{$smarty.version}",
+            "{math equation=\"7*7\"}",
+            "{=7*7}",
+            "{$x=7*7}",
+            "{7*7}",
+            "{='id'|exec}",
+            "@(7*7)",
+            "@DateTime.Now",
+            "@php echo 1; @endphp",
+            "{{printf \"%s\" .}}",
+            "{{.System \"id\"}}",
+            "{{ . }}",
+            "{% debug %}",
+            "{% if 7*7==49 %}a{% endif %}",
+            "{% set x = 7*7 %}",
+            "{{:7*7}}",
+            "{!! env('APP_KEY') !!}",
+            "[=7*7]",
+            "[% 7*7 %]",
+            "{{ handler.settings }}",
+            "{{ messages.storages.0.signer.key }}",
+            "<cfset a = 1>",
+            "<xsl:value-of select=\"system-property('xsl:vendor')\"/>",
         ];
         assert_eq!(wrong(in_template, true, &attacks), [""; 0]);
         let texts = [
@@ -1797,6 +1953,19 @@ mod tests {
             "a[b]{c}",
             "r){Q``!<3-kLUU1^Lw FJJJ.1hODT7kkh*V(64PLZF{{0~f@/E7J}}CO",
             "{\"a\":{\"b\":1}}",
+            "#set of {a}",
+            "ann@example.com (7*7)",
+            "room @(3)",
+            "{{#items}}{{.}}{{/items}}",
+            "{% if user %}a{% endif %}",
+            "{{ printf }}",
+            "@DateTime",
+            "{$name}",
+            "{a=b}",
+            "[=a=]",
+            "<#1 in the list>",
+            "{% include \"a.html\" %}",
+            "<cffoo>",
         ];
         assert_eq!(wrong(in_template, false, &texts), [""; 0]);
     }

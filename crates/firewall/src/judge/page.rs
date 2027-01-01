@@ -3,8 +3,12 @@ use super::{
     code::{self, Kind},
     effort,
 };
-use memchr::{memchr, memchr_iter, memchr2, memchr2_iter, memmem};
-use std::{borrow::Cow, cell::OnceCell, mem};
+use memchr::{memchr, memchr_iter, memchr2, memchr2_iter, memmem, memrchr_iter};
+use std::{
+    borrow::Cow,
+    cell::{LazyCell, OnceCell},
+    mem,
+};
 
 /// Names of attributes with a script in them, without the `on` before them.
 const EVENTS: &str = " abort activate afterprint afterscriptexecute afterupdate animationcancel animationend animationiteration animationstart appinstalled \
@@ -645,13 +649,16 @@ fn fetches(s: &[u8]) -> Option<bool> {
 /// Whether a link, a button or a form lies over the whole window, so that every click of a visitor goes there.
 pub fn covers(s: &[u8]) -> bool {
     let is_whole = is_whole(s);
+    // Each frame asks whether a form comes behind it, so the last one is found once.
+    let form =
+        LazyCell::new(|| memrchr_iter(b'<', s).find(|at| s.get(at + 1..at + 5).is_some_and(|name| name.eq_ignore_ascii_case(b"form"))));
     let mut at = 0;
     while let Some(n) = memchr(b'<', &s[at..]) {
         at += n + 1;
         let name = &s[at..at + s[at..].iter().take(8).take_while(|c| c.is_ascii_alphabetic()).count()];
         let is_target = [&b"a"[..], b"form", b"button", b"input", b"area"].iter().any(|known| name.eq_ignore_ascii_case(known));
         let is_frame = [&b"div"[..], b"dialog", b"section", b"main"].iter().any(|known| name.eq_ignore_ascii_case(known));
-        if !is_target && !(is_frame && !is_whole && contains(&s[at..], "<form")) {
+        if !is_target && !(is_frame && !is_whole && form.is_some_and(|form| form >= at)) {
             continue;
         }
         // To the end of the tag, which is none in the quotes of a value.
@@ -1155,6 +1162,16 @@ mod tests {
         ] {
             assert!(!super::covers(text.as_bytes()), "{text}");
         }
+        assert!(super::covers(b"a <div style='position:fixed;inset:0'><FORM action=//x.example>"));
+        assert!(!super::covers(b"a <FORM action=//x.example></form><div style='position:fixed;inset:0'>"));
+    }
+
+    /// Each frame once looked for a form behind it, which took a minute here.
+    #[test]
+    fn many_frames_are_read_once() {
+        let start = std::time::Instant::now();
+        assert!(!super::covers(&b"<div ".repeat(400_000)));
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
     }
 
     #[test]

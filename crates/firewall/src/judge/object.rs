@@ -445,14 +445,17 @@ fn uses_server(s: &[u8]) -> bool {
         let length = name.iter().take_while(|c| is_letter(Some(c))).count();
         let (name, behind) = name.split_at(length);
         let behind = behind.iter().position(|c| !matches!(c, b'\'' | b'"' | b'`' | b']' | b' ')).map_or(&b""[..], |n| &behind[n..]);
+        // global.process is the one of the server, whatever somebody wants from it.
+        let is_of_all = [&b"global."[..], b"globalThis.", b"root."].iter().any(|front| s[..at].ends_with(front));
         !is_letter(s[..at].last())
             && match name {
+                _ if is_of_all && name != b"env" => true,
                 b"mainModule" | b"binding" | b"dlopen" | b"_linkedBinding" => true,
                 // process.env.NODE_ENV is in every page that somebody has built.
                 b"env" => {
                     !behind.starts_with(b".NODE_ENV")
                         && !behind.starts_with(b".PUBLIC_")
-                        && (behind.is_empty() || behind.starts_with(b".") || behind.starts_with(b"[") || behind.starts_with(b")"))
+                        && matches!(behind.first(), None | Some(b'.' | b'[' | b')' | b'}'))
                 }
                 b"exit" | b"kill" | b"abort" | b"cwd" | b"chdir" | b"reallyExit" => behind.starts_with(b"("),
                 _ => false,

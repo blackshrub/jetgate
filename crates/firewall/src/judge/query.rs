@@ -1,10 +1,76 @@
 //! Reads a text as a piece of a question to a directory (LDAP), to a document (XPath) or to a database of documents, and says whether it ends
 //! its place there and goes on with a question of its own.
-use memchr::{memchr, memmem};
+use super::effort;
+use memchr::{memchr, memchr_iter, memmem};
 
 /// Whether such a question would be another one because of the text.
 pub fn runs(s: &[u8]) -> bool {
-    adds_filter(s) || opens_filter(s) || names_rule(s) || walks_document(s) || runs_in_database(s)
+    adds_filter(s) || opens_filter(s) || names_rule(s) || walks_document(s) || runs_in_database(s) || orders_redis(s) || asks_graph(s)
+}
+
+/// Lines that Redis would take as orders: `CONFIG SET dir /var/www/html`, `SLAVEOF 203.0.113.9 6379`, and the form in which its programs send them,
+/// `*1\r\n$8\r\nFLUSHALL`
+fn orders_redis(s: &[u8]) -> bool {
+    let is =
+        |word: Option<&[u8]>, names: &[&str]| word.is_some_and(|word| names.iter().any(|name| word.eq_ignore_ascii_case(name.as_bytes())));
+    let is_number = |word: Option<&[u8]>| word.is_some_and(|word| word.iter().all(u8::is_ascii_digit));
+    let mut count = 0;
+    s.split(|c| matches!(c, b'\r' | b'\n')).any(|line| {
+        count += 1;
+        let mut words = line.split(|c| *c == b' ').filter(|word| !word.is_empty());
+        let (first, second, third) = (words.next(), words.next(), words.next());
+        match first.map(<[u8]>::len) {
+            Some(4) if is(first, &["eval"]) => {
+                // EVAL "return 1" 0
+                second.is_some_and(|word| matches!(word, [b'"' | b'\'', ..])) && is_number(line.trim_ascii().rsplit(|c| *c == b' ').next())
+            }
+            Some(6) if is(first, &["config"]) => {
+                is(second, &["set", "get"])
+                    && is(third, &["dir", "dbfilename", "requirepass", "protected-mode", "rdbcompression", "slave-read-only", "*"])
+            }
+            Some(6) if is(first, &["module"]) => is(second, &["load"]) && third.is_some_and(|path| path.starts_with(b"/")),
+            Some(7 | 9) if is(first, &["slaveof", "replicaof"]) => is_number(third) || is(second, &["no"]) && is(third, &["one"]),
+            // A word of its own is an order only behind something else.
+            Some(7 | 8) if is(first, &["flushall", "flushdb"]) => count > 1 && (second.is_none() || is(second, &["async", "sync"])),
+            _ => false,
+        }
+    }) || s.first() == Some(&b'*') && {
+        let digits = length_of(&s[1..], u8::is_ascii_digit);
+        digits > 0 && s[1 + digits..].strip_prefix(b"\r\n$").is_some_and(|rest| rest.first().is_some_and(u8::is_ascii_digit))
+    }
+}
+
+/// What a database of graphs would do: `MATCH (n) DETACH DELETE n`, `LOAD CSV FROM 'http://…'`, `CALL dbms.components()`
+fn asks_graph(s: &[u8]) -> bool {
+    let words = |s: &[u8], names: &[&str]| {
+        let mut words = s.split(|c| c.is_ascii_whitespace()).filter(|word| !word.is_empty());
+        names.iter().all(|name| words.next().is_some_and(|word| word.eq_ignore_ascii_case(name.as_bytes())))
+    };
+    effort::tries(memchr_iter(b' ', s)).any(|at| {
+        let word = &s[at - length_of_end(&s[..at])..at];
+        let rest = s[at..].trim_ascii_start();
+        if word.eq_ignore_ascii_case(b"match") && rest.starts_with(b"(") {
+            // (n:Person {name: 'a'})-[:KNOWS]->(m)
+            let Some(end) = effort::find(&rest[..rest.len().min(256)], b")") else { return false };
+            let inside = &rest[1..end];
+            let name = length_of(inside, |c| c.is_ascii_alphanumeric() || *c == b'_');
+            let behind = rest[end + 1..].trim_ascii_start();
+            matches!(inside[name..].trim_ascii_start().first(), None | Some(b':' | b'{'))
+                && (behind.starts_with(b"-[")
+                    || ["return", "delete", "detach", "set", "where", "create", "remove", "with"].iter().any(|next| words(behind, &[next])))
+        } else if word.eq_ignore_ascii_case(b"load") {
+            words(rest, &["csv", "from"]) || words(rest, &["csv", "with", "headers", "from"])
+        } else {
+            word.eq_ignore_ascii_case(b"call")
+                && ["db.", "dbms.", "apoc."].iter().any(|start| begins(rest, start))
+                && rest[length_of(rest, is_name)..].starts_with(b"(")
+        }
+    })
+}
+
+/// How many letters stand at the end.
+fn length_of_end(s: &[u8]) -> usize {
+    s.iter().rev().take(16).take_while(|c| c.is_ascii_alphabetic()).count()
 }
 
 fn is_name(c: &u8) -> bool {
@@ -172,6 +238,14 @@ fn names_address(s: &[u8]) -> bool {
 /// `'; return true; var a='` and `this.password.match(/a/)`: MongoDB runs such texts for each document.
 fn runs_in_database(s: &[u8]) -> bool {
     let start = s.trim_ascii_start();
+    // function(){return true}, as a whole
+    if let Some(rest) = start.strip_prefix(b"function").map(<[u8]>::trim_ascii_start)
+        && let Some(rest) = rest.strip_prefix(b"()").map(<[u8]>::trim_ascii_start)
+        && let Some(rest) = rest.strip_prefix(b"{").map(<[u8]>::trim_ascii_start)
+    {
+        let value = rest.strip_prefix(b"return").map(<[u8]>::trim_ascii_start).unwrap_or_default();
+        return value.starts_with(b"true") || value.starts_with(b"this.") || value.first().is_some_and(u8::is_ascii_digit);
+    }
     // db.users.drop() is an order as a whole.
     if let Some(rest) = start.strip_prefix(b"db.") {
         let name = length_of(rest, |c| is_name(c) || matches!(c, b'$'));
@@ -201,6 +275,11 @@ fn runs_in_database(s: &[u8]) -> bool {
                 b"save",
                 b"createUser",
                 b"stats",
+                b"version",
+                b"hostInfo",
+                b"serverStatus",
+                b"getUsers",
+                b"shutdownServer",
             ]
             .contains(&rest[..name].rsplit(|c| *c == b'.').next().unwrap_or_default());
     }
@@ -230,7 +309,12 @@ fn runs_in_database(s: &[u8]) -> bool {
     };
     let rest = &rest[length_of(rest, |c| matches!(c, b' ' | b')' | b'}'))..];
     if let Some(rest) = rest.strip_prefix(b"||").or_else(|| rest.strip_prefix(b"&&")) {
-        return is_condition(rest.trim_ascii_start());
+        let rest = rest.trim_ascii_start();
+        // || 1==1
+        let number = length_of(rest, u8::is_ascii_digit);
+        let other =
+            rest[number..].trim_ascii_start().strip_prefix(b"==").map(|rest| rest.strip_prefix(b"=").unwrap_or(rest).trim_ascii_start());
+        return is_condition(rest) || number > 0 && other.is_some_and(|other| other.first().is_some_and(u8::is_ascii_digit));
     }
     let Some(rest) = rest.strip_prefix(b";").map(<[u8]>::trim_ascii_start) else { return false };
     let word = &rest[..length_of(&rest[..rest.len().min(16)], |c| c.is_ascii_alphabetic())];
@@ -313,6 +397,18 @@ mod tests {
             "*))%00",
             "' } ], $comment:'x'",
             "'' && this.a.match(/b/)//",
+            "CONFIG SET dir /var/www/html",
+            "SLAVEOF 203.0.113.9 6379",
+            "EVAL \"return 1\" 0",
+            "a\r\nFLUSHALL\r\n",
+            "*1\r\n$8\r\nFLUSHALL\r\n",
+            "MATCH (n) DETACH DELETE n",
+            "' OR 1=1 RETURN n UNION MATCH (n:User) RETURN n//",
+            "LOAD CSV FROM 'http://example.com/' AS l",
+            "CALL db.labels() YIELD label",
+            "|| 1==1",
+            "function(){return true}",
+            "db.version()",
         ]
         .into_iter()
         .filter(|text| !runs(text.as_bytes()));
@@ -367,6 +463,14 @@ mod tests {
             "(*) required",
             "a*(b+c)",
             "5* (excellent)",
+            "flushall",
+            "config set up",
+            "match (see below) and return",
+            "a call to the db. (later)",
+            "load csv files",
+            "a || b",
+            "function(){return o(t,r,arguments)}",
+            "evaluate \"this\" 0",
         ]
         .into_iter()
         .filter(|text| runs(text.as_bytes()));

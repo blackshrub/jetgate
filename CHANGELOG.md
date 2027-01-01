@@ -469,6 +469,12 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   sheet that calls Java, and an SQL dump that reads files or starts programs.
 - **Steps in an address:** the engine refuses [addresses such as `/a/../b`, `/a/..;/b` and `/images../b`](docs/firewall.md#what-is-checked),
   which ordinary links do not contain.
+- **Addresses in a value:** the engine refuses [addresses that hide where they lead](docs/firewall.md#what-is-checked), such as
+  `https://www.shop.example@example.net/`, and behind the `?` of a request to a public site those of a private network, such as `http://192.168.1.1/login`.
+- **Disguised text:** the engine reads [text in UTF-16, signs in UTF-7 and letters written as `\u{3c}`](docs/firewall.md#how-the-engine-decides). It also
+  examines the value in the address of a `Referer`.
+- **More languages:** the engine finds code for more kinds of templates, such as Velocity, FreeMarker, Razor and Blade, and commands for Redis and
+  Neo4j. It also knows more [files of a system](docs/firewall.md#how-the-engine-decides), such as `/.git/HEAD` and the sessions of PHP.
 - **User names of logins:** the engine reads [the name in `Authorization: Basic`](docs/firewall.md#what-is-checked) like a field of a form.
 - **Known holes:** the engine finds more attacks on holes of the last ten years, for example orders for the driver of a database
   (`jdbc:h2:mem:a;INIT=…`), programs in Groovy, [text written as `\u0065\u0076\u0061\u006c`](docs/firewall.md#how-the-engine-decides) and the state of a page of

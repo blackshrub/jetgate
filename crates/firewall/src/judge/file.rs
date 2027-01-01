@@ -115,10 +115,15 @@ const PROGRAM_FILES: &[u8] = b"program files";
 /// Whether the whole text is a path to a file of the server, from its first folder or out of the present one: `/etc/hosts`, `../logs/access_log`.
 /// No page needs that.
 pub fn is_way_out(s: &[u8]) -> bool {
-    if s.len() <= 6 || s.len() > 512 || memchr::memchr2(b'/', b'\\', s).is_none() {
+    if s.len() <= 4 || s.len() > 512 {
         return false;
     }
-    let begins = || matches!(s, [b'/', ..] | [_, b':', b'/' | b'\\', ..]) || s.get(..6).is_some_and(|s| s.eq_ignore_ascii_case(b"file:/"));
+    if memchr::memchr2(b'/', b'\\', s).is_none() {
+        // ..2f..2fetc2fpasswd is left where a program takes out every %.
+        return ["..2f..2f", "..5c..5c"].iter().any(|steps| s.get(..8).is_some_and(|s| s.eq_ignore_ascii_case(steps.as_bytes())));
+    }
+    let begins =
+        || matches!(s, [b'/' | b'\\', ..] | [_, b':', b'/' | b'\\', ..]) || s.get(..6).is_some_and(|s| s.eq_ignore_ascii_case(b"file:/"));
     let climbs = || s.starts_with(b"..") || memmem::find(s, b"/../").is_some() || memmem::find(s, b"\\..\\").is_some();
     // The folder for programs of Windows is the only one of a system with a space in its name.
     let is_path = || {
@@ -244,11 +249,41 @@ fn ends(rest: &[u8]) -> bool {
 }
 
 /// Whether the whole text is a file with settings or the log of a program, from the first folder of a system on: `/var/log/auth.log.1.gz`,
-/// `C:\\MySQL\\data\\host.err`, `\\xampp\\apache\\conf\\httpd.conf`. A page has files of its own, but none of these folders.
+/// `C:\\MySQL\\data\\host.err`, `\\xampp\\apache\\conf\\httpd.conf`, `/.rhosts`. A page has files of its own, but none of these.
 fn is_kept_by_system(s: &[u8]) -> bool {
-    const FOLDERS: [&str; 12] = ["var", "usr", "opt", "etc", "root", "home", "proc", "private", "library", "boot", "srv", "xampp"];
-    const ENDINGS: [&str; 10] = ["conf", "cnf", "cfg", "config", "ini", "log", "err", "pid", "sock", "inc"];
-    const NAMES: [&str; 12] = [
+    const FOLDERS: [&str; 29] = [
+        "var",
+        "usr",
+        "opt",
+        "etc",
+        "root",
+        "home",
+        "proc",
+        "private",
+        "library",
+        "volumes",
+        "boot",
+        "srv",
+        "xampp",
+        "wamp",
+        "wamp64",
+        "apache",
+        "apache2",
+        "php",
+        "php4",
+        "php5",
+        "php7",
+        "mysql",
+        "windows",
+        "winnt",
+        "inetpub",
+        "program files",
+        "program files (x86)",
+        "documents and settings",
+        "users",
+    ];
+    const ENDINGS: [&str; 11] = ["conf", "cnf", "cfg", "config", "ini", "log", "err", "pid", "sock", "inc", "asa"];
+    const NAMES: [&str; 26] = [
         "access_log",
         "error_log",
         "audit_log",
@@ -257,19 +292,62 @@ fn is_kept_by_system(s: &[u8]) -> bool {
         "maillog",
         "secure",
         "wtmp",
+        "wtmpx",
+        "utmp",
+        "utmpx",
+        "btmp",
+        "pacct",
         "lastlog",
+        "inittab",
+        "master.passwd",
+        "user.myd",
+        "ntuser.dat",
+        "unattend.xml",
+        "unattend.txt",
+        "sysprep.inf",
         ".bashrc",
         ".bash_profile",
+        ".bash_history",
+        ".profile",
+        ".rhosts",
+    ];
+    // What a server keeps in the folder of a site without showing it.
+    const HIDDEN: [&str; 16] = [
+        ".env",
+        ".git",
+        ".svn",
+        ".hg",
+        ".docker",
+        ".htaccess",
+        ".htpasswd",
+        ".rhosts",
+        ".netrc",
+        ".npmrc",
+        ".bashrc",
+        ".bash_profile",
+        ".bash_history",
+        ".mysql_history",
+        ".psql_history",
         ".profile",
     ];
+    // Devices that lead into the network, or to what a program has open. /dev/random is where some people say they live.
+    const DEVICES: [&str; 4] = ["fd", "tcp", "udp", "stdin"];
+    let is_among = |names: &[&str], name: &[u8]| names.iter().any(|known| name == known.as_bytes());
     let path = s.trim_ascii().to_ascii_lowercase();
     let path = path.strip_prefix(b"file:").unwrap_or(&path);
+    let path = &path[..path.iter().position(|c| *c == 0).unwrap_or(path.len())];
     let is_windows = path.get(1) == Some(&b':') && matches!(path.get(2), Some(b'/' | b'\\'));
-    if !path.iter().all(|c| c.is_ascii_alphanumeric() || b"/\\.-_:".contains(c) || is_windows && b" ()".contains(c)) {
+    let has_blanks = || is_windows || [&b"program files"[..], b"documents and"].iter().any(|name| path[1..].starts_with(name));
+    if path.len() < 2 || !path.iter().all(|c| c.is_ascii_alphanumeric() || b"/\\.-_:".contains(c) || b" ()".contains(c) && has_blanks()) {
         return false;
     }
     let mut parts = path[if is_windows { 2 } else { 0 }..].split(|c| matches!(c, b'/' | b'\\')).filter(|part| !part.is_empty());
-    let (Some(first), Some(last)) = (parts.next(), parts.next_back()) else { return false };
+    let Some(first) = parts.next() else { return false };
+    if path.starts_with(b"/") && is_among(&HIDDEN, first) {
+        return true;
+    }
+    let second = parts.clone().next().unwrap_or_default();
+    let Some(last) = parts.next_back() else { return is_windows && is_among(&NAMES, first) };
     // auth.log.0.gz
     let mut name = last;
     while let Some(at) = memchr::memrchr(b'.', name).filter(|at| *at > 0) {
@@ -280,8 +358,15 @@ fn is_kept_by_system(s: &[u8]) -> bool {
         name = &name[..at];
     }
     let ending = memchr::memrchr(b'.', name).map_or(&b""[..], |at| &name[at + 1..]);
-    (is_windows || FOLDERS.iter().any(|folder| first == folder.as_bytes()))
-        && (ENDINGS.iter().any(|known| ending == known.as_bytes()) || NAMES.iter().any(|known| name == known.as_bytes()))
+    (is_windows || is_among(&FOLDERS, first)) && (is_among(&ENDINGS, ending) || is_among(&NAMES, name))
+        || first == b"dev" && is_among(&DEVICES, second)
+        // The mail of somebody, and what a system does at set times
+        || first == b"var" && is_among(&["mail", "spool", "adm"], second)
+        // What PHP keeps about a visitor
+        || is_among(&["var", "tmp"], first) && last.starts_with(b"sess_")
+        // The passwords of Windows, and the copy of them
+        || is_windows && is_among(&["sam", "system", "security"], last) && is_among(&["windows", "winnt"], first)
+        || first == b"etc" && (second == b"security" || path == b"/etc/system")
 }
 
 /// Endings of files that a server keeps for itself, and of programs, whose text only it should see.
@@ -806,6 +891,21 @@ mod tests {
             "file:///var/log/shop/orders.log",
             "C:\\MySQL\\data\\shop.err",
             "c:/program files (x86)/shop/server.ini",
+            "/.rhosts",
+            "/.git/HEAD",
+            "/.env",
+            "/php5/php.ini",
+            "\\apache\\logs\\access_log",
+            "/Program Files\\Apache Group\\Apache\\conf\\httpd.conf ",
+            "/var/mail/www-data",
+            "/var/spool/cron/crontabs/root",
+            "/tmp/sess_a",
+            "/dev/tcp/203.0.113.9/80",
+            "C:\\WINDOWS\\Repair\\SAM",
+            "C:/inetpub/wwwroot/global.asa",
+            "/etc/inittab",
+            "/etc/security/passwd",
+            "..2f..2f..2fetc2fpasswd",
         ] {
             assert!(is_way_out(path.as_bytes()), "{path}");
         }
@@ -820,6 +920,15 @@ mod tests {
             "C:\\Users\\ann\\Pictures\\a.jpg",
             "c: see shop.ini",
             "web.config",
+            "/dev/random",
+            "/dev/null",
+            ".env",
+            ".htaccess",
+            "/etc/clientlibs/a.css",
+            "/var/lib/mysql",
+            "/home/ann/a.pdf",
+            "C:\\Users\\Ann\\a.docx",
+            "/tmp",
         ] {
             assert!(!is_kept_by_system(path.as_bytes()), "{path}");
         }

@@ -70,6 +70,7 @@ const TEXTS: &[&str] = &[
     "1e",
     "<a ",
     "<a href=",
+    "<div ",
     "<form action=//a ",
     "<form action=//a></form>",
     "</title>",

@@ -180,23 +180,85 @@ pub fn of_base64(s: &[u8]) -> (Vec<Vec<u8>>, bool) {
         let again = Some(part).filter(with_plus).map(|part| part.iter().map(|c| if *c == b' ' { b'+' } else { *c }).collect());
         [Some(Cow::Borrowed(part)), again.map(Cow::Owned)].into_iter().flatten()
     });
-    let decoded = parts.map(|part| {
+    let decoded = parts.filter_map(|part| {
         let mut text = Vec::with_capacity(part.len() / 4 * 3 + 3);
         base64_decode(&part, true, &mut text);
-        text
+        if is_text(&text) { Some(text) } else { of_utf16(&text) }
     });
-    (decoded.filter(|text| is_text(text)).collect(), is_token)
+    let folders = s.split(|c| *c == b'/').filter(|folder| folder.len() < s.len()).filter_map(of_short_base64);
+    (decoded.chain(folders).collect(), is_token)
 }
 
-/// A word of 8 or 12 signs is a word. Only when it opens as a whole text with the signs of a program in it, somebody has packed one: `cHJvbXB0KDEp`
+/// A word of 8 or 12 signs is a word. Only when it opens as a whole text with the signs of a program in it, somebody has packed one: `cHJvbXB0KDEp`.
+/// One that ends as base64 does may hold anything: `MSBvciAxPTE=`
 pub fn of_short_base64(s: &[u8]) -> Option<Vec<u8>> {
-    let is_sign = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=');
-    if !matches!(s.len(), 8 | 12) || !s.iter().all(is_sign) {
+    let is_sign = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=' | b'-' | b'_');
+    if !matches!(s.len(), 8 | 10..=12) || !s.iter().all(is_sign) {
         return None;
     }
     let mut text = Vec::with_capacity(9);
     base64_decode(s, true, &mut text);
-    (text.iter().all(|c| matches!(c, b' '..=b'~')) && text.iter().filter(|c| b"<>(){}'\"`;|&$#*".contains(c)).count() > 1).then_some(text)
+    let is_packed = s.ends_with(b"=") || text.iter().filter(|c| b"<>(){}'\"`;|&$#*".contains(c)).count() > 1;
+    (is_packed && text.iter().all(|c| matches!(c, b' '..=b'~'))).then_some(text)
+}
+
+/// A text in UTF-16, in which every other byte of plain letters is 0. PowerShell takes its programs like that, in base64.
+pub fn of_utf16(s: &[u8]) -> Option<Vec<u8>> {
+    let s = s.strip_prefix(b"\xFF\xFE").or_else(|| s.strip_prefix(b"\xFE\xFF")).unwrap_or(s);
+    let zero = usize::from(*s.first()? != 0);
+    let is_plain = |pair: &[u8]| pair[zero] == 0 && matches!(pair[1 - zero], b'\t' | b'\r' | b'\n' | b' '..=b'~');
+    if s.len() < 6 || !s.chunks_exact(2).take(4).all(is_plain) {
+        return None;
+    }
+    let letters = s.chunks_exact(2).map(|pair| u16::from(pair[zero]) << 8 | u16::from(pair[1 - zero]));
+    Some(char::decode_utf16(letters).map(|letter| letter.unwrap_or(char::REPLACEMENT_CHARACTER)).collect::<String>().into_bytes())
+}
+
+/// A text with its signs in UTF-7, which old browsers and programs for mail read: `+ADw-script+AD4-`
+pub fn of_utf7(s: &[u8]) -> Option<Vec<u8>> {
+    const LONGEST: usize = 24;
+    let (mut text, mut copied, mut count) = (Vec::new(), 0, 0);
+    // In a form that nobody has encoded a plus sign arrives as a blank.
+    for at in memchr::memchr2_iter(b'+', b' ', s) {
+        if at < copied || s.get(at + 1) != Some(&b'A') {
+            continue;
+        }
+        let end = at + 1 + s[at + 1..].iter().take(LONGEST).take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/')).count();
+        if s.get(end) != Some(&b'-') || end - at < 4 {
+            continue;
+        }
+        let mut letters = Vec::new();
+        base64_decode(&s[at + 1..end], false, &mut letters);
+        if letters.chunks_exact(2).all(|pair| pair[0] == 0 && pair[1].is_ascii_punctuation()) {
+            text.extend_from_slice(&s[copied..at]);
+            text.extend(letters.chunks_exact(2).map(|pair| pair[1]));
+            copied = end + 1;
+            count += 1;
+        }
+    }
+    (count > 1).then(|| {
+        text.extend_from_slice(&s[copied..]);
+        text
+    })
+}
+
+/// The value in an address with a single field, as in the header Referer: `https://www.example.com/search?q=1%20or%201=1`. One with more fields holds a
+/// form. What stands behind `#` is no part of it.
+pub fn of_address(s: &[u8]) -> Option<&[u8]> {
+    if !s.starts_with(b"/") && !s.starts_with(b"http://") && !s.starts_with(b"https://") {
+        return None;
+    }
+    let s = &s[..memchr(b'#', s).unwrap_or(s.len())];
+    let form = &s[memchr(b'?', s)? + 1..];
+    let value = &form[memchr(b'=', form)? + 1..];
+    (!value.is_empty() && memchr(b'&', value).is_none()).then_some(value)
+}
+
+/// The last name in the path of names that the engine writes for a value in JSON: `1 or 1=1` of `json.list.1 or 1=1`
+pub fn of_name(s: &[u8]) -> Option<&[u8]> {
+    let path = s.strip_prefix(b"json.")?;
+    let plain = path.iter().position(|c| !c.is_ascii_alphanumeric() && !matches!(c, b'.' | b'_' | b'-'))?;
+    Some(&path[memchr::memrchr(b'.', &path[..plain]).map_or(0, |at| at + 1)..])
 }
 
 /// A text in which pieces are packed in base64, with these opened: `<svg onload=YWxlcnQoMSk+`. Only what opens as a text with the signs of a program
@@ -807,7 +869,10 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{of_disguise, of_document, of_escapes, of_form, of_graphql, of_json, of_loose, of_pieces, of_short_base64, of_tildes};
+    use super::{
+        of_address, of_base64, of_disguise, of_document, of_escapes, of_form, of_graphql, of_json, of_loose, of_name, of_pieces,
+        of_short_base64, of_tildes, of_utf7, of_utf16,
+    };
 
     #[test]
     fn reads_letters_that_are_written_as_numbers() {
@@ -816,6 +881,45 @@ mod tests {
         // Three in a row are an accent or two, and the others are no letters.
         assert_eq!(text(r"\u0041\u0042\u0043".replace(r"\\", r"\").as_str()), None);
         assert_eq!(text(r"\u4f60\u597d\u4f60\u597d".replace(r"\\", r"\").as_str()), None);
+    }
+
+    #[test]
+    fn reads_a_text_in_utf_16() {
+        let text = |s: &[u8]| of_utf16(s).map(|text| String::from_utf8(text).unwrap());
+        assert_eq!(text(b"<\0b\0>\0 \0\xe9\0").unwrap(), "<b> \u{e9}");
+        assert_eq!(text(b"\0<\0b\0>\0 \0\xe9").unwrap(), "<b> \u{e9}");
+        assert_eq!(text(b"\xff\xfe1\0 \0o\0r\0").unwrap(), "1 or");
+        for none in [&b""[..], b"a\0", b"a plain text", b"\0\0\0\x1cftypisom", b"a\0b\0cd", b"1\x002\x00\x01\x01a\0b\0"] {
+            assert_eq!(text(none), None, "{none:?}");
+        }
+        // powershell -enc
+        assert_eq!(of_base64(b"PABiAD4AIABpAGQA").0, [b"<b> id"]);
+    }
+
+    #[test]
+    fn reads_signs_in_utf_7() {
+        let text = |s: &str| of_utf7(s.as_bytes()).map(|text| String::from_utf8(text).unwrap());
+        assert_eq!(text("a+ADw-b+AD4-c").unwrap(), "a<b>c");
+        assert_eq!(text("+ACIAPgA8-b ACA- AD4-").unwrap(), "\"><b ACA->");
+        for none in ["", "+", "+A", "a+ADw-b", "1+AB-2+AC-3", "C+Alpha- and +Army-", "+AGE-b+AGI-"] {
+            assert_eq!(text(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn finds_the_value_in_an_address_and_the_last_name_in_a_path_of_names() {
+        let value = |s: &'static str| of_address(s.as_bytes()).map(|text| std::str::from_utf8(text).unwrap());
+        assert_eq!(value("https://example.com/search?q=1%20or%201=1#top"), Some("1%20or%201=1"));
+        assert_eq!(value("/login?next=/a"), Some("/a"));
+        for none in ["", "/", "a?b=c", "/a#b?c=d", "/a?b=", "/a?b", "/a?b=c&d=e", "javascript:a?b=c"] {
+            assert_eq!(value(none), None, "{none}");
+        }
+        let name = |s: &'static str| of_name(s.as_bytes()).map(|text| std::str::from_utf8(text).unwrap());
+        assert_eq!(
+            (name("json.1 or 1=1"), name("json.a.0.1 or 1=1"), name("json.a b.c")),
+            (Some("1 or 1=1"), Some("1 or 1=1"), Some("a b.c"))
+        );
+        assert_eq!((name("json.a.b"), name("a.1 or 1=1"), name("json.")), (None, None, None));
     }
 
     #[test]
@@ -904,7 +1008,9 @@ mod tests {
         let text = |s: &str| of_short_base64(s.as_bytes()).map(|text| String::from_utf8(text).unwrap());
         assert_eq!(text("YCRpZGA=").as_deref(), Some("`$id`"));
         assert_eq!(text("PGI+YTwvYj4=").as_deref(), Some("<b>a</b>"));
-        for word in ["Password", "dGVzdA==", "abcdefgh1234", "x", "", "PGI+YTwvYj4", "`$id`;id"] {
+        // What ends as base64 does is some.
+        assert_eq!((text("PGI-YTwvYj4").as_deref(), text("MSBvciAxPTE=").as_deref()), (Some("<b>a</b>"), Some("1 or 1=1")));
+        for word in ["Password", "abcdefgh1234", "x", "", "MSBvciAxPTE", "`$id`;id", "AAECAwQ="] {
             assert_eq!(text(word), None, "{word}");
         }
     }

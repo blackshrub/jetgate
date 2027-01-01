@@ -24,7 +24,8 @@ fn inspect(firewall: &Firewall, line: &str, kind: &str, body: &[u8], answer: Opt
     inspect_with(firewall, &mut Default::default(), false, line, kind, body, answer)
 }
 
-/// The same with what the thread has used for other requests before. `watch`: nothing is refused, only told.
+/// The same with what the thread has used for other requests before. `watch`: nothing is refused, only told. The name of another site may stand in front
+/// of the path: `GET nas.local/a`.
 fn inspect_with(
     firewall: &Firewall,
     (worker, inspection): &mut (Worker, Inspection),
@@ -35,9 +36,11 @@ fn inspect_with(
     answer: Option<Answer>,
 ) -> (Verdict, Vec<u32>, String) {
     let (method, target) = line.split_once(' ').unwrap();
+    let (host, target) = target.split_at(target.find('/').unwrap_or(0));
+    let host = if host.is_empty() { "shop.example" } else { host };
     let length = body.len().to_string();
     let headers: [(&[u8], &[u8]); 3] =
-        [(b"Host", b"shop.example"), (b"Content-Length", length.as_bytes()), (b"Content-Type", kind.as_bytes())];
+        [(b"Host", host.as_bytes()), (b"Content-Length", length.as_bytes()), (b"Content-Type", kind.as_bytes())];
     let head = Request {
         method: method.as_bytes(),
         target: target.as_bytes(),
@@ -444,6 +447,34 @@ fn what_scanners_send_is_refused_and_its_neighbours_pass() {
             ("GET /a/b../c", "", b"", 202045),
             ("POST /a", "application/x-www-form-urlencoded; charset=ibm037", b"a=1", 202005),
             ("POST /upload", parts, &program, 202066),
+        ],
+    );
+}
+
+/// A visitor of a public site has no page in a private network. Within that network, people send such addresses to each other.
+#[test]
+fn an_address_of_a_private_network_is_for_the_sites_in_it() {
+    check(
+        &[
+            ("GET nas.local/a?url=http://192.168.1.1/login", "", b""),
+            ("GET 10.0.0.5:8080/a?url=http://10.0.0.7:8080/b", "", b""),
+            ("GET wiki/a?url=http://172.16.0.9/", "", b""),
+            ("GET git.example.internal/a?url=http://192.168.1.1/", "", b""),
+            ("GET /a?q=open+http://192.168.1.1/+and+sign+in", "", b""),
+            ("GET /a?url=http://192.168.1.1.example.com/&v=10.0.0.1&b=http://172.15.0.1/", "", b""),
+            ("GET /a?url=http://localhost/", "", b""),
+            // Who cares for a site tells it where the others of his network are.
+            ("POST /api/datasources", "application/json", b"{\"type\":\"prometheus\",\"url\":\"http://192.168.1.20:9090\"}"),
+            ("POST /settings", "application/x-www-form-urlencoded", b"printer=http://10.0.0.7/&save=1"),
+        ],
+        &[
+            ("GET /a?url=http://192.168.1.1/login", "", b"", 202073),
+            ("GET 203.0.113.1/a?url=http://10.0.0.7:8080/b", "", b"", 202073),
+            ("GET /a?url=http://[fd00::1]/&b=http://169.254.1.1/", "", b"", 202073),
+            ("GET /a?url=https%3A%2F%2F172.31.0.9", "", b"", 202073),
+            ("GET nas.local/a?url=http://169.254.169.254/latest/meta-data/", "", b"", 202029),
+            ("GET /a?url=https://www.shop.example@example.net/", "", b"", 202029),
+            ("GET /a?url=http://redis:6379", "", b"", 202029),
         ],
     );
 }

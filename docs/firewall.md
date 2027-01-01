@@ -51,10 +51,11 @@ Most requests contain nothing that resembles an attack, so the engine spends its
    model is certain.
 
 The readers also examine what is packed inside a value: JSON, forms, GraphQL and several layers of URL encoding. A value of 16 or more
-characters that is entirely Base64 is decoded, and so are the parts of a login token (JWT) between its dots. The readers then examine the text
-inside. If the decoded bytes are not text, the value is examined as it was sent. A single word in Base64 inside a longer value, as in
+characters that is entirely Base64 is decoded, a shorter one if it ends with `=` or holds code, and so are the parts of a login token (JWT) between
+its dots. The readers then examine the text inside, also if it is in UTF-16, as PowerShell takes its programs. If the decoded bytes are not text, the value is examined as it was sent. A single word in Base64 inside a longer value, as in
 `<svg onload=YWxlcnQoMSk+`, is decoded only if code comes out of it. Four or more letters in a row that are written as numbers, such as
-`\u0065\u0076\u0061\u006c`, are also examined as the letters that a program in Java or JavaScript reads there.
+`\u0065\u0076\u0061\u006c`, are also examined as the letters that a program in Java or JavaScript reads there. The same holds for `\u{3c}` and for signs
+in UTF-7, such as `+ADw-script+AD4-`.
 
 Some Cyrillic and Greek letters look like English ones. If a text consists of English letters and such look-alikes, as `ѕelect` does with its Cyrillic
 `ѕ`, the readers examine it the way it looks. Invisible characters inside a word do not hide it either. Ordinary texts in Russian, Greek or any
@@ -125,6 +126,13 @@ and the values of a JSON or XML document.
   them. It also refuses the folders `WEB-INF` and `META-INF` of an application in Java, for example `/shop/WEB-INF/web.xml`. Deeper in an address,
   for example `/shop/app/src/branch/main/META-INF/MANIFEST.MF` in Gitea, these folders pass. If a program of yours sends such addresses on purpose,
   write `SecRuleRemoveById 202045` into a [rule file](#custom-rules-and-exceptions).
+- **Addresses in a value:** the engine refuses an address that leads to a service of your server or your network, such as `http://127.0.0.1:6379/`,
+  `http://redis:6379` and `http://169.254.169.254/latest/meta-data/`. It also refuses one that hides where it leads, such as
+  `https://www.shop.example@example.net/`, which opens `example.net`. `http://localhost/` alone passes, because programs on the computer of a
+  visitor use it for a login. An address of a private network, such as `http://192.168.1.1/login`, is refused in a cookie and behind the `?` of a
+  request. It passes in a form and in JSON, where you tell a site about other servers of your network, and on sites with a private name or number,
+  such as `nas.local` or `10.0.0.5`. If visitors of a public site may send such addresses behind the `?`, write `SecRuleRemoveById 202073` into a
+  [rule file](#custom-rules-and-exceptions).
 - **Logins:** the engine reads the user name of `Authorization: Basic` like a field of a form.
 - **Pages for administrators:** with the engine, `/actuator/env`, `/actuator/heapdump` and `/debug/pprof/heap` receive status 403, and so do the
   pages beside them that show the settings or the memory of an application. `/actuator/health` and `/actuator/prometheus` pass. If you open the

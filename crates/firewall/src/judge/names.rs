@@ -115,9 +115,11 @@ pub fn is_order(name: &[u8], word: &[u8]) -> bool {
             "debug",
             "help",
         ],
+        b"ps" => &["aux", "auxf", "auxww", "ax", "axu", "ef"],
         b"puppet" => &["apply", "agent", "module", "resource"],
         b"route" => &["add", "change", "del", "delete", "flush", "get", "print"],
         b"snap" | b"brew" | b"apt" | b"helm" => &["install", "list", "remove", "update"],
+        b"tar" => &["cf", "cvf", "cfz", "czf", "czvf", "cjf", "xf", "xvf", "xzf", "xzvf", "xfz", "zxf", "zxvf", "zcf", "zcvf", "tf", "tvf"],
         _ => &[],
     };
     known.iter().any(|known| word == known.as_bytes())

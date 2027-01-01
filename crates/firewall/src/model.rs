@@ -129,8 +129,8 @@ impl Model {
 pub fn views(text: &[u8]) -> impl Iterator<Item = Cow<'_, [u8]>> {
     let of_page = |s: &[u8], out: &mut Vec<u8>| Transform::HtmlEntityDecode.apply(s, out, None);
     type Step = fn(&[u8], &mut Vec<u8>);
-    let steps: [(u8, Step); 4] =
-        [(b'%', transform::decode_percent), (b'&', of_page), (b'\\', transform::decode_script), (b'%', transform::decode_percent)];
+    let percent: (u8, Step) = (b'%', transform::decode_percent);
+    let steps: [(u8, Step); 6] = [percent, (b'&', of_page), (b'\\', transform::decode_script), percent, (b'&', of_page), percent];
     let mut now = Cow::Borrowed(text);
     std::iter::once(now.clone()).chain(steps.into_iter().filter_map(move |(sign, step)| {
         memchr::memchr(sign, &now)?;
@@ -200,5 +200,9 @@ mod tests {
         // Old scripts write letters like this.
         assert_eq!(all("%u0424%u0430")[1..], ["Фа"]);
         assert_eq!(all("%u003cb%u003e")[1..], ["<b>"]);
+        assert_eq!(all(r"\u{3c}b\u{00003E} \u{1f600}\u{d800}\u{}\u{")[1..], ["<b> \u{1f600}u{d800}u{}u{"]);
+        // Two programs decode one after the other.
+        assert_eq!(all("%26amp;lt;b").last().unwrap(), "<b");
+        assert_eq!(all("%25253Cb").last().unwrap(), "<b");
     }
 }

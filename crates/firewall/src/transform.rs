@@ -380,9 +380,19 @@ fn js_decode(s: &[u8], out: &mut Vec<u8>) {
     decode_escapes(s, out, |_, low, out| out.push(low));
 }
 
-/// The same, but a letter beyond Latin stays what it is, as in `decode_percent`.
+/// The same, but a letter beyond Latin stays what it is, as in `decode_percent`. Newer scripts also write `\u{3c}`.
 pub fn decode_script(s: &[u8], out: &mut Vec<u8>) {
-    decode_escapes(s, out, keep_letter);
+    let mut rest = s;
+    while let Some(at) = memchr::memmem::find(rest, b"\\u{") {
+        let digits = rest[at + 3..].iter().take(7).take_while(|c| c.is_ascii_hexdigit()).count();
+        let number = std::str::from_utf8(&rest[at + 3..at + 3 + digits]).ok().and_then(|digits| u32::from_str_radix(digits, 16).ok());
+        let letter = number.filter(|_| rest.get(at + 3 + digits) == Some(&b'}')).and_then(char::from_u32);
+        let end = if letter.is_some() { at + 4 + digits } else { at + 3 };
+        decode_escapes(&rest[..if letter.is_some() { at } else { end }], out, keep_letter);
+        out.extend(letter.into_iter().flat_map(|letter| letter.to_string().into_bytes()));
+        rest = &rest[end..];
+    }
+    decode_escapes(rest, out, keep_letter);
 }
 
 /// Writes the letter with this number. `low`: its last byte, or the plain letter that looks like a wide one.
