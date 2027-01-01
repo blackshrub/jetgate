@@ -426,6 +426,31 @@ fn who_signs_out_does_so_at_the_provider_too() {
     assert!(!seen.iter().any(|head| head.contains("/.jetgate/logout")), "{seen:?}");
 }
 
+/// However the next server begins.
+#[test]
+fn who_has_signed_out_stays_out() {
+    let house = House::new("stays-out");
+    let mut server = house.server("");
+    let all: Vec<_> = (0..4).map(|number| house.cookie(&anna(FAR - number))).collect();
+    let leave = |server: &Server, number: usize| has(&sign_out(server, "GET", &all[number]), &["HTTP/1.1 200 "]);
+    let come_in = |server: &Server| all.iter().filter(|own| ask(server, "/", own).starts_with("HTTP/1.1 200 ")).count();
+    assert_eq!(come_in(&server), 4);
+    leave(&server, 0);
+    server.signal(libc::SIGKILL);
+    server.ended();
+    server.again();
+    assert_eq!(come_in(&server), 3, "the server before was killed");
+    leave(&server, 1);
+    assert!(server.say("stop").0);
+    server.ended();
+    server.again();
+    assert_eq!(come_in(&server), 2, "it was stopped");
+    leave(&server, 2);
+    let (is_good, said) = server.restart();
+    assert!(is_good, "{said}");
+    assert_eq!(come_in(&server), 1, "a new version has taken over");
+}
+
 #[test]
 fn a_provider_without_a_place_to_sign_out_is_named_on_the_page() {
     let house = House::new("signs-out-here");

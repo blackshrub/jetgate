@@ -1,5 +1,7 @@
 //! The door of `login with`. Who has signed in at the provider comes in. A browser without a session is sent to the
 //! provider, everything else hears that it has to sign in. In doubt the door stays closed.
+pub mod ended;
+
 use crate::{
     certificates::{roots, state},
     clock, errors,
@@ -30,7 +32,7 @@ use std::{
     path::Path,
     process,
     sync::{
-        Arc, LazyLock, OnceLock, PoisonError, RwLock,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         mpsc::{self, TryRecvError},
     },
@@ -61,9 +63,6 @@ static HAS_DOORS: AtomicBool = AtomicBool::new(false);
 const OPEN: usize = 5;
 /// For so many visitors who come back the provider can be asked at the same time, and for so many from one network.
 static ASKED: Shares = Shares::new(128, 8);
-/// Sessions that were signed out before their time was up, each as a sum with the second in which it ends by itself. So many at most.
-static ENDED: LazyLock<RwLock<HashMap<[u8; 32], u64>>> = LazyLock::new(RwLock::default);
-const MOST_ENDED: usize = 100_000;
 /// So long somebody who comes back waits for the provider, and the time between two looks for its answer.
 const LIMIT: Duration = Duration::from_secs(10);
 const PAUSE: Duration = Duration::from_millis(20);
@@ -141,13 +140,20 @@ pub fn doors<'a>(rules: impl Iterator<Item = &'a Arc<SignIn>>, config: &Config, 
     Ok(all)
 }
 
-/// Gives every door its key before the first visitor comes. The workers have no right to write it.
+/// Gives every door its key before the first visitor comes, and finds out which sessions were signed out. The workers have no right to open
+/// these files.
 pub fn unlock(all: &SignIns) {
     if all.doors.values().any(|door| door.seal.get().is_none()) {
         match own_key() {
             Ok(key) => all.doors.values().for_each(|door| _ = door.seal.get_or_init(|| Seal::new(&key))),
             Err(why) => say::error!("{why} Nobody can sign in. A file of your own does it as well: key file /etc/jetgate/sessions.key"),
         }
+    }
+    if !all.doors.is_empty() {
+        let folder = state();
+        // If that fails, the file cannot be opened either, and the log hears why.
+        let _ = fs::create_dir_all(&folder);
+        ended::open(&folder.join("sessions.ended"), clock::since_1970() / 1000);
     }
 }
 
@@ -318,7 +324,7 @@ pub async fn come_back<'s>(known: &mut Known<'s>) -> Next<'s> {
     }
 }
 
-/// Signs somebody out, here and at the provider. A copy of the cookie ends with it, as long as this server runs.
+/// Signs somebody out, here and at the provider. Every copy of the cookie ends with it.
 pub async fn sign_out<'s>(known: &mut Known<'s>) -> Next<'s> {
     write_field(b"cache-control", b"no-store", &mut known.extra);
     let Some(origin) = origin(known).filter(|_| is_safe(known)) else {
@@ -334,7 +340,9 @@ pub async fn sign_out<'s>(known: &mut Known<'s>) -> Next<'s> {
     let found = rules(known).find_map(|rule| {
         let door = door(known, rule)?;
         let (sum, session) = door.open(known, rule)?;
-        end(sum, session.until);
+        let account = digest(&SHA256, format!("{}\n{}", realm(known, rule), session.sub).as_bytes());
+        let account = account.as_ref().iter().take(8).fold(0, |number, byte| number << 8 | u64::from(*byte));
+        tell(known, &ended::end(&ended::record(sum, session.until, account), here().second()));
         Some((rule, door))
     });
     set_cookie(known, SESSION, "", 0);
@@ -348,15 +356,9 @@ pub async fn sign_out<'s>(known: &mut Known<'s>) -> Next<'s> {
     }
 }
 
-/// Notes that a session counts no more, although its time is not up.
-fn end(sum: [u8; 32], until: u64) {
-    let (now, mut ended) = (here().second(), ENDED.write().unwrap_or_else(PoisonError::into_inner));
-    if ended.len() >= MOST_ENDED {
-        ended.retain(|_, until| now < *until);
-    }
-    if ended.len() < MOST_ENDED {
-        ended.insert(sum, until);
-    }
+/// Has the other servers of the cluster hear that these sessions were signed out.
+fn tell(known: &Known, records: &[u8]) {
+    known.setup.live.mates.iter().for_each(|mates| mates.tell_signed_out(records));
 }
 
 /// Makes one of these pages, with the number if somebody was refused.
@@ -563,7 +565,9 @@ impl Door {
             let mut sum = Context::new(&SHA256);
             [realm.as_bytes(), b"\n", text.as_ref()].iter().for_each(|part| sum.update(part));
             let sum = sum.finish().as_ref().try_into().ok()?;
-            if ENDED.read().unwrap_or_else(PoisonError::into_inner).contains_key(&sum) {
+            let (is_signed_out, new) = ended::has(&sum, now);
+            tell(known, &new);
+            if is_signed_out {
                 return None;
             }
             Some((sum, Session::from_text(&text, now)?))

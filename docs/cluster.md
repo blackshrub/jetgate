@@ -46,7 +46,7 @@ Each server manages the remaining data independently.
 | Health of applications, `jetgate pause` | Each server checks its applications itself. Run `jetgate pause` on every server. |
 | Configuration | Distribute the files with the tool that you already use, for example Ansible, Git or `rsync`. |
 | Certificates | Each server orders its own. Let's Encrypt issues at most five certificates per week for the same names. For more servers, distribute one certificate with `certificate`. |
-| Sessions of [One-Line Sign-On](access.md#one-line-sign-on) | The session is stored in the browser. Use the same `key file` on every server. |
+| Sessions of [One-Line Sign-On](access.md#one-line-sign-on) | The session is stored in the browser. Use the same `key file` on every server. A sign-out applies to all servers. |
 
 jetgate matches rate limits across servers by rate and by the value used to count requests, for example `20/s per client`. If several
 rules use the same rate and value, jetgate matches them in configuration order. To match a rule regardless of its position, give it a

@@ -416,8 +416,12 @@ provider supports [RP-Initiated Logout](https://openid.net/specs/openid-connect-
 <form method="post" action="/.jetgate/logout"><button>Sign out</button></form>
 ```
 
-After sign-out, jetgate also rejects copies of the session cookie. Each server remembers which sessions ended on that server until it
-restarts.
+After sign-out, jetgate also rejects copies of the session cookie until the session would have expired. This remains so after a restart or
+a crash, because jetgate writes each sign-out to the file `sessions.ended` beside its certificates. In an
+[Act-as-One Cluster](cluster.md), a sign-out applies to all servers within a second. A server that was switched off receives the missed
+sign-outs when it is back.
+
+jetgate remembers up to 100,000 sign-outs at a time. If there are more, it first forgets those of the accounts with the most sign-outs.
 
 Some providers keep a separate list of permitted addresses for this purpose. Enter the same return address there. If another website links
 to this path, the visitor is asked before the session ends.

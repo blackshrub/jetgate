@@ -27,7 +27,7 @@ use config::{
     tree::At,
 };
 
-use crate::{clock, exchange::purge, faults, limits::Counter, say, setup::Live};
+use crate::{clock, exchange::purge, faults, limits::Counter, say, setup::Live, signin::ended};
 
 /// So often the others hear what was counted here.
 const TICK: Duration = Duration::from_millis(100);
@@ -38,6 +38,13 @@ const MOST_HEARD: usize = 2_000;
 /// For so many ticks the process before may keep the port without a word about it.
 const PATIENCE: u64 = 100;
 const SHORTEST_KEY: usize = 32;
+/// Sessions that were signed out travel as purges of a cache with this name, which nobody can give to a cache. Version 1.0.0 confirms them
+/// too and takes nothing out.
+const SIGNED_OUT: &[u8] = b"sessions\nsigned out";
+/// So many of them fit into one message.
+const SIGNED_OUT_AT_ONCE: usize = LONGEST_KEY / ended::RECORD * ended::RECORD;
+/// A server that was away hears so many messages about them in one tick, so that it can read them as fast as they come.
+const TOLD_AT_ONCE: usize = 100;
 /// More purges than this do not wait for the others.
 const MOST_WAITING: usize = 10_000;
 /// In thousandths of a second. After a longer silence nobody knows which purges were lost.
@@ -166,6 +173,16 @@ impl Mates {
             queue.lost += 1;
         }
         queue.purges.push_back(Purge { store, key: beginning.to_vec(), is_beginning });
+    }
+
+    /// Has the others close the door to these sessions as well.
+    pub fn tell_signed_out(&self, records: &[u8]) {
+        let store = self.signed_out();
+        records.chunks(SIGNED_OUT_AT_ONCE).for_each(|some| self.tell(store, some, false));
+    }
+
+    fn signed_out(&self) -> u64 {
+        self.secret.hash_of(SIGNED_OUT)
     }
 
     /// Has the others give this answer to an issuer of certificates as well. It returns when those that are there have it.
@@ -406,6 +423,9 @@ fn run(mates: &Mates, own: usize, shared: &Mutex<Shared>, is_over: &AtomicBool) 
     let (mut proofs, mut last_tick): (Vec<(u64, mpsc::Sender<()>)>, Option<u64>) = Default::default();
     // Those that this server asks what it has missed, since this tick.
     let mut asked: Vec<(u32, u64)> = Vec::new();
+    // What is still to be said to those that have asked this server: the sessions that were signed out.
+    let mut answers: VecDeque<((u32, SocketAddr), Vec<u8>)> = VecDeque::new();
+    let signed_out = mates.signed_out();
     let mut socket = None;
     for tick in 0_u64.. {
         let next = Instant::now() + TICK;
@@ -435,7 +455,7 @@ fn run(mates: &Mates, own: usize, shared: &Mutex<Shared>, is_over: &AtomicBool) 
                 // that says how many purges there are.
                 if matches!(message, Message::Alive { .. } | Message::Told { .. }) {
                     let mut heard = lock(&mates.heard);
-                    if heard.has_missed(from.0, now_ms) {
+                    if heard.has_missed(from.0, now_ms) || is_lost {
                         asked.retain(|(other, _)| *other != from.0);
                         asked.push((from.0, tick));
                     }
@@ -457,7 +477,11 @@ fn run(mates: &Mates, own: usize, shared: &Mutex<Shared>, is_over: &AtomicBool) 
                         keys.iter().for_each(|(key, count)| counter.add(*key, *count, now));
                     }
                     Message::Purge { number, store, key, is_beginning } => {
-                        lock(shared).take_out(store, &key, is_beginning);
+                        if store == signed_out {
+                            ended::end(&key, now_ms / 1000);
+                        } else {
+                            lock(shared).take_out(store, &key, is_beginning);
+                        }
                         send(socket, &mut cluster, &Message::Heard { number }, slice::from_ref(from));
                     }
                     Message::Proof { number, answer } => {
@@ -480,6 +504,10 @@ fn run(mates: &Mates, own: usize, shared: &Mutex<Shared>, is_over: &AtomicBool) 
                         let all = counters.iter().map(|(number, counter)| (*number, counter.as_ref()));
                         for (counter, keys) in Counter::highest(all, MOST_LEFT, clock::now()) {
                             send(socket, &mut cluster, &Message::Left { counter, keys }, slice::from_ref(from));
+                        }
+                        if answers.iter().all(|(to, _)| to != from) {
+                            let all = ended::all(now_ms / 1000);
+                            answers.extend(all.chunks(SIGNED_OUT_AT_ONCE).map(|some| (*from, some.to_vec())));
                         }
                     }
                     Message::Left { counter, keys } => {
@@ -535,6 +563,10 @@ fn run(mates: &Mates, own: usize, shared: &Mutex<Shared>, is_over: &AtomicBool) 
                 send(socket, &mut cluster, &Message::Ask, &other);
             }
             asked.retain(|(_, since)| tick - since < (ASKED - 1) * ALIVE);
+            for (to, key) in answers.drain(..answers.len().min(TOLD_AT_ONCE)) {
+                // It has no number of its own, because the other servers would miss it.
+                send(socket, &mut cluster, &Message::Purge { number: 0, store: signed_out, key, is_beginning: false }, &[to]);
+            }
             for due in pending.due(now) {
                 match due {
                     Due::Again { message, to } => {

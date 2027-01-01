@@ -108,6 +108,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Files behind One-Line Sign-On:** if an application answered with `X-Accel-Redirect` and no `Cache-Control`, jetgate sent the file without
   `Cache-Control: private`. A CDN or another cache in front of jetgate could store it and give it to visitors who had not signed in. The
   [line](docs/access.md#one-line-sign-on) is now there, as it is for every other response behind this login.
+- **Sign-out of One-Line Sign-On:** a copy of a session cookie was accepted again after a restart of jetgate, and the other servers of a
+  cluster never heard of the sign-out. A [sign-out](docs/access.md#signing-out) now outlives restarts and crashes, and applies to all
+  servers of the cluster.
 - **Conditions about the visitor:** `if {user} is bob { deny all }` had no effect, because conditions were evaluated before the login, when no
   name was known. An account that such a condition refuses was admitted, and `if {user} is not alice { respond 403 }` refused everybody. The
   same applied to `{login.email}`, to claims of a token that only a path requires, to names that `ask` fills with `set`, and to `map`, `set`
