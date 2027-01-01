@@ -132,7 +132,7 @@ pub fn is_way_out(s: &[u8]) -> bool {
             && s.iter().all(|c| matches!(c, b'.' | b'/' | b'\\'))
             && s.windows(3).filter(|w| matches!(*w, b"../" | b"..\\")).count() > 2
     };
-    (begins() || climbs()) && (is_path() && names_system(s) || only_climbs()) || leads_to_program(s)
+    (begins() || climbs()) && (is_path() && names_system(s) || only_climbs()) || begins() && is_kept_by_system(s) || leads_to_program(s)
 }
 
 /// Whether the whole text is a path that only somebody writes who wants to read or to replace a program: `../../../a/b.jsp`, `a\..\admin\login.php`,
@@ -241,6 +241,47 @@ fn ends(rest: &[u8]) -> bool {
         }
         [c, ..] => !c.is_ascii_alphanumeric(),
     }
+}
+
+/// Whether the whole text is a file with settings or the log of a program, from the first folder of a system on: `/var/log/auth.log.1.gz`,
+/// `C:\\MySQL\\data\\host.err`, `\\xampp\\apache\\conf\\httpd.conf`. A page has files of its own, but none of these folders.
+fn is_kept_by_system(s: &[u8]) -> bool {
+    const FOLDERS: [&str; 12] = ["var", "usr", "opt", "etc", "root", "home", "proc", "private", "library", "boot", "srv", "xampp"];
+    const ENDINGS: [&str; 10] = ["conf", "cnf", "cfg", "config", "ini", "log", "err", "pid", "sock", "inc"];
+    const NAMES: [&str; 12] = [
+        "access_log",
+        "error_log",
+        "audit_log",
+        "messages",
+        "syslog",
+        "maillog",
+        "secure",
+        "wtmp",
+        "lastlog",
+        ".bashrc",
+        ".bash_profile",
+        ".profile",
+    ];
+    let path = s.trim_ascii().to_ascii_lowercase();
+    let path = path.strip_prefix(b"file:").unwrap_or(&path);
+    let is_windows = path.get(1) == Some(&b':') && matches!(path.get(2), Some(b'/' | b'\\'));
+    if !path.iter().all(|c| c.is_ascii_alphanumeric() || b"/\\.-_:".contains(c) || is_windows && b" ()".contains(c)) {
+        return false;
+    }
+    let mut parts = path[if is_windows { 2 } else { 0 }..].split(|c| matches!(c, b'/' | b'\\')).filter(|part| !part.is_empty());
+    let (Some(first), Some(last)) = (parts.next(), parts.next_back()) else { return false };
+    // auth.log.0.gz
+    let mut name = last;
+    while let Some(at) = memchr::memrchr(b'.', name).filter(|at| *at > 0) {
+        let end = &name[at + 1..];
+        if end != b"gz" && end != b"bz2" && !end.iter().all(u8::is_ascii_digit) {
+            break;
+        }
+        name = &name[..at];
+    }
+    let ending = memchr::memrchr(b'.', name).map_or(&b""[..], |at| &name[at + 1..]);
+    (is_windows || FOLDERS.iter().any(|folder| first == folder.as_bytes()))
+        && (ENDINGS.iter().any(|known| ending == known.as_bytes()) || NAMES.iter().any(|known| name == known.as_bytes()))
 }
 
 /// Endings of files that a server keeps for itself, and of programs, whose text only it should see.
@@ -624,7 +665,7 @@ const ETC: [&str; 71] = [
 
 #[cfg(test)]
 mod tests {
-    use super::{adds_line, is_way_out, leads_to_program, names_system};
+    use super::{adds_line, is_kept_by_system, is_way_out, leads_to_program, names_system};
 
     #[test]
     fn knows_the_files_of_a_system() {
@@ -741,6 +782,36 @@ mod tests {
             &"see /etc/hosts ".repeat(900),
         ] {
             assert!(names_system(text.as_bytes()), "{text}");
+        }
+    }
+
+    #[test]
+    fn knows_settings_and_logs_of_a_system() {
+        for path in [
+            "/var/adm/messages.3",
+            "/var/log/auth.log.2.gz",
+            "/usr/local/apache2/logs/audit_log",
+            "/opt/shop/current/app.config",
+            "/home/ann/.bashrc",
+            "file:///var/log/shop/orders.log",
+            "C:\\MySQL\\data\\shop.err",
+            "c:/program files (x86)/shop/server.ini",
+        ] {
+            assert!(is_way_out(path.as_bytes()), "{path}");
+        }
+        for path in [
+            "/var/www/html/index.html",
+            "/home/garden/tools.html",
+            "/home/ann/notes.txt",
+            "/shop/app.config",
+            "/blog/2026/server.log",
+            "/var/log",
+            "the log is /var/log/shop/orders.log",
+            "C:\\Users\\ann\\Pictures\\a.jpg",
+            "c: see shop.ini",
+            "web.config",
+        ] {
+            assert!(!is_kept_by_system(path.as_bytes()), "{path}");
         }
     }
 

@@ -855,7 +855,7 @@ fn weighs_numbers(s: &[u8]) -> bool {
     length > 1
         && match &second[length..] {
             [b',', ..] => name > 0,
-            [b')', b'*', rest @ ..] => name == 0 && digits(rest) > 1,
+            [b')', b'*', rest @ ..] => name == 0 && digits(rest) > 0,
             _ => false,
         }
 }
@@ -915,6 +915,7 @@ fn is_order(line: &[u8]) -> bool {
     static ORDERS: Words = Words::new(&[
         "DROP", "CREATE", "ALTER", "TRUNCATE", "INSERT", "DELETE", "UPDATE", "WAITFOR", "EXEC", "EXECUTE", "GRANT", "REVOKE", "DECLARE",
         "BACKUP", "COPY", "DO", "PREPARE", "ATTACH", "VACUUM", "LOCK", "FLUSH", "RESET", "SET", "EXPLAIN", "MERGE", "RENAME", "REPLACE",
+        "IIF",
     ]);
     let word = &line[..line.iter().take(16).take_while(|c| c.is_ascii_alphabetic()).count()];
     ORDERS.has(word) && (!is(word, "SET") || sets_for_all(&line[word.len()..]))
@@ -1524,7 +1525,7 @@ impl<'a> Reader<'a> {
         // The last text goes on in the program.
         let end = if self.next == Text(false) { self.s.len() } else { self.at };
         let side = &self.s[start..end.max(start)];
-        self.certain |= calls || is_constant && compares_constants(side) || compares_answer(side);
+        self.certain |= calls || is_constant && compares_constants(side) || compares_answer(side) || calls_with_numbers(side);
         Ok(is_more)
     }
 
@@ -2011,7 +2012,9 @@ impl<'a> Reader<'a> {
                         let length = rest.iter().take_while(|c| c.is_ascii_alphabetic()).count();
                         length > 0 && rest.get(length) == Some(&b')') && is_unknown(&rest[..length])
                     });
+                    let start = self.at;
                     let is_more = self.value()? && !has_name;
+                    self.certain |= compares_constants(&self.s[start..self.at.max(start)]);
                     self.take("ROWS")?;
                     self.strong |= is_more && !is(w, "ON") && !is(w, "WHEN");
                 }
@@ -2070,6 +2073,12 @@ impl<'a> Reader<'a> {
                     self.operand()?;
                 }
                 Word(w) if is(w, "END") => self.advance()?,
+                // against ('…' in boolean mode)
+                Word(w) if self.quote != 0 && is(w, "IN") && is_way_of_searching(&self.s[self.after..]) => {
+                    while among(self.word(), &["IN", "BOOLEAN", "NATURAL", "LANGUAGE", "MODE"]) {
+                        self.advance()?;
+                    }
+                }
                 Word(w) if JOINS.has(w) || among(w, &["AND", "OR", "XOR", "IN", "IS", "NOT", "COLLATE", "ISNULL", "NOTNULL"]) => {
                     self.more()?;
                 }
@@ -2170,6 +2179,8 @@ impl<'a> Reader<'a> {
         let has_signs = || self.has_ahead(|c| matches!(c, b'(' | b'=' | b'@' | b';'));
         let copies = is(first, "COPY") && copies_program(&self.s[self.at..]);
         let here = self.at;
+        // ;iif(1=1,1,1/0)
+        let is_choice = is(first, "IIF") && self.s[here..].strip_prefix(b"(").is_some_and(|rest| compares_numbers(rest).is_some());
         let is_statement = match second {
             Word(w) => {
                 let what = [
@@ -2304,6 +2315,7 @@ impl<'a> Reader<'a> {
             }
             Variable | Name | Text(_) => among(first, &["DECLARE", "SET", "EXEC", "EXECUTE", "PRINT", "USE", "CALL"]),
             Sign(b"(") if is(first, "IF") => decides(&self.s[self.at..]),
+            Sign(b"(") if is(first, "IIF") => is_choice,
             Sign(b"(") => {
                 among(first, &["EXEC", "EXECUTE", "DECLARE", "CALL", "PRINT"]) || copies || is(first, "COPY") && uses_file(&self.s[here..])
             }
@@ -2317,6 +2329,7 @@ impl<'a> Reader<'a> {
             b"TRUNCATE" => matches!(second, Word(w) if among(w, &["TABLE", "TABLES", "DATABASE"])) || self.is_behind,
             b"COPY" => copies || uses_file(&self.s[here..]),
             b"DO" => matches!(second, Text(_)),
+            b"IIF" => is_choice,
             b"PREPARE" | b"VACUUM" | b"LOCK" | b"FLUSH" | b"RESET" | b"EXPLAIN" | b"RENAME" | b"MERGE" | b"REPLACE" => self.is_behind,
             b"ATTACH" => self.is_behind && (matches!(second, Text(_)) || matches!(second, Word(w) if is(w, "DATABASE"))),
             b"SET" => self.is_behind && (second == Variable || matches!(second, Word(w) if among(w, &["ROLE", "SESSION", "GLOBAL"]))),
@@ -2492,6 +2505,33 @@ fn compares_constants(s: &[u8]) -> bool {
         }
     }
     compares && (sides == 2 || sides == 0)
+}
+
+/// Whether a function gets the answer to a comparison of two numbers: `elt(7425=8842,8842)`, `iif(1=1,1,1/0)`
+fn calls_with_numbers(s: &[u8]) -> bool {
+    let s = s.trim_ascii_start();
+    let name = s.iter().take_while(|c| is_name(**c)).count();
+    let Some(rest) = s[name..].strip_prefix(b"(").filter(|_| name > 1) else { return false };
+    compares_numbers(rest).is_some_and(|rest| matches!(rest.first(), Some(b',' | b')')))
+}
+
+/// What MySQL takes behind a text that it searches for: `in boolean mode`
+fn is_way_of_searching(s: &[u8]) -> bool {
+    let mut words = s.split(u8::is_ascii_whitespace).filter(|word| !word.is_empty());
+    words.next().is_some_and(|word| among(word, &["BOOLEAN", "NATURAL"]))
+        && words.next().is_some_and(|word| is(&word[..word.len().min(4)], "MODE") || is(word, "LANGUAGE"))
+}
+
+/// What stands behind `1=1` at the beginning.
+fn compares_numbers(s: &[u8]) -> Option<&[u8]> {
+    let after = |s: &'_ [u8], is: fn(&u8) -> bool| s.iter().take_while(|c| is(c)).count();
+    let s = s.trim_ascii_start();
+    let first = after(s, u8::is_ascii_digit);
+    let behind = s[first..].trim_ascii_start();
+    let signs = after(behind, |c| b"=<>!".contains(c));
+    let second = behind[signs..].trim_ascii_start();
+    let length = after(second, u8::is_ascii_digit);
+    (first > 0 && matches!(signs, 1 | 2) && length > 0).then(|| second[length..].trim_ascii_start())
 }
 
 /// Whether the answer to a question is compared: `(select password from users)~'^a'`. "And (select one from the list)" compares nothing.
@@ -2688,6 +2728,11 @@ mod tests {
     fn finds_what_needs_no_doubt() {
         // Each of them is found without a word of the model.
         for text in [
+            "1 or elt(7425=7425,8842)",
+            "1) and make_set(8486=6544,6544)",
+            "1' in boolean mode) or 2006=2006#",
+            "(1589=1589)*1",
+            "1;iif(5257=5257,1,1/0)",
             "1;truncate users",
             "1;do $$begin execute 'drop table a';end$$",
             "1;copy users to '/tmp/a'",

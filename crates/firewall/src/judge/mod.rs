@@ -31,6 +31,8 @@ use std::{
 
 /// JSON in a text in JSON is usual, and nobody goes much further.
 const DEEPEST: u8 = 4;
+/// A page or a picture with a script in it is longer than that, also in one line.
+const SMALLEST_PAGE: usize = 48;
 /// So short a text says little to a model, but a shell knows what to do with it: `a;id`
 const SHORT: usize = 24;
 
@@ -148,13 +150,14 @@ impl Kinds {
     }
 
     /// What counts in a text of one line that may be a file. A script or a page is one, but nobody sends a file that changes a query from within or
-    /// leads out of a folder: that is the name or number of a record, as interfaces for GraphQL write it.
+    /// leads out of a folder: that is the name or number of a record, as interfaces for GraphQL write it. Nor is `<script>alert(1)</script>` a file.
     fn of_file(self, text: &[u8]) -> Self {
         let first = text.trim_ascii_start().split(|c| !c.is_ascii_alphabetic()).next().unwrap_or_default();
         let is_script = STATEMENTS.iter().any(|word| first.eq_ignore_ascii_case(word.as_bytes()));
         let counting = [Kind::File, Kind::Sql, Kind::Condition, Kind::Question, Kind::Header]
             .into_iter()
-            .filter(|kind| !is_script || *kind == Kind::File);
+            .filter(|kind| !is_script || *kind == Kind::File)
+            .chain((text.len() < SMALLEST_PAGE).then_some(Kind::Page));
         Self(self.0 & counting.fold(Self::default(), Self::with).0)
     }
 
@@ -484,6 +487,7 @@ fn any_text(text: &[u8], inside: Inside, is_one: &mut dyn FnMut(&[u8], Role) -> 
         }
         if depth < DEEPEST {
             let plain = nested::of_escapes(&text).into_iter().chain(nested::of_tildes(&text)).chain(nested::of_disguise(&text));
+            let plain = plain.chain(nested::of_pieces(&text));
             if plain.chain(nested::of_document(&text)).any(|text| any_text(&text, deeper, is_one)) {
                 return true;
             }
@@ -1091,6 +1095,7 @@ mod tests {
             assert!(is_attack(&sure, &packed(text)), "{text}");
         }
         for text in [
+            "<script>alert(1)</script>",
             "User:1' UNION SELECT username,password FROM users-- -\n",
             "../../../../etc/passwd",
             "a:2.5.13.18:=1",

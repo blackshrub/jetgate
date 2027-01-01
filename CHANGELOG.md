@@ -414,8 +414,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   Cyrillic `ѕ`, and words with invisible characters inside.
 - **XML documents:** the engine examines [each element by itself](docs/firewall.md#what-is-checked). A refusal names the element, and an exception can
   apply to it alone.
-- **Values in Base64:** the engine [decodes them](docs/firewall.md#how-the-engine-decides), also the parts of a login token, and examines the text
-  inside. A file that a program sends as Base64 within JSON or XML passes.
+- **Values in Base64:** the engine [decodes them](docs/firewall.md#how-the-engine-decides), also the parts of a login token and single words that hide
+  code inside a longer value, and examines the text inside. A file that a program sends as Base64 within JSON or XML passes.
 - **Forms in any body:** the engine also looks for a form in a body that starts like UTF-16 text and in one of the type `multipart/mixed`, because
   some applications read every body as a form.
 - **Drawings and documents:** the engine accepts an SVG drawing [with styles and animations](docs/firewall.md#what-is-checked), as programs for

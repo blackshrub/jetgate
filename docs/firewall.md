@@ -52,8 +52,9 @@ Most requests contain nothing that resembles an attack, so the engine spends its
 
 The readers also examine what is packed inside a value: JSON, forms, GraphQL and several layers of URL encoding. A value of 16 or more
 characters that is entirely Base64 is decoded, and so are the parts of a login token (JWT) between its dots. The readers then examine the text
-inside. If the decoded bytes are not text, or only a part of the value is Base64, the value is examined as it was sent. Four or more letters in
-a row that are written as numbers, such as `\u0065\u0076\u0061\u006c`, are also examined as the letters that a program in Java or JavaScript reads there.
+inside. If the decoded bytes are not text, the value is examined as it was sent. A single word in Base64 inside a longer value, as in
+`<svg onload=YWxlcnQoMSk+`, is decoded only if code comes out of it. Four or more letters in a row that are written as numbers, such as
+`\u0065\u0076\u0061\u006c`, are also examined as the letters that a program in Java or JavaScript reads there.
 
 Some Cyrillic and Greek letters look like English ones. If a text consists of English letters and such look-alikes, as `ѕelect` does with its Cyrillic
 `ѕ`, the readers examine it the way it looks. Invisible characters inside a word do not hide it either. Ordinary texts in Russian, Greek or any
@@ -62,7 +63,7 @@ other language are read as they are.
 Programs send files as Base64 within JSON and XML, such as a script for a repository, a Secret of Kubernetes or something attached to a mail.
 The engine lets these files pass: it does not examine a decoded text of several lines there. In a text of one line, it looks only for what
 changes a database query from within and for a path that leads out of its folder. So it still protects the record IDs of GraphQL, which are
-often Base64. In addresses, cookies, headers and forms, it examines every decoded text like any other value.
+often Base64. A text of fewer than 48 bytes with a script for a page in it is not a file either, and the engine refuses it. In addresses, cookies, headers and forms, it examines every decoded text like any other value.
 
 The source code of the readers and the rules is available under the license of jetgate. The model is a file with
 [a license of its own](../licenses/firewall-model.txt): it is free on any number of servers, also in a business and with a jetgate that you

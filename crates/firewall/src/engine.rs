@@ -1776,14 +1776,14 @@ impl Inspection {
         }
     }
 
-    /// Reads JSON that nobody has announced. Some applications read the beginning of a text that is not JSON to its end, or JSON in a looser
-    /// way than this, so what follows is one value.
     /// Whether programs send files in base64 where this value stood: in JSON and XML, not in an address, a cookie, a header or a form.
     pub(crate) fn holds_files(&self, value: usize) -> bool {
         let Value { source, name, .. } = self.values[value];
         source.is(Var::XmlText) || source.is(Var::XmlAttributes) || source == Source::BODY[0] && self.bytes_of(name).starts_with(b"json.")
     }
 
+    /// Reads JSON that nobody has announced. Some applications read the beginning of a text that is not JSON to its end, or JSON in a looser
+    /// way than this, so what follows is one value.
     fn read_loose_json(&mut self, p: &Program, text: &[u8], is_outside: bool) {
         let each = &mut |name: &[u8], value: Option<&[u8]>| self.add_argument(p, Source::BODY, name, value);
         let Err((why, at)) = json::parse_all(text, p.settings.json_depth, p.reads_all, each) else { return };

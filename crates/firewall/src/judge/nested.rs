@@ -199,6 +199,47 @@ pub fn of_short_base64(s: &[u8]) -> Option<Vec<u8>> {
     (text.iter().all(|c| matches!(c, b' '..=b'~')) && text.iter().filter(|c| b"<>(){}'\"`;|&$#*".contains(c)).count() > 1).then_some(text)
 }
 
+/// A text in which pieces are packed in base64, with these opened: `<svg onload=YWxlcnQoMSk+`. Only what opens as a text with the signs of a program
+/// in it counts, so a word stays a word.
+pub fn of_pieces(s: &[u8]) -> Option<Vec<u8>> {
+    /// `alert()` packed
+    const LEAST: usize = 12;
+    memchr::memchr3(b'<', b'\'', b'"', s).or_else(|| memchr(b'=', s))?;
+    super::effort::spend(s.len() / 8);
+    let is_sign = |c: u8| c.is_ascii_alphanumeric() | (c == b'+') | (c == b'/');
+    let (mut out, mut copied, mut at, mut piece) = (Vec::new(), 0, 0, Vec::new());
+    while let Some(start) = s[at..].iter().position(|c| is_sign(*c)).map(|n| at + n) {
+        let end = s[start..].iter().position(|c| !is_sign(*c)).map_or(s.len(), |n| start + n);
+        at = end;
+        // In a form that nobody has encoded, the plus sign at the end arrives as a blank.
+        let behind = s[end..].iter().take(2).take_while(|c| **c == b'=').count();
+        let is_blank = behind == 0 && (end - start) % 4 == 3 && s.get(end).is_none_or(|c| *c == b' ');
+        let is_whole = end + behind - start == s.len();
+        if end - start + behind + usize::from(is_blank) < LEAST || !is_blank && (end - start + behind) % 4 != 0 || is_whole {
+            continue;
+        }
+        piece.clear();
+        base64_decode(&s[start..end], true, &mut piece);
+        if is_blank {
+            // The last two bits of the sign that is missing: `>` for the most part
+            let mut whole = s[start..end].to_vec();
+            whole.push(b'+');
+            piece.clear();
+            base64_decode(&whole, true, &mut piece);
+        }
+        if piece.iter().all(|c| matches!(c, b' '..=b'~')) && piece.iter().filter(|c| b"<>(){}'\"`;|&$#*:=".contains(c)).count() > 1 {
+            out.extend_from_slice(&s[copied..start]);
+            out.extend_from_slice(&piece);
+            at = (end + behind + usize::from(is_blank)).min(s.len());
+            copied = at;
+        }
+    }
+    (copied > 0).then(|| {
+        out.extend_from_slice(&s[copied..]);
+        out
+    })
+}
+
 /// What programs in Java, JavaScript and others read where a text has letters in the form \u0074\u0068. Nobody writes four of them in a row who could
 /// write the letters.
 pub fn of_escapes(s: &[u8]) -> Option<Vec<u8>> {
@@ -766,7 +807,7 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{of_disguise, of_document, of_escapes, of_form, of_graphql, of_json, of_loose, of_short_base64, of_tildes};
+    use super::{of_disguise, of_document, of_escapes, of_form, of_graphql, of_json, of_loose, of_pieces, of_short_base64, of_tildes};
 
     #[test]
     fn reads_letters_that_are_written_as_numbers() {
@@ -865,6 +906,28 @@ mod tests {
         assert_eq!(text("PGI+YTwvYj4=").as_deref(), Some("<b>a</b>"));
         for word in ["Password", "dGVzdA==", "abcdefgh1234", "x", "", "PGI+YTwvYj4", "`$id`;id"] {
             assert_eq!(text(word), None, "{word}");
+        }
+    }
+
+    #[test]
+    fn opens_pieces_that_hold_signs_of_a_program() {
+        let text = |s: &str| of_pieces(s.as_bytes()).map(|text| String::from_utf8(text).unwrap());
+        assert_eq!(text("<svg onload=YWxlcnQoMSk=>").as_deref(), Some("<svg onload=alert(1)>"));
+        // The plus sign at the end has become a blank on its way, or the end of the text.
+        for end in ["+", " ", ""] {
+            assert_eq!(text(&format!("<svg onload=YWxlcnQoMSk{end}")).as_deref(), Some("<svg onload=alert(1)>"), "{end:?}");
+        }
+        assert_eq!(text("a='YWxlcnQoMSk7' b='YWxlcnQoMik7'").as_deref(), Some("a='alert(1);' b='alert(2);'"));
+        for plain in [
+            "YWxlcnQoMSk7",
+            "a YWxlcnQoMSk7 b",
+            "<a href=Passwordpassword>",
+            "a=abcdefghijkl&b=mnopqrstuvwx",
+            "<b class=\"container-fluid\">SGVsbG8gd29ybGQh</b>",
+            "sha256=47DEQpj8HBSa",
+            "",
+        ] {
+            assert_eq!(text(plain), None, "{plain}");
         }
     }
 
