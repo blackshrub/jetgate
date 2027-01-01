@@ -2,9 +2,14 @@
 use crate::clock;
 use std::{
     env,
+    ffi::OsStr,
+    io,
     os::{
         linux::net::SocketAddrExt,
-        unix::net::{SocketAddr, UnixDatagram},
+        unix::{
+            ffi::OsStrExt,
+            net::{SocketAddr, UnixDatagram},
+        },
     },
     time::Duration,
 };
@@ -16,13 +21,16 @@ pub fn is_there() -> bool {
 
 /// Says something to whoever has started the server, if that is somebody who listens.
 pub fn say(state: &str) {
-    let Some(place) = env::var_os("NOTIFY_SOCKET").and_then(|place| place.into_string().ok()) else { return };
-    let address = match place.strip_prefix('@') {
-        Some(name) => SocketAddr::from_abstract_name(name),
-        None => SocketAddr::from_pathname(&place),
-    };
+    let Some(place) = env::var_os("NOTIFY_SOCKET") else { return };
     // Whoever does not listen any more has nothing to miss.
-    let _ = address.and_then(|address| UnixDatagram::unbound()?.send_to_addr(state.as_bytes(), &address));
+    let _ = address(&place).and_then(|address| UnixDatagram::unbound()?.send_to_addr(state.as_bytes(), &address));
+}
+
+fn address(place: &OsStr) -> io::Result<SocketAddr> {
+    match place.as_bytes().strip_prefix(b"@") {
+        Some(name) => SocketAddr::from_abstract_name(name),
+        None => SocketAddr::from_pathname(place),
+    }
 }
 
 /// From this on, systemd waits until it hears that the server is ready again.
@@ -36,4 +44,12 @@ pub fn pulse() -> Option<Duration> {
     let time: u64 = env::var("WATCHDOG_USEC").ok()?.parse().ok()?;
     let is_meant = env::var("WATCHDOG_PID").map_or(true, |number| number == std::process::id().to_string());
     (is_meant && time > 0).then(|| Duration::from_micros(time / 2))
+}
+
+#[test]
+fn notification_socket_names_need_not_be_utf8() {
+    let path = OsStr::from_bytes(b"/run/jetgate-\xff.sock");
+    assert_eq!(address(path).unwrap().as_pathname().unwrap().as_os_str(), path);
+    let name = OsStr::from_bytes(b"@jetgate-\xff");
+    assert_eq!(address(name).unwrap().as_abstract_name(), Some(&b"jetgate-\xff"[..]));
 }
