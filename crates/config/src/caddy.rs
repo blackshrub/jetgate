@@ -1,6 +1,6 @@
 //! Configurations of Caddy: their words, their blocks, and what they import.
 use crate::{
-    glob, load,
+    load,
     nginx::Translated,
     tree::{At, Ends, Fix, Line, Problem, Sources, Word},
 };
@@ -346,7 +346,7 @@ impl Reader<'_> {
             }
             return self.file(&path, name.at);
         }
-        let files = glob::find(&folder, &name.text);
+        let files = self.sources.find(&folder, &name.text);
         if files.is_empty() {
             self.said.notes.push(Problem::note(name.at, format!("no file matches {}, so nothing is imported here", name.text)));
         }

@@ -972,6 +972,13 @@ jetgate refuses to start if your configuration uses `trust` for every address, t
 for a system folder such as `/etc`, or stores a password file in the site folder. When reading another server's configuration, jetgate
 reports these settings in a note.
 
+### Files of the configuration
+
+Visitors never get the files that jetgate reads as its configuration, in any language and with all files that they include. jetgate answers
+404 for them, also when a symbolic link leads there, and leaves them out of lists of folders. This holds with `guard-files off` too. A
+[drive](drive.md) does not show them, writes nothing over them, and does not move or delete a folder that contains one. It also refuses new
+files where an `include` with `*` would read them.
+
 ## Symbolic links
 
 A file of a site can be a symbolic link to any other place on the machine. If several users can write to the folder of a site, one of them

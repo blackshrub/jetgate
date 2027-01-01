@@ -200,6 +200,7 @@ impl Reader<'_> {
             return Err(Problem::new(from.at, "these files include each other without end", fix));
         }
         if path.is_dir() {
+            ["*", ".*"].iter().for_each(|all| self.sources.seek(path, all));
             let paths = std::fs::read_dir(path).and_then(|entries| entries.map(|entry| entry.map(|entry| entry.path())).collect());
             let mut paths: Vec<PathBuf> =
                 paths.map_err(|why| crate::load::cannot_read(from.at, path, format!("{}: {why}", path.display())))?;
@@ -227,8 +228,10 @@ impl Reader<'_> {
     fn find(&self, name: &str) -> Vec<PathBuf> {
         let mut rest = name;
         loop {
-            let all =
-                |base: &PathBuf| glob::paths(base, rest).into_iter().filter(|path| path.is_file() || path.is_dir()).collect::<Vec<_>>();
+            let all = |base: &PathBuf| {
+                self.sources.seek(base, rest);
+                glob::paths(base, rest).into_iter().filter(|path| path.is_file() || path.is_dir()).collect::<Vec<_>>()
+            };
             let found = self.bases.iter().map(all).find(|found| !found.is_empty()).unwrap_or_default();
             match rest.trim_start_matches('/').split_once('/') {
                 Some((_, shorter)) if found.is_empty() && name.starts_with('/') => rest = shorter,

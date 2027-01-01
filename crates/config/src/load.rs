@@ -5523,7 +5523,7 @@ pub fn include(sources: &mut crate::tree::Sources, lines: Vec<Line>, base: &Path
             return Err(Problem::new(line.at(), "these files include each other without end", fix));
         }
         for word in &line.words[1..] {
-            let found = crate::glob::find(base, &word.text);
+            let found = sources.find(base, &word.text);
             if found.is_empty() && !word.text.contains('*') {
                 return Err(no_file(base, word));
             }

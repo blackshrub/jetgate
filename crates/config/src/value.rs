@@ -18,6 +18,8 @@ macro_rules! values {
         pub enum Value {
             $(#[doc = $about] $kind,)*
             Header(String),
+            /// Every line of a header, each one with a line feed behind it.
+            HeaderLines(String),
             Cookie(String),
             Field(String),
             /// A field of the form, or of the JSON document, that the visitor sends.
@@ -184,6 +186,7 @@ impl Value {
 /// Those that go on with a name or are a number, each with an example.
 pub const NAMED_VALUES: &[(&str, &str)] = &[
     ("header.user-agent", "A header of the request."),
+    ("header-lines.x-role", "Every line of a header of the request, each one with a line feed behind it. Nothing without the header."),
     (
         "cookie.session",
         "A cookie. Its name is written exactly as it is. With * at its end, as in {cookie.wordpress_logged_in_*}, any that begins so.",
@@ -213,8 +216,9 @@ pub fn value(name: &str, known: &dyn Fn(&str) -> Option<Value>) -> Option<Value>
     }
     let small = |rest: &str| rest.to_ascii_lowercase();
     type Make = fn(String) -> Value;
-    let starts: [(&str, Make); 9] = [
+    let starts: [(&str, Make); 10] = [
         ("header.", Value::Header),
+        ("header-lines.", Value::HeaderLines),
         ("cookie.", Value::Cookie),
         ("query.", Value::Field),
         ("form.", Value::Form),
@@ -338,7 +342,9 @@ impl Text {
     /// and `c`. A name may have more values than one behind it, a field of the query has more spellings than one, and a cookie or a header can
     /// be there with nothing in it.
     pub fn is_clear(&self) -> bool {
-        use Value::{Client, ClientNetwork, Cookie, Country, Field, Header, Host, Map, Method, Path, RawPath, Scheme, Site, Slot, Uri};
+        use Value::{
+            Client, ClientNetwork, Cookie, Country, Field, Header, HeaderLines, Host, Map, Method, Path, RawPath, Scheme, Site, Slot, Uri,
+        };
         self.0.iter().enumerate().all(|(at, piece)| {
             let Piece::Value(value) = piece else { return true };
             let next = self.0.get(at + 1);
@@ -348,7 +354,7 @@ impl Text {
                 None => false,
             };
             match value {
-                Map(_) | Slot(_) | Field(_) | Cookie(_) => false,
+                Map(_) | Slot(_) | Field(_) | Cookie(_) | HeaderLines(_) => false,
                 Header(name) => name == "host" && (begins_path || next.is_none()),
                 _ if next.is_none() => true,
                 // Only GET and HEAD have pages that are kept.
@@ -404,6 +410,7 @@ impl fmt::Display for Value {
         }
         match self {
             Self::Header(name) => write!(f, "{{header.{name}}}"),
+            Self::HeaderLines(name) => write!(f, "{{header-lines.{name}}}"),
             Self::Cookie(name) => write!(f, "{{cookie.{name}}}"),
             Self::Field(name) => write!(f, "{{query.{name}}}"),
             Self::Form(name) => write!(f, "{{form.{name}}}"),

@@ -754,8 +754,15 @@ pub fn holds(known: &mut Known, test: &Test) -> bool {
     match test {
         Test::Holds(text) => known.holds(text),
         Test::Is(one, others) => {
-            let one = known.filled(one);
-            others.iter().any(|other| one == known.filled(other))
+            let value = known.filled(one);
+            let is_one = |value: &[u8]| others.iter().any(|other| *value == *known.filled(other));
+            match one.0[..] {
+                // Each line of the header is asked by itself.
+                [Piece::Value(Value::HeaderLines(_))] => {
+                    value.split_inclusive(|sign| *sign == b'\n').any(|line| is_one(line.strip_suffix(b"\n").unwrap_or(line)))
+                }
+                _ => is_one(&value),
+            }
         }
         Test::Within(text, nets) => known.ip(text).is_some_and(|ip| nets.iter().any(|net| net.holds(ip))),
         Test::Matches(text, pattern) => {

@@ -1635,10 +1635,10 @@ impl<'s> Known<'s> {
             Value::Group(number) => self.groups.borrow().get(*number).is_some(),
             Value::Field(name) => self.field(name).is_some(),
             Value::Cookie(name) => self.cookie(name).is_some(),
-            Value::Header(name) if self.accepts_underscores(name) => {
+            Value::Header(name) | Value::HeaderLines(name) if self.accepts_underscores(name) => {
                 self.places.lines(&self.head).any(|line| http::value_of_either(line, name.as_bytes()).is_some())
             }
-            Value::Header(name) => self.header(name.as_bytes()).next().is_some(),
+            Value::Header(name) | Value::HeaderLines(name) => self.header(name.as_bytes()).next().is_some(),
             Value::Answer(name) => values(&self.answer_lines, name.as_bytes()).next().is_some(),
             Value::AppHeader(name) => values(&self.reply.lines, name.as_bytes()).next().is_some(),
             _ => false,
@@ -1656,6 +1656,21 @@ impl<'s> Known<'s> {
                 return join(all, between(name), out);
             }
             Value::Header(name) => return join(self.header(name.as_bytes()), between(name), out),
+            Value::HeaderLines(name) => {
+                let mut add = |line: &[u8]| {
+                    out.extend_from_slice(line);
+                    out.push(b'\n');
+                };
+                if name == "cookie" && signin::has_own(self.lines()) {
+                    self.header(b"cookie").map(signin::others).filter(|one| !one.is_empty()).for_each(|one| add(&one));
+                } else if self.accepts_underscores(name) {
+                    let all = self.places.lines(&self.head).filter_map(|line| http::value_of_either(line, name.as_bytes()));
+                    all.for_each(add);
+                } else {
+                    self.header(name.as_bytes()).for_each(add);
+                }
+                return;
+            }
             Value::Host => {
                 let name = self.header(b"host").next().map(host).filter(|name| !name.is_empty());
                 return match name {

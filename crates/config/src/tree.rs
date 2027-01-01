@@ -1,9 +1,9 @@
 //! The form of a configuration before anybody knows what it means: lines of words, and blocks of lines. Files of other servers are
 //! turned into the same form, so there is one place where a line gets its meaning.
-use crate::secret;
+use crate::{glob, secret};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fmt::{self, Write},
     fs, iter,
     path::{Path, PathBuf},
@@ -99,6 +99,8 @@ pub struct Sources {
     starts: RefCell<HashMap<u32, Vec<usize>>>,
     /// What somebody does without, although it decided who gets in.
     left_out: RefCell<Vec<Problem>>,
+    /// Where files were looked for. One that comes there later is read the next time.
+    sought: RefCell<BTreeSet<PathBuf>>,
 }
 
 /// Something that is wrong, or only worth knowing.
@@ -178,6 +180,20 @@ impl Sources {
 
     pub fn path(&self, file: u32) -> &Path {
         self.files.get(file as usize).map_or(Path::new(""), |(path, _)| path)
+    }
+
+    /// The files that a line names, perhaps with stars.
+    pub fn find(&self, base: &Path, pattern: &str) -> Vec<PathBuf> {
+        self.seek(base, pattern);
+        glob::find(base, pattern)
+    }
+
+    pub fn seek(&self, base: &Path, pattern: &str) {
+        self.sought.borrow_mut().extend(std::path::absolute(base.join(pattern)));
+    }
+
+    pub fn sought(&self) -> impl Iterator<Item = PathBuf> {
+        self.sought.borrow().clone().into_iter()
     }
 
     pub fn paths(&self) -> impl Iterator<Item = &Path> {

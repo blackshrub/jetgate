@@ -82,6 +82,7 @@ impl<'a> Reader<'_, 'a> {
         let part = self.part;
         let own = |name: &'static str| part.own.iter().filter(move |line| line.name() == name);
         let mut out: Vec<Answer> = part.last("monitor-uri").and_then(|line| self.monitor(line)).into_iter().collect();
+        out.extend(self.no_stats(part));
         for line in own("http-request").chain(own("redirect")) {
             if out.last().is_some_and(|answer| answer.tests.is_empty()) {
                 self.sites.note(line.at(), UNREACHED, &text(line));

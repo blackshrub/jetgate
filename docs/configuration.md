@@ -250,6 +250,7 @@ conditions, addresses and log formats, including inside quotation marks. Run `je
 | | `{method}`, `{scheme}`, `{protocol}`, `{https}`, `{http2}`, `{http3}` | For example `GET`, `https` and `HTTP/2.0`. The last three are `on`, `h2` and `h3`, or nothing |
 | | `{request}`, `{request.size}`, `{id}` | The first line of the request, its size in bytes, and its own number with 32 characters |
 | | `{header.user-agent}`, `{cookie.session}`, `{query.page}` | A header, a cookie and a field of the query by name |
+| | `{header-lines.x-role}` | Every line of this header in its order, with a line break after each one. An empty header gives one line break, a missing one gives nothing. `is guest` asks each line by itself, and so does the pattern `(?m)^guest$` |
 | | `{form.username}` | A field of a form or of a JSON document that the client sends. Only [a limit](access.md#attempts-on-one-account-from-many-addresses) can use it |
 | | `{1}` to `{9}` | What the round brackets of the last pattern have matched. `(?<year>[0-9]+)` names it `{year}` |
 | Visitor | `{client}`, `{client.port}`, `{client.network}` | The address, its port, and the address reduced to its network of 64 bits for IPv6 |

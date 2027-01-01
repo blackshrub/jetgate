@@ -135,8 +135,8 @@ pub fn notes(config: &Config, base: &Path, sources: &[PathBuf]) -> Vec<(At, Stri
 
 /// Whether visitors write this value with their request.
 fn is_theirs(value: &Value) -> bool {
-    use Value::{Cookie, Field, Group, Header, MarkedQuery, Path, Query, RawPath, Uri};
-    matches!(value, Header(_) | Cookie(_) | Field(_) | Query | MarkedQuery | Path | RawPath | Uri | Group(_))
+    use Value::{Cookie, Field, Group, Header, HeaderLines, MarkedQuery, Path, Query, RawPath, Uri};
+    matches!(value, Header(_) | HeaderLines(_) | Cookie(_) | Field(_) | Query | MarkedQuery | Path | RawPath | Uri | Group(_))
 }
 
 fn begins_with_theirs(text: &Text) -> bool {

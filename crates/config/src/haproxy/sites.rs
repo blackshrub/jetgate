@@ -391,6 +391,19 @@ impl<'a> Sites<'a> {
         if is_it("", lists::GONE) {
             return self.wrong(line.at(), format!("HAProxy itself has not read \"{name}\" since its version 2.1"), lists::NEWER);
         }
+        // The line of the reader, where a frontend can have it.
+        let said: Vec<_> = line.words.iter().skip(2).map(|word| &*word.text).collect();
+        if let ("tcp-request", ["reject", when @ ("if" | "unless"), "{", "src", nets @ .., "}"]) = (name, &said[..])
+            && !nets.contains(&"}")
+        {
+            let not = if *when == "unless" { "!" } else { "" };
+            let what = format!(
+                "Write it into each frontend that leads here: tcp-request connection reject if {not}{{ src {} }}. It counts there for all \
+                 backends of that frontend.",
+                nets.join(" ")
+            );
+            return self.not_read(line.at(), &whole, Some(&what));
+        }
         let what = lists::LATER.iter().find(|(of, names, _)| is_it(of, names));
         self.not_read(line.at(), &whole, what.map(|(.., what)| *what));
     }

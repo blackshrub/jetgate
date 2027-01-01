@@ -10,7 +10,7 @@ use super::{
 use crate::{
     load,
     nginx::word,
-    pattern::Pattern,
+    pattern::{Pattern, token, without},
     tree::{At, Line, Word, as_value},
 };
 use std::{fs, iter, mem, path::Path};
@@ -281,6 +281,93 @@ pub(super) fn is_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
 }
 
+/// Parameters and cookies are asked in the whole query and in the whole header, because HAProxy looks at every one of that name.
+struct Pairs {
+    value: &'static str,
+    /// The signs that end a value.
+    signs: &'static str,
+    /// A pattern for all that stands before the value, and one for its end.
+    before: String,
+    end: String,
+}
+
+impl Pairs {
+    fn of(fetch: &str, name: &str) -> Option<Self> {
+        let (value, signs, blank) = match fetch {
+            "url_param" | "urlp" => ("{query}", "&;?", ""),
+            "cook" | "req.cook" => ("{header.cookie}", ";,", "\\s*"),
+            _ => return None,
+        };
+        let before = format!("(^|[{signs}]){blank}{}{blank}={blank}", escape(name));
+        is_name(name).then(|| Self { value, signs, before, end: format!("{blank}([{signs}]|$)") })
+    }
+
+    /// A pattern for a text in this place of a value. Nothing if it would go beyond the value.
+    fn pattern(&self, how: &str, text: &str, any_case: bool) -> Option<String> {
+        let (signs, end) = (self.signs, &self.end);
+        if how == "reg" {
+            let (any_case, text) = text.strip_prefix("(?i)").map_or((any_case, text), |text| (true, text));
+            return Some(format!("{}({}{})", self.before, if any_case { "?i:" } else { "" }, self.within(text)?));
+        }
+        let parts = if how == "dir" { "/?" } else { "/?.:" };
+        let text = if matches!(how, "dir" | "dom") { text.trim_matches(|sign| parts.contains(sign)) } else { text };
+        if text.contains(|sign| signs.contains(sign)) {
+            return None;
+        }
+        let text = escape(text);
+        let rest = match how {
+            "str" => format!("{text}{end}"),
+            "beg" => text,
+            "end" => format!("[^{signs}]*{text}{end}"),
+            "sub" => format!("[^{signs}]*{text}"),
+            _ => format!("([^{signs}]*[{parts}])?{text}([{parts}]|{end})"),
+        };
+        Some(if any_case { format!("{}(?i:{rest})", self.before) } else { format!("{}{rest}", self.before) })
+    }
+
+    /// The same pattern, in which no sign stands for one that ends a value.
+    fn within(&self, text: &str) -> Option<String> {
+        let signs = self.signs;
+        let (mut out, mut rest, mut depth, mut is_start) = (String::new(), text, 0, true);
+        while let Some(sign) = rest.chars().next() {
+            if mem::take(&mut is_start) {
+                if let Some(more) = rest.strip_prefix('^') {
+                    rest = more;
+                    continue;
+                }
+                out += &format!("[^{signs}]*");
+            }
+            let (token, more) = rest.split_at(token(rest)?);
+            rest = more;
+            match sign {
+                '^' => return None,
+                '$' => out += &self.end,
+                '.' => out += &format!("[^{signs}]"),
+                '|' if depth == 0 => {
+                    out.push('|');
+                    is_start = true;
+                }
+                '[' | '\\' => {
+                    let one = Pattern::new(&format!("^{token}$"), false).ok()?;
+                    let is_beyond = signs.bytes().any(|sign| one.is_match(&[sign]));
+                    match without(token, signs) {
+                        _ if !is_beyond => out += token,
+                        Some(set) => out += &set,
+                        None if matches!(token, "\\S" | "\\D" | "\\W") => out += &format!("[^{}{signs}]", token.to_ascii_lowercase()),
+                        None => return None,
+                    }
+                }
+                _ if sign != '?' && signs.contains(sign) || rest.starts_with("?<=") || rest.starts_with("?<!") => return None,
+                _ => {
+                    depth += i32::from(sign == '(') - i32::from(sign == ')');
+                    out += token;
+                }
+            }
+        }
+        Some(out)
+    }
+}
+
 /// The value of ours that a fetch means.
 pub(super) fn ours(fetch: &str, name: &str) -> Option<String> {
     let is_name = is_name(name);
@@ -321,6 +408,8 @@ pub(super) struct Reader<'s, 'a> {
     pub login: Option<Line>,
     pub logins: Vec<Vec<Test>>,
     pub refused_with: Option<&'a str>,
+    /// What was asked about the path so far.
+    pub asked: Vec<Test>,
     /// Does a line so far change the path?
     pub is_moved: bool,
     /// Does the backend whose headers are read change the path above this line? They are made before that.
@@ -509,7 +598,9 @@ impl Reader<'_, '_> {
         let ways = ["_beg", "_end", "_sub", "_dir", "_dom", "_reg"];
         let way = ways.into_iter().find_map(|way| Some((fetch.strip_suffix(way)?, &way[1..])));
         let (fetch, mut how) = way.unwrap_or((fetch, "str"));
+        let pairs = Pairs::of(fetch, name);
         let value = match fetch {
+            _ if let Some(pairs) = &pairs => pairs.value.to_owned(),
             "always_false" | "always_true" | "method" | "src" | "ssl_fc" if name.is_empty() => String::new(),
             _ => match ours(fetch, name) {
                 Some(value) => value,
@@ -540,7 +631,13 @@ impl Reader<'_, '_> {
             None if fetch == "ssl_fc" => return alone("{scheme}", Asks::Is(vec!["https".to_owned()])),
             None if fetch == "always_true" => return Some(vec![Vec::new()]),
             // The value 0 is there as well, and a condition with the value alone would not hold for it.
-            _ if how == "found" => return alone(value, Asks::Fits(vec![".".to_owned()], false)),
+            _ if how == "found" => {
+                if let Some(name) = value.strip_prefix("{header.").filter(|_| pairs.is_none()) {
+                    return alone(format!("{{header-lines.{name}"), Asks::Anything);
+                }
+                let there = pairs.map_or_else(|| ".".to_owned(), |pairs| pairs.before);
+                return alone(value, Asks::Fits(vec![there], false));
+            }
             // Nothing is in an empty file.
             None if is_yes_or_no || has_file => return Some(Groups::new()),
             None => return self.wrong(what.at, format!("\"{}\" needs a value", what.text), "Write it behind it, such as path_beg /api"),
@@ -559,8 +656,23 @@ impl Reader<'_, '_> {
             _ => {}
         }
         let is_list = value.starts_with("{header.") && value != "{header.host}";
-        let patterns = texts.iter().map(|text| pattern(how, text, is_list)).collect();
-        alone(value, Asks::Fits(patterns, any_case))
+        let Some(pairs) = pairs else {
+            let asks = Asks::Fits(texts.iter().map(|text| pattern(how, text, is_list)).collect(), any_case);
+            let test = Test::new(value, asks);
+            if test.value == "{path.raw}" && !self.asked.contains(&test) {
+                self.asked.push(test.clone());
+            }
+            return Some(vec![vec![test]]);
+        };
+        let Some(patterns) = texts.iter().map(|text| pairs.pattern(how, text, any_case)).collect() else {
+            let signs = pairs.signs.chars().map(String::from).collect::<Vec<_>>().join(" and ");
+            let text = format!("a value of \"{fetch}({name})\" ends at {signs}, and this condition goes beyond one value");
+            let fix = format!(
+                "Ask for what stands in one value, such as {{ {fetch}({name}) guest }} or {{ {fetch}({name}) -m reg ^[a-z0-9]+$ }}"
+            );
+            return self.wrong(what.at, text, &fix);
+        };
+        alone(value, Asks::Fits(patterns, false))
     }
 
     /// The values in a file, one in each line.
@@ -584,6 +696,30 @@ impl Reader<'_, '_> {
             return self.wrong(at, text, "Take \"except\" out of \"option forwardfor\", or \"accept-proxy\" out of \"bind\".");
         }
         self.address
+    }
+
+    /// The page with the statistics of HAProxy. jetgate has none, and the application must get neither its address nor its password.
+    pub fn no_stats(&self, part: &Part<'_>) -> Option<Answer> {
+        let second = |line: &Line| line.words.get(1).is_some_and(|word| word.text == "uri");
+        let from = part.last("stats")?.words.first()?;
+        let uri = part.lines().filter(|line| line.name() == "stats" && second(line)).last().and_then(|line| line.words.get(2));
+        let uri = uri.map_or("/haproxy?stats", |word| &*word.text);
+        let tests = vec![Test::new("{uri}", Asks::Fits(vec![pattern("beg", uri, false)], false))];
+        Some(Answer { tests, line: Line { words: ["respond", "404"].map(|text| word(from, text)).to_vec(), ..Line::default() } })
+    }
+
+    /// A change of the path starts from the cleaned one, so that /a/./b is /a/b there. If one of these questions has another
+    /// answer then, the request ends here. Otherwise it would pass a check that the new path should not pass.
+    pub fn guard(from: &Word, asked: &[Test]) -> Option<Line> {
+        let line = |words: &[&str]| Line { words: words.iter().map(|text| word(from, *text)).collect(), ..Line::default() };
+        let mut lines = vec![line(&["set", "{path-sent}", "{path.raw}"]), line(&["rewrite", "^", "{path}", "go-on"])];
+        for (test, is_not) in asked.iter().flat_map(|test| [(test, true), (test, false)]) {
+            let sent = Test { is_not, value: "{path-sent}".to_owned(), asks: test.asks.clone() };
+            let cleaned = Test { is_not: !is_not, ..test.clone() };
+            lines.extend(under(from, &[sent, cleaned], vec![line(&["respond", "400"])]));
+        }
+        let may_differ = Test::new("{path.raw}", Asks::Fits(vec!["%|/[/.]".to_owned()], false));
+        under(from, &[may_differ], lines).pop().filter(|_| !asked.is_empty())
     }
 
     /// monitor-uri matches the whole request target, including any query.
@@ -686,6 +822,7 @@ impl<'a> Sites<'a> {
             login: None,
             logins: Vec::new(),
             refused_with: None,
+            asked: Vec::new(),
             is_moved: false,
             is_late: false,
         }

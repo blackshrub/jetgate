@@ -3,6 +3,7 @@ use super::{Sites, has_placeholder};
 use crate::{
     haproxy::conditions::escape,
     nginx::word,
+    pattern::{Pattern, token, without},
     tree::{At, Line, Word, as_value},
 };
 
@@ -283,18 +284,99 @@ fn either(value: &str, texts: Vec<String>, patterns: &[String]) -> Asks {
     out
 }
 
-/// The forms for a header: `a`, `a*`, `*a`, `*a*`, and `*` for any value.
-fn header(value: &str, texts: Vec<String>) -> Asks {
-    if texts.iter().any(|text| text == "*") {
-        return Ask::yes(What::Has(value.to_owned()));
+/// The forms for a header: `a`, `a*`, `*a`, `*a*`, and `*` for any value. Each line of a repeated header is asked by itself.
+fn header(name: &str, texts: Vec<String>) -> Asks {
+    let lines = format!("{{header-lines.{name}}}");
+    if texts.iter().any(|text| text == "*" || text == "**") {
+        return Ask::yes(What::Has(lines));
     }
-    let (open, texts): (Vec<_>, Vec<_>) = texts.into_iter().partition(|text| text.starts_with('*') || text.ends_with('*'));
+    let is_open = |text: &String| text.starts_with('*') || text.ends_with('*') || !has_placeholder(text);
+    let (open, filled): (Vec<_>, Vec<_>) = texts.into_iter().partition(is_open);
     let pattern = |text: &String| {
+        if text.is_empty() {
+            return "^\\n".to_owned();
+        }
         let (start, rest) = text.strip_prefix('*').map_or(("^", &**text), |rest| ("", rest));
         let (end, rest) = rest.strip_suffix('*').map_or(("$", rest), |rest| ("", rest));
         format!("{start}{}{end}", escape(rest))
     };
-    either(value, texts, &open.iter().map(pattern).collect::<Vec<_>>())
+    let mut out = either(&lines, filled, &[]);
+    if !open.is_empty() {
+        let has_ends = open.iter().any(|text| !(text.starts_with('*') && text.ends_with('*')));
+        let patterns = open.iter().map(pattern).collect::<Vec<_>>().join("|");
+        out.extend(Ask::fits(&lines, format!("{}{patterns}", if has_ends { "(?m)" } else { "" })));
+    }
+    out
+}
+
+/// The bytes that fit this pattern, without the line feed, as a set.
+fn bytes_of_line(one: &Pattern) -> String {
+    let mut bytes = (0..=u8::MAX).filter(|byte| *byte != b'\n' && one.is_match(&[*byte])).peekable();
+    let mut out = String::new();
+    while let Some(first) = bytes.next() {
+        let mut last = first;
+        while let Some(next) = bytes.next_if(|next| *next == last + 1) {
+            last = next;
+        }
+        out += &if first == last { format!("\\x{first:02x}") } else { format!("\\x{first:02x}-\\x{last:02x}") };
+    }
+    if out.is_empty() { "[^\\x00-\\xff]".to_owned() } else { format!("[{out}]") }
+}
+
+/// A pattern for each line of a header by itself. No sign of it stands for the end of a line, where the next one begins.
+fn within_line(pattern: &str) -> String {
+    let (mut out, mut rest, mut has_ends) = (String::new(), pattern, false);
+    while let Some(length) = token(rest) {
+        let (token, more) = rest.split_at(length);
+        rest = more;
+        let one = || Pattern::new(&format!("^(?:{token})$"), false).ok().filter(|one| one.is_match(b"\n"));
+        match token {
+            "^" | "\\A" | "$" | "\\z" => {
+                out.push(if matches!(token, "^" | "\\A") { '^' } else { '$' });
+                has_ends = true;
+            }
+            "." => out += "[^\\n]",
+            _ if token.starts_with(['[', '\\'])
+                && let Some(one) = one() =>
+            {
+                out += &without(token, "\\n").unwrap_or_else(|| bytes_of_line(&one));
+            }
+            _ => out += token,
+        }
+    }
+    out += rest;
+    let start = if has_ends { "(?m)" } else { "" };
+    // What fits nothing would also fit behind the last line, and without the header.
+    if Pattern::new(pattern, false).is_ok_and(|all| all.is_match(b"")) {
+        return format!("{start}(?:{out})[^\\n]*\\n");
+    }
+    format!("{start}{out}")
+}
+
+/// Letters, digits and `-._~` of a query, each also as the `%61` that Caddy decodes before it compares.
+fn encoded(text: &str) -> String {
+    let digit = |sign: char| if sign.is_ascii_digit() { sign.to_string() } else { format!("[{sign}{}]", sign.to_ascii_uppercase()) };
+    let both = |sign: char| {
+        let code: String = format!("{:02x}", u32::from(sign)).chars().map(digit).collect();
+        format!("(?:{}|%{code})", escape(&sign.to_string()))
+    };
+    text.chars().map(both).collect()
+}
+
+/// Whether the query has a field with one of these values. Every field of the name counts, and the star stands for any value.
+fn field(name: &str, texts: Vec<String>) -> Asks {
+    let start = format!("(?:^|&){}", encoded(name));
+    if texts.iter().any(|text| text == "*") {
+        return Ask::fits("{query}", format!("{start}(?:[=&]|$)"));
+    }
+    let (filled, texts): (Vec<_>, Vec<_>) = texts.into_iter().partition(|text| has_placeholder(text));
+    let mut out = either(&format!("{{query.{name}}}"), filled, &[]);
+    if !texts.is_empty() {
+        let one = |text: &String| if text.is_empty() { "=?".to_owned() } else { format!("={}", encoded(text)) };
+        let all = texts.iter().map(one).collect::<Vec<_>>().join("|");
+        out.extend(Ask::fits("{query}", format!("{start}(?:{all})(?:&|$)")));
+    }
+    out
 }
 
 /// Puts a value to the others of the same field.
@@ -487,21 +569,19 @@ impl Sites<'_> {
                 for text in self.values(&words)? {
                     match text.split_once('=') {
                         None if text.is_empty() => out = both(&out, &opposite(&Ask::yes(What::Has("{query}".to_owned())))),
-                        Some((field, value)) if is_name(field) => gather(&mut fields, format!("{{query.{field}}}"), value.to_owned()),
+                        Some((field, value)) if is_name(field) => gather(&mut fields, field.to_owned(), value.to_owned()),
                         _ => return self.odd(line),
                     }
                 }
-                for (field, texts) in fields {
-                    // Other signs look different in an address, and `{query.name}` is what stands there.
+                for (name, texts) in fields {
+                    // Other signs have more than one form in an address.
                     let is_plain = |text: &String| text.bytes().all(|sign| sign.is_ascii_alphanumeric() || b"-._~".contains(&sign));
                     if let Some(text) = texts.iter().find(|text| *text != "*" && !has_placeholder(text) && !is_plain(text)) {
                         let text = format!("jetgate compares the query as it is sent, and \"{text}\" looks different there");
                         self.wrong(line.at(), text, "Compare with letters, digits and the signs -._~ only, or let the application do it");
                         return None;
                     }
-                    // A page with the number 0 is one as well, so this does not ask for the value alone.
-                    let is_any = texts.iter().any(|text| text == "*");
-                    out = both(&out, &if is_any { Ask::fits(&field, ".".to_owned()) } else { either(&field, texts, &[]) });
+                    out = both(&out, &field(&name, texts));
                 }
                 out
             }
@@ -555,13 +635,13 @@ impl Sites<'_> {
 
     fn headers(&mut self, lines: &[&Line]) -> Option<Asks> {
         let (mut out, mut fields) = (always(), Vec::new());
-        let own = |field: &str| format!("{{header.{}}}", field.to_lowercase());
+        let lines_of = |field: &str| format!("{{header-lines.{}}}", field.to_lowercase());
         for line in lines {
             match &line.words[1..] {
                 [field] if field.text.strip_prefix('!').is_some_and(is_name) => {
-                    out = both(&out, &opposite(&Ask::yes(What::Has(own(&field.text[1..])))));
+                    out = both(&out, &opposite(&Ask::yes(What::Has(lines_of(&field.text[1..])))));
                 }
-                [field, value] if is_name(&field.text) => gather(&mut fields, own(&field.text), value),
+                [field, value] if is_name(&field.text) => gather(&mut fields, field.text.to_lowercase(), value),
                 _ => return self.odd(line),
             }
         }
@@ -579,7 +659,7 @@ impl Sites<'_> {
                 words if line.name() == "path_regexp" => ("{path}".to_owned(), words.iter().collect::<Vec<_>>()),
                 [field, pattern] | [_, field, pattern] if is_name(&field.text) => {
                     let name = (line.words.len() == 4).then(|| &line.words[1]);
-                    (format!("{{header.{}}}", field.text.to_lowercase()), name.into_iter().chain([pattern]).collect())
+                    (format!("{{header-lines.{}}}", field.text.to_lowercase()), name.into_iter().chain([pattern]).collect())
                 }
                 _ => return self.odd(line),
             };
@@ -588,8 +668,9 @@ impl Sites<'_> {
                 [name, pattern] => (name.text.clone(), pattern),
                 _ => return self.odd(line),
             };
-            let what = What::Fits { value, pattern: pattern.text.clone(), any_case: false, has_groups: true };
-            out.asks = both(&out.asks, &Ask::yes(what));
+            let each = if line.name() == "path_regexp" { pattern.text.clone() } else { within_line(&pattern.text) };
+            let asks = |pattern| Ask::yes(What::Fits { value: value.clone(), pattern, any_case: false, has_groups: true });
+            out.asks = both(&out.asks, &asks(each));
             out.groups = vec![name, String::new()];
         }
         Some(out)

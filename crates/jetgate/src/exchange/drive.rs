@@ -178,6 +178,8 @@ fn work(known: &Known, drive: &Drive, method: Method, judged: Option<Judged>) ->
     };
     Ok(Work {
         reach: Reach::of(known).ok_or(500)?,
+        own: crate::files::Origins::of(&known.setup.config().read),
+        sought: known.setup.config().sought.clone(),
         settings: area.settings.clone(),
         drive: *drive,
         here: Place { path: known.path().to_vec(), on_disk: Work::on_disk(&top, folder.skip, known.path()).ok_or(404)? },

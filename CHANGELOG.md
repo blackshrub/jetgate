@@ -488,6 +488,11 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   A site of a Caddyfile that jetgate cannot serve stays with Caddy, and the others move without it.
 - If another program obtained one certificate for each name of a site, each name keeps its own until jetgate has one for all of them. Visitors
   with HTTP/3 get the right one too.
+- Matchers of a [Caddyfile](docs/switching.md#caddy) compare as Caddy does when a request repeats a header, repeats a query field or encodes
+  its letters. `query NAME=*` also matches a field without a value, and `header NAME *` an empty header. For `hide` in `file_server` and
+  `client_auth` in `tls`, `jetgate check` now shows the lines that do the same.
+- Visitors [never get the files of the configuration](docs/access.md#files-of-the-configuration), such as a Caddyfile in the folder of its site. Drives do not
+  change them and take no new file where an `include` with `*` would read it. After `jetgate convert`, the files of before stay closed as well.
 - Text files from the folders of a Caddyfile are sent with `charset=utf-8`, as Caddy does. Without it, a page that does not name its
   encoding could show wrong characters.
 - Each site now has its own configuration file. Previously, `jetgate setup FILE` wrote one file for all sites.
@@ -846,6 +851,14 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   An exact folder handler tries the files in `try_files` before the index.
 - Imports from [HAProxy](docs/switching.md#haproxy) expand `[*]` into separate arguments and recognise a section immediately
   followed by a comment.
+- Conditions of [HAProxy](docs/switching.md#haproxy) with `url_param` and `cook` look at every value of that name in a request, and
+  `url_param(debug) -m found` also holds for `?debug=`, and `hdr(NAME) -m found` for an empty header.
+- [`{header-lines.NAME}`](docs/configuration.md#values) gives every line of a header by itself. `is` and patterns can tell a
+  repeated header from one line with a comma, and an empty header from a missing one.
+- A path that reads differently once it is cleaned, such as `/app/./admin`, gets the status 400 when a condition of HAProxy above
+  `replace-path` or `set-path` has another answer for the cleaned path.
+- The address of the statistics page of HAProxy answers 404 and no longer reaches the application. For `tcp-request content reject`
+  in a backend, `jetgate check` offers the same condition as a line for the frontend.
 - Imports from Caddy preserve upload and buffer limits in bytes. Configuration history shows when a link points to a different file with
   identical contents.
 - Certificate renewal checks calendar dates and time zone offsets. Request duration totals in metrics and `jetgate top` stay accurate on

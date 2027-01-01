@@ -1100,7 +1100,7 @@ impl Setup {
         if !self.is_tidied.get() && here().ring() >= 0 {
             self.tidy();
         }
-        self.files.look(path, rule, is_drive, &self.live.shelf)
+        self.files.look(path, rule, is_drive, &self.live.shelf, &self.live.config.read)
     }
 
     /// A store of pages, and those of them that this worker holds.

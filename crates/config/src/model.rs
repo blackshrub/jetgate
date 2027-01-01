@@ -25,6 +25,10 @@ pub struct Config {
     pub relative: Vec<(At, String)>,
     /// The files with keys, passwords and other secrets, as the configuration names them.
     pub secrets: Vec<PathBuf>,
+    /// The files that it was read from, with their full paths. No visitor gets them.
+    pub read: std::sync::Arc<[PathBuf]>,
+    /// Where the files of `include` and the like were looked for, with stars.
+    pub sought: std::sync::Arc<[PathBuf]>,
     /// The claims that a text of this configuration names as `{login.NAME}`. A session has to keep them.
     pub login_claims: Vec<String>,
     /// Who the server becomes once it has opened its ports.

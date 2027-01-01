@@ -360,6 +360,12 @@ directly, as in `defaults#common`.
 - **Same server for a visitor:** `stick on src` becomes `pick by {client}`. jetgate selects a server by client address without a table.
 - **Choice of a server:** `use-server` becomes an `if` with a separate group. The selected server comes first and the others use
   `backup`. If the selected server is down, the other servers take over.
+- **Parameters and cookies:** a condition with `url_param` or `cook` looks at every value of that name, also when a request has the name
+  twice. `-m found` also holds for a header, a parameter or a cookie without a value.
+- **Changes to the path:** jetgate cleans a path before it changes it, so `/app/./x` becomes `/app/x`. If a condition above
+  `replace-path` has another answer for the cleaned path, the visitor gets the status 400.
+- **Statistics page:** jetgate has no such page. The address in `stats uri`, or `/haproxy?stats` without that line, answers 404 and does not
+  reach the application.
 - **Changes to a response:** jetgate reports `http-response set-status` and `http-response deny` as errors. The application must send
   the required status code.
 - **Runtime socket:** `jetgate pause`, `jetgate resume` and `jetgate apps` take the place of `set server` and `show stat`.
@@ -404,6 +410,16 @@ A relative path starts in the folder of the file that names it. For example, in 
   `handle_path` and `uri strip_prefix`, `%2F` in an address reaches the application as a slash, and capitals count in the prefix.
 - **Upper and lower case:** Caddy treats `/Admin` and `/admin` as the same path. jetgate preserves this behavior on paths that require
   a login so changing the case cannot bypass it. Other paths match the case you specify. A note lists those paths.
+- **Headers in a matcher:** if a request repeats a header, `header` and `header_regexp` look at each of its lines, as Caddy does.
+  `header X-Role *` also matches an empty header.
+- **Query fields in a matcher:** `query role=guest` also matches `?role=%67uest`, and every field named `role` counts. `query role=*` matches
+  a field without a value too. With a value to fill in, as in `query shop={host}`, only the first field counts, as it was sent.
+- **Client certificates:** jetgate does not read `client_auth` in `tls`. Write such a site in the language of jetgate, with
+  [`client-certificates`](certificates.md#client-certificates). Without one of the two lines, everybody gets in without a certificate.
+- **Hidden files:** jetgate does not read `hide` in `file_server`. `jetgate check` shows two lines of Caddy that answer 404 for the same files.
+- **The Caddyfile itself:** visitors get 404 for it and for the files that it imports, as with Caddy. `jetgate convert` writes a block for
+  each of them that lies in the folder of a site, so they stay closed under the new file. It writes none for a symbolic link to them or
+  for a name with special characters. Move the old files out of the folder when you no longer need them.
 - **Values that are read:** `{host}`, `{uri}`, `{path}`, `{query}`, `{?query}`, `{method}`, `{scheme}`, `{orig_uri}`, `{remote_host}`,
   `{remote_port}`, `{client_ip}`, `{system.hostname}`, headers, cookies, and the names of `vars` and `map`.
   The name of a cookie has to be written with the same capital letters as in the browser.

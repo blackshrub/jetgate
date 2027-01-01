@@ -91,12 +91,16 @@ impl<'s, 'a> Reader<'s, 'a> {
             return;
         };
         let Some(new) = self.new_path(line, words) else { return };
+        let asked = self.asked.clone();
         match self.when(condition, &words[1].text) {
             Some(Some(tests)) => {
+                let mut lines = Vec::new();
                 if count == 4 || has_path(&new[1].text) {
                     self.sites.note(line.at(), SLASH, &text(line));
+                    lines.extend(Self::guard(&words[0], &asked));
                 }
-                self.sets.extend(under(&words[0], &tests, vec![make(line, "rewrite", new)]));
+                lines.push(make(line, "rewrite", new));
+                self.sets.extend(under(&words[0], &tests, lines));
                 self.forget();
                 self.is_moved = true;
             }
@@ -163,6 +167,10 @@ impl<'s, 'a> Reader<'s, 'a> {
             let (known, sets) = (mem::take(&mut self.known), mem::take(&mut self.sets));
             self.part = to;
             if !ptr::eq(to, part) {
+                if let Some(answer) = self.no_stats(to) {
+                    let from = answer.line.words[0].clone();
+                    self.sets.extend(under(&from, &answer.tests, vec![answer.line]));
+                }
                 to.own.iter().filter(|line| is_move(line)).for_each(|line| self.move_on(line));
             }
             let picks = self.picks();

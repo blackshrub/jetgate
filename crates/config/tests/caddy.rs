@@ -5,7 +5,7 @@ use common::{place, there_and_back};
 use config::{
     caddy::sites::LATER,
     report::{Checked, Kind, check, check_text},
-    tree::write,
+    tree::{Fix, write},
 };
 use std::{fs, path::PathBuf};
 
@@ -871,30 +871,39 @@ fn a_matcher_becomes_a_condition() {
         ("protocol grpc", "{header.content-type} ~ ^application/grpc"),
         ("remote_ip 10.0.0.0/8 private_ranges", "{peer} is 10.0.0.0/8 private 127.0.0.0/8 ::1"),
         ("client_ip 192.0.2.7", "{client} is 192.0.2.7"),
-        ("header X-Kind a", "{header.x-kind} is a"),
-        ("header X-Kind {host}", "{header.x-kind} is {host}"),
-        ("header X-Kind a.b*", "{header.x-kind} ~ ^a\\.b"),
-        ("header X-Kind *a", "{header.x-kind} ~ a$"),
-        ("header X-Kind *", "{header.x-kind}"),
-        ("header !X-Kind", "not {header.x-kind}"),
+        ("header X-Kind a", "{header-lines.x-kind} ~ (?m)^a$"),
+        ("header Accept a", "{header-lines.accept} ~ (?m)^a$"),
+        ("header X-Kind \"\"", "{header-lines.x-kind} ~ (?m)^\\n"),
+        ("header X-Kind {host}", "{header-lines.x-kind} is {host}"),
+        ("header X-Kind a.b*", "{header-lines.x-kind} ~ (?m)^a\\.b"),
+        ("header X-Kind *a", "{header-lines.x-kind} ~ (?m)a$"),
+        ("header X-Kind *", "{header-lines.x-kind}"),
+        ("header !X-Kind", "not {header-lines.x-kind}"),
         (
             "{\n\theader X-Kind a\n\theader X-Kind *b*\n\theader X-One 1\n}",
-            "{header.x-kind} is a and {header.x-one} is 1 or {header.x-kind} ~ b and {header.x-one} is 1",
+            "{header-lines.x-kind} ~ (?m)^a$|b and {header-lines.x-one} ~ (?m)^1$",
         ),
-        ("query a=1 a=2 b=*", "{query.a} is 1 2 and {query.b} ~ ."),
+        ("query a=1 a=2 k=*", "{query} ~ (?:^|&)(?:a|%61)(?:=(?:1|%31)|=(?:2|%32))(?:&|$) and {query} ~ (?:^|&)(?:k|%6[bB])(?:[=&]|$)"),
+        ("query a=", "{query} ~ (?:^|&)(?:a|%61)(?:=?)(?:&|$)"),
+        ("query a={host}", "{query.a} is {host}"),
         ("query \"\"", "not {query}"),
-        ("header_regexp X-Kind ^a+$", "{header.x-kind} ~ ^a+$"),
+        ("header_regexp X-Kind ^a+$", "{header-lines.x-kind} ~ (?m)^a+$"),
+        ("header_regexp X-Kind [^$]\\$|\\Ab\\z", "{header-lines.x-kind} ~ (?m)[^\\n$]\\$|^b$"),
+        ("header_regexp X-Kind ^(a)", "{header-lines.x-kind} ~ (?m)^(a)"),
+        ("header_regexp X-Kind a.*", "{header-lines.x-kind} ~ a[^\\n]*"),
+        ("header_regexp X-Kind .*", "{header-lines.x-kind} ~ (?:[^\\n]*)[^\\n]*\\n"),
+        ("header_regexp X-Kind [^,]\\s[^-a]\\S", "{header-lines.x-kind} ~ [^\\n,][\\x09\\x0b-\\x0d\\x20][^\\n\\-a]\\S"),
         ("path_regexp ^/[a-z]{2}/old$", "{path} ~ ^/[a-z]{2}/old$"),
         ("not method GET", "{method} is not GET"),
-        ("not {\n\tmethod GET\n\theader X-Kind a\n}", "{method} is not GET or {header.x-kind} is not a"),
-        ("{\n\tnot method GET\n\tnot header X-Kind a*\n}", "{method} is not GET and {header.x-kind} !~ ^a"),
+        ("not {\n\tmethod GET\n\theader X-Kind a\n}", "{method} is not GET or {header-lines.x-kind} !~ (?m)^a$"),
+        ("{\n\tnot method GET\n\tnot header X-Kind a*\n}", "{method} is not GET and {header-lines.x-kind} !~ (?m)^a"),
         ("not {\n\tpath /a/* *.css\n\tmethod GET\n}", "{path} !~* ^/a/|\\.css$ or {method} is not GET"),
         ("file /down.html", "file /var/www/down.html"),
         ("file", "file /var/www{path} or {path} ~ /$ and folder /var/www{path}"),
         ("file {\n\ttry_files {path}.html {path}/\n\troot /srv\n}", "file /srv{path}.html or folder /srv{path}"),
         ("`{method} == \"POST\" && !path('/a/*')`", "{method} is POST and {path} !~* ^/a/"),
         ("expression {host} in ['a.org', 'b.org'] || {path}.startsWith(\"/a\")", "{host} is a.org b.org or {path} ~ ^/a"),
-        ("expression `!({method} != 'GET' || header({'X-Kind': '*a*'}))`", "{method} is GET and {header.x-kind} !~ a"),
+        ("expression `!({method} != 'GET' || header({'X-Kind': '*a*'}))`", "{method} is GET and {header-lines.x-kind} !~ a"),
         ("expression `{path}.matches(r'\\.php$')`", "{path} ~ \\.php$"),
     ];
     let mut others = Vec::new();
@@ -914,7 +923,7 @@ fn a_matcher_decides_who_answers() {
         (
             "two",
             "@b header X-B *\nrespond @a 201\nrespond @b 202\nrespond 204",
-            "if {method} is POST { respond 201 } else if {header.x-b} { respond 202 } else { respond 204 }",
+            "if {method} is POST { respond 201 } else if {header-lines.x-b} { respond 202 } else { respond 204 }",
         ),
         (
             "path",
@@ -966,7 +975,7 @@ fn a_matcher_decides_who_answers() {
         (
             "rewrite",
             "@phone header User-Agent *Mobile*\nrewrite @phone /m.html\nrespond /m.html 201\nrespond 204",
-            "~ ^/ { if {header.user-agent} ~ Mobile { rewrite ^ /m.html } else { respond 204 } } /m.html { respond 201 }",
+            "~ ^/ { if {header-lines.user-agent} ~ Mobile { rewrite ^ /m.html } else { respond 204 } } /m.html { respond 201 }",
         ),
         (
             "files",
@@ -1010,8 +1019,46 @@ fn a_matcher_decides_who_answers() {
         "websocket",
         "@ws {\n\theader Connection *Upgrade*\n\theader Upgrade websocket\n}\nreverse_proxy @ws :3001\nreverse_proxy :3000",
     );
-    assert!(all.contains("if {header.connection} ~ Upgrade and {header.upgrade} is websocket { app 127.0.0.1:3001"), "{all}");
+    assert!(
+        all.contains("if {header-lines.connection} ~ Upgrade and {header-lines.upgrade} ~ (?m)^websocket$ { app 127.0.0.1:3001"),
+        "{all}"
+    );
     assert!(all.contains("else { app 127.0.0.1:3000"), "{all}");
+}
+
+#[test]
+fn a_line_that_hides_files_has_another_one_in_its_place() {
+    let site = |lines: &str| format!(":8080 {{\n\troot * /srv\n{lines}}}\n");
+    let fix = |name: &str, hide: &str| {
+        let (_, checked) = folder(name, &[("Caddyfile", &site(&format!("\tfile_server {{\n\t\thide {hide}\n\t}}\n")))]);
+        let [problem] = &checked.problems[..] else { panic!("{:#?}", checked.problems) };
+        let Fix::Do(fix) = &problem.fix else { panic!("{problem:#?}") };
+        assert!(fix.starts_with("Do not only take it out: visitors could then open these files."), "{fix}");
+        fix.split('"').skip(1).step_by(2).map(|line| format!("\t{line}\n")).collect::<String>()
+    };
+    let lines = fix("hide-names", ".git *.secret");
+    assert_eq!(lines, "\t@hidden path_regexp (^|/)(\\.git|[^/]*\\.secret)(/|$)\n\trespond @hidden 404\n");
+    for (number, lines) in [lines, fix("hide-paths", "/var/www/private")].iter().enumerate() {
+        let all = sites(&format!("hide-{number}"), &site(&format!("{lines}\tfile_server\n")));
+        assert!(all.contains("respond 404"), "{all}");
+    }
+}
+
+#[test]
+fn a_line_that_asks_for_certificates_has_another_one_in_its_place() {
+    let tls = "tls {\n\t\tclient_auth {\n\t\t\tmode require_and_verify\n\t\t\ttrusted_ca_cert_file /etc/ca.pem\n\t\t}\n\t}";
+    let (_, checked) = folder("client-auth", &[("Caddyfile", &format!("example.com {{\n\t{tls}\n\trespond 204\n}}\n"))]);
+    let [problem] = &checked.problems[..] else { panic!("{:#?}", checked.problems) };
+    let Fix::Do(fix) = &problem.fix else { panic!("{problem:#?}") };
+    assert!(fix.contains("everybody would then get in") && fix.ends_with("with the line client-certificates /etc/ca.pem"), "{fix}");
+}
+
+#[test]
+fn what_the_brackets_find_in_a_header_can_be_used() {
+    let all = sites("header-groups", ":8080 {\n\t@b header_regexp X-B ^(.*)$\n\tredir @b /{re.b.1}\n\trespond 204\n}\n");
+    assert!(all.contains("/{1}"), "{all}");
+    let last = sites("header-last", ":8080 {\n\t@b header_regexp X-B \"([^, ]+)$\"\n\tredir @b /{re.b.1}\n\trespond 204\n}\n");
+    assert!(last.contains("/{1}"), "{last}");
 }
 
 #[test]
@@ -1208,7 +1255,7 @@ fn names_have_values() {
         ),
         (
             "@old header X-Old yes\nvars @old x 1\nvars x 2\nheader X-A {vars.x}\nrespond ok",
-            format!("set {{x}} 2 header X-A {{x}} if {{header.x-old}} is yes {{ set {{x}} 1 }} {end}"),
+            format!("set {{x}} 2 header X-A {{x}} if {{header-lines.x-old}} ~ (?m)^yes$ {{ set {{x}} 1 }} {end}"),
         ),
         (
             "handle /a/* {\nheader X-A \"a{vars.x}\"\nrespond ok\n}\nhandle {\nvars x 1\nheader X-A \"b{vars.x}\"\nrespond ok\n}",

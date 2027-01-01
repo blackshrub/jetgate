@@ -17,7 +17,7 @@ use compress::{Coding, Codings};
 use config::model::Links;
 use std::{
     cell::{Cell, OnceCell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     fs::{self, Metadata},
     io::{self, ErrorKind, Read, Write},
@@ -26,7 +26,7 @@ use std::{
         ffi::{OsStrExt, OsStringExt},
         fs::{FileExt, MetadataExt, OpenOptionsExt},
     },
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex, PoisonError, Weak},
 };
@@ -304,34 +304,74 @@ fn known(path: &[u8], about: &Metadata, opened: Option<fs::File>, old: Option<&R
     File::new(file, shelf).map(Rc::new)
 }
 
+/// The files that the configuration comes from, by their numbers on the disk: another path or a link leads to the same number.
+#[derive(Default)]
+pub struct Origins {
+    read: Arc<[PathBuf]>,
+    numbers: HashSet<(u64, u64)>,
+}
+
+impl Origins {
+    pub fn of(read: &Arc<[PathBuf]>) -> Self {
+        // Who changes a link changes what is read as well.
+        let about = read.iter().flat_map(|path| [fs::metadata(path), fs::symlink_metadata(path)]);
+        Self { read: read.clone(), numbers: about.flatten().map(|about| (about.dev(), about.ino())).collect() }
+    }
+
+    pub fn holds(&self, about: &Metadata) -> bool {
+        self.numbers.contains(&(about.dev(), about.ino()))
+    }
+
+    /// Whether one of them lies somewhere in this folder.
+    pub fn has_below(&self, folder: &[u8]) -> bool {
+        let Ok(folder) = fs::canonicalize(OsStr::from_bytes(folder)) else { return false };
+        let is_below = |path: &PathBuf| {
+            let real = path.parent().and_then(|parent| fs::canonicalize(parent).ok());
+            real.is_some_and(|parent| parent.starts_with(&folder)) || fs::canonicalize(path).is_ok_and(|path| path.starts_with(&folder))
+        };
+        self.read.iter().any(is_below)
+    }
+}
+
 /// What a worker knows about places in the file system. Where links are not followed or the folder is a drive, the key says it behind
 /// the path.
 #[derive(Default)]
-pub struct Files(RefCell<HashMap<Vec<u8>, Rc<Entry>>>);
+pub struct Files(RefCell<HashMap<Vec<u8>, Rc<Entry>>>, RefCell<(u64, Origins)>);
 
 impl Files {
-    pub fn look(&self, path: &[u8], rule: Option<Rule>, is_drive: bool, shelf: &Shelf) -> Rc<Entry> {
+    pub fn look(&self, path: &[u8], rule: Option<Rule>, is_drive: bool, shelf: &Shelf, read: &Arc<[PathBuf]>) -> Rc<Entry> {
         if rule.is_none() && !is_drive {
-            return self.look_as(path, path, None, false, shelf);
+            return self.look_as(path, path, None, false, shelf, read);
         }
         let (links, from) = rule.map_or((Links::Followed, &b""[..]), |rule| (rule.links, rule.from));
-        self.look_as(&[path, &[0, links as u8, u8::from(is_drive)], from].concat(), path, rule, is_drive, shelf)
+        self.look_as(&[path, &[0, links as u8, u8::from(is_drive)], from].concat(), path, rule, is_drive, shelf, read)
     }
 
-    fn look_as(&self, key: &[u8], path: &[u8], rule: Option<Rule>, is_drive: bool, shelf: &Shelf) -> Rc<Entry> {
+    fn look_as(&self, key: &[u8], path: &[u8], rule: Option<Rule>, is_drive: bool, shelf: &Shelf, read: &Arc<[PathBuf]>) -> Rc<Entry> {
         let now = here().now();
         let old = self.0.borrow().get(key).cloned();
         match old {
             // Whoever has just written a file to a drive wants to read it.
             Some(entry) if now < entry.looked.get() + FRESH && !is_drive => entry,
-            old => self.look_again((key, path), rule, old, now, shelf),
+            old => self.look_again((key, path), rule, old, now, shelf, read),
         }
     }
 
-    fn look_again(&self, (key, path): (&[u8], &[u8]), rule: Option<Rule>, old: Option<Rc<Entry>>, now: u64, shelf: &Shelf) -> Rc<Entry> {
-        let find = |path: &[u8]| match rule {
-            None => fs::metadata(OsStr::from_bytes(path)).map(|about| (about, None)),
-            Some(rule) => links::open(path, rule),
+    fn look_again(
+        &self,
+        (key, path): (&[u8], &[u8]),
+        rule: Option<Rule>,
+        old: Option<Rc<Entry>>,
+        now: u64,
+        shelf: &Shelf,
+        read: &Arc<[PathBuf]>,
+    ) -> Rc<Entry> {
+        let find = |path: &[u8]| {
+            let found = match rule {
+                None => fs::metadata(OsStr::from_bytes(path)).map(|about| (about, None)),
+                Some(rule) => links::open(path, rule),
+            }?;
+            if self.is_own(&found.0, now, read) { Err(io::Error::from(ErrorKind::NotFound)) } else { Ok(found) }
         };
         let old = old.as_deref();
         let what = match find(path) {
@@ -368,6 +408,16 @@ impl Files {
         }
         places.insert(key.to_vec(), entry.clone());
         entry
+    }
+
+    /// Whether the configuration comes from this file. Their numbers are looked up once in a while, and for a file that has just changed:
+    /// it may have taken the place of one of them.
+    fn is_own(&self, about: &Metadata, now: u64, read: &Arc<[PathBuf]>) -> bool {
+        let (looked, own) = &mut *self.1.borrow_mut();
+        if now >= *looked + FRESH || !Arc::ptr_eq(&own.read, read) || about.is_file() && !Id::of(about).is_settled(clock::since_1970()) {
+            (*looked, *own) = (now, Origins::of(read));
+        }
+        own.holds(about)
     }
 
     /// Forgets the places that nobody has asked for lately, with the memory and the open files that belong to them.

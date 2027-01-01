@@ -1,6 +1,6 @@
 //! Reads the configuration of nginx, Angie, OpenResty and Tengine, and says the same in our language.
 use crate::{
-    behind, encodings, glob,
+    behind, encodings,
     load::{self, is_public},
     model::REQUEST_HEAD,
     texts::{behind, is_in, pairs},
@@ -227,7 +227,7 @@ pub fn read(sources: &mut Sources, path: &Path) -> Result<Vec<Line>, Problem> {
     let main = mains.iter().map(|name| path.join(name)).find(|path| path.is_file());
     let files = match main {
         Some(main) => vec![main],
-        None if path.is_dir() => glob::find(path, "*.conf"),
+        None if path.is_dir() => sources.find(path, "*.conf"),
         None => vec![path.to_owned()],
     };
     let mut all = Vec::new();
@@ -298,7 +298,7 @@ pub(crate) fn include(sources: &mut Sources, lines: Vec<Line>, base: &Path, dept
         }
         let pattern = word.text.find(['*', '?', '[']);
         let folder = pattern.and_then(|start| word.text[..start].rsplit_once('/')).map(|(folder, _)| folder);
-        let mut found = glob::find(base, &word.text);
+        let mut found = sources.find(base, &word.text);
         let mut rest = word.text.trim_start_matches('/');
         // A copy of the folder may lie somewhere else than its paths say. If the folder is there, it has no such files, and that is all.
         let is_elsewhere = word.text.starts_with('/') && !folder.is_some_and(|folder| Path::new(folder).is_dir());
@@ -309,7 +309,7 @@ pub(crate) fn include(sources: &mut Sources, lines: Vec<Line>, base: &Path, dept
                 break;
             }
             rest = shorter;
-            found = glob::find(base, rest);
+            found = sources.find(base, rest);
         }
         let name = word.text.rsplit('/').next().unwrap_or("");
         if found.is_empty() && pattern.is_none() && !STANDARD.contains(&name) {

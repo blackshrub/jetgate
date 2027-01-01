@@ -193,6 +193,37 @@ fn has_own_capitals(pattern: &str) -> bool {
         })
 }
 
+/// How long the first piece of a pattern is: a class, a number of times, a sign behind a backslash or one sign.
+pub(crate) fn token(text: &str) -> Option<usize> {
+    let first = text.chars().next()?;
+    match first {
+        '{' => Some(text.find('}').map_or(1, |end| end + 1)),
+        '\\' => Some(1 + text[1..].chars().next()?.len_utf8()),
+        '[' => {
+            let mut at = if text.starts_with("[^") { 2 } else { 1 };
+            at += usize::from(text[at..].starts_with(']'));
+            loop {
+                let rest = &text[at..];
+                at += match rest.chars().next()? {
+                    ']' => return Some(at + 1),
+                    '[' if rest.starts_with("[:") => rest.find(":]")? + 2,
+                    '\\' => 1 + rest[1..].chars().next()?.len_utf8(),
+                    sign => sign.len_utf8(),
+                };
+            }
+        }
+        _ => Some(first.len_utf8()),
+    }
+}
+
+/// A set such as `[^a]` that leaves out these signs too. Nothing for other pieces of a pattern.
+pub(crate) fn without(token: &str, signs: &str) -> Option<String> {
+    let rest = token.strip_prefix("[^")?;
+    // At the start of a set, these two stand for themselves.
+    let mark = if rest.starts_with([']', '-']) { "\\" } else { "" };
+    Some(format!("[^{signs}{mark}{rest}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
