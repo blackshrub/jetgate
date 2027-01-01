@@ -752,10 +752,14 @@ impl Shown {
     }
 
     fn to(&self, firewall: &engine::Firewall, worker: &mut engine::Worker, t: &mut Inspection) -> Verdict {
+        self.ask(|request| firewall.request_head(worker, t, request))
+    }
+
+    fn ask(&self, ask: impl FnOnce(&engine::Request) -> Verdict) -> Verdict {
         let mut fields = http::Fields::new();
         let Some(r) = http::request_again(&self.head, &mut fields) else { return Verdict::Drop };
         let headers: Vec<_> = self.both.iter().map(|(name, value)| (&**name, &**value)).collect();
-        let request = engine::Request {
+        ask(&engine::Request {
             method: r.method,
             target: r.target,
             protocol: r.version,
@@ -765,8 +769,7 @@ impl Shown {
             watch: self.watch,
             purpose: self.purpose,
             is_counted: self.is_counted,
-        };
-        firewall.request_head(worker, t, &request)
+        })
     }
 }
 

@@ -33,8 +33,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Rules of your own that take long:** this concerns rule files with `@inspectFile`, Lua, a regular expression with look-around or a
   backreference, or one that contains a value of the request (`@rx %{ARGS.find}`). A single small request could keep all other visitors of a
   worker waiting for the time of the script, and for seconds or minutes with such an expression. Now these rules
-  [run on separate threads](docs/firewall.md#custom-rule-limits), and expressions have 250 ms per request. This applies to all five phases
-  and to the trial of a new rule version. The OWASP rules and the engine contain none of them.
+  [run on separate threads](docs/firewall.md#custom-rule-limits), and expressions have 250 ms per request. This applies to all five phases,
+  to the trial of a new rule version and to [messages of a WebSocket](docs/firewall.md#websocket-messages). The OWASP rules and the engine
+  contain none of them. Messages above 64 KB are checked on these threads too, whatever the rules are.
 - **Counters in rules of your own:** this concerns rule files that count by `ip` and also open a collection with a key that the client chooses,
   such as `initcol:session=%{REQUEST_COOKIES.sid}`. Some ten thousand requests with new session numbers filled the memory for collections and
   erased the counters, so a blocked address could try again. Now [each kind of collection makes room from its own entries](docs/firewall.md#custom-rules-and-exceptions).

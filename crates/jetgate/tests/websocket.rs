@@ -2,13 +2,14 @@
 mod common;
 
 use common::{
-    PATIENCE, Server, ask, has, newer_rules, on_trial,
+    PATIENCE, Server, ask, has, newer_rules, newer_rules_beside, on_trial,
     origin::{Notes, Origin, frame, next_frame, noted, talker},
-    request,
+    others_wait_while, request, slow_look,
 };
 use std::{
     io::{BufReader, Read, Write},
     net::TcpStream,
+    sync::atomic::Ordering::Relaxed,
     thread,
     time::{Duration, Instant},
 };
@@ -16,6 +17,10 @@ use std::{
 const OWN: &str = "SecRuleEngine On\nSecRequestBodyAccess On\nSecRequestBodyNoFilesLimit 100000\n\
                    SecRule ARGS \"@contains attack\" \"id:1,phase:2,deny,status:403,msg:'An attack'\"\n\
                    SecRule ARGS \"@contains strange\" \"id:2,phase:2,pass,log,msg:'Strange'\"\n";
+/// Looks around itself, so the rules in a file with this one judge every message on another thread.
+const SLOW: &str = "SecRule ARGS \"@rx (?!x)never\\s+there\" \"id:3,phase:2,deny\"\n";
+/// Files with the same rules. Those of the second one can take long.
+const BOTH: [&str; 2] = ["own.conf", "slow.conf"];
 const SOCKET: &str =
     "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: MTIzNDU2Nzg5MDEyMzQ1Ng==\r\n";
 
@@ -27,7 +32,7 @@ fn start(lines: &str, has_ring: bool) -> (Origin, Notes, Server) {
     let (origin, notes) = talker();
     let numbers = "/numbers {\nmetrics\nrules off\n}";
     let config = format!("example.org {{\nlisten 127.0.0.1:0\n{lines}\n{numbers}\napp http://{}\n}}", origin.address);
-    let server = Server::begin(&config, &[("own.conf", OWN)], has_ring);
+    let server = Server::begin(&config, &[("own.conf", OWN), ("slow.conf", &format!("{OWN}{SLOW}"))], has_ring);
     (origin, notes, server)
 }
 
@@ -88,8 +93,8 @@ impl Visitor {
 
 #[test]
 fn a_message_reaches_the_application_only_after_the_rules() {
-    for has_ring in [true, false] {
-        let (_origin, notes, server) = start("rules own.conf\nrules websocket on", has_ring);
+    for (has_ring, rules) in [true, false].into_iter().flat_map(|has_ring| BOTH.map(|rules| (has_ring, rules))) {
+        let (_origin, notes, server) = start(&format!("rules {rules}\nrules websocket on"), has_ring);
         let mut visitor = Visitor::new(&server, "/chat");
         for text in ["hello", "{\"room\":\"a\",\"text\":\"good morning\"}", "42[\"say\",{\"text\":\"hello\"}]"] {
             visitor.say(TEXT, text);
@@ -149,114 +154,120 @@ fn the_timeout_counts_silence_between_pieces_of_one_message() {
 
 #[test]
 fn messages_come_in_any_pieces() {
-    let (_origin, notes, server) = start("rules own.conf\nrules websocket on", true);
-    // Ping and Pong can travel between fragments, even while the message itself waits.
-    let mut visitor = Visitor::new(&server, "/pieces");
-    visitor.say(0x01, "one ");
-    visitor.say(0x89, "still there");
-    visitor.say(0x00, "two ");
-    for byte in frame(0x8a, b"yes") {
-        visitor.send(&[byte]);
-    }
-    notes.wait("/pieces 8a yes");
-    assert!(notes.has("/pieces 89 still there"));
-    assert!(!notes.has("/pieces 1 one ") && !notes.has("/pieces 0 two "));
-    visitor.say(0x80, "three");
-    ["/pieces 1 one ", "/pieces 0 two ", "/pieces 80 three"].iter().for_each(|line| notes.wait(line));
-    for text in ["1 one ", "0 two ", "80 three"] {
-        assert_eq!(visitor.next(), text);
-    }
-    // One byte at a time.
-    for byte in frame(TEXT, &[b'a'; 130]) {
-        visitor.send(&[byte]);
-        thread::sleep(Duration::from_millis(1));
-    }
-    notes.wait(&format!("/pieces 81 {}", "a".repeat(130)));
-    // Rules see a word that comes in pieces.
-    visitor.say(0x01, "an att");
-    visitor.say(0x80, "ack");
-    visitor.ends("1008 message refused");
-    notes.wait("/pieces is over");
-    assert!(!notes.has("/pieces 1 an att"));
+    for rules in BOTH {
+        let (_origin, notes, server) = start(&format!("rules {rules}\nrules websocket on"), true);
+        // Ping and Pong can travel between fragments, even while the message itself waits.
+        let mut visitor = Visitor::new(&server, "/pieces");
+        visitor.say(0x01, "one ");
+        visitor.say(0x89, "still there");
+        visitor.say(0x00, "two ");
+        for byte in frame(0x8a, b"yes") {
+            visitor.send(&[byte]);
+        }
+        notes.wait("/pieces 8a yes");
+        assert!(notes.has("/pieces 89 still there"));
+        assert!(!notes.has("/pieces 1 one ") && !notes.has("/pieces 0 two "));
+        visitor.say(0x80, "three");
+        ["/pieces 1 one ", "/pieces 0 two ", "/pieces 80 three"].iter().for_each(|line| notes.wait(line));
+        for text in ["1 one ", "0 two ", "80 three"] {
+            assert_eq!(visitor.next(), text);
+        }
+        // One byte at a time.
+        for byte in frame(TEXT, &[b'a'; 130]) {
+            visitor.send(&[byte]);
+            thread::sleep(Duration::from_millis(1));
+        }
+        notes.wait(&format!("/pieces 81 {}", "a".repeat(130)));
+        // Rules see a word that comes in pieces.
+        visitor.say(0x01, "an att");
+        visitor.say(0x80, "ack");
+        visitor.ends("1008 message refused");
+        notes.wait("/pieces is over");
+        assert!(!notes.has("/pieces 1 an att"));
 
-    // Before the application has agreed.
-    let first = [frame(TEXT, b"early"), frame(TEXT, b"an early attack")].concat();
-    let visitor = Visitor::early(&server, "/early", &first);
-    visitor.leaves("1008 message refused");
-    notes.wait("/early is over");
-    assert!(notes.has("/early 81 early") && !notes.has("/early 81 an early attack"));
+        // Before the application has agreed.
+        let first = [frame(TEXT, b"early"), frame(TEXT, b"an early attack")].concat();
+        let visitor = Visitor::early(&server, "/early", &first);
+        visitor.leaves("1008 message refused");
+        notes.wait("/early is over");
+        assert!(notes.has("/early 81 early") && !notes.has("/early 81 an early attack"));
 
-    // A close frame ends the message that it stands in, and the rules see that one too.
-    let mut visitor = Visitor::new(&server, "/cut");
-    visitor.say(0x01, "an attack");
-    visitor.say(0x88, 1000u16.to_be_bytes());
-    assert_eq!(visitor.next(), "88 1008 message refused");
-    notes.wait("/cut is over");
-    assert!(!notes.has("/cut 1 an attack"));
-    // Usually nobody refuses the end.
-    let mut visitor = Visitor::new(&server, "/leaves");
-    visitor.send(&frame(0x88, &1000u16.to_be_bytes()));
-    notes.wait("/leaves 88 1000 ");
+        // A close frame ends the message that it stands in, and the rules see that one too.
+        let mut visitor = Visitor::new(&server, "/cut");
+        visitor.say(0x01, "an attack");
+        visitor.say(0x88, 1000u16.to_be_bytes());
+        assert_eq!(visitor.next(), "88 1008 message refused");
+        notes.wait("/cut is over");
+        assert!(!notes.has("/cut 1 an attack"));
+        // Usually nobody refuses the end.
+        let mut visitor = Visitor::new(&server, "/leaves");
+        visitor.send(&frame(0x88, &1000u16.to_be_bytes()));
+        notes.wait("/leaves 88 1000 ");
+    }
 }
 
 #[test]
 fn binary_messages_need_a_word() {
-    let (_origin, notes, server) = start("rules own.conf\nrules websocket on\n/all { rules websocket on binary }", true);
-    let mut visitor = Visitor::new(&server, "/chat");
-    visitor.say(BINARY, b"\x0a\x05hello");
-    visitor.ends("1003 binary messages are not accepted");
-    notes.wait("/chat 88 1003 binary messages are not accepted");
-    assert!(server.logged("write: rules websocket on binary"));
+    for rules in BOTH {
+        let (_origin, notes, server) = start(&format!("rules {rules}\nrules websocket on\n/all {{ rules websocket on binary }}"), true);
+        let mut visitor = Visitor::new(&server, "/chat");
+        visitor.say(BINARY, b"\x0a\x05hello");
+        visitor.ends("1003 binary messages are not accepted");
+        notes.wait("/chat 88 1003 binary messages are not accepted");
+        assert!(server.logged("write: rules websocket on binary"));
 
-    let mut visitor = Visitor::new(&server, "/all");
-    // Nobody reads this one.
-    visitor.say(BINARY, b"\x08\x01an attack");
-    assert_eq!(visitor.next(), "82 \\x08\\x01an attack");
-    visitor.say(BINARY, b"{\"text\":\"hello\"}\x1e");
-    assert_eq!(visitor.next(), "82 {\\\"text\\\":\\\"hello\\\"}\\x1e");
-    visitor.say(BINARY, b"{\"text\":\"an attack\"}\x1e");
-    visitor.ends("1008 message refused");
+        let mut visitor = Visitor::new(&server, "/all");
+        // Nobody reads this one.
+        visitor.say(BINARY, b"\x08\x01an attack");
+        assert_eq!(visitor.next(), "82 \\x08\\x01an attack");
+        visitor.say(BINARY, b"{\"text\":\"hello\"}\x1e");
+        assert_eq!(visitor.next(), "82 {\\\"text\\\":\\\"hello\\\"}\\x1e");
+        visitor.say(BINARY, b"{\"text\":\"an attack\"}\x1e");
+        visitor.ends("1008 message refused");
+    }
 }
 
 #[test]
 fn long_messages_and_wrong_frames_end_the_connection() {
-    let (_origin, notes, server) = start("rules own.conf\nrules websocket on", true);
-    let mut visitor = Visitor::new(&server, "/long");
-    visitor.say(TEXT, "a".repeat(100_000));
-    notes.wait("/long 81 100000 bytes");
-    visitor.say(TEXT, "a".repeat(100_001));
-    visitor.ends("1009 message too long");
-    assert!(server.logged("message too long (WebSocket message). SecRequestBodyNoFilesLimit in a rule file permits longer ones"));
-    // Nobody waits for the end of one that is much too long, or of very many small pieces.
-    let mut visitor = Visitor::new(&server, "/longer");
-    visitor.send(&[&[0x81, 0xff][..], &(1u64 << 40).to_be_bytes(), &[0; 4], &[b'a'; 150_000]].concat());
-    visitor.ends("1009 message too long");
-    let mut visitor = Visitor::new(&server, "/small");
-    visitor.send(&[&frame(0x01, b"a")[..], &frame(0x00, b"").repeat(30_000)].concat());
-    visitor.ends("1009 message too long");
+    for rules in BOTH {
+        let (_origin, notes, server) = start(&format!("rules {rules}\nrules websocket on"), true);
+        let mut visitor = Visitor::new(&server, "/long");
+        visitor.say(TEXT, "a".repeat(100_000));
+        notes.wait("/long 81 100000 bytes");
+        visitor.say(TEXT, "a".repeat(100_001));
+        visitor.ends("1009 message too long");
+        assert!(server.logged("message too long (WebSocket message). SecRequestBodyNoFilesLimit in a rule file permits longer ones"));
+        // Nobody waits for the end of one that is much too long, or of very many small pieces.
+        let mut visitor = Visitor::new(&server, "/longer");
+        visitor.send(&[&[0x81, 0xff][..], &(1u64 << 40).to_be_bytes(), &[0; 4], &[b'a'; 150_000]].concat());
+        visitor.ends("1009 message too long");
+        let mut visitor = Visitor::new(&server, "/small");
+        visitor.send(&[&frame(0x01, b"a")[..], &frame(0x00, b"").repeat(30_000)].concat());
+        visitor.ends("1009 message too long");
 
-    for (path, bytes, reason) in [
-        ("/unmasked", &b"\x81\x05hello"[..], "1002 unmasked frame from the client"),
-        ("/packed-without-word", &frame(0xc1, b"hello"), "1002 compressed frame where none is allowed"),
-        ("/no-text", &frame(TEXT, b"hell\xff"), "1007 text message is not valid UTF-8"),
-        ("/unknown", &frame(0x83, b"hello"), "1002 unknown type of frame"),
-    ] {
-        let mut visitor = Visitor::new(&server, path);
-        visitor.send(bytes);
-        visitor.ends(reason);
-        notes.wait(&format!("{path} 88 {reason}"));
-        notes.wait(&format!("{path} is over"));
+        for (path, bytes, reason) in [
+            ("/unmasked", &b"\x81\x05hello"[..], "1002 unmasked frame from the client"),
+            ("/packed-without-word", &frame(0xc1, b"hello"), "1002 compressed frame where none is allowed"),
+            ("/no-text", &frame(TEXT, b"hell\xff"), "1007 text message is not valid UTF-8"),
+            ("/unknown", &frame(0x83, b"hello"), "1002 unknown type of frame"),
+        ] {
+            let mut visitor = Visitor::new(&server, path);
+            visitor.send(bytes);
+            visitor.ends(reason);
+            notes.wait(&format!("{path} 88 {reason}"));
+            notes.wait(&format!("{path} is over"));
+        }
+        // The application is in the middle of a frame. A close frame in there would be a part of its content.
+        let mut visitor = Visitor::early(&server, "/half", &[]);
+        let mut start = [0; 7];
+        visitor.0.read_exact(&mut start).unwrap();
+        assert_eq!(&start, b"\x81\x0ahello");
+        visitor.say(TEXT, "an attack");
+        let mut rest = Vec::new();
+        visitor.0.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"");
+        notes.wait("/half 88 1008 message refused");
     }
-    // The application is in the middle of a frame. A close frame in there would be a part of its content.
-    let mut visitor = Visitor::early(&server, "/half", &[]);
-    let mut start = [0; 7];
-    visitor.0.read_exact(&mut start).unwrap();
-    assert_eq!(&start, b"\x81\x0ahello");
-    visitor.say(TEXT, "an attack");
-    let mut rest = Vec::new();
-    visitor.0.read_to_end(&mut rest).unwrap();
-    assert_eq!(rest, b"");
-    notes.wait("/half 88 1008 message refused");
 }
 
 /// A packed message, without the four bytes at its end that both sides know.
@@ -275,23 +286,25 @@ fn packed(content: &[u8]) -> Vec<u8> {
 
 #[test]
 fn packed_messages_are_read_too() {
-    let (_origin, notes, server) = start("rules own.conf\nrules websocket on", true);
-    let mut visitor = Visitor::new(&server, "/packed");
-    let hello = frame(0xc1, &packed(b"{\"text\":\"hello hello hello\"}"));
-    visitor.send(&hello);
-    // The application gets it as it was sent.
-    notes.wait(&format!("/packed {}", noted(&next_frame(&mut &hello[..]).unwrap())));
-    visitor.next();
-    visitor.send(&frame(0xc1, &packed(b"{\"text\":\"an attack attack attack\"}")));
-    visitor.ends("1008 message refused");
-    // Ten million bytes in ten thousand.
-    let mut visitor = Visitor::new(&server, "/packed");
-    visitor.send(&frame(0xc1, &packed(&vec![b'a'; 10_000_000])));
-    visitor.ends("1009 message too long");
-    // What the application has agreed on, and nobody can read.
-    let answer = ask(&server, "/strange", SOCKET);
-    has(&answer, &["HTTP/1.1 502"]);
-    assert!(server.logged("extension of WebSocket that the rules cannot read"));
+    for rules in BOTH {
+        let (_origin, notes, server) = start(&format!("rules {rules}\nrules websocket on"), true);
+        let mut visitor = Visitor::new(&server, "/packed");
+        let hello = frame(0xc1, &packed(b"{\"text\":\"hello hello hello\"}"));
+        visitor.send(&hello);
+        // The application gets it as it was sent.
+        notes.wait(&format!("/packed {}", noted(&next_frame(&mut &hello[..]).unwrap())));
+        visitor.next();
+        visitor.send(&frame(0xc1, &packed(b"{\"text\":\"an attack attack attack\"}")));
+        visitor.ends("1008 message refused");
+        // Ten million bytes in ten thousand.
+        let mut visitor = Visitor::new(&server, "/packed");
+        visitor.send(&frame(0xc1, &packed(&vec![b'a'; 10_000_000])));
+        visitor.ends("1009 message too long");
+        // What the application has agreed on, and nobody can read.
+        let answer = ask(&server, "/strange", SOCKET);
+        has(&answer, &["HTTP/1.1 502"]);
+        assert!(server.logged("extension of WebSocket that the rules cannot read"));
+    }
 }
 
 #[test]
@@ -329,30 +342,32 @@ fn a_message_cannot_come_before_the_connection_is_open() {
 
 #[test]
 fn whoever_only_watches_holds_nothing_back() {
-    let (_origin, notes, server) = start("rules watch own.conf\nrules websocket on", true);
-    let mut visitor = Visitor::new(&server, "/chat");
-    visitor.say(TEXT, "an attack");
-    assert_eq!(visitor.next(), "81 an attack");
-    visitor.say(BINARY, b"\x01\x02");
-    assert_eq!(visitor.next(), "82 \\x01\\x02");
-    visitor.say(0x01, "a piece");
-    notes.wait("/chat 1 a piece");
-    visitor.next();
-    visitor.say(0x80, "of an attack");
-    assert_eq!(visitor.next(), "80 of an attack");
-    assert!(server.logged("noticed at example.org GET /chat: [file"));
-    assert!(server.logged("[msg \"An attack\"] (WebSocket message)"));
-    assert!(server.logged("binary messages are not accepted (WebSocket message)"));
-    // After this one nobody reads any more, and everything goes on.
-    visitor.say(0x83, "?");
-    notes.wait("/chat 83 ?");
-    visitor.next();
-    visitor.say(TEXT, "good bye");
-    assert_eq!(visitor.next(), "81 good bye");
-    let mut visitor = Visitor::new(&server, "/strange");
-    visitor.say(TEXT, "an attack");
-    assert_eq!(visitor.next(), "81 an attack");
-    assert!(server.logged("noticed at example.org GET /strange: the application has agreed on an extension"));
+    for rules in BOTH {
+        let (_origin, notes, server) = start(&format!("rules watch {rules}\nrules websocket on"), true);
+        let mut visitor = Visitor::new(&server, "/chat");
+        visitor.say(TEXT, "an attack");
+        assert_eq!(visitor.next(), "81 an attack");
+        visitor.say(BINARY, b"\x01\x02");
+        assert_eq!(visitor.next(), "82 \\x01\\x02");
+        visitor.say(0x01, "a piece");
+        notes.wait("/chat 1 a piece");
+        visitor.next();
+        visitor.say(0x80, "of an attack");
+        assert_eq!(visitor.next(), "80 of an attack");
+        assert!(server.logged("noticed at example.org GET /chat: [file"));
+        assert!(server.logged("[msg \"An attack\"] (WebSocket message)"));
+        assert!(server.logged("binary messages are not accepted (WebSocket message)"));
+        // After this one nobody reads any more, and everything goes on.
+        visitor.say(0x83, "?");
+        notes.wait("/chat 83 ?");
+        visitor.next();
+        visitor.say(TEXT, "good bye");
+        assert_eq!(visitor.next(), "81 good bye");
+        let mut visitor = Visitor::new(&server, "/strange");
+        visitor.say(TEXT, "an attack");
+        assert_eq!(visitor.next(), "81 an attack");
+        assert!(server.logged("noticed at example.org GET /strange: the application has agreed on an extension"));
+    }
 }
 
 #[test]
@@ -442,4 +457,81 @@ fn new_rules_on_trial_refuse_no_message() {
     assert!(server.logged("(WebSocket message) not refused: the rules 4.99.0 are on trial until "));
     visitor.say(TEXT, "{\"text\":\"<script>alert(document.cookie)</script>\"}");
     visitor.ends("1008 message refused");
+}
+
+/// The rules before judge what the new ones refuse, and both can take long.
+#[test]
+fn slow_rules_on_trial_refuse_no_message() {
+    let (origin, _notes) = talker();
+    let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules owasp own.conf\nrules websocket on\napp http://{}\n}}", origin.address);
+    let server = newer_rules_beside(&config, SLOW, &on_trial());
+    let mut visitor = Visitor::new(&server, "/chat");
+    for text in ["{\"text\":\"a new-attack\"}", "{\"text\":\"one more new-attack\"}", "{\"text\":\"hello\"}"] {
+        visitor.say(TEXT, text);
+        assert_eq!(visitor.next(), format!("81 {}", text.as_bytes().escape_ascii()));
+    }
+    assert!(server.logged("(WebSocket message) not refused: the rules 4.99.0 are on trial until "));
+    visitor.say(TEXT, "{\"text\":\"<script>alert(document.cookie)</script>\"}");
+    visitor.ends("1008 message refused");
+}
+
+/// A site with one worker, these rules for messages, and a path without rules for the others.
+fn beside_others(address: impl std::fmt::Display, rules: &str) -> String {
+    let free = "/free { rules off\nrespond 200 free }";
+    format!("workers 1\nexample.org {{\nlisten 127.0.0.1:0\n{rules}\nrules websocket on\n{free}\napp http://{address}\n}}")
+}
+
+#[test]
+fn nobody_waits_for_slow_rules_about_a_message() {
+    let (look, (origin, notes)) = (slow_look("slow-messages"), talker());
+    for (phase, what) in [(1, "ARGS:x"), (2, "ARGS:message"), (5, "ARGS:message")] {
+        let own =
+            format!("SecRuleEngine On\nSecRequestBodyAccess On\nSecRule {what} \"{look}\" \"id:1,phase:{phase},deny,status:403,log\"\n");
+        let server = Server::with(&beside_others(origin.address, "rules own.conf"), &[("own.conf", &own)]);
+        let wait = others_wait_while(&server, |is_over| {
+            let mut visitor = Visitor::new(&server, "/chat?x=good");
+            while !is_over.load(Relaxed) {
+                visitor.say(TEXT, "good");
+                assert_eq!(visitor.next(), "81 good");
+            }
+        });
+        assert!(wait < Duration::from_millis(60), "{wait:?} in phase {phase}");
+        if phase == 1 {
+            continue;
+        }
+        // The rule still decides, and after the last phase nothing can be refused any more.
+        let path = format!("/phase-{phase}?x=good");
+        let mut visitor = Visitor::new(&server, &path);
+        visitor.send(&[frame(TEXT, b"good"), frame(0x89, b"between"), frame(TEXT, b"bad"), frame(TEXT, b"good")].concat());
+        notes.wait(&format!("{path} 89 between"));
+        if phase == 2 {
+            visitor.leaves("1008 message refused");
+            notes.wait(&format!("{path} is over"));
+            assert!(notes.has(&format!("{path} 81 good")) && !notes.has(&format!("{path} 81 bad")));
+        } else {
+            for text in ["good", "bad", "good"] {
+                assert_eq!(visitor.next(), format!("81 {text}"));
+            }
+        }
+        assert!(server.logged("[id \"1\"]"), "phase {phase}");
+    }
+}
+
+/// The OWASP rules need a while for a message of this length.
+#[test]
+fn nobody_waits_for_a_long_message() {
+    let (origin, notes) = talker();
+    let server = Server::with(&beside_others(origin.address, "rules owasp"), &[]);
+    let text = "it's <b>fine</b>, isn't it? ".repeat(35_000);
+    let (long, noted) = (frame(TEXT, text.as_bytes()), format!("/chat 81 {} bytes", text.len()));
+    let wait = others_wait_while(&server, |is_over| {
+        let mut visitor = Visitor::new(&server, "/chat");
+        while !is_over.load(Relaxed) {
+            visitor.send(&long);
+            visitor.say(TEXT, "done");
+            assert_eq!(visitor.next(), "81 done");
+        }
+    });
+    assert!(notes.has(&noted));
+    assert!(wait < Duration::from_millis(40), "{wait:?}");
 }

@@ -15,12 +15,18 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     mem,
     net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket},
-    os::{fd::AsRawFd, unix::process::CommandExt},
+    os::{
+        fd::AsRawFd,
+        unix::{fs::PermissionsExt, process::CommandExt},
+    },
     path::{Path, PathBuf},
     process::{self, Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU16, AtomicU32, Ordering},
+        atomic::{
+            AtomicBool, AtomicU16, AtomicU32,
+            Ordering::{self, Relaxed},
+        },
     },
     thread,
     time::{Duration, Instant},
@@ -683,6 +689,37 @@ SecRule RESPONSE_BODY "@contains new-leak" "id:999004,phase:4,deny,status:403,lo
 /// The configuration for `newer_rules`.
 pub fn guarded(address: impl std::fmt::Display) -> String {
     format!("example.org {{\nlisten 127.0.0.1:0\nrules owasp own.conf\napp http://{address}\n}}\n")
+}
+
+/// An operator of a rule that asks a program. It needs a while to say whether a value is good.
+pub fn slow_look(name: &str) -> String {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("look.sh"), "#!/bin/sh\nsleep 0.1\n[ \"$1\" = good ] && echo 1 || echo 0\n").unwrap();
+    fs::set_permissions(folder.join("look.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    format!("@inspectFile {}", folder.join("look.sh").display())
+}
+
+/// How long somebody else waits for `/free` in the middle, while some do this all the time. The server has one worker.
+pub fn others_wait_while(server: &Server, busy: impl Fn(&AtomicBool) + Sync) -> Duration {
+    let is_over = AtomicBool::new(false);
+    thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| busy(&is_over));
+        }
+        thread::sleep(Duration::from_millis(100));
+        let mut times: Vec<_> = (0..15)
+            .map(|_| {
+                let begin = Instant::now();
+                has(&ask(server, "/free", "Connection: close\r\n"), &["HTTP/1.1 200 "]);
+                thread::sleep(Duration::from_millis(5));
+                begin.elapsed()
+            })
+            .collect();
+        is_over.store(true, Relaxed);
+        times.sort_unstable();
+        times[times.len() / 2]
+    })
 }
 
 /// Starts a server that finds this state of the OWASP rules, and the newer ones with the version 4.99.0.

@@ -1,10 +1,12 @@
 //! The messages that a visitor sends over WebSocket. The rules read each of them before the application gets it.
-use super::{Known, conclude, say_found};
+use super::{AT_ONCE, Known, Shown, conclude, elsewhere, say_found};
 use crate::{
     http::{self, Body},
     numbers,
     part::{Part, Text},
-    records, rules,
+    records,
+    reuse::Reused,
+    rules,
     runtime::{give_way, here},
     socket::{End, Socket, pump_both},
     spool::Weight,
@@ -70,6 +72,9 @@ pub fn hides_messages(known: &Known, rules: Option<usize>, asked: Option<&[u8]>,
     is_refused == Some(true)
 }
 
+/// What rules say about a message: whether it may go on, and what they have seen.
+type Opinion = (bool, Box<Inspection>);
+
 /// What the rules have to know about a connection before they read its messages.
 pub struct Reading {
     /// The number of the rules.
@@ -114,6 +119,10 @@ struct Guarded<'a, 's, E> {
     busy: Cell<Duration>,
     /// Whether the message that is judged now is not the only one.
     has_more: Cell<bool>,
+    /// Whether these rules can take long, or those before them while they are on trial.
+    is_slow: bool,
+    /// A message that is judged on another thread, and its bytes as they came. They go on after everything before it, and once it is judged.
+    later: RefCell<Option<(Vec<u8>, Part)>>,
     /// What these rules have made of the head of the request, for the other messages of this piece.
     heads: RefCell<Vec<(usize, Verdict, Box<Inspection>)>>,
     /// The time that may pass between two pieces, even of one message.
@@ -149,8 +158,11 @@ pub async fn pump<E: End>(
 
 impl<'a, 's, E: End> Guarded<'a, 's, E> {
     fn new(visitor: &'a E, known: &'a Known<'s>, reading: &Reading, early: Part, frames: Frames, silence: Duration) -> Self {
-        let settings = &known.setup.firewall(reading.number).0.program.settings;
+        let setup = known.setup;
+        let settings = &setup.firewall(reading.number).0.program.settings;
         let most = settings.message_limit;
+        // An answer has nothing to do with a message.
+        let is_slow = |number: usize| [1, 2, 5].iter().any(|phase| setup.firewall(number).0.is_slow(*phase));
         Self {
             visitor,
             known,
@@ -162,6 +174,8 @@ impl<'a, 's, E: End> Guarded<'a, 's, E> {
             early: Cell::new(early),
             busy: Cell::default(),
             has_more: Cell::default(),
+            is_slow: is_slow(reading.number) || setup.trial(reading.number).is_some_and(|trial| is_slow(trial.before)),
+            later: RefCell::default(),
             heads: RefCell::default(),
             silence: Cell::new(silence),
             waiting: RefCell::default(),
@@ -209,7 +223,7 @@ impl<'a, 's, E: End> Guarded<'a, 's, E> {
                 }
             },
             (!self.only_watches).then_some(&mut controls),
-            &mut || self.busy.get() + since.elapsed() > TURN,
+            &mut || self.later.borrow().is_some() || self.busy.get() + since.elapsed() > TURN,
         );
         self.busy.set(self.busy.get() + since.elapsed());
         let is_over = next.read == part.len();
@@ -273,6 +287,12 @@ impl<'a, 's, E: End> Guarded<'a, 's, E> {
             *self.messages.borrow_mut() = Messages::of_client(None, 0);
             self.weight.take(self.weight.get());
         }
+        let Some((_, held)) = &mut *self.later.borrow_mut() else { return goes };
+        // Those who only watch have let the start of the message go already, and nobody loses what stands before it.
+        let start = if self.only_watches { 0 } else { goes.len() - next.last };
+        let (goes, last) = goes.split(start);
+        *held = kept_apart(last);
+        self.early.set(kept_apart(self.early.replace(Part::EMPTY)));
         goes
     }
 
@@ -294,11 +314,67 @@ impl<'a, 's, E: End> Guarded<'a, 's, E> {
             self.count(numbers::Verdict::Passed);
             return Ok(());
         }
+        if self.is_slow || message.content.len() > AT_ONCE {
+            *self.later.borrow_mut() = Some((message.content.to_vec(), Part::EMPTY));
+            return Ok(());
+        }
         let number = self.rules.get();
-        let (mut is_fine, mut t) = self.ask(number, message.content);
-        if !is_fine && let Some(trial) = self.known.setup.trial(number) {
+        let now = self.ask(number, message.content);
+        let trial = self.known.setup.trial(number).filter(|_| !now.0);
+        let result = self.settle(number, now, trial.map(|trial| self.ask(trial.before, message.content)));
+        self.has_more.set(true);
+        result
+    }
+
+    /// The same for a message that can take long. Another thread judges it, and the other visitors of this worker do not wait. So many bytes
+    /// are held until then.
+    async fn judge_elsewhere(&self, content: Vec<u8>, held: usize) -> Result<(), Wrong> {
+        let (number, weight) = (self.rules.get(), Weight::default());
+        weight.add(held + content.len());
+        let opinions = async {
+            if weight.get() > LITTLE && Weight::is_too_much() {
+                return None;
+            }
+            let (now, content) = self.ask_elsewhere(number, content).await?;
+            let before = match self.known.setup.trial(number).filter(|_| !now.0) {
+                Some(trial) => Some(self.ask_elsewhere(trial.before, content).await?.0),
+                None => None,
+            };
+            Some((now, before))
+        };
+        if let Some((now, before)) = opinions.await {
+            return self.settle(number, now, before);
+        }
+        self.note(TOO_MANY.reason, "");
+        if self.only_watches { Ok(()) } else { Err(TOO_MANY) }
+    }
+
+    /// Like `ask`, on another thread. Gives the message back. Nothing if there is no time for it.
+    async fn ask_elsewhere(&self, number: usize, content: Vec<u8>) -> Option<(Opinion, Vec<u8>)> {
+        let (known, setup) = (self.known, self.known.setup);
+        let shown = {
+            let mut fields = http::Fields::new();
+            let r = http::request_again(&known.head, &mut fields)?;
+            Shown::new(known, &known.area.settings, &r, Purpose::Page, self.only_watches, true)
+        };
+        let (judge, mut t) = (setup.live.judge(number), setup.inspections.borrow_mut().pop().unwrap_or_default());
+        let work = move |worker: &mut engine::Worker| {
+            let firewall = judge.firewall();
+            let verdict = shown.ask(|request| firewall.message(worker, &mut t, request, &content));
+            // The last phase can take long too. It changes nothing for anybody else, because messages do not count.
+            firewall.finish(worker, &mut t);
+            ((verdict == Verdict::Pass, t), content)
+        };
+        elsewhere(known.client.ip(), work).await
+    }
+
+    /// Writes down what these rules say about a message, and decides. `before` is what the rules before them say, if there are some and these
+    /// ones refuse it.
+    fn settle(&self, number: usize, (mut is_fine, mut t): Opinion, before: Option<Opinion>) -> Result<(), Wrong> {
+        if let Some((was_fine, mut other)) = before
+            && let Some(trial) = self.known.setup.trial(number)
+        {
             // New rules are on trial: what the ones before let pass goes on, and they read the rest of the connection.
-            let (was_fine, mut other) = self.ask(trial.before, message.content);
             if was_fine {
                 mem::swap(&mut t, &mut other);
                 self.write_down(number, other, false, &format!("{NOTE}{}", trial.note));
@@ -310,12 +386,11 @@ impl<'a, 's, E: End> Guarded<'a, 's, E> {
             }
         }
         self.count(self.write_down(self.rules.get(), t, !is_fine, NOTE));
-        self.has_more.set(true);
         if is_fine { Ok(()) } else { Err(REFUSED) }
     }
 
     /// Whether these rules let a message pass, and what they have seen.
-    fn ask(&self, number: usize, content: &[u8]) -> (bool, Box<Inspection>) {
+    fn ask(&self, number: usize, content: &[u8]) -> Opinion {
         let setup = self.known.setup;
         let mut t = setup.inspections.borrow_mut().pop().unwrap_or_default();
         let (firewall, watch) = setup.firewall(number);
@@ -379,6 +454,14 @@ impl<E: End> End for Guarded<'_, '_, E> {
             if self.end.get().is_some() && !self.only_watches {
                 return Err(ErrorKind::PermissionDenied.into());
             }
+            let later = self.later.take();
+            if let Some((content, held)) = later {
+                if let Err(wrong) = Reused::beside(|| self.judge_elsewhere(content, held.len())).await {
+                    self.end.set(Some(wrong));
+                    continue;
+                }
+                return Ok(held);
+            }
             let early = self.early.replace(Part::EMPTY);
             let part = if early.is_empty() { self.visitor.next().await? } else { early };
             // Nobody gets a message without its end.
@@ -416,6 +499,11 @@ impl<E: End> End for Guarded<'_, '_, E> {
         self.silence.set(time);
         self.visitor.hurry(time);
     }
+}
+
+/// The same bytes for a longer time. What the kernel has lent goes back to it.
+fn kept_apart(part: Part) -> Part {
+    if part.is_lent() { Text::from(part.into_bytes()).into() } else { part }
 }
 
 /// Whether a binary message is a text after all. Only then can the rules read it.

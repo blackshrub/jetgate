@@ -6,7 +6,7 @@ use std::{
     io::{Read, Write},
     os::unix::fs::PermissionsExt,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::atomic::Ordering::Relaxed,
     thread,
     time::{Duration, Instant},
 };
@@ -22,28 +22,10 @@ fn ask(server: &Server, text: &str) -> u16 {
 
 /// How long others wait in the middle while some ask for `slow` all the time. The server has one worker.
 fn others_wait(server: &Server, slow: &str, status: u16) -> Duration {
-    let is_over = AtomicBool::new(false);
-    thread::scope(|scope| {
-        for _ in 0..3 {
-            scope.spawn(|| {
-                while !is_over.load(Relaxed) {
-                    assert_eq!(ask(server, slow), status, "{}", slow.lines().next().unwrap());
-                }
-            });
+    others_wait_while(server, |is_over| {
+        while !is_over.load(Relaxed) {
+            assert_eq!(ask(server, slow), status, "{}", slow.lines().next().unwrap());
         }
-        thread::sleep(Duration::from_millis(100));
-        let other = "GET /free HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n";
-        let mut times: Vec<_> = (0..15)
-            .map(|_| {
-                let begin = Instant::now();
-                assert_eq!(ask(server, other), 200);
-                thread::sleep(Duration::from_millis(5));
-                begin.elapsed()
-            })
-            .collect();
-        is_over.store(true, Relaxed);
-        times.sort_unstable();
-        times[times.len() / 2]
     })
 }
 
@@ -81,15 +63,6 @@ fn nobody_waits_for_a_program_that_looks_at_a_value() {
         let wait = others_wait(&server, &slow, status);
         assert!(wait < Duration::from_millis(60), "{wait:?} for {}", slow.lines().next().unwrap());
     }
-}
-
-/// A program `look.sh` that needs a while to say whether a value is good.
-fn slow_look(name: &str) -> String {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join("look.sh"), "#!/bin/sh\nsleep 0.1\n[ \"$1\" = good ] && echo 1 || echo 0\n").unwrap();
-    std::fs::set_permissions(folder.join("look.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    format!("@inspectFile {}", folder.join("look.sh").display())
 }
 
 /// A site with one worker, these rules and an application, and a path without rules for the others.

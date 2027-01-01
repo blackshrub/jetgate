@@ -58,6 +58,8 @@ pub struct Next {
     /// So many bytes may go on, counted from the first one that has not gone on yet. They stand before
     /// the message that was refused, and before the mistake.
     pub may_go: usize,
+    /// So many of those belong to what has ended last: a message with all that came between its parts, or a control frame.
+    pub last: usize,
     /// `judge` has refused a message.
     pub is_refused: bool,
     /// The sender has broken the rules.
@@ -160,12 +162,12 @@ impl Messages {
         mut controls: Option<&mut Vec<Range<usize>>>,
         is_enough: &mut dyn FnMut() -> bool,
     ) -> Next {
-        let (mut may_go, mut unread) = (0, 0);
+        let (mut may_go, mut last, mut unread) = (0, 0, 0);
         if let Some(list) = &mut controls {
             list.clear();
         }
         if !self.is_refused && self.wrong.is_none() {
-            match self.follow(bytes, judge, &mut may_go, &mut controls, is_enough) {
+            match self.follow(bytes, judge, (&mut may_go, &mut last), &mut controls, is_enough) {
                 Ok(Some(left)) => unread = left,
                 Ok(None) => self.is_refused = true,
                 Err(wrong) => self.wrong = Some(wrong),
@@ -176,7 +178,7 @@ impl Messages {
         if let Some(list) = controls {
             self.waiting -= list.iter().map(Range::len).sum::<usize>();
         }
-        Next { read, may_go, is_refused: self.is_refused, wrong: self.wrong }
+        Next { read, may_go, last, is_refused: self.is_refused, wrong: self.wrong }
     }
 
     /// Goes from frame to frame and returns how many bytes are left unread. None: a message was refused.
@@ -184,7 +186,7 @@ impl Messages {
         &mut self,
         bytes: &[u8],
         judge: &mut dyn FnMut(Message<'_>) -> bool,
-        may_go: &mut usize,
+        (may_go, last): (&mut usize, &mut usize),
         controls: &mut Option<&mut Vec<Range<usize>>>,
         is_enough: &mut dyn FnMut() -> bool,
     ) -> Result<Option<usize>, Wrong> {
@@ -212,7 +214,7 @@ impl Messages {
             }
             let end = self.waiting + bytes.len() - rest.len();
             if self.kind.is_none() {
-                *may_go = end;
+                (*last, *may_go) = (end - *may_go, end);
                 // These frames now belong to the contiguous prefix.
                 if let Some(list) = controls {
                     list.clear();

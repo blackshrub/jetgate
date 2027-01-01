@@ -245,6 +245,16 @@ fn whoever_stops_between_two_messages_misses_nothing() {
             };
             let next = messages.read_with_controls(&bytes[at..end], &mut judge, None, &mut || true);
             stops += usize::from(next.read < end - at);
+            // Only the last message and what came inside it is held back when somebody else has to judge it.
+            assert!(next.last <= next.may_go && (next.last > 0) == (next.may_go > 0));
+            if next.read < end - at {
+                let (stop, start) = (at + next.read, at + next.read - next.last);
+                assert!(matches!(bytes[start] & 15, 1 | 9 | 10), "{start} to {stop}");
+                assert_eq!(
+                    bytes[start] >> 7 == 1,
+                    bytes[start..stop].len() == 2 + usize::from(bytes[start + 1] & 127) + usize::from(is_client) * 4
+                );
+            }
             (at, went) = (at + next.read, went + next.may_go);
             if at == bytes.len() {
                 assert_eq!((heard, went, next.is_refused, next.wrong), (found, all.may_go, all.is_refused, all.wrong), "{stops} stops");
@@ -328,7 +338,7 @@ fn every_mistake_has_its_number() {
             let (_, gone, wrong) = read(&mut messages, bytes, size);
             assert_eq!((wrong.map(|wrong| wrong.code), gone), (Some(code), may_go), "{bytes:x?}");
             // It stays wrong.
-            assert_eq!(messages.read(&[0x89, 0], &mut |_| true), Next { read: 2, may_go: 0, is_refused: false, wrong });
+            assert_eq!(messages.read(&[0x89, 0], &mut |_| true), Next { read: 2, may_go: 0, last: 0, is_refused: false, wrong });
         }
     }
     let (_, _, wrong) = read(&mut side(true, None, 10), &[0x81, 0], 2);
@@ -354,7 +364,7 @@ fn a_close_frame_completes_the_message_that_it_interrupts() {
     assert_eq!(read(&mut side(false, None, 100), &bytes, 1), expected);
 
     let next = side(false, None, 100).read(&bytes, &mut |_| false);
-    assert_eq!(next, Next { read: bytes.len(), may_go: 0, is_refused: true, wrong: None });
+    assert_eq!(next, Next { read: bytes.len(), may_go: 0, last: 0, is_refused: true, wrong: None });
 }
 
 #[test]
