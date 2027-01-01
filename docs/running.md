@@ -42,6 +42,9 @@ list of connections that are ready to read or write.
 **A mistake changes nothing.** jetgate checks the entire configuration before applying it. If a check fails, the command identifies
 the file and line and explains how to fix the error. The server keeps its current configuration. Running `jetgate check` first is optional.
 
+`jetgate check -q` and `jetgate -tq` say nothing when the configuration is valid. A mistake still shows the line and how to fix it.
+`-Tq` prints the files without the success message. With `--json` you get only the result in JSON, even with `-q` or `-T`.
+
 For a file named `check`, use `jetgate check check` or `jetgate -t -c check`. Adding `-t` or `-T` to `jetgate check` keeps the file you named.
 
 Changes to the lines `workers` and `user` take effect with the next `jetgate restart`. The command reports when one of them has changed.

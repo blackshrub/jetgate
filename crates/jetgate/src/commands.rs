@@ -59,11 +59,12 @@ With the configuration of another server, it moves all sites of that one here: j
     ),
     (
         "check",
-        "[PATH] [--all] [--json]",
+        "[PATH] [-q] [--all] [--json]",
         "Says whether a configuration is right, and what to change if it is not.
 It does all that a start does, except opening ports, and changes nothing. The answer 0 means that jetgate starts with it.
 PATH is a file or a folder, in the language of jetgate, nginx, Angie, OpenResty, Apache, HAProxy or Caddy.
---all shortens nothing, and --json is for editors and scripts.",
+-q skips the success message. -T shows the files that jetgate read. --all shows every message in full.
+--json prints just the result in JSON, even with -q or -T.",
         check,
     ),
     (
@@ -309,7 +310,7 @@ struct Asked {
     given: String,
     signal: Option<String>,
     is_help: bool,
-    /// `-t` and `-T`, and `-q` for them.
+    /// `-t`, `-T` and `-q` for configuration checks.
     is_test: bool,
     is_dump: bool,
     is_quiet: bool,
@@ -994,6 +995,9 @@ fn check(asked: &mut Asked) -> bool {
     if asked.is_dump {
         found.checked.files().iter().for_each(|(path, text)| _ = tell(&format!("# configuration file {}:\n{text}\n", path.display())));
     }
+    if is_fine && asked.is_quiet {
+        return true;
+    }
     let mut report = found.checked.report(&found.path, asked.all);
     if !asked.is_test {
         return tell(&report) && is_fine;
@@ -1001,9 +1005,7 @@ fn check(asked: &mut Asked) -> bool {
     // Scripts look for these words of nginx, and there.
     let end = if is_fine { "syntax is ok, test is successful" } else { "test failed" };
     let _ = writeln!(report, "configuration file {} {end}", found.path.display());
-    if !(is_fine && asked.is_quiet) {
-        eprint!("{report}");
-    }
+    eprint!("{report}");
     is_fine
 }
 
@@ -1072,7 +1074,7 @@ const START: &str = "jetgate [FILE|FOLDER]
 jetgate COMMAND";
 
 const OPTIONS: &str = "The options of nginx work too:
-  -t             The same as check. -q says nothing if all is well, and -T shows every file that was read.
+  -t             The same as check. -q skips the success message and -T shows the files that jetgate read.
   -c FILE        The configuration.
   -p FOLDER      Where -c and the paths in the configuration start.
   -g \"LINES\"     Lines that count before the first one of the configuration.

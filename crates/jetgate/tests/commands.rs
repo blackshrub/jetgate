@@ -175,7 +175,13 @@ fn a_good_configuration_is_fine() {
     let (end, out, errors) = folder.run(&["-t", "-p", folder.0.to_str().unwrap(), "-c", "jetgate.conf"]);
     assert_eq!((end, &*out), (0, ""));
     has(&errors, &["syntax is ok", "test is successful"]);
-    assert_eq!(folder.run(&["-tq", "."]), (0, String::new(), String::new()));
+    for args in [&["-tq", "."][..], &["check", "-q", "."], &["check", ".", "-q"]] {
+        assert_eq!(folder.run(args), (0, String::new(), String::new()));
+    }
+    let (end, out, errors) = folder.run(&["-Tq", "."]);
+    assert_eq!((end, &*errors), (0, ""));
+    has(&out, &["# configuration file", GOOD]);
+    assert_eq!(folder.run(&["check", "-q", "--json", "."]), folder.run(&["check", "--json", "."]));
 }
 
 #[test]
@@ -198,6 +204,7 @@ fn a_mistake_is_shown_with_its_line_and_the_cure() {
     let (end, out, _) = folder.run(&["check", "."]);
     assert_eq!(end, 1);
     has(&out, &wanted);
+    assert_eq!(folder.run(&["check", "-q", "."]), (end, out, String::new()));
     // A start says the same.
     for args in [&["."][..], &["-tq", "."]] {
         let (end, out, errors) = folder.run(args);
@@ -507,10 +514,10 @@ fn the_command_lists_every_available_application_profile() {
 fn it_explains_itself() {
     let folder = Folder::with(&[("jetgate.conf", GOOD)]);
     for (args, wanted) in [
-        (&["help"][..], &["check [PATH] [--all] [--json]", "-c FILE", "reload"][..]),
+        (&["help"][..], &["check [PATH] [-q] [--all] [--json]", "-c FILE", "reload"][..]),
         // A command that is longer than its column has the explanation below it.
         (&["help"], &["[--force]\n                                  Sends no new requests"]),
-        (&["check", "-h"], &["jetgate check [PATH]", "--json"]),
+        (&["check", "-h"], &["jetgate check [PATH] [-q]", "--json", "even with -q or -T"]),
         (&["version"], &[concat!("jetgate ", env!("CARGO_PKG_VERSION"))]),
         (&["words", "certificate"], &["certificate"]),
         (&["values", "{host}"], &["The name that the visitor asked for, in small letters.\n    {host}\n"]),
@@ -542,7 +549,7 @@ fn listed(folder: &Folder) -> (Vec<(String, String)>, Vec<String>) {
 }
 
 fn options(takes: &str) -> Vec<&str> {
-    takes.split([' ', '[', ']']).filter(|word| word.starts_with("--")).collect()
+    takes.split([' ', '[', ']']).filter(|word| word.starts_with('-')).collect()
 }
 
 #[test]

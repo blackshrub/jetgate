@@ -25,11 +25,12 @@ struct Takes {
 
 impl Takes {
     fn of(name: &str, takes: &'static str) -> Self {
-        let options = takes.match_indices("--").map(|(at, _)| {
-            let end = takes[at..].find([' ', ']']).map_or(takes.len(), |end| at + end);
-            // A value in brackets may be left out.
-            (&takes[at..end], takes[end..].starts_with(' ') && !takes[end..].starts_with(" ["))
-        });
+        let options =
+            takes.match_indices('-').filter(|&(at, _)| at == 0 || matches!(takes.as_bytes()[at - 1], b'[' | b' ')).map(|(at, _)| {
+                let end = takes[at..].find([' ', ']']).map_or(takes.len(), |end| at + end);
+                // A value in brackets may be left out.
+                (&takes[at..end], takes[end..].starts_with(' ') && !takes[end..].starts_with(" ["))
+            });
         let words = takes.split([' ', '[', ']', '|']).filter(|word| !word.is_empty() && *word != name);
         Self {
             options: options.collect(),
@@ -119,7 +120,8 @@ fn fish() -> String {
         let takes = Takes::of(name, takes);
         for option in takes.flags() {
             let needs = if takes.options.contains(&(option, true)) { " -x" } else { "" };
-            offer(name, &format!("-l {}{needs}", &option[2..]));
+            let kind = if option.starts_with("--") { "-l" } else { "-s" };
+            offer(name, &format!("{kind} {}{needs}", option.trim_start_matches('-')));
         }
         if takes.has_command || !takes.words.is_empty() {
             offer(name, &format!("-a '{}'", if takes.has_command { names() } else { takes.words }.join(" ")));

@@ -76,14 +76,19 @@ agrees to the move, and
 only prints the list.
 .It Cm switch back Oo Fl -yes Oc
 Return all sites to the servers they came from.
-.It Cm check Oo Ar path Oc Oo Fl -all Oc Oo Fl -json Oc
+.It Cm check Oo Ar path Oc Oo Fl q Oc Oo Fl -all Oc Oo Fl -json Oc
 Check a configuration and state how to correct it.
 The command performs all steps of a start except opening the ports, and it
 changes nothing.
+.Fl q
+skips the success message.
 .Fl -all
-shows every message in full, and
+shows every message in full.
 .Fl -json
-is intended for editors and scripts.
+prints just the result in JSON, even with
+.Fl q
+or
+.Fl T Ns .
 .It Cm explain Ar URL Oo Ar path Oc Oo Fl -from Ar address Oc Oo Fl -method Ar method Oc Oo Fl -header Ar name : value Oc
 Show which site answers an address, and with what.
 With one of the options, the command states what happens to this particular
@@ -283,9 +288,11 @@ does.
 .It Fl T
 Check the configuration and print every file that was read.
 .It Fl q
-Print nothing with
+Skip the success message for
+.Cm check ,
 .Fl t
-if the configuration is correct.
+and
+.Fl T Ns .
 .It Fl s Ar signal
 Run one of these commands:
 .Cm reload , quit , stop

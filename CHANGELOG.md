@@ -705,6 +705,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### On the command line
 
+- [`jetgate check -q`](docs/running.md#fail-safe-configuration) now stays quiet on success, just like `jetgate -tq`. Bash, Zsh and Fish
+  also offer `-q` after `jetgate check`.
 - [`jetgate setup` and `jetgate switch`](docs/install.md) check that the configuration loads every new site file.
   If it leaves one out, the command undoes its changes and shows how to include the file.
 - [Package builds and checks](docs/install.md#check-a-package) reject unknown targets and images before starting work.
