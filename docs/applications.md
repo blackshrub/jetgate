@@ -225,6 +225,23 @@ shop.example.com {
 
 [Shadow Traffic](copy.md) tries a new version before the first visitor sees it.
 
+## An address that depends on the request
+
+If each customer has an application of its own, its address can contain the name from the request:
+
+```jetgate
+*.customers.example {
+  app {host}:8080
+}
+```
+
+jetgate looks up such a name when the first request needs it, and again when a request comes more than 10 seconds later. Only the
+requests for this name wait for the DNS, and no longer than `timeout connect`. Up to 64 new names are looked up at the same time. A request
+for one more name receives status 502, while names that had an address before keep working.
+
+Visitors can invent names. List the names in the first line of the site if you know them, or write the addresses into a `map`. A site that
+answers every name must not use `{host}` as the address, because visitors could then reach every server in your network.
+
 ## Slow clients
 
 Most application servers can handle only a limited number of requests at once. PHP handles one per process and Puma one per thread.

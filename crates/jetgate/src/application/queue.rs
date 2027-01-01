@@ -259,7 +259,6 @@ fn a_periodic_check_does_not_pass_the_first_waiter() {
 #[cfg(test)]
 mod reload {
     use super::*;
-    use crate::application::Names;
     use config::model;
     use std::{net::Ipv4Addr, sync::mpsc};
 
@@ -276,7 +275,7 @@ mod reload {
         };
         let queue = queued.then_some((3, Duration::from_secs(5)));
         let config = model::Group { name: name.to_owned(), members: vec![member], queue, ..Default::default() };
-        Group::new(&config, &Names::default(), None, before)
+        Group::new(&config, None, None, before)
     }
 
     fn waiting<'a>(queue: &'a Queue, group: &'a Group) -> (Place<'a>, mpsc::Receiver<()>) {
