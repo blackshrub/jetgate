@@ -485,10 +485,13 @@ impl<'a> Task<'a> {
                         accounts.open.clear();
                     }
                     let failed = failed.get_or_insert_default();
-                    if !failed.why.is_empty() {
-                        failed.why.push(' ');
+                    // A name and its star fail for the same reason, which is told once.
+                    if !failed.why.contains(&problem.why) {
+                        if !failed.why.is_empty() {
+                            failed.why.push(' ');
+                        }
+                        failed.why.push_str(&problem.why);
                     }
-                    failed.why.push_str(&problem.why);
                     failed.names.extend(problem.names);
                     failed.wait = failed.wait.max(problem.wait);
                 }

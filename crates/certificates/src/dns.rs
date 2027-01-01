@@ -402,12 +402,21 @@ mod tests {
     fn a_refusal_of_cloudflare_is_told_without_the_token() {
         let (added, left, _) = change(DnsHost::Cloudflare, "stays", &[ZONE, RECORD, REFUSED]);
         assert_eq!(added, Ok(()));
-        let why = "Cloudflare refuses DELETE /zones/z1/dns_records/r1 (status 403): No ... here";
-        assert_eq!(left, [format!("Check the DNS record _acme-challenge.www.example.com and remove it if it is still there. {why}")]);
+        let why = "Cloudflare refuses DELETE /zones/z1/dns_records/r1 (status 403): No ... here. Check the token in ";
+        let left = left[0].strip_prefix("Check the DNS record _acme-challenge.www.example.com and remove it if it is still there. ");
+        assert!(left.unwrap().starts_with(why), "{left:?}");
 
         let (added, left, _) = change(DnsHost::Cloudflare, "closed", &[REFUSED]);
-        assert!(added.unwrap_err().ends_with("Cloudflare refuses GET /zones?name=www.example.com (status 403): No ... here"));
+        let why = added.unwrap_err();
+        let (said, file) = why.split_once(" Check the token in ").unwrap();
+        assert!(said.ends_with("Cloudflare refuses GET /zones?name=www.example.com (status 403): No ... here."), "{why}");
+        assert!(file.ends_with("-Cloudflare-closed and its permissions."), "{why}");
         assert_eq!(left, Vec::<String>::new());
+        // What the real Cloudflare says about a token that is not even the length of one.
+        const NO_TOKEN: (&str, &str) =
+            ("400 Bad Request", r#"{"success":false,"errors":[{"code":6003,"message":"Invalid request headers"}],"result":null}"#);
+        let why = change(DnsHost::Cloudflare, "short", &[NO_TOKEN]).0.unwrap_err();
+        assert!(why.contains("(status 400): Invalid request headers. Check the token in ") && why.ends_with("-Cloudflare-short."), "{why}");
         let (added, ..) = change(DnsHost::Cloudflare, "none", &[NO_ZONE, NO_ZONE]);
         assert!(added.unwrap_err().ends_with("Cloudflare has no zone for www.example.com that this token may read."));
     }
@@ -487,9 +496,12 @@ mod tests {
         const OCEAN: (&str, &str) = ("403 Forbidden", r#"{"id":"forbidden","message":"No top-secret\nhere"}"#);
         let why = |host, name: &str, answers| change(host, name, answers).0.unwrap_err();
         let said = why(DnsHost::Hetzner, "closed", &[HETZNER]);
-        assert!(said.ends_with("Hetzner refuses GET /zones?name=www.example.com (status 403): No ... here"), "{said}");
+        assert!(said.contains("Hetzner refuses GET /zones?name=www.example.com (status 403): No ... here. Check the token in "), "{said}");
         let said = why(DnsHost::DigitalOcean, "closed", &[OCEAN]);
-        assert!(said.ends_with("DigitalOcean refuses GET /domains/www.example.com (status 403): No ... here"), "{said}");
+        assert!(
+            said.contains("DigitalOcean refuses GET /domains/www.example.com (status 403): No ... here. Check the token in "),
+            "{said}"
+        );
         let said = why(DnsHost::Hetzner, "none", &[NO_ZONES, NO_ZONES]);
         assert!(said.ends_with("Hetzner has no zone for www.example.com that this token may read."), "{said}");
         let said = why(DnsHost::DigitalOcean, "none", &[NO_DOMAIN, NO_DOMAIN]);

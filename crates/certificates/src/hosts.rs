@@ -1,7 +1,13 @@
 //! The DNS of domains at the companies that host it, each over its own API.
 
 use crate::{Control, client::Client};
-use std::{fmt, fs, path::Path, sync::Arc, thread, time::Duration};
+use std::{
+    fmt, fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+    time::Duration,
+};
 use tokens::json::{Value, quote};
 
 /// Hetzner makes a change after its answer. This is how often it is asked whether it is done, and the time between.
@@ -29,6 +35,7 @@ pub struct Account {
     client: Client,
     api: String,
     token: String,
+    file: PathBuf,
 }
 
 /// Where a record is. It has no number if the answer that names it was lost.
@@ -52,7 +59,7 @@ impl Account {
             Hetzner => "https://api.hetzner.cloud/v1",
             DigitalOcean => "https://api.digitalocean.com/v2",
         };
-        Ok(Self { host, client: Client::new(&[], control)?, api: api.unwrap_or(usual).to_string(), token })
+        Ok(Self { host, client: Client::new(&[], control)?, api: api.unwrap_or(usual).to_string(), token, file: file.to_owned() })
     }
 
     /// `place` is set as soon as there may be a record.
@@ -189,7 +196,15 @@ impl Account {
         if (200..300).contains(&status) && (self.host != Cloudflare || answer.get("success") == &Value::Bool(true)) {
             return Ok(answer);
         }
-        Err((status, format!("{} refuses {method} {path} (status {status}): {}", self.host, self.reason(&answer))))
+        // With this number Cloudflare says that the token does not even have the form of one.
+        let is_no_token = answer.get("errors").list().iter().any(|error| error.get("code").number() == Some(6003));
+        let look = match status {
+            401 | 403 => format!(" Check the token in {} and its permissions.", self.file.display()),
+            _ if is_no_token => format!(" Check the token in {}.", self.file.display()),
+            _ => String::new(),
+        };
+        let reason = self.reason(&answer);
+        Err((status, format!("{} refuses {method} {path} (status {status}): {}.{look}", self.host, reason.trim_end_matches('.'))))
     }
 
     /// Why something was refused. Cloudflare has a list of reasons, Hetzner one, and with DigitalOcean it is the answer itself.
