@@ -31,6 +31,7 @@ const PARTS: &str = " global defaults frontend backend listen acme cache crt-sto
 /// The first line of such a file begins a part, and there are no braces and semicolons around it.
 pub fn is_haproxy(path: &Path, text: &str) -> bool {
     let first = text.lines().map(str::trim).find(|line| !line.is_empty() && !line.starts_with('#')).unwrap_or("");
+    let first = first.split('#').next().unwrap_or("").trim_end();
     let mut words = first.split_whitespace();
     let is_part = match words.next() {
         Some("global" | "defaults") => true,
@@ -42,8 +43,8 @@ pub fn is_haproxy(path: &Path, text: &str) -> bool {
     is_part && !first.ends_with(['{', ';']) || path.file_name().is_some_and(|name| name == MAIN)
 }
 
-/// What stands for `$NAME`, `${NAME}` or `${NAME-another text}`, and how long that is. Without a value, the name comes back.
-fn variable(text: &str, values: &HashMap<String, String>) -> Result<(String, usize), (String, usize)> {
+/// What stands for `$NAME`, `${NAME}` or `${NAME-another text}`, its length and whether `[*]` asks for separate words.
+fn variable(text: &str, values: &HashMap<String, String>) -> Result<(String, usize, bool), (String, usize)> {
     let (inner, length) = match text.strip_prefix("${").and_then(|rest| rest.split_once('}')) {
         Some((inner, _)) => (inner, inner.len() + 3),
         None => {
@@ -53,9 +54,10 @@ fn variable(text: &str, values: &HashMap<String, String>) -> Result<(String, usi
         }
     };
     let (name, other) = inner.split_once('-').map_or((inner, None), |(name, other)| (name, Some(other)));
-    let name = name.trim_end_matches("[*]");
+    let split = name.strip_suffix("[*]");
+    let name = split.unwrap_or(name);
     let value = values.get(name).cloned().or_else(|| env::var(name).ok()).or_else(|| other.map(str::to_owned));
-    value.map(|value| (value, length)).ok_or_else(|| (name.to_owned(), length))
+    value.map(|value| (value, length, split.is_some())).ok_or_else(|| (name.to_owned(), length))
 }
 
 /// Splits a line into its words. Variables have a value only between double quotes.
@@ -64,18 +66,22 @@ fn split(text: &str, line: At, values: &HashMap<String, String>) -> Result<Vec<W
     let mut words = Vec::new();
     // The word that is open now, and the quote.
     let (mut open, mut quote) = (None::<(usize, Word)>, None::<(char, usize)>);
+    let mut omit_empty = false;
     let mut letters = text.char_indices().peekable();
     while let Some((at, letter)) = letters.next() {
         if quote.is_none() && (letter == '#' || letter.is_whitespace()) {
-            if let Some((start, word)) = open.take() {
+            if let Some((start, word)) = open.take()
+                && (!omit_empty || !word.text.is_empty())
+            {
                 words.push(Word { at: here(start, at), ..word });
             }
+            omit_empty = false;
             if letter == '#' {
                 return Ok(words);
             }
             continue;
         }
-        let (_, word) = open.get_or_insert_with(|| (at, Word::default()));
+        let (start, word) = open.get_or_insert_with(|| (at, Word::default()));
         match (letter, quote) {
             ('"' | '\'', None) => (word.quoted, quote) = (true, Some((letter, at))),
             ('"' | '\'', Some((first, _))) if first == letter => quote = None,
@@ -95,11 +101,25 @@ fn split(text: &str, line: At, values: &HashMap<String, String>) -> Result<Vec<W
                 letters.next();
             }
             ('$', Some(_)) => {
-                let (value, length) = variable(&text[at..], values).map_err(|(name, length)| {
+                let (value, length, separate) = variable(&text[at..], values).map_err(|(name, length)| {
                     let what = format!("Write its value into the part \"global\", above this line: setenv {name} VALUE");
                     Problem::new(here(at, at + length), format!("the variable \"{name}\" has no value here"), Fix::Do(what))
                 })?;
-                word.text.push_str(&value);
+                if separate {
+                    let mut parts = value.split_ascii_whitespace();
+                    // An empty list contributes no argument. Text around the expansion still counts.
+                    if let Some(first) = parts.next() {
+                        word.text.push_str(first);
+                    } else {
+                        omit_empty = true;
+                    }
+                    for part in parts {
+                        let text = std::mem::replace(&mut word.text, part.to_owned());
+                        words.push(Word { text, quoted: true, at: here(*start, at + length), ..Word::default() });
+                    }
+                } else {
+                    word.text.push_str(&value);
+                }
                 while letters.peek().is_some_and(|&(next, _)| next < at + length) {
                     letters.next();
                 }
@@ -111,7 +131,11 @@ fn split(text: &str, line: At, values: &HashMap<String, String>) -> Result<Vec<W
         let what = "Write the same quote behind the text, or \\ before this one if it belongs to the text.";
         return Err(Problem::new(here(at, at + 1), "the text behind this quote has no end", Fix::Do(what.to_owned())));
     }
-    words.extend(open.map(|(start, word)| Word { at: here(start, text.len()), ..word }));
+    if let Some((start, word)) = open
+        && (!omit_empty || !word.text.is_empty())
+    {
+        words.push(Word { at: here(start, text.len()), ..word });
+    }
     Ok(words)
 }
 
@@ -127,6 +151,7 @@ pub fn parse(sources: &Sources, file: u32) -> Result<Vec<Line>, Problem> {
             skips |= text.trim().trim_start_matches('#').trim() == SKIP;
             continue;
         }
+        let first = first.split('#').next().unwrap_or("");
         let (is_skipped, is_part) = (std::mem::take(&mut skips), is_in(PARTS, first));
         if is_part {
             skips_part = is_skipped;
@@ -153,6 +178,10 @@ pub fn parse(sources: &Sources, file: u32) -> Result<Vec<Line>, Problem> {
             return Err(Problem::new(at, "this line belongs to no part of the file", Fix::Do(what.to_owned())));
         };
         if let ("global", [word, name, value]) = (part.name(), &line.words[..]) {
+            if matches!(&*word.text, "setenv" | "presetenv") && value.text.is_empty() {
+                let text = format!("{} needs a value for {}", word.text, name.text);
+                return Err(Problem::new(value.at, text, Fix::Do(format!("Give {} a nonempty value or remove this line.", name.text))));
+            }
             let has_value = values.contains_key(&name.text) || env::var_os(&name.text).is_some();
             if word.text == "setenv" || word.text == "presetenv" && !has_value {
                 values.insert(name.text.clone(), value.text.clone());

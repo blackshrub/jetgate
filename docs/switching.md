@@ -323,6 +323,11 @@ jetgate reads `frontend`, `backend`, `listen` and `defaults`, with `mode http` a
 conditions (`acl`), redirects, headers, access by address, logins from a `userlist`, limits from a `stick-table`, and cookies that keep a
 visitor with one server. [Migrating from HAProxy](applications.md#migrating-from-haproxy) lists its lines beside those of jetgate.
 
+With `setenv SHOP_PATHS "/api /v2"` in `global`, the condition `acl is_api path_beg "${SHOP_PATHS[*]}"` matches paths beginning
+with either `/api` or `/v2`. A list containing only spaces adds no argument. Without `[*]` the value is one argument,
+including the spaces. A comment may follow a section name
+directly, as in `defaults#common`.
+
 - **Limits:** `http_req_rate(10s)` above 100 becomes a limit of 10 requests per second that lets 100 pass at once. Nobody is refused who was
   let in before.
 - **Logins:** `http-request auth` with a `userlist` becomes `login` with the same usernames. Rules above it still apply to every visitor.
@@ -338,6 +343,9 @@ visitor with one server. [Migrating from HAProxy](applications.md#migrating-from
 
 jetgate reads the `Caddyfile`, including snippets, imports and global options. Caddy applies directives in a predefined order.
 jetgate uses the longest matching path. The conversion preserves the response that Caddy gives for each path.
+For example, `handle_path /docs/` with `file_server` serves the folder index at `/docs/`. It does not add a second slash.
+For a folder such as `/news/`, `try_files {path} /about.html` selects an existing `/about.html` before the index.
+Use `try_files {path}/ /about.html` to try the folder first.
 
 A relative path starts in the folder of the file that names it. For example, in a file imported from `sites/shop`,
 `root * ./books` and `root * .//books` both refer to `sites/books`.

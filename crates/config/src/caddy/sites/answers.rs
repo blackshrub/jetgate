@@ -539,20 +539,97 @@ fn below(rest: &str, is_exact: bool) -> &str {
     if is_exact { &rest[..rest.rfind('/').unwrap_or(0)] } else { rest.trim_end_matches('/') }
 }
 
+/// An exact handler for /news/ also serves its index, even if /news/index.html belongs to another handler.
+fn file_choice(choices: &mut Vec<Line>, from: &Line, file: Word, folder: Option<Vec<Line>>) {
+    let kind = if folder.is_some() { "folder" } else { "file" };
+    let mut choice = make(from, "if", vec![word(&file, kind), file.clone()]);
+    if !choices.is_empty() {
+        choice.words.insert(0, word(&file, "else"));
+    }
+    choices.push(choice.with_block(folder.unwrap_or_else(|| {
+        let mut block = vec![make(from, "file", vec![file.clone()]), make(from, "try", vec![word(&file, "off")])];
+        if let Some((_, end)) = file.text.rsplit_once('.')
+            && let Some(kind) = crate::types::known(&end.to_ascii_lowercase())
+        {
+            block.push(make(from, "default-type", vec![word(&file, kind)]));
+        }
+        block
+    })));
+}
+
+fn indexes(from: &Line, folder: &str) -> Vec<Line> {
+    let mut choices = Vec::new();
+    for name in &from.words[1..] {
+        let file = word(name, format!("{}/{}", folder.trim_end_matches('/'), name.text.trim_start_matches('/')));
+        file_choice(&mut choices, from, file, None);
+    }
+    choices
+}
+
+/// Caddy tries the named files before looking for a folder index. Only an explicit slash tries a folder.
+fn exact_files(from: &Line, root: &str, folder: &str, cut: &str, rest: &str, trial: Option<&mut Line>) -> Vec<Line> {
+    let Some(trial) = trial else { return indexes(from, folder) };
+    let tries = std::mem::replace(trial, make(from, "try", vec![word(&from.words[0], "off")]));
+    let mut choices = Vec::new();
+    for name in tries.words.iter().skip(2) {
+        if name.text.parse::<u16>().is_ok() {
+            let response = make(from, "respond", vec![name.clone()]);
+            if choices.is_empty() {
+                return vec![response];
+            }
+            choices.push(make(from, "else", vec![]).with_block(vec![response]));
+            return choices;
+        }
+        let path = name.text.trim_end_matches("{?query}");
+        let path = path.strip_prefix(cut).unwrap_or(path);
+        let relative = path.replace("{path}", rest);
+        let file = word(name, format!("{}/{}", root.trim_end_matches('/'), relative.trim_start_matches('/')));
+        let contents = path.ends_with('/').then(|| {
+            let mut block = vec![make(from, "files", vec![file.clone()])];
+            block.extend(indexes(from, &file.text));
+            block
+        });
+        file_choice(&mut choices, from, file, contents);
+    }
+    let fallback = indexes(from, folder);
+    if !fallback.is_empty() {
+        choices.push(make(from, "else", vec![]).with_block(fallback));
+    }
+    choices
+}
+
 /// The lines for the folder of an answer. They come from its "index", or from "php", which has an index of its own.
-fn folder(answers: &[Answer], found: &Found, block: Option<(&String, bool)>, from: &Line, lists: bool) -> Vec<Line> {
+fn folder(
+    answers: &[Answer],
+    found: &Found,
+    block: Option<(&String, bool)>,
+    from: &Line,
+    lists: bool,
+    trial: Option<&mut Line>,
+) -> Vec<Line> {
     let Some(root) = &found.root else { return Vec::new() };
     let own = |text: String| word(&from.words[0], text);
     let (rest, is_exact) = block.map_or(("", false), |(path, is_exact)| (&path[found.cut..], is_exact));
     // Caddy shows the folder itself here. The links in its page need the slash.
-    if let (Some((path, _)), "", 1..) = (block, rest, found.cut) {
+    if let (Some((path, _)), "", 1..) = (block, rest, found.cut)
+        && !path.ends_with('/')
+    {
         return vec![make(from, "redirect", vec![own("308".to_owned()), own(format!("{path}/"))])];
     }
     // Our folder is the one for the path of the block, and Caddy names the one for the whole site.
     let below = below(rest, is_exact);
     let folder = if below.is_empty() { root.text.clone() } else { format!("{}{below}", root.text.trim_end_matches('/')) };
-    let mut lines = vec![make(from, "files", vec![word(root, folder)])];
-    lines.extend(Some(from).filter(|line| line.name() == "index").cloned());
+    let mut lines = vec![make(from, "files", vec![word(root, &folder)])];
+    if from.name() == "index" {
+        if let Some((path, true)) = block
+            && path.ends_with('/')
+        {
+            lines.push(make(from, "index", vec![word(root, "none")]));
+            lines.extend(exact_files(from, &root.text, &folder, &path[..found.cut], rest, trial));
+        } else {
+            lines.push(from.clone());
+        }
+    }
     // A block has the lines of those around it, so it says when it is different.
     if lists || answers.iter().any(|answer| matches!(answer, Answer::Files { lists: true, .. })) {
         lines.push(make(from, "list", vec![own(if lists { "on" } else { "off" }.to_owned())]));
@@ -934,12 +1011,13 @@ impl Sites<'_> {
 
     /// The lines for an answer, and before them those that change something on the way to it.
     fn lines(&mut self, plan: &Plan, found: &Found, block: Option<(&String, bool)>) -> Vec<Line> {
-        let before = fields::lines(&plan.changes, &found.changes);
+        let mut before = fields::lines(&plan.changes, &found.changes);
         // The block of the new path has all the other lines.
         if is_moved(&plan.changes, found) {
             return before.into_iter().map(|(line, _)| line).filter(|line| line.name() == "rewrite").collect();
         }
-        let mut lines = self.own_lines(&plan.answers, found, block);
+        let trial = before.iter_mut().find(|(line, asks)| asks.is_none() && line.name() == "try").map(|(line, _)| line);
+        let mut lines = self.own_lines(&plan.answers, found, block, trial);
         if lines.is_empty() {
             return lines;
         }
@@ -974,7 +1052,7 @@ impl Sites<'_> {
     }
 
     /// The lines for an answer. A block has a path, and a pattern and the site itself have none.
-    fn own_lines(&mut self, answers: &[Answer], found: &Found, block: Option<(&String, bool)>) -> Vec<Line> {
+    fn own_lines(&mut self, answers: &[Answer], found: &Found, block: Option<(&String, bool)>, trial: Option<&mut Line>) -> Vec<Line> {
         let Some(answer) = found.answer.map(|number| &answers[number]) else { return Vec::new() };
         // The path of the block as the lines of Caddy see it.
         let rest = block.map_or("", |(path, _)| &path[found.cut..]);
@@ -993,9 +1071,9 @@ impl Sites<'_> {
                 }
                 lines
             }
-            Answer::Files { index, lists, .. } => folder(answers, found, block, index, *lists),
+            Answer::Files { index, lists, .. } => folder(answers, found, block, index, *lists, trial),
             Answer::Php(php) => {
-                let mut lines = folder(answers, found, block, &php.line, false);
+                let mut lines = folder(answers, found, block, &php.line, false, None);
                 // The other line that comes alone is the redirect to the folder.
                 if lines.first().is_some_and(|line| line.name() == "files") {
                     let (path, is_exact) = block.map_or(("", false), |(path, is_exact)| (path.as_str(), is_exact));

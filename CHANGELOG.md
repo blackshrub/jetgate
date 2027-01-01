@@ -744,6 +744,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   already waited too long no longer takes it.
 - Requests in the [queue](docs/applications.md#connection-limits-and-request-queue) keep their place when a reload changes
   connection limits or disables the queue. Each free slot goes to the first request that can use it.
+- An exact [Caddy](docs/switching.md#caddy) `handle_path` ending in a slash serves the folder without redirecting to a double slash.
+  An exact folder handler tries the files in `try_files` before the index.
+- Imports from [HAProxy](docs/switching.md#haproxy) expand `[*]` into separate arguments and recognise a section immediately
+  followed by a comment.
 - Imports from Caddy preserve upload and buffer limits in bytes. Configuration history shows when a link points to a different file with
   identical contents.
 - Certificate renewal checks calendar dates and time zone offsets. Request duration totals in metrics and `jetgate top` stay accurate on

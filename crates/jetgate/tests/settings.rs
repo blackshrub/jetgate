@@ -2381,7 +2381,13 @@ fn changed_paths_of_caddy() {
     for name in ["sub", "bare"] {
         fs::create_dir_all(format!("{folder}/pages/{name}")).unwrap();
     }
-    let pages = [("index.html", "the start"), ("about.html", "about us"), ("sub/index.html", "below"), ("sub.html", "beside")];
+    let pages = [
+        ("index.html", "the start"),
+        ("about.html", "about us"),
+        ("sub/index.html", "below"),
+        ("sub/next.txt", "another page"),
+        ("sub.html", "beside"),
+    ];
     for (name, text) in pages {
         fs::write(format!("{folder}/pages/{name}"), text).unwrap();
     }
@@ -2453,6 +2459,26 @@ fn changed_paths_of_caddy() {
         (
             "root * FOLDER/pages\nuri strip_suffix .html\ntry_files {path} {path}.html\nfile_server",
             &[("/sub.html", "beside"), ("/sub", "beside")],
+        ),
+        ("handle_path /docs/ {\nroot * FOLDER/pages\nfile_server\n}\nrespond 404", &[("/docs/", "the start"), ("/docs/a", " 404 ")]),
+        (
+            "handle_path / {\nroot * FOLDER/pages\nfile_server\n}\nrespond 404",
+            &[("/", "the start"), ("/?article=2", "the start"), ("/index.html", " 404 ")],
+        ),
+        (
+            "handle_path /news/ {\nroot * FOLDER/pages\nfile_server {\nindex none.html about.html index.html\n}\n}\nrespond 404",
+            &[("/news/", "about us"), ("/news/about.html", " 404 ")],
+        ),
+        (
+            "handle /sub/ {\nroot * FOLDER/pages\nfile_server browse {\nindex missing.html\n}\n}\nroot * FOLDER/pages\nfile_server",
+            &[("/sub/", "next.txt")],
+        ),
+        ("handle /sub/ {\nroot * FOLDER/pages\ntry_files {path} /about.html\nfile_server\n}\nrespond 404", &[("/sub/", "about us")]),
+        ("handle /sub/ {\nroot * FOLDER/pages\ntry_files {path}/ /about.html\nfile_server\n}\nrespond 404", &[("/sub/", "below")]),
+        ("handle /sub/ {\nroot * FOLDER/pages\ntry_files {path} =404\nfile_server\n}\nrespond 404", &[("/sub/", " 404 ")]),
+        (
+            "handle /sub/ {\nroot * FOLDER/pages\ntry_files {path} /fallback.html\nfile_server {\nindex next.txt\n}\n}\nroot * FOLDER/pages\nfile_server",
+            &[("/sub/", "another page")],
         ),
         (
             "root * FOLDER/pages\nuri strip_prefix /a\nfile_server",

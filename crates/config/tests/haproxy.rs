@@ -54,6 +54,13 @@ fn lines_are_split_like_haproxy_does() {
     let text = "server a\\ b \"$SHOP:${NOBODY_HAS_THIS-80}\" '$SHOP' $SHOP # more";
     assert_eq!(words(text).unwrap(), ["server|a b|10.0.0.5:80|$SHOP|$SHOP"]);
     assert_eq!(words("acl a path_reg ^/\\#\\.x\"b 'c' \\\"\"#more\n\n\tcookie A").unwrap(), ["acl|a|path_reg|^/#\\.xb 'c' \"", "cookie|A"]);
+    let paths = r#"acl read path_beg "${NO_SUCH_SHOP_PATHS[*]-/api   /v2}" /news"#;
+    assert_eq!(words(paths).unwrap(), ["acl|read|path_beg|/api|/v2|/news"]);
+    assert_eq!(words(&paths.replace("[*]", "")).unwrap(), ["acl|read|path_beg|/api   /v2|/news"]);
+    let blank = paths.replace("/api   /v2", "   ");
+    assert_eq!(words(&blank).unwrap(), ["acl|read|path_beg|/news"]);
+    assert_eq!(words(&blank.replace(" /news", "")).unwrap(), ["acl|read|path_beg"]);
+    assert_eq!(words(&blank.replace('$', "a$").replace('}', "}b")).unwrap(), ["acl|read|path_beg|ab|/news"]);
     let mistakes = [
         ("server a \"10.0.0.5", "the text behind this quote has no end"),
         ("server a \"$NOBODY_HAS_THIS:80\"", "the variable \"NOBODY_HAS_THIS\" has no value here"),
@@ -68,10 +75,34 @@ fn lines_are_split_like_haproxy_does() {
 fn a_file_is_known_by_its_first_part() {
     let is = |text: &str| is_haproxy("any.conf".as_ref(), text);
     assert!(is("# ours\n\nglobal\n    daemon\n") && is("listen stats\n    bind :8404\n") && is("frontend web\n    bind :80\n"));
+    assert!(is("global#all") && is("defaults#common"));
     assert!(is_haproxy("/etc/haproxy/haproxy.cfg".as_ref(), ""));
     assert!(
         !is("example.com {\n    listen 8080\n}\n") && !is("listen 8080\n") && !is("listen localhost;\n") && !is("upstream shop {\n}\n")
     );
+}
+
+#[test]
+fn a_list_of_paths_in_a_variable_keeps_each_prefix() {
+    let empty = file("empty-env", "global\nsetenv SHOP_PATHS \"\"\n");
+    assert!(empty.problems.iter().any(|p| p.contains("needs a value for SHOP_PATHS")));
+    let text = r#"global
+    setenv SHOP_PATHS "/api /v2"
+defaults#common
+    mode http
+frontend web
+    bind :80
+    acl is_api path_beg "${SHOP_PATHS[*]}"
+    use_backend api if is_api
+    default_backend shop
+backend shop
+    server a 10.0.0.5:80
+backend api
+    server a 10.0.0.6:80
+"#;
+    let said = file("paths-from-variable", text);
+    assert!(said.problems.is_empty(), "{:?}", said.problems);
+    assert!(said.lines.contains("if {path.raw} ~ ^/api|^/v2 {"), "{}", said.lines);
 }
 
 #[test]
