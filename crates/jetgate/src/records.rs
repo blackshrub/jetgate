@@ -85,7 +85,7 @@ pub fn place(path: PathBuf, mode: u32, logs: &mut Vec<Log>, before: &[Log]) -> R
     if let Some(place) = logs.iter().position(|log| log.path() == path) {
         return Ok(place);
     }
-    let log = Log::open(path.clone(), config::value::Text(Vec::new()), mode, before).map_err(|e| log::trouble(&path, &e))?;
+    let log = Log::open(path.clone(), Default::default(), mode, before).map_err(|e| log::trouble(&path, &e))?;
     logs.push(log);
     Ok(logs.len() - 1)
 }

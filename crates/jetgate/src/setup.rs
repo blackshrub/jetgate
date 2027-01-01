@@ -380,7 +380,7 @@ impl Lines {
         // An application believes these headers, so nobody brings one along, also where no login stands in front of it, and also not through a
         // server in front, which passes on what it does not know.
         site.told.iter().for_each(|name| ready.replaced.add(name));
-        let formats = settings.logs.iter().map(|&(log, _)| &config.formats[config.logs[log].format].1);
+        let formats = settings.logs.iter().map(|&(log, _)| &config.formats[config.logs[log].format].1.text);
         let asked = settings.logs.iter().filter_map(|(_, test)| test.as_ref()).flat_map(|test| test.texts());
         let later: Vec<&Value> = formats.chain(asked).chain(ready.filled.iter().map(|(_, text, _)| text)).flat_map(Text::values).collect();
         // A record about a request has the lines of the answer in it.
@@ -803,7 +803,7 @@ impl Live {
                 let known = logs.iter().skip(config.logs.len()).position(|log: &Log| log.path() == path);
                 own.push(known.map_or(logs.len(), |place| config.logs.len() + place));
                 if known.is_none() {
-                    let log = Log::open(path.clone(), Text(Vec::new()), log::USUAL, logs_before);
+                    let log = Log::open(path.clone(), Default::default(), log::USUAL, logs_before);
                     logs.push(log.map_err(|e| log::trouble(&path, &e))?);
                 }
             }

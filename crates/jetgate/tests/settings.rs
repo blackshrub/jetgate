@@ -1247,25 +1247,43 @@ fn what_nginx_never_sends_stays_here() {
 }
 
 #[test]
+fn an_access_log_can_hold_a_json_array() {
+    let config = r#"events {}
+        http {
+            log_format row escape=json '["$http_x_title",$status]';
+            access_log row.log row;
+            server { listen 127.0.0.1:0; server_name one.test;
+                location / { return 200 "ok"; } }
+        }"#;
+    let server = Server::with(config, &[]);
+    let answer = server.send("GET / HTTP/1.1\r\nHost: one.test\r\nX-Title: The \"Plan\"\r\nConnection: close\r\n\r\n");
+    assert!(answer.starts_with(b"HTTP/1.1 200"));
+    assert_eq!(server.written("row.log", "\n").trim_end(), r#"["The \"Plan\"",200]"#);
+}
+
+#[test]
 fn logs_keep_empty_values_distinct_from_missing_ones() {
     let config = r#"events {}
         http {
             map $arg_mode $label { default ""; full ok; }
-            log_format mine 'seen $uri <$label> <$local> <$arg_q> <$http_x_absent>';
+            underscores_in_headers on;
+            log_format mine 'seen $uri <$label> <$local> <$arg_q> <$http_x_absent> <$http_x_label>';
             access_log empty.log mine;
             server { listen 127.0.0.1:0; server_name one.test;
                 location / { return 200 "ok"; }
                 location = /set { set $local ""; return 200 "ok"; } }
         }"#;
     let server = Server::with(config, &[]);
-    for path in ["/?mode=full", "/set?q="] {
-        let answer = server.send(&format!("GET {path} HTTP/1.1\r\nHost: one.test\r\nConnection: close\r\n\r\n"));
+    for (path, field) in [("/?mode=full", ""), ("/set?q=", "X_Label:\r\n"), ("/title", "X_Label: Book\r\n")] {
+        let answer = server.send(&format!("GET {path} HTTP/1.1\r\nHost: one.test\r\n{field}Connection: close\r\n\r\n"));
         assert!(answer.starts_with(b"HTTP/1.1 200"));
     }
     server.written("empty.log", "seen / ");
-    let lines = server.written("empty.log", "seen /set ");
-    assert!(lines.lines().any(|line| line == "seen / <ok> <-> <-> <->"), "{lines}");
-    assert!(lines.lines().any(|line| line == "seen /set <> <> <> <->"), "{lines}");
+    server.written("empty.log", "seen /set ");
+    let lines = server.written("empty.log", "seen /title ");
+    assert!(lines.lines().any(|line| line == "seen / <ok> <-> <-> <-> <->"), "{lines}");
+    assert!(lines.lines().any(|line| line == "seen /set <> <> <> <-> <>"), "{lines}");
+    assert!(lines.lines().any(|line| line == "seen /title <> <-> <-> <-> <Book>"), "{lines}");
 }
 
 #[test]

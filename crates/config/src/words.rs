@@ -467,7 +467,7 @@ lines! {
          few requests at first when it is back.",
     ),
     ("map", Top, "map {mobile} from {header.user-agent} { ~*phone 1 }", "Gives a value for a value."),
-    ("log-format", Top, "log-format short \"{client} {request} {status}\"", "What a line of a log looks like."),
+    ("log-format", Top, "log-format short \"{client} {request} {status}\"", "What a line of a log looks like. Write escape=json after the text for a JSON string or array."),
     (
         "cache-store",
         Top,
@@ -528,17 +528,8 @@ pub fn most(name: &str, first: &str) -> usize {
         | "ready-made" | "compress-learn" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "cache-parts"
         | "workers" | "memory" | "http3" | "pid-file" | "temporary-files" | "finish-within" | "messages" | "app-finishes"
         | "early-hints" | "app-proxy" | "app-from" | "idle" | "answers" | "docker" => 1,
-        "login"
-        | "app-redirect"
-        | "timeout"
-        | "client-certificates"
-        | "user"
-        | "log-format"
-        | "match"
-        | "tls"
-        | "buffer"
-        | "app-client-certificate" => 2,
-        "certificate" | "speed" => 3,
+        "login" | "app-redirect" | "timeout" | "client-certificates" | "user" | "match" | "tls" | "buffer" | "app-client-certificate" => 2,
+        "certificate" | "speed" | "log-format" => 3,
         "cache-store" => 7,
         "app-certificate" => 5,
         _ => usize::MAX,

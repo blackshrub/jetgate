@@ -53,7 +53,7 @@ pub struct Config {
     pub maps: Vec<Map>,
     /// The names that `set`, and the names in patterns, give to values.
     pub slots: Vec<String>,
-    pub formats: Vec<(String, Text)>,
+    pub formats: Vec<(String, LogFormat)>,
     pub logs: Vec<LogFile>,
     /// Every set of rules that a block uses.
     pub rules: Vec<RuleSet>,
@@ -1004,6 +1004,19 @@ impl Net {
             }
             _ => false,
         }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct LogFormat {
+    pub text: Text,
+    pub is_json: bool,
+}
+
+impl LogFormat {
+    pub fn new(text: Text) -> Self {
+        let is_json = matches!(text.0.first(), Some(Piece::Fixed(start)) if start.starts_with('{'));
+        Self { text, is_json }
     }
 }
 

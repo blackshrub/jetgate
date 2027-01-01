@@ -354,7 +354,14 @@ shop.example.com {
 }
 ```
 
-A format that begins with `\{` is JSON, and every value is escaped accordingly. `jetgate values` lists all values.
+A format that begins with `\{` is JSON, and every value is escaped accordingly. To write a JSON array or string, add
+`escape=json` after the format. For example, `log-format row '["{header.x-title}",{status}]' escape=json` writes
+`["The \"Plan\"",200]` when the title is `The "Plan"`. Use `escape=default` for ordinary text. Both settings carry over
+from `log_format` in nginx. With `escape=none`, jetgate still escapes special characters to keep each request on one line.
+`jetgate values` lists all values.
+
+In a text log, a missing header appears as `-` and an empty header stays empty. This also holds for headers such as
+`X_Label` when `underscores_in_headers on` allows them.
 
 With `if` and a condition at the end, a request is logged only if it meets the condition. The condition is judged when the line is
 written, so it can ask for values of the answer, such as `{status}`, `{seconds}` or `{cache}`. A value alone is enough: it must be

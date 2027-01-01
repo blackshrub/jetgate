@@ -1195,10 +1195,19 @@ impl<'a> Translator<'a> {
                 "geo" => self.geo(line, out),
                 "split_clients" => self.shares(line, out),
                 "log_format" => {
-                    let mut texts = line.words.iter().skip(1).filter(|word| !word.text.starts_with("escape="));
-                    let Some(name) = texts.next().filter(|name| name.text != "combined") else { continue };
+                    let Some(name) = line.words.get(1).filter(|name| name.text != "combined") else { continue };
+                    let mut texts = line.words.iter().skip(2).peekable();
+                    let escape = texts.next_if(|word| word.text.starts_with("escape="));
                     let parts: Vec<_> = texts.map(|word| self.fill_or(word, Some("-")).text).collect();
-                    out.push(make(line, "log-format", vec![name.clone(), word(name, parts.concat())]));
+                    let mut format = vec![name.clone(), word(name, parts.concat())];
+                    if let Some(escape) = escape {
+                        if escape.text == "escape=none" {
+                            self.note(escape.at, "jetgate escapes special characters to keep each request on one line");
+                        } else {
+                            format.push(escape.clone());
+                        }
+                    }
+                    out.push(make(line, "log-format", format));
                 }
                 "proxy_cache_path" | "fastcgi_cache_path" | "uwsgi_cache_path" | "scgi_cache_path" => {
                     let Some(name) = option(line, "keys_zone").and_then(|zone| zone.split(':').next()) else { continue };

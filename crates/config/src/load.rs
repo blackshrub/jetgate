@@ -409,10 +409,13 @@ impl Loader<'_> {
         let loader = &mut self;
         let lines = &lines.iter().map(whole).collect::<Vec<_>>()[..];
         loader.learn(lines);
-        loader.config.formats = vec![(
-            "combined".to_owned(),
-            loader.known_text("{client} - {user} [{time}] \"{request}\" {status} {sent.body} \"{header.referer}\" \"{header.user-agent}\""),
-        )];
+        loader.config.formats =
+            vec![(
+                "combined".to_owned(),
+                LogFormat::new(loader.known_text(
+                    "{client} - {user} [{time}] \"{request}\" {status} {sent.body} \"{header.referer}\" \"{header.user-agent}\"",
+                )),
+            )];
         loader.sets.push(RuleSet {
             built_in: Some(BuiltIn::Engine),
             files: Vec::new(),
@@ -981,7 +984,19 @@ impl Loader<'_> {
             ("map", Some(_)) => self.map(line),
             ("log-format", Some(name)) => {
                 let Some(format) = words.get(1) else { return self.needs(line, None, "a name and a text").unwrap_or_default() };
-                let format = (name.text.clone(), self.text(format));
+                let mut format = LogFormat::new(self.text(format));
+                if let Some(escape) = words.get(2) {
+                    match escape.text.as_str() {
+                        "escape=json" => format.is_json = true,
+                        "escape=default" => format.is_json = false,
+                        _ => self.wrong(
+                            escape.at,
+                            "log-format takes escape=json or escape=default after the text",
+                            Fix::Here("escape=json".to_owned()),
+                        ),
+                    }
+                }
+                let format = (name.text.clone(), format);
                 // A log may use the old one already.
                 match self.config.formats.iter().position(|(known, _)| *known == format.0) {
                     Some(place) => self.config.formats[place] = format,
@@ -3669,7 +3684,7 @@ impl Loader<'_> {
                     {
                         // It is the format itself, and not its name.
                         let format = self.text(word);
-                        self.config.formats.push((name.to_owned(), format));
+                        self.config.formats.push((name.to_owned(), LogFormat::new(format)));
                     }
                     let Some(format) = self.config.formats.iter().position(|(known, _)| known == name) else {
                         let known = self.config.formats.iter().map(|(name, _)| &**name);

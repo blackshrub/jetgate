@@ -1488,6 +1488,11 @@ impl<'s> Known<'s> {
         self.slots.get(number).is_some_and(Option::is_some) || self.by_maps.borrow().iter().any(|(slot, _)| *slot == number)
     }
 
+    /// As with `$http_api_key` in nginx, two names are taken only as written.
+    fn accepts_underscores(&self, name: &str) -> bool {
+        self.area.settings.underscores && !["user-agent", "x-forwarded-for"].iter().any(|exact| exact.eq_ignore_ascii_case(name))
+    }
+
     /// The log uses a dash for a missing value, but preserves an explicitly empty one.
     pub fn present(&self, value: &Value) -> bool {
         match value {
@@ -1496,6 +1501,9 @@ impl<'s> Known<'s> {
             Value::Group(number) => self.groups.borrow().get(*number).is_some(),
             Value::Field(name) => self.field(name).is_some(),
             Value::Cookie(name) => self.cookie(name).is_some(),
+            Value::Header(name) if self.accepts_underscores(name) => {
+                self.places.lines(&self.head).any(|line| http::value_of_either(line, name.as_bytes()).is_some())
+            }
             Value::Header(name) => self.header(name.as_bytes()).next().is_some(),
             Value::Answer(name) => values(&self.answer_lines, name.as_bytes()).next().is_some(),
             Value::AppHeader(name) => values(&self.reply.lines, name.as_bytes()).next().is_some(),
@@ -1505,15 +1513,11 @@ impl<'s> Known<'s> {
 
     pub fn value(&self, value: &Value, out: &mut Vec<u8>) {
         let part: &[u8] = match value {
-            // As with `$http_api_key` in nginx, which takes only these two by their exact names.
             Value::Header(name) if name.eq_ignore_ascii_case("cookie") && signin::has_own(self.lines()) => {
                 let all: Vec<_> = self.header(b"cookie").map(signin::others).filter(|one| !one.is_empty()).collect();
                 return join(all.iter().map(Vec::as_slice), between(name), out);
             }
-            Value::Header(name)
-                if self.area.settings.underscores
-                    && !["user-agent", "x-forwarded-for"].iter().any(|exact| exact.eq_ignore_ascii_case(name)) =>
-            {
+            Value::Header(name) if self.accepts_underscores(name) => {
                 let all = self.places.lines(&self.head).filter_map(|line| http::value_of_either(line, name.as_bytes()));
                 return join(all, between(name), out);
             }

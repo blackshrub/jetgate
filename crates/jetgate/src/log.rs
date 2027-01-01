@@ -1,6 +1,9 @@
 //! Writes down who has asked for what.
 use crate::{known::Known, links, say};
-use config::value::{Piece, Text};
+use config::{
+    model::LogFormat,
+    value::{Piece, Text},
+};
 use std::{
     cell::RefCell,
     ffi::CString,
@@ -53,8 +56,8 @@ struct Lost {
 
 impl Log {
     /// Opens a log. Whoever writes to the same one already goes on in the new file with this name, if there is a new one.
-    pub fn open(path: PathBuf, format: Text, mode: u32, before: &[Self]) -> io::Result<Self> {
-        let is_json = matches!(format.0.first(), Some(Piece::Fixed(text)) if text.starts_with('{'));
+    pub fn open(path: PathBuf, format: LogFormat, mode: u32, before: &[Self]) -> io::Result<Self> {
+        let LogFormat { text: format, is_json } = format;
         let (file, lost) = match before.iter().find(|log| log.path == path) {
             Some(log) => {
                 log.reopen()?;
