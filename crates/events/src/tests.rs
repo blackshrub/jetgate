@@ -101,11 +101,13 @@ fn finds_events_at_once_and_after_a_restart() {
     let start = now();
     let store = Store::open(place.store(), LARGE).unwrap();
     note(&store, 1..1001);
+    written(&store);
     assert!((1..1001).all(|number| is_there(&store, number)));
     assert!(store.find(0).is_none() && store.find(1001).is_none() && store.find(u64::MAX).is_none());
     close(store);
     let store = Store::open(place.store(), LARGE).unwrap();
     note(&store, 1001..1011);
+    written(&store);
     assert!((1..1011).all(|number| is_there(&store, number)));
 
     let numbers = |events: Vec<Event>| events.iter().map(|event| event.number).collect::<Vec<_>>();
@@ -122,6 +124,7 @@ fn only_the_owner_reads_and_no_link_is_followed() {
     let place = Place::new();
     let store = Store::open(place.store(), LARGE).unwrap();
     note(&store, 1..2);
+    written(&store);
     assert!(is_there(&store, 1));
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&place.store()), 0o700);
