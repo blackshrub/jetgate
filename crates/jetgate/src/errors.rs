@@ -25,9 +25,9 @@ impl Lang {
     }
 
     /// The language of a tag such as `de-DE` or `de_AT`, if the pages have it.
-    fn of(tag: &str) -> Option<Lang> {
-        let primary = tag.split(['-', '_']).next()?.trim().to_ascii_lowercase();
-        Lang::ALL.into_iter().find(|lang| lang.code() == primary)
+    fn of(tag: &[u8]) -> Option<Lang> {
+        let primary = tag.split(|&c| matches!(c, b'-' | b'_')).next()?.trim_ascii();
+        Lang::ALL.into_iter().find(|lang| lang.code().as_bytes().eq_ignore_ascii_case(primary))
     }
 }
 
@@ -364,27 +364,29 @@ fn accepted(known: &Known) -> Lang {
 }
 
 fn pick<'a>(lists: impl Iterator<Item = &'a [u8]>) -> Lang {
-    let mut best: Option<(f32, Lang)> = None;
-    for list in lists {
-        for entry in list.split(|&c| c == b',') {
-            let entry = String::from_utf8_lossy(entry);
-            let mut parts = entry.split(';');
-            let tag = parts.next().unwrap_or("").trim();
-            let Some(lang) = Lang::of(tag) else { continue };
-            let mut weight = 1.0_f32;
-            for param in parts {
-                if let Some((name, value)) = param.split_once('=')
-                    && name.trim().eq_ignore_ascii_case("q")
-                {
-                    weight = value.trim().parse().unwrap_or(0.0);
-                }
-            }
-            if weight > 0.0 && best.is_none_or(|(seen, _)| weight > seen) {
-                best = Some((weight, lang));
+    let mut named = [false; Lang::ALL.len()];
+    let mut other = 0;
+    let mut best = (0, Lang::En);
+    for entry in lists.flat_map(|list| list.split(|&c| c == b',')) {
+        let mut parts = entry.split(|&c| c == b';');
+        let tag = parts.next().unwrap_or_default().trim_ascii();
+        let weight = parts.find_map(|part| compress::quality(part.trim_ascii())).unwrap_or(1000);
+        if tag == b"*" {
+            other = other.max(weight);
+        } else if let Some(lang) = Lang::of(tag) {
+            named[lang as usize] = true;
+            if weight > best.0 {
+                best = (weight, lang);
             }
         }
     }
-    best.map_or(Lang::En, |(_, lang)| lang)
+    // The wildcard only covers languages without a weight of their own, even when that weight is zero.
+    if other > best.0
+        && let Some(lang) = Lang::ALL.into_iter().find(|lang| !named[*lang as usize])
+    {
+        return lang;
+    }
+    best.1
 }
 
 /// The type and the text of an error, in the form that somebody has asked for, with the number of the `event` if it was noted.
@@ -462,6 +464,12 @@ mod tests {
         assert_eq!(pick_one("fr, es;q=0.9"), Lang::En);
         assert_eq!(pick_one("de;q=0, en;q=0.1"), Lang::En);
         assert_eq!(pick_one("fr, *;q=0.5"), Lang::En);
+        assert_eq!(pick_one("en;q=0, *"), Lang::De);
+        assert_eq!(pick_one("*;q=1, de;q=0.1"), Lang::En);
+        assert_eq!(pick_one("*, de"), Lang::De);
+        assert_eq!(pick_one("de;q=2, en"), Lang::En);
+        assert_eq!(pick_one("de;q=0.9999, en;Q=0.1"), Lang::En);
+        assert_eq!(pick([b"en;q=0".as_slice(), b"*;q=0.7"].into_iter()), Lang::De);
         assert_eq!(pick_one(""), Lang::En);
     }
 

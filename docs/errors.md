@@ -18,7 +18,8 @@ jetgate chooses the response format from the request's `Accept` header.
 - **Browsers** receive a small page that explains what happened, what to do next and how to continue. After a form submission, the page
   explains whether the server may have received the data and what to check before trying again. This helps prevent duplicate orders.
   The page uses the device's light or dark theme, works without scripts and does not identify the server software. jetgate uses the
-  `Accept-Language` header to choose English or German and defaults to English for other languages.
+  `Accept-Language` header to choose English or German and defaults to English for other languages. A wildcard covers the languages
+  the browser did not name. For example, a browser that sends `en;q=0, *` receives the German page.
 - **Programs that request JSON** receive a response in [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) format with the content type
   `application/problem+json`.
 

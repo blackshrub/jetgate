@@ -493,7 +493,11 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
     let lying = if settings.compress.ready_made && !is_changed { &entry.lying[..] } else { &[] };
     let own = ready.smaller.as_ref().filter(|own| own.fits_file(kind, plain.length));
     let offered = lying.iter().fold(own.map_or(Codings::NONE, |own| own.offered), |all, (coding, _)| all.with(*coding));
-    let codings = if offered.is_empty() { offered } else { compress::wanted(known.header(b"accept-encoding"), offered) };
+    let codings = if offered.is_empty() || smaller::keep_body(known, 200) {
+        Codings::NONE
+    } else {
+        compress::wanted(known.header(b"accept-encoding"), offered)
+    };
     let lies = lying.iter().find(|(coding, _)| codings.has(*coding));
     let file = lies.map_or(plain, |(_, file)| file);
 

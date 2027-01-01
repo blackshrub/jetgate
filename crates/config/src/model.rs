@@ -1230,6 +1230,19 @@ pub struct HeaderLine {
     pub always: bool,
 }
 
+impl HeaderLine {
+    /// A digest describes the original bytes. A variable Cache-Control is checked with the request.
+    pub fn keeps_body(&self) -> bool {
+        let (Change::Set(text) | Change::Add(text)) = &self.change else { return false };
+        let [coding, control, digests @ ..] = &Compress::FIXED;
+        let is = |name: &&[u8]| self.name.as_bytes().eq_ignore_ascii_case(name);
+        is(coding)
+            || digests.iter().any(is)
+            || is(control)
+                && text.as_fixed().is_some_and(|list| list.split(',').any(|word| word.trim().eq_ignore_ascii_case("no-transform")))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
     Set(Text),
@@ -1761,6 +1774,11 @@ impl Default for Times {
             half_closed: seconds(10),
         }
     }
+}
+
+impl Compress {
+    /// Headers that can rule out compression, whether set here or by the application.
+    pub const FIXED: [&[u8]; 6] = [b"content-encoding", b"cache-control", b"digest", b"repr-digest", b"content-md5", b"content-digest"];
 }
 
 impl Default for Compress {

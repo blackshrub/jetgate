@@ -392,7 +392,7 @@ fn usual(known: &mut Known, page: &Stored, made: Option<&Made>, age: u64) -> (Te
         Some((whose, fits)) if *whose == block => *fits,
         _ => fits(smaller),
     });
-    let codings = smaller.map_or(Codings::NONE, |smaller| smaller.wanted(known));
+    let codings = smaller.map_or(Codings::NONE, |smaller| smaller.wanted(known, 200));
     let is_smaller = !codings.is_empty();
     let start = || {
         let mut head = b"HTTP/1.1 200 OK\r\n".to_vec();

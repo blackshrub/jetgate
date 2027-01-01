@@ -549,6 +549,74 @@ fn many_wait_for_the_same_form() {
 }
 
 #[test]
+fn configured_headers_can_keep_the_original_bytes() {
+    let text = page(5000);
+    let origin = application(text.clone());
+    let files = [("www/a.html", &*text), ("www/a.html.gz", "prepared")];
+    for line in [
+        "header Content-Digest sha-256=:abc=:",
+        "header +Repr-Digest sha-256=:abc=:",
+        "header Digest value",
+        "header content-md5 value",
+        "header Cache-Control \"public, No-Transform\"",
+        "header +Cache-Control {header.policy}",
+    ] {
+        let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles www\n{line}\n/app/* app {}\n}}", origin.address);
+        let server = Server::with(&config, &files);
+        for path in ["/a.html", "/app/a"] {
+            let seen = get(&server, path, "Accept-Encoding: gzip\r\nPolicy: public, no-transform\r\n");
+            assert_eq!((seen.status, &*seen.coding), (200, ""), "{path} {line}");
+            assert_eq!(seen.text, text.as_bytes());
+        }
+        if line.ends_with("{header.policy}") {
+            let seen = get(&server, "/app/a", "Accept-Encoding: gzip\r\nPolicy: public\r\n");
+            assert_eq!(seen.coding, "gzip");
+        }
+    }
+}
+
+#[test]
+fn a_header_for_successful_responses_only_leaves_errors_alone() {
+    let text = page(5000);
+    let body = text.clone();
+    let origin = Origin::new(move |_, _, stream| {
+        let _ = stream.write_all(format!("HTTP/1.1 404 Missing\r\n{HTML}Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+    });
+    for line in ["header Cache-Control no-transform ok", "header Cache-Control {header.policy} ok", "header Content-Digest sample ok"] {
+        let server = before(&origin, line, false);
+        let seen = get(&server, "/a", "Accept-Encoding: gzip\r\nPolicy: no-transform\r\n");
+        assert_eq!(
+            (seen.status, &*seen.coding, seen.field("Cache-Control"), seen.field("Content-Digest")),
+            (404, "gzip", "", ""),
+            "{line}"
+        );
+        assert_eq!(seen.text, text.as_bytes());
+    }
+}
+
+#[test]
+fn compression_uses_the_status_seen_by_the_visitor() {
+    let text = page(5000);
+    for (directive, origin_status, status, coding, policy) in
+        [("errors 404 /lost/page", 200, 404, "gzip", ""), ("errors 404 as 200 /lost/page", 404, 200, "", "no-transform")]
+    {
+        let body = text.clone();
+        let origin = Origin::new(move |_, _, stream| {
+            let _ = stream
+                .write_all(format!("HTTP/1.1 {origin_status} Example\r\n{HTML}Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+        });
+        let lines = format!(
+            "example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles www\n{directive}\n/lost/* {{\napp {}\nheader Cache-Control no-transform ok\n}}\n}}\n",
+            origin.address
+        );
+        let server = Server::with(&lines, &[("www/index.html", "start")]);
+        let seen = get(&server, "/missing", "Accept-Encoding: gzip\r\n");
+        assert_eq!((seen.status, &*seen.coding, seen.field("Cache-Control")), (status, coding, policy), "{directive}");
+        assert_eq!(seen.text, text.as_bytes());
+    }
+}
+
+#[test]
 fn files_get_smaller_too() {
     let (small, large) = (page(5000), page(3 << 20));
     let huge = page(17 << 20);

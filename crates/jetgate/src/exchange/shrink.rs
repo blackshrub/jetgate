@@ -26,7 +26,7 @@ const BY_ITSELF: [&[u8]; 4] = [b"basic", b"digest", b"negotiate", b"ntlm"];
 /// may say something that is only meant for one visitor.
 pub fn codings_for(known: &Known, status: u16, own: &(impl Headers + ?Sized), is_personal: bool) -> Option<Codings> {
     let smaller = known.setup.ready(known.area).smaller.as_ref()?;
-    let wanted = || if is_personal && asks_for_a_stranger(known, own) { Codings::NONE } else { smaller.wanted(known) };
+    let wanted = || if is_personal && asks_for_a_stranger(known, own) { Codings::NONE } else { smaller.wanted(known, status) };
     smaller.fits(status, own).then(wanted)
 }
 

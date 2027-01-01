@@ -84,7 +84,10 @@ The following responses are sent unchanged:
 - content that is already compressed: images, videos, archives, responses that the application has compressed itself, and responses with a
   `Content-Encoding` from a `header` line
 - parts of a file, so that an interrupted download can be continued
-- responses with `Cache-Control: no-transform` or with a digest of their content, such as `Content-Digest`
+- responses with `Cache-Control: no-transform` or a digest (`Content-Digest`, `Repr-Digest`, `Digest` or `Content-MD5`).
+  This also applies to fields set by a `header` line. For example, `header Cache-Control no-transform` keeps the original bytes of
+  a file even when a precompressed copy is available. With `header Cache-Control no-transform ok`, an application's `404`
+  response can still be compressed because the header does not apply to it.
 - event streams (`text/event-stream`, including `text/event-stream; charset=utf-8`). Other text types with a longer name, such as
   `text/event-stream-log`, can be compressed.
 - responses that compression would make longer

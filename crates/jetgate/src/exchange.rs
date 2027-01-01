@@ -1594,7 +1594,7 @@ async fn send_file(client: &mut Client<'_>, known: &mut Known<'_>, mut head: Tex
     }
 }
 
-fn is_good(status: u16) -> bool {
+pub(crate) fn is_good(status: u16) -> bool {
     matches!(status, 200 | 201 | 204 | 206 | 301..=304 | 307 | 308)
 }
 

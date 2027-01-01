@@ -167,6 +167,8 @@ pub struct Lines {
     /// Lines for all answers, and lines for good ones only.
     pub every: Vec<u8>,
     pub good: Vec<u8>,
+    /// A fixed header sent with successful responses only rules out compression for them.
+    pub keep_good_body: bool,
     /// Those that depend on the request, and whether they are for all answers.
     pub filled: Vec<(String, Text, bool)>,
     /// Headers of an application's answer that end here.
@@ -321,6 +323,7 @@ impl Lines {
         let mut ready = Self::default();
         let settings = &area.settings;
         for line in &settings.headers {
+            ready.keep_good_body |= !line.always && line.keeps_body();
             match &line.change {
                 Change::Add(text) => _ = text.as_fixed().map(|value| ready.dropped.add_same(&line.name, value, line.always)),
                 Change::Set(_) | Change::Remove => ready.dropped.add(line.name.clone(), line.always),

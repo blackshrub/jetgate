@@ -158,6 +158,8 @@ fn an_error_page_speaks_the_language_the_browser_asks_for() {
             "vary: accept, accept-language\r\n",
         ],
     );
+    has(&page("en;q=0, *;q=1"), &["<html lang=\"de\"", "An dieser Adresse gibt es keine Seite"]);
+    has(&page("de;q=0.1, *;q=1"), &["<html lang=\"en\"", "There is no page at this address"]);
     has(&page("fr;q=1, de;q=0.8"), &["<html lang=\"de\" dir=\"ltr\">", "An dieser Adresse gibt es keine Seite"]);
     has(&page("de;q=0.2, en;q=0.9"), &["<html lang=\"en\" dir=\"ltr\">", "There is no page at this address", "Go to the home page"]);
     has(&page("fr, es;q=0.9"), &["<html lang=\"en\" dir=\"ltr\">", "There is no page at this address"]);

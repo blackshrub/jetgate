@@ -2973,8 +2973,7 @@ impl Loader<'_> {
             asked.app_headers.iter_mut().for_each(|(_, text)| _ = text.take_if(|text| is_of_answer(text)));
             settings.ask = Some(Ask { who: self.beside(who, &asked, title), sets: sets.clone(), is_short: self.alone });
         }
-        // A line says that these answers are compressed already.
-        if settings.headers.iter().any(|line| line.name.eq_ignore_ascii_case("content-encoding") && line.change != Change::Remove) {
+        if settings.headers.iter().any(|line| line.always && line.keeps_body()) {
             let compress = &mut settings.compress;
             (compress.gzip, compress.brotli, compress.zstd, compress.ready_made) = (None, None, None, false);
         }

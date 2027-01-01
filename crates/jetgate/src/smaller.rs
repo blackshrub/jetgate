@@ -87,8 +87,15 @@ impl TextKind {
     }
 }
 
-/// Headers of answers that may have to stay as they are. The last ones say which bytes an answer has.
-const FIXED: [&[u8]; 6] = [b"content-encoding", b"cache-control", b"digest", b"repr-digest", b"content-md5", b"content-digest"];
+/// Header lines that depend on this request or the status of its response.
+pub fn keep_body(known: &Known, status: u16) -> bool {
+    let ready = known.setup.ready(known.area);
+    let good = crate::exchange::is_good(known.page_status.unwrap_or(status));
+    good && ready.keep_good_body
+        || ready.filled.iter().any(|(name, value, always)| {
+            (good || *always) && name.eq_ignore_ascii_case("cache-control") && http::has_word(&known.filled(value), "no-transform")
+        })
+}
 
 impl Smaller {
     /// Nothing if all answers stay as they are. `before` is what was here with the last configuration, if it was the same.
@@ -127,10 +134,10 @@ impl Smaller {
         if head.first(b"content-length").and_then(http::number).is_some_and(|length| length < self.least) {
             return false;
         }
-        if !head.may_have(const { http::marks(&FIXED) }) {
+        if !head.may_have(const { http::marks(&Compress::FIXED) }) {
             return true;
         }
-        let [coding, control, digests @ ..] = &FIXED;
+        let [coding, control, digests @ ..] = &Compress::FIXED;
         let is_smaller = head.all(coding).any(|how| !how.eq_ignore_ascii_case(b"identity"));
         let is_fixed = || head.all(control).any(|how| http::has_word(how, "no-transform"));
         !is_smaller && !is_fixed() && !digests.iter().any(|name| head.all(name).next().is_some())
@@ -146,9 +153,11 @@ impl Smaller {
     }
 
     /// A visitor can accept compressed content but ask the proxy to leave the application's response alone.
-    pub fn wanted(&self, known: &Known) -> Codings {
+    pub fn wanted(&self, known: &Known, status: u16) -> Codings {
         let codings = compress::wanted(known.header(b"accept-encoding"), self.offered);
-        if !codings.is_empty() && known.header(b"cache-control").any(|how| http::has_word(how, "no-transform")) {
+        if !codings.is_empty()
+            && (keep_body(known, status) || known.header(b"cache-control").any(|how| http::has_word(how, "no-transform")))
+        {
             return Codings::NONE;
         }
         codings
