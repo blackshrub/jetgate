@@ -606,6 +606,9 @@ NTLM, and often Negotiate, sign in a connection and not a single request. jetgat
 without a line in the configuration, and reserves one connection to the application for each client connection that signs in. No other
 client receives it, it ends together with the connection of the client, and the cache stores no response that comes over it.
 
+If a proxy or a load balancer stands in front of jetgate, it also has to reserve a connection for each client. If it sends the requests of
+several clients over one connection, those with the same IP address, such as the computers of one office, can count as the user who signed in.
+
 The sign-in requires HTTP/1.1. A browser that asks over HTTP/2 is told to repeat the request over HTTP/1.1. Over HTTP/3 the sign-in is not
 possible, so such a site needs the line `http3 off`.
 

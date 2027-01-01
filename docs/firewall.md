@@ -242,6 +242,8 @@ rules websocket on
   this limit together with the one for bodies.
 - **Custom rules:** a message is the body of the request that opened the connection. The values of a JSON document are in `ARGS` under their
   names, for example `ARGS:json.text`, and a plain text is `ARGS:message`.
+- **Counters:** a rule for messages can read the counters of a [collection](#counting-across-requests), such as `IP:LOGINS`. A `setvar` on
+  such a counter applies to that message alone and is not stored. Only the request that opens the connection is counted.
 - **Detection mode:** with `rules watch`, every message passes, and the log shows which ones would have been refused.
 - **Cost:** the check of a chat message takes about 0.01 ms of one processor core. If many arrive together, the firewall
   reads the request that opened the connection once for all of them, and after a millisecond other visitors have their turn.
