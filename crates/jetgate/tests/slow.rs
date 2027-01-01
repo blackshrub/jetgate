@@ -106,9 +106,13 @@ fn it_waits_if_that_is_wanted() {
         assert_eq!(notes.has(&format!("{target} is done")), is_done, "{target}");
     }
     let wanted = body(LARGE).repeat(2);
-    for (number, stream) in visitors.into_iter().enumerate() {
-        assert!(rest(stream) == wanted, "answer {number}");
-    }
+    // All at once. With so little room each of them takes seconds, and the server lets go of a visitor who takes nothing for a minute.
+    thread::scope(|scope| {
+        for (number, stream) in visitors.into_iter().enumerate() {
+            let wanted = &wanted;
+            scope.spawn(move || assert!(rest(stream) == *wanted, "answer {number}"));
+        }
+    });
 }
 
 #[test]
