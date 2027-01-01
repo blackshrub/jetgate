@@ -502,10 +502,13 @@ impl Kept {
     /// Makes an empty one. If this is the first server, it gets the pages that the last one has left.
     pub fn begin(config: &Path, live: &Live, is_first: bool) -> Option<Self> {
         let path = apps::file("cache", config);
-        let before = File::open(&path);
+        // Opening a pipe that somebody has put there would wait for a writer.
+        let how = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        let before = OpenOptions::new().read(true).custom_flags(how).open(&path);
+        let before = before.ok().filter(|file| file.metadata().is_ok_and(|about| about.is_file()));
         let _ = fs::remove_file(&path);
         let here = All::of(live)?;
-        if let Ok(before) = before
+        if let Some(before) = before
             && is_first
         {
             let ((start, has_started), mut taking, mates) = (mpsc::channel(), Taking::new(here, None), live.mates.clone());

@@ -3,8 +3,9 @@ use config::model::Config;
 use std::{
     collections::BTreeSet,
     ffi::{CStr, CString, OsStr},
+    fs::File,
     io, mem,
-    os::unix::ffi::OsStrExt,
+    os::{fd::AsRawFd, unix::ffi::OsStrExt},
     path::{Path, PathBuf},
     ptr, thread,
 };
@@ -211,9 +212,11 @@ impl Rights {
         found.iter().map(say).collect()
     }
 
-    /// This file or folder belongs to that user from now on. If somebody has put a link there meanwhile, only the link does.
-    pub fn give(&self, path: &Path) -> io::Result<()> {
-        std::os::unix::fs::lchown(path, Some(self.user), self.groups.first().copied())
+    /// This folder belongs to that user from now on, and nothing that somebody has put in its place meanwhile.
+    pub fn give(&self, folder: &File) -> io::Result<()> {
+        let group = self.groups.first().copied().unwrap_or(u32::MAX);
+        // SAFETY: an empty name stands for what is open there, and it is open until the call is over.
+        checked(i64::from(unsafe { libc::fchownat(folder.as_raw_fd(), c"".as_ptr(), self.user, group, libc::AT_EMPTY_PATH) }))
     }
 
     /// Makes this thread that user, with all that it asks the kernel for from now on. The others stay who they are, so this goes past the
@@ -244,6 +247,15 @@ fn can_enter(folder: &Path) -> bool {
     result == 0 || io::Error::last_os_error().kind() != io::ErrorKind::PermissionDenied
 }
 
+/// Nobody but its user and its group can change what this process makes from now on, whatever it was started with.
+pub fn close_new_files() {
+    // SAFETY: the calls take a number only.
+    unsafe {
+        let before = libc::umask(0o777);
+        libc::umask(before | 0o002);
+    }
+}
+
 /// Whether this is the number of whoever runs this process.
 pub fn is_own(user: u32) -> bool {
     // SAFETY: the call takes nothing.
@@ -265,6 +277,27 @@ pub fn other_end(socket: &impl std::os::fd::AsRawFd) -> io::Result<libc::ucred> 
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn strangers_cannot_change_what_is_made() {
+        use std::os::unix::fs::PermissionsExt;
+        let make = || {
+            // SAFETY: the calls take numbers only. From the first one on, this thread has such rules of its own.
+            unsafe {
+                assert_eq!(libc::unshare(libc::CLONE_FS), 0);
+                libc::umask(0o020);
+            }
+            close_new_files();
+            let folder = std::env::temp_dir().join(format!("jetgate-umask-{}", std::process::id()));
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("file"), "").unwrap();
+            let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            let modes = (mode(&folder), mode(&folder.join("file")));
+            fs::remove_dir_all(folder).unwrap();
+            modes
+        };
+        assert_eq!(thread::spawn(make).join().unwrap(), (0o755, 0o644));
+    }
 
     #[test]
     fn only_one_thread_gives_up_its_rights() {

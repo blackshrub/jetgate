@@ -369,5 +369,9 @@ account. For a certificate authority in your own network, start jetgate with `SS
 Certificates are stored in `/var/lib/jetgate/certificates`, readable only by root. `JETGATE_STATE=/another/folder` sets a folder other than
 `/var/lib/jetgate`.
 
+The folder must belong to root or to the user who starts jetgate, because its owner can replace the keys. jetgate reports a folder of another
+user when it starts and in `jetgate check`. Files and folders that the server creates there cannot be changed by other users, even if it was
+started with `umask 0`.
+
 **In a container, keep this folder on a volume.** Otherwise each new container orders new certificates, and Let's Encrypt issues only five
 certificates a week for the same names.

@@ -238,6 +238,11 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Lines that are left out with `# jetgate: skip`:** if such a line decides who gets in, for example `auth_pam`, `AuthLDAPURL` or
   `http-request deny`, `jetgate check` now names it each time and says what can take its place. Before, the path was open without a word.
   `jetgate check` also names an `alias` without a slash at its end, where nginx finds no files and jetgate delivers them.
+- **Files of the server:** if `JETGATE_STATE` names a folder of another user, jetgate now [warns](docs/certificates.md#storage) that this user
+  can replace its keys, and a named pipe in this folder no longer prevents the start. With `umask 0`, other users could change files and
+  folders that jetgate had created. The usual folder `/var/lib/jetgate` of the packages was not affected.
+- **Folder of a `cache-store`:** if the folder of one store was inside the folder of another, a worker process that an attacker had taken over
+  could make jetgate create a folder in a place that only root can change. The worker processes now create such folders themselves.
 - **UDP services:** a client with many ports, or datagrams with a forged sender, could use up all UDP ports of the machine. New clients and
   the DNS lookups of other programs then failed. jetgate now uses at most three quarters of the ports, and a flood ends its own sessions
   first. [Many clients](docs/udp.md#many-clients) describes the order.

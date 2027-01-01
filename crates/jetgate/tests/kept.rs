@@ -3,12 +3,16 @@ mod common;
 
 use common::{origin::*, *};
 use std::{
+    ffi::CString,
     fs,
     io::Write,
     mem::MaybeUninit,
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, PermissionsExt},
+        unix::{
+            ffi::OsStrExt,
+            fs::{DirBuilderExt, PermissionsExt, chown},
+        },
     },
     path::PathBuf,
     sync::{
@@ -658,4 +662,28 @@ fn a_new_configuration_can_have_another_place_or_none() {
     until_there(&server, 1);
     crash(&mut server);
     assert_eq!((seen(&server, "/c"), seen(&server, "/d")), (miss("1"), hit("0")));
+}
+
+#[test]
+fn a_pipe_in_the_place_of_the_pages_does_not_hold_up_a_start() {
+    let (origin, state) = (application(100), State::new());
+    let mut server = state.launch(&origin);
+    let file = state.kept();
+    assert!(server.say("stop").0);
+    server.ended();
+    let _ = fs::remove_file(&file);
+    let name = CString::new(file.as_os_str().as_bytes()).unwrap();
+    // SAFETY: the name ends with a zero.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    // SAFETY: the call takes nothing.
+    let is_root = unsafe { libc::geteuid() } == 0;
+    if is_root {
+        chown(&state.0, Some(65534), Some(65534)).unwrap();
+    }
+    server.again();
+    assert_eq!(seen(&server, "/1"), ("MISS".to_owned(), "0".to_owned()));
+    assert!(fs::symlink_metadata(&file).unwrap().is_file());
+    if is_root {
+        assert!(server.logged(&format!("{} belongs to the user ", state.0.display())));
+    }
 }

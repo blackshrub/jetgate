@@ -7,7 +7,7 @@ mod pages;
 use crate::{
     CONNECTIONS,
     application::health,
-    certificates, clock,
+    careless, certificates, clock,
     commands::{Found, Place, Start},
     containers,
     control::{self, Call, Control},
@@ -199,6 +199,7 @@ struct Keeper {
 /// Starts the server, and comes back never. With a line, it takes the place of the server at the other end.
 pub fn run(start: Start, line: Option<Line>) -> ! {
     crate::rights::give_up_the_rest();
+    crate::rights::close_new_files();
     faults::serve();
     let Start { place, files: read, own, base, mut live, shown, program, messages, caller, .. } = start;
     say::as_json(live.config.messages_json);
@@ -207,6 +208,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     let cores = net::cores();
     let workers = live.config.workers.unwrap_or_else(net::usual_workers).clamp(1, MOST_WORKERS);
     live.notes().for_each(|note| say::warning!("{note}"));
+    careless::state(&certificates::state()).into_iter().for_each(|note| say::warning!("{note}"));
     mates::find(&live).unwrap_or_else(|why| fail(why));
     // A folder that somebody only wants to see is often one that nobody else may read.
     let rights = if shown.is_some() { None } else { Rights::find(&live.config).unwrap_or_else(|why| fail(why)) };

@@ -6,6 +6,7 @@
 use crate::{
     clock, faults,
     later::{self, Later},
+    links,
     list::short,
     log,
     rights::{self, Rights},
@@ -21,7 +22,7 @@ use config::report::count;
 use disk::{Disk, Place, Seen};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    fs::{self, DirBuilder},
+    fs::DirBuilder,
     io::ErrorKind,
     iter, mem,
     ops::Bound::{Included, Unbounded},
@@ -761,11 +762,12 @@ impl There {
     }
 }
 
-/// Makes a folder that is missing, for whoever the workers are. If that does not work, the thread says why it cannot write there.
+/// Makes a folder that is missing, for whoever the workers are. If that does not work, the thread says why it cannot write there. Where the
+/// workers can write, one that somebody has taken over could lead root elsewhere with a link, so they make the folder there themselves.
 fn make_folder(folder: &Path, rights: &Rights) {
-    if !folder.exists() {
-        let made = folder.parent().map_or(Ok(()), fs::create_dir_all);
-        let _ = made.and_then(|()| DirBuilder::new().mode(0o750).create(folder)).and_then(|()| rights.give(folder));
+    let make = || DirBuilder::new().recursive(true).mode(0o750).create(folder).is_ok();
+    if !folder.exists() && rights.with(make) != Some(true) {
+        let _ = links::make_folder(folder, rights);
     }
 }
 
@@ -882,6 +884,7 @@ fn all_of(told: Vec<mpsc::Receiver<()>>) -> impl FnOnce(Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn writing(name: &str) -> (Depot, Writer) {
         let folder = std::env::temp_dir().join(format!("jetgate-depot-{}-{name}", std::process::id()));
@@ -890,6 +893,41 @@ mod tests {
         let orders = lock(&depot.hears).take().unwrap();
         let writer = Writer::new(depot.inner.clone(), orders);
         (depot, writer)
+    }
+
+    #[test]
+    fn a_link_of_a_worker_leads_no_folder_elsewhere() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, lchown, symlink};
+        // SAFETY: the call takes nothing.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: only root gives folders to others");
+            return;
+        }
+        let config = config::model::Config { user: Some(("nobody".to_owned(), None)), ..Default::default() };
+        let (rights, (nobody, group)) = (Rights::find(&config).unwrap().unwrap(), rights::user("nobody").unwrap());
+        let top = std::env::temp_dir().join(format!("jetgate-places-{}", std::process::id()));
+        let (own, closed) = (top.join("own"), top.join("closed"));
+        for folder in [&top, &own, &closed] {
+            fs::create_dir(folder).unwrap();
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        lchown(&own, Some(nobody), Some(group)).unwrap();
+        symlink(&closed, own.join("eu")).unwrap();
+        lchown(own.join("eu"), Some(nobody), Some(group)).unwrap();
+        symlink(&closed, top.join("link")).unwrap();
+        let made = |folder: &str| {
+            make_folder(&top.join(folder), &rights);
+            fs::metadata(top.join(folder)).ok().map(|about| (about.uid(), about.mode() & 0o777))
+        };
+        assert_eq!(made("own/eu/pictures"), None);
+        assert_eq!(made("own/eu/some/pictures"), None);
+        assert!(fs::read_dir(&closed).unwrap().next().is_none());
+        // All the others are made as before, also behind a link of root.
+        assert_eq!(made("own/some/pictures"), Some((nobody, 0o750)));
+        assert_eq!(made("new/some/pictures"), Some((nobody, 0o750)));
+        assert_eq!(made("link/pictures"), Some((nobody, 0o750)));
+        assert_eq!(fs::metadata(top.join("new/some")).unwrap().uid(), 0);
+        fs::remove_dir_all(top).unwrap();
     }
 
     fn notes_on_disk(depot: &Depot) -> Vec<Vec<u8>> {

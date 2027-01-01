@@ -1,6 +1,6 @@
 //! Opens what lies at a path, where not every link may be followed. Each part of the path is opened in the one before it, so nobody can
 //! put a link there after somebody has looked.
-use crate::rights;
+use crate::rights::{self, Rights};
 use config::model::Links;
 use std::{
     ffi::{CString, OsStr},
@@ -13,7 +13,7 @@ use std::{
             fs::{MetadataExt, OpenOptionsExt},
         },
     },
-    path::Path,
+    path::{Component, Path},
 };
 
 /// Which links may be followed on the way to a file.
@@ -51,6 +51,24 @@ pub fn way(path: &[u8], rule: Option<Rule>) -> io::Result<File> {
     let Some(rule) = rule else { return open_at(None, path, libc::O_PATH | libc::O_DIRECTORY) };
     let (about, place, _) = reach(path, rule)?;
     if about.is_dir() { Ok(place) } else { Err(ErrorKind::NotADirectory.into()) }
+}
+
+/// Makes a folder with all that is missing above it, and gives it to somebody. A link on the way counts only if it belongs to the same user
+/// as what it leads to.
+pub fn make_folder(path: &Path, owner: &Rights) -> io::Result<()> {
+    let there = path.ancestors().find(|folder| folder.exists()).unwrap_or(Path::new("."));
+    let mut place = way(there.as_os_str().as_bytes(), Some(Rule { links: Links::OfOneOwner, from: b"" }))?;
+    let mut names = path.strip_prefix(there).unwrap_or(path).components().peekable();
+    while let Some(name) = names.next() {
+        let Component::Normal(name) = name else { return Err(ErrorKind::InvalidInput.into()) };
+        let (text, mode) = (CString::new(name.as_bytes())?, if names.peek().is_some() { 0o755 } else { 0o750 });
+        // SAFETY: the name ends with a zero, and the folder is open.
+        if unsafe { libc::mkdirat(place.as_raw_fd(), text.as_ptr(), mode) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        place = open_at(Some(&place), name.as_bytes(), libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
+    }
+    owner.give(&place)
 }
 
 /// Goes to a place, and says whether it is a file, which is open for reading then.
