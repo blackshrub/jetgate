@@ -913,6 +913,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### On the command line
 
+- [`jetgate switch` and `jetgate try`](docs/switching.md#change-over) take a repeated file path once. Naming a file twice
+  could make `switch` say that two servers had the same site.
 - [`jetgate check -q`](docs/running.md#fail-safe-configuration) now stays quiet on success, just like `jetgate -tq`. Bash, Zsh and Fish
   also offer `-q` after `jetgate check`.
 - [`jetgate setup` and `jetgate switch`](docs/install.md) check that the configuration loads every new site file.

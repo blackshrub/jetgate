@@ -149,6 +149,7 @@ For scripts, `jetgate switch --json` prints the list, `jetgate switch shop.examp
 moves all eligible sites. If a name you give cannot move, the command reports the reason and leaves the other sites in place too.
 If two servers have the same name, give the file first, for example `jetgate switch /etc/nginx/nginx.conf shop.example.com`.
 You can also name the file of a server that is currently stopped. Relative paths start in the folder where you ran the command.
+Both `jetgate try` and `jetgate switch` take each path once, in the order given. For example, `site.conf` and `./site.conf` count as one file.
 jetgate reads the selected configurations again before writing files. If the list has changed or cannot be read, correct the files
 and run `jetgate switch` again.
 

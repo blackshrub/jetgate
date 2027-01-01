@@ -98,7 +98,8 @@ pub fn wanted(words: &[String]) -> (Vec<Source>, Vec<&String>) {
         .collect();
     let mut sources = found::all();
     if !files.is_empty() {
-        sources = files.iter().map(|file| of(&mut sources, file)).collect();
+        let mut seen = BTreeSet::new();
+        sources = files.iter().filter(|&file| seen.insert(file)).map(|file| of(&mut sources, file)).collect();
     }
     (sources, names)
 }

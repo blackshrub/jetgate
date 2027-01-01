@@ -93,7 +93,13 @@ fn switching_reads_each_relative_file_from_the_callers_folder() {
     let other = GOOD.replace("example.org", "other.test");
     let folder = Folder::with(&[("first/jetgate.conf", GOOD), ("second/jetgate.conf", &other)]);
     for (one, two) in [("first", "second"), ("second", "first")] {
-        let (code, out, errors) = folder.run(&["switch", "--json", &format!("{one}/jetgate.conf"), &format!("{two}/jetgate.conf")]);
+        let (code, out, errors) = folder.run(&[
+            "switch",
+            "--json",
+            &format!("{one}/jetgate.conf"),
+            &format!("{two}/jetgate.conf"),
+            &format!("./{one}/jetgate.conf"),
+        ]);
         // SAFETY: this call only reads the effective user ID.
         if unsafe { libc::geteuid() } != 0 {
             assert_ne!(code, 0);
