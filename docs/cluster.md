@@ -75,7 +75,8 @@ A purge reaches the other servers with the next message, within about a tenth of
   that the others blocked during the interruption. If counts differ, the higher count applies. For more than 16,000 clients, the
   server receives the highest counts.
 - **A message is lost:** jetgate repeats a purge until every server acknowledges it or 62 seconds have elapsed. The servers number their
-  purges, so a server that still lacks one after this time notices it. It clears its caches and logs a warning. The sender names that server
+  purges. A purge that arrives before the first count from the sender still counts as received. A server that still lacks a purge
+  after 62 seconds clears its caches and logs a warning. The sender names that server
   in its log, and `jetgate_cluster_purges_lost_total` counts the messages of the purge, up to three for one. The usual cause is a network
   that drops large packets, for example a tunnel. UDP packets of up to 1248 bytes must get through between the servers.
 - **A server was unreachable for more than one minute:** the server may have missed a purge. When it reconnects, both sides clear

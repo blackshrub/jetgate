@@ -2,7 +2,7 @@
 
 use crate::{Message, Sender, message::place_of};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     mem,
 };
 
@@ -11,7 +11,11 @@ const MOST_MISSING: u64 = 10_000;
 
 /// What is known about the purges of each server. The time may come from any clock that never goes back.
 #[derive(Default)]
-pub struct Received(HashMap<u32, Purges>);
+pub struct Received {
+    known: HashMap<u32, Purges>,
+    /// A purge can get here before the first count from that start of the server.
+    early: HashMap<u32, ([u8; 16], BTreeSet<u64>)>,
+}
 
 struct Purges {
     /// The start of the server that they belong to. Version 1.0.0 does not count its purges and has none here.
@@ -34,29 +38,48 @@ impl Received {
                 (Some(sender.start), purges, purges.saturating_sub(open), if ends { 0 } else { repeated_ms })
             }
             Message::Purge { number, .. } => {
-                let its = self.0.get_mut(&sender.number).filter(|its| its.start == Some(sender.start));
-                its.into_iter().for_each(|its| its.arrived(place_of(number), now_ms));
+                let place = place_of(number);
+                if let Some(its) = self.known.get_mut(&sender.number).filter(|its| its.start == Some(sender.start)) {
+                    its.arrived(place, now_ms);
+                } else {
+                    let (start, early) = self.early.entry(sender.number).or_default();
+                    if *start != sender.start {
+                        *start = sender.start;
+                        early.clear();
+                    }
+                    early.insert(place);
+                    if early.len() as u64 > MOST_MISSING {
+                        early.pop_first();
+                    }
+                }
                 return false;
             }
             _ => return false,
         };
         let new = || Purges { start, last: before, missing: BTreeMap::new(), are_too_many: false };
-        let its = self.0.entry(sender.number).or_insert_with(new);
+        let its = self.known.entry(sender.number).or_insert_with(new);
         let gone = (its.start != start).then(|| mem::replace(its, new()));
         its.know(purges, now_ms);
+        if self.early.get(&sender.number).is_some_and(|(seen, _)| Some(*seen) == start)
+            && let Some((_, early)) = self.early.remove(&sender.number)
+        {
+            for place in early {
+                its.arrived(place, now_ms);
+            }
+        }
         let is_lost = its.are_lost(now_ms, for_ms);
         gone.is_some_and(|mut gone| gone.are_lost(now_ms, 0)) || is_lost
     }
 
     /// All caches are empty now, so nothing that is missing matters any more.
     pub fn emptied(&mut self) {
-        self.0.values_mut().for_each(|its| _ = its.are_lost(0, 0));
+        self.known.values_mut().for_each(|its| _ = its.are_lost(0, 0));
     }
 
     /// Whether [`Message::Bye`] counts from this server. One that counts its purges ends with [`Message::Told`], because somebody can pass
     /// on a `Bye` that was meant for another server.
     pub fn takes_bye(&self, server: u32) -> bool {
-        self.0.get(&server).is_some_and(|its| its.start.is_none())
+        self.known.get(&server).is_some_and(|its| its.start.is_none())
     }
 }
 
@@ -126,6 +149,22 @@ mod tests {
         let mut hear = |message: &Message, now| received.hear(&sender(1), message, now, REPEATED);
         assert!(!hear(&told(40, 2), 0) && !hear(&purge(39), 100) && !hear(&told(40, 1), 61_999));
         assert!(hear(&told(40, 0), 62_000));
+    }
+
+    #[test]
+    fn a_purge_can_arrive_before_the_first_count() {
+        for first in [1, 2] {
+            let mut received = Received::default();
+            let mut hear = |start, message: &Message| received.hear(&sender(start), message, 0, REPEATED);
+            assert!(!hear(first, &purge(40)) && !hear(first, &purge(40)));
+            assert!(!hear(1, &told(40, 1)));
+            let end = Message::Told { purges: 40, open: 0, ends: true };
+            assert_eq!(hear(1, &end), first != 1, "only a purge from the same start counts");
+        }
+        let mut received = Received::default();
+        let mut hear = |message: &Message, now| received.hear(&sender(1), message, now, REPEATED);
+        assert!(!hear(&purge(40), 0) && !hear(&told(40, 2), 0));
+        assert!(hear(&told(40, 0), REPEATED), "number 39 is still missing");
     }
 
     #[test]

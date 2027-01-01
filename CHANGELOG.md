@@ -431,6 +431,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Reliability and HTTP
 
+- A [cluster server](docs/cluster.md#failures) now remembers a purge that arrives before the first count from its sender.
+  A change in the order of the messages could cause the server to clear all its caches.
+
 - **Long addresses and cookies:** the headers of a request [can have 48 KB in total](docs/errors.md#size-of-the-request-headers) instead of 32 KB.
 - **HTTP/3 with a QUIC implementation of our own:** the server needs 67% less processor time for a new connection, 25% less for a response of
   1 MB, 19% less for an upload of 1 MB and 11% to 15% less for a response of 1 KB. A quiet connection takes 7.4 KB of memory, before it was
@@ -462,12 +465,16 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   there after the log had reported it.
 - Each worker now allocates space for the headers and references to [compressed versions of a cached page](docs/cache.md#default-functions)
   only when it needs them.
+- [`HEAD` on a cached page](docs/cache.md#default-functions) reports the encoding of the stored version that `GET` would
+  send. It could name a different encoding when the client accepted several.
 - The [compression exception for event streams](docs/compression.md#content-types) now matches the full media type.
   It no longer excludes other text types whose names start with `text/event-stream`.
 - jetgate now honors `Cache-Control: no-transform` in a request when it chooses whether to
   [compress an application response](docs/compression.md#selection-of-the-method), including a response from the cache.
 - [`metrics short`](docs/metrics.md#short-form) now counts each busy HTTP/2 or HTTP/3 connection once. Several requests on one
   connection could make another, idle connection appear busy.
+- [`pick least-busy` and `pick fastest`](docs/applications.md#load-balancing-methods) count the requests in progress across all
+  workers. Two workers could send requests to the same server while another was idle.
 - The [health check tests](docs/applications.md#self-healing-load-balancing) give gRPC and HTTPS servers time to respond on busy machines.
   The gRPC test also verifies that the expected server returns to service.
 - Conditional requests use entity tags before dates. A client that already has the file can receive a 304 even if its copy is newer than

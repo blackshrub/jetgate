@@ -193,6 +193,8 @@ pub struct Member {
     pause: Duration,
     /// So many requests at a time at most, in all workers together. Zero: any number.
     limit: u32,
+    /// Keep a shared count when a limit or the choice of member needs it on every request.
+    count_together: bool,
     /// For so many milliseconds after it has come back, it gets less than its share.
     slow_start: u64,
     /// Only where that decides who gets a request.
@@ -404,6 +406,7 @@ impl Member {
         };
         let name = written(&member.address);
         let health = Health::of(&group.name, &name);
+        let count_together = member.limit > 0 || group.members.len() > 1 && matches!(group.pick, Pick::LeastBusy | Pick::Fastest);
         health.expect_checks(group.check.is_some());
         if let Some(queue) = queue.filter(|_| member.limit > 0) {
             health.queue.get_or_init(|| queue.clone());
@@ -419,7 +422,8 @@ impl Member {
             limit: member.limit,
             slow_start: member.slow_start.as_millis() as u64,
             usual: matches!(group.pick, Pick::Fastest).then(Cell::default),
-            busy: if member.limit == 0 { health.unlimited_count() } else { Arc::default() },
+            count_together,
+            busy: if count_together { Arc::default() } else { health.unlimited_count() },
             health,
             credit: Cell::new(0),
             turn: Cell::new(0),
@@ -527,7 +531,7 @@ impl Member {
     fn is_like(&self, other: &Self) -> bool {
         let words =
             |member: &Self| (member.weight, member.is_backup, member.is_down, member.failures, member.pause, member.keep, member.keep_time);
-        let limits = |member: &Self| (member.limit, member.slow_start, member.is_timed());
+        let limits = |member: &Self| (member.limit, member.count_together, member.slow_start, member.is_timed());
         self.name == other.name && words(self) == words(other) && limits(self) == limits(other)
     }
 
@@ -721,7 +725,7 @@ pub struct Busy(pub Rc<Member>);
 impl Busy {
     /// Nothing if it has as many as it may.
     fn new(member: &Rc<Member>) -> Option<Self> {
-        if member.limit > 0 && !member.health.take_place(member.limit) {
+        if member.count_together && !member.health.take_place(member.limit) {
             return None;
         }
         // Nobody else writes it.
@@ -749,7 +753,7 @@ impl Drop for Busy {
     fn drop(&mut self) {
         let member = &self.0;
         member.busy.store(member.busy.load(Relaxed).saturating_sub(1), Relaxed);
-        if member.limit > 0 {
+        if member.count_together {
             member.health.give_place_back();
         }
         if let Some(queue) = member.health.queue.get() {
@@ -803,7 +807,7 @@ impl Group {
             if all.len() > 1 {
                 let now = clock::now();
                 for _ in 0..worker {
-                    self.pick(&all, b"", now);
+                    self.pick(&mut all, b"", now);
                 }
             }
             all.clear();
@@ -900,7 +904,7 @@ impl Group {
                     return Err(if all().next().is_some() { Refused::Full } else { Refused::Nobody });
                 }
             }
-            let number = self.pick(&available, key, now).ok_or(Refused::Nobody)?;
+            let number = self.pick(&mut available, key, now).ok_or(Refused::Nobody)?;
             let member = &self.members[number];
             // Another worker may have been faster.
             let Some(busy) = Busy::new(member) else { continue };
@@ -915,8 +919,8 @@ impl Group {
         }
     }
 
-    fn pick(&self, all: &[usize], key: &[u8], now: u64) -> Option<usize> {
-        let busy = |member: &Member| f64::from(member.busy.load(Relaxed) + 1) / member.share(now) as f64;
+    fn pick(&self, all: &mut [usize], key: &[u8], now: u64) -> Option<usize> {
+        let cost = |member: &Member, busy: u32| (f64::from(busy) + 1.0) / member.share(now) as f64;
         self.turn.set(self.turn.get().wrapping_add(1));
         match all {
             [] => return None,
@@ -943,6 +947,7 @@ impl Group {
                     (self.turn.get(), n, now).hash(&mut hasher);
                     all[hasher.finish() as usize % all.len()]
                 };
+                let busy = |member: &Member| cost(member, member.busy.load(Relaxed));
                 [chosen(0), chosen(1)].into_iter().min_by(|&a, &b| busy(&self.members[a]).total_cmp(&busy(&self.members[b])))
             }
             _ => {
@@ -952,24 +957,36 @@ impl Group {
                 } else {
                     0.0
                 };
-                let cost = |member: &Member| match self.pick {
-                    Pick::LeastBusy => busy(member),
-                    // One that has not answered yet gets a single request to find out. The others then expect the worst of it.
-                    Pick::Fastest => match usual(member) {
-                        None if member.busy.load(Relaxed) == 0 => 0.0,
-                        time => busy(member) * time.unwrap_or(longest).max(f64::MIN_POSITIVE),
-                    },
-                    _ => 0.0,
-                };
-                let least = matches!(self.pick, Pick::LeastBusy | Pick::Fastest)
-                    .then(|| all.iter().map(|&n| cost(&self.members[n])).fold(f64::INFINITY, f64::min));
+                // Look once per member. While we compare them, other workers can take or return places.
+                let mut count = all.len();
+                if matches!(self.pick, Pick::LeastBusy | Pick::Fastest) {
+                    let mut least = f64::INFINITY;
+                    count = 0;
+                    for i in 0..all.len() {
+                        let n = all[i];
+                        let member = &self.members[n];
+                        let busy = member.health.busy();
+                        let score = match self.pick {
+                            Pick::Fastest => match usual(member) {
+                                // One request to find out. Until it answers, expect the worst time.
+                                None if busy == 0 => 0.0,
+                                time => cost(member, busy) * time.unwrap_or(longest).max(f64::MIN_POSITIVE),
+                            },
+                            _ => cost(member, busy),
+                        };
+                        if score < least {
+                            (least, count) = (score, 0);
+                        }
+                        if score == least {
+                            all[count] = n;
+                            count += 1;
+                        }
+                    }
+                }
                 // Those that are equal take turns. The first wins a tie in credit.
                 let (mut whole, mut highest, mut best) = (0, i64::MIN, None);
-                for &n in all {
+                for &n in &all[..count] {
                     let member = &self.members[n];
-                    if least.is_some_and(|least| cost(member) > least) {
-                        continue;
-                    }
                     let share = member.share(now);
                     whole += share;
                     let credit = member.credit.get() + share;
@@ -1289,6 +1306,22 @@ mod tests {
         let (n, _second) = choose().unwrap();
         assert_eq!(n, 1);
         assert!(matches!(choose(), Err(Refused::Full)));
+    }
+
+    #[test]
+    fn a_request_on_another_worker_counts_when_choosing_a_member() {
+        for pick in [Pick::LeastBusy, Pick::Fastest] {
+            for limit in [0, 4] {
+                let worker = || with_limit("two-workers", pick.clone(), &[(1, 0), (1, 0)], limit);
+                let (first, second) = (worker(), worker());
+                let (member, guard) = first.choose(b"", &Tried::default(), None).unwrap();
+                let (other, also) = second.choose(b"", &Tried::default(), None).unwrap();
+                assert_ne!(member, other);
+                assert!(first.members.iter().all(|m| m.health.busy() == 1));
+                drop((guard, also));
+                assert!(second.members.iter().all(|m| m.health.busy() == 0));
+            }
+        }
     }
 
     #[test]

@@ -54,9 +54,9 @@ shop.example.com {
 ```
 
 - Without `pick`, the servers take turns (round robin).
-- `pick least-busy` selects the server with the fewest requests in progress, in relation to its weight.
+- `pick least-busy` selects the server with the fewest requests in progress across all workers, in relation to its weight.
 - `pick fastest` selects the server that is likely to respond first. It measures the usual response time of each server in the last seconds
-  and also counts the requests in progress.
+  and also counts the requests in progress across all workers.
 - `pick random` selects a server at random.
 - `pick by {client}` always selects the same server for the same client address.
 - `failures 3 pause 30s` takes a server out of use for 30 seconds after three consecutive requests without a response.

@@ -327,7 +327,7 @@ pub fn at_hand(plan: &mut Plan, app: &App, page: &Arc<Stored>, made: Option<&Mad
         let (head, body) = (Some(head), Body::Length(length));
         Sender { head, body, range: 0..length, at: 0, codings, kind: None, press: None, changes: None }
     } else {
-        match reshaped(known, app, page.status(), page.head(), age) {
+        match reshaped(known, app, page.status(), page.head(), age, Some(page)) {
             Ok(sender) => sender,
             Err(status) => return Way::Refuse(status),
         }
@@ -411,14 +411,27 @@ fn usual(known: &mut Known, page: &Stored, made: Option<&Made>, age: u64) -> (Te
         known.reply.lines = page.head().to_vec();
     }
     super::add_lines(known, 200, false, &mut head);
-    if let Some(coding) = codings.quickest().filter(|_| known.is_head()) {
+    if known.is_head()
+        && let Some(quickest) = codings.quickest()
+        && let Some(coding) = for_head(Some(page), codings, quickest)
+    {
         write_field(b"content-encoding", coding.name().as_bytes(), &mut head);
     }
     (head, if known.is_head() { 0 } else { page.length() }, codings)
 }
 
+/// GET uses the smallest saved form the visitor accepts. Empty bytes mean the original was smaller.
+pub fn for_head(page: Option<&Stored>, codings: Codings, quickest: Coding) -> Option<Coding> {
+    if let Some(page) = page
+        && let Some(which) = smallest(page.forms(), codings)
+    {
+        return (!page.forms().bytes(which).is_empty()).then_some(Coding::ALL[which.kind]);
+    }
+    Some(quickest)
+}
+
 /// A page for everybody else, as if the application had just sent it.
-pub fn reshaped(known: &mut Known, app: &App, status: u16, lines: &[u8], age: u64) -> Result<Sender, u16> {
+pub fn reshaped(known: &mut Known, app: &App, status: u16, lines: &[u8], age: u64, saved: Option<&Stored>) -> Result<Sender, u16> {
     if known.setup.ready(known.area).wants_reply {
         known.reply.lines = lines.to_vec();
     }
@@ -431,7 +444,7 @@ pub fn reshaped(known: &mut Known, app: &App, status: u16, lines: &[u8], age: u6
     if is_replaced(known, &r) {
         return Err(status);
     }
-    Shape { is_page: true, is_kept: true, age: Some(age) }.apply(known, app, &r)
+    Shape { is_page: true, is_kept: true, age: Some(age) }.apply(known, app, &r, saved)
 }
 
 /// Goes the way that was found. Returns what is to be done instead if that does not work.
@@ -558,7 +571,7 @@ async fn until_complete(page: &mut Coming, time: Duration) -> io::Result<()> {
 async fn follow<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, mut page: Coming) -> io::Result<Option<Next<'s>>> {
     plan.known.cache = "HIT";
     let age = page.age(here().time());
-    let mut sender = match reshaped(&mut plan.known, app, page.status(), page.head(), age) {
+    let mut sender = match reshaped(&mut plan.known, app, page.status(), page.head(), age, None) {
         Ok(sender) => sender,
         Err(status) => return Ok(Some(Next::Refuse(status))),
     };

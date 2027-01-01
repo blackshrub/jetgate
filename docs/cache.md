@@ -36,6 +36,8 @@ Add `cache` to enable these features.
 Workers keep response headers ready for pages they serve frequently. Each worker reserves space for the headers and references
 to [compressed versions](compression.md) of a page only when it needs them. For example, clients that request the original
 response can use the cache without reserving space for the gzip, Brotli and Zstandard versions on every worker.
+When the cache has a compressed version the client accepts, `HEAD` reports the encoding that `GET` would deliver.
+For example, if only gzip is stored and the client accepts gzip and Zstandard, both requests select gzip.
 
 ## Time to live
 

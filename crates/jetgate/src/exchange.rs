@@ -2136,7 +2136,7 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], retry_since:
         return Read::Answer(Reused::room().fill(answer));
     }
     let shape = Shape { is_page: plan.asks_page, is_kept: plan.fill.is_some(), age: None };
-    match shape.apply(&mut plan.known, app, &r) {
+    match shape.apply(&mut plan.known, app, &r, None) {
         Ok(sender) => {
             let ahead = if is_whole || upgrades { 0 } else { ahead::wanted(settings, &r) };
             let speed = r.header(b"x-accel-limit-rate").and_then(|said| str::from_utf8(said).ok()?.trim().parse().ok());
@@ -2193,7 +2193,7 @@ struct Shape {
 
 impl Shape {
     /// Writes the head that the visitor gets, and finds out which part of the body belongs to it.
-    fn apply(&self, known: &mut Known, app: &App, r: &http::Response) -> Result<Sender, u16> {
+    fn apply(&self, known: &mut Known, app: &App, r: &http::Response, saved: Option<&cache::Stored>) -> Result<Sender, u16> {
         let ready = known.setup.ready(known.area);
         let length = if let Body::Length(length) = r.body { length } else { u64::MAX };
         let has_parts =
@@ -2285,7 +2285,8 @@ impl Shape {
         };
         let kind = is_smaller.then(|| TextKind::of(r));
         if body == Body::NONE
-            && let Some((coding, _)) = ready.smaller.as_ref().and_then(|smaller| smaller.quickest(codings, kind))
+            && let Some((quickest, _)) = ready.smaller.as_ref().and_then(|smaller| smaller.quickest(codings, kind))
+            && let Some(coding) = cached::for_head(saved.filter(|_| changes.is_none()), codings, quickest)
         {
             // Whoever asks only for the head learns how the body would come.
             write_field(b"content-encoding", coding.name().as_bytes(), &mut head);

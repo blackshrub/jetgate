@@ -339,7 +339,7 @@ pub async fn send<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App
         return Ok(Some(Next::Forward(app)));
     };
     client.hold(false);
-    let mut sender = match reshaped(&mut plan.known, app, 200, &file.lines(), age) {
+    let mut sender = match reshaped(&mut plan.known, app, 200, &file.lines(), age, None) {
         Ok(sender) if sender.changes.is_none() => sender,
         // The texts in it change here since a short while ago.
         Ok(_) => {

@@ -308,6 +308,23 @@ fn a_request_can_keep_an_application_response_in_its_original_form() {
 }
 
 #[test]
+fn head_describes_the_form_that_is_already_in_the_store() {
+    let origin = application(page(150_000));
+    let server = before(&origin, "cache 1m\nheader X-Cache {cache}", false);
+    for (path, condition) in [("/page", ""), ("/parts", "If-None-Match: \"another\"\r\n")] {
+        assert_eq!(get(&server, path, "").field("x-cache"), "MISS");
+        assert_eq!(get(&server, path, "Accept-Encoding: gzip\r\n").coding, "gzip");
+        let headers = format!("{ALL}{condition}");
+        let seen = head(&server, path, &headers);
+        let full = get(&server, path, &headers);
+        assert_eq!((seen.status, seen.sent, seen.field("x-cache")), (200, 0, "HIT"));
+        assert_eq!(full.coding, "gzip");
+        assert_eq!(seen.coding, full.coding);
+        assert_eq!(seen.field("etag"), full.field("etag"));
+    }
+}
+
+#[test]
 fn a_page_is_made_smaller_once_for_all() {
     for has_ring in [true, false] {
         let text = page(150_000);
@@ -353,8 +370,9 @@ fn a_page_is_made_smaller_once_for_all() {
             let seen = get(&server, path, &format!("{ALL}Range: bytes=10-99\r\nIf-Range: W/\"one~jet\"\r\n"));
             assert_eq!((seen.status, seen.text.len()), (200, text.len()), "nobody can put two forms together");
             assert!(least.iter().all(|&size| seen.sent <= size), "{} {least:?}", seen.sent);
+            let expected = seen.coding;
             let seen = head(&server, path, ALL);
-            assert_eq!((&*seen.coding, seen.sent, seen.field("content-length")), ("zstd", 0, ""));
+            assert_eq!((&*seen.coding, seen.sent, seen.field("content-length")), (&*expected, 0, ""));
             let asked = origin.asked(path);
             assert_eq!(asked.len(), 1);
             assert!(!asked[0].to_ascii_lowercase().contains("accept-encoding"), "the store wants it as it is");

@@ -154,6 +154,10 @@ impl Health {
     }
 
     pub fn take_place(&self, limit: u32) -> bool {
+        if limit == 0 {
+            self.taken.fetch_add(1, SeqCst);
+            return true;
+        }
         let left = limit.saturating_sub(self.without_limit());
         self.taken.fetch_update(SeqCst, SeqCst, |taken| (taken < left).then(|| taken + 1)).is_ok()
     }

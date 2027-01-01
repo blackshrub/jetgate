@@ -439,7 +439,7 @@ async fn pass_answer(
     let mut read = http::Fields::new();
     let shape = Shape { is_page: false, is_kept: false, age: None };
     let head = match http::response(&text, plan.known.is_head(), &mut read) {
-        Head::Ok(r) => shape.apply(&mut plan.known, app, &r).ok().and_then(|sender| Some((sender.head?, sender.body))),
+        Head::Ok(r) => shape.apply(&mut plan.known, app, &r, None).ok().and_then(|sender| Some((sender.head?, sender.body))),
         _ => None,
     };
     let Some((head, body)) = head else {
