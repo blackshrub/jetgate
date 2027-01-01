@@ -150,7 +150,7 @@ shop.example.com {
   address, because they refer to a different machine on each of them. When the line `cluster` is added or removed, all clients are assigned again.
 - **Visibility:** the cookie is not forwarded to the application server, and scripts in the page cannot read it.
 - **Paused servers:** a paused server continues to serve the clients assigned to it. New clients are assigned to other servers.
-  `jetgate pause --end` also assigns its existing clients to another server.
+  `jetgate pause 10.0.0.5:8080 --end` ends requests in progress there. Its clients reach another server on their next request.
 - **Failed or removed servers:** the clients of a server that fails or is no longer in the group are assigned to another server and receive
   a new cookie.
 - **Servers at their limit:** if the assigned server has reached its `limit`, its clients wait for as long as `queue` allows and are then
@@ -327,8 +327,12 @@ Write a shared menu or footer once, then include it in each page with a command 
 
 ```html
 <!--#include virtual="/menu.html" -->
-<!--#include virtual="/cart?user=$cookie_id" stub="empty" -->
+<!--#block name="empty" -->Cart unavailable<!--#endblock -->
+<!--#include virtual="/shop/cart" stub="empty" -->
 ```
+
+Here the menu comes from a file and the cart from the application. If the cart is unavailable or the response is empty, the page shows
+`Cart unavailable`. Define the block before the command that uses it.
 
 `includes on` expands the commands as jetgate sends the page. The file and the cached copy retain the original text.
 
@@ -360,7 +364,7 @@ encode `<` in the text of their users, because a comment in such a text would be
   of them reaches the browser at once.
 - A page shows its visitor only what the visitor may open: `deny`, `login` and `ask` also apply to included addresses. A path with
   `internal` can be included and not be opened.
-- A part that is not available leaves a gap, and the log names the page, the part and the reason.
+- If a part is unavailable, the log names the page, the part and the reason. Without a `stub` or an error message, the part leaves a gap.
 - Without `in`, only the type `text/html` is searched. `includes on in text/html text/xml` selects other types, `in *` all of them.
 - A page with commands has no `ETag` and no `Last-Modified` header, and range requests are not available for it. Compression works.
 - Pages include each other up to 10 deep, with at most 500 parts for one request. A part has up to 8 MB. A page of more than

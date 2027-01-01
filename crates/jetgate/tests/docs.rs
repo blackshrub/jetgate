@@ -170,6 +170,21 @@ fn every_example_works() {
 }
 
 #[test]
+fn the_menu_and_cart_example_works_with_and_without_the_cart() {
+    let page = examples("applications.md", include_str!("../../../docs/applications.md"));
+    let html = page.iter().find(|example| example.kind == "html").unwrap();
+    let config = "example.org {\nlisten 127.0.0.1:0\nrules off\nfiles www\nincludes on\n}\n";
+    let files = [("www/index.html", html.text.as_str()), ("www/menu.html", "Menu"), ("www/shop/cart", "2 items")];
+    for (files, cart) in [(&files[..], "2 items"), (&files[..2], "Cart unavailable")] {
+        let server = common::Server::with(config, files);
+        let (status, body) = server.get("/");
+        assert_eq!(status, 200, "{}", html.place);
+        let text = String::from_utf8(body).unwrap();
+        assert_eq!(text.lines().filter(|line| !line.is_empty()).collect::<Vec<_>>(), ["Menu", cart], "{}", html.place);
+    }
+}
+
+#[test]
 fn every_line_in_a_table_works() {
     let folder = Folder::new("tables");
     let mut all = Vec::new();

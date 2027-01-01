@@ -75,7 +75,7 @@ fn a_change_is_listed_and_taken_back() {
 
 #[test]
 fn a_missing_change_points_to_the_same_servers_history() {
-    let server = start();
+    let mut server = start();
     let other = start();
     assert!(server.change(&site("two")).0);
     let hint = format!("jetgate changes '{}'", server.folder.display());
@@ -83,6 +83,8 @@ fn a_missing_change_points_to_the_same_servers_history() {
         let (done, said) = say(&server, command);
         assert!(!done && said.contains(&hint), "{said}");
     }
+    // A slash after the folder still selects the same server.
+    server.folder.as_mut_os_string().push("/");
     assert_eq!((changes(&server).len(), changes(&other).len()), (2, 1));
     assert_eq!(answer(&server), "two");
 }

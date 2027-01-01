@@ -654,7 +654,8 @@ impl Asked {
             };
             servers.iter().map(one).collect::<String>()
         };
-        let mut fitting: Vec<usize> = (0..servers.len()).filter(|&at| servers[at].path.as_ref() == Ok(&path)).collect();
+        let mut fitting: Vec<usize> =
+            (0..servers.len()).filter(|&at| servers[at].path.as_deref().map(Path::new) == Ok(Path::new(&path))).collect();
         let is_said = self.file.is_some() || self.folder.is_some() || !self.free.is_empty();
         if !is_said && servers.len() == 1 {
             fitting = vec![0];

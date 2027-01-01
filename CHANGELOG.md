@@ -389,6 +389,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 - [`jetgate top`](docs/running.md#all-sites-at-a-glance) shows current problems, errors and response times for the busiest sites,
   and the most recent rejected requests. TCP and UDP services appear with their open connections, new connections per second and traffic.
+  The error message reports how many connections failed to reach an application, even when no new connections opened.
 
 ### When somebody is refused
 
@@ -494,9 +495,16 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### On the command line
 
+- Commands such as [`jetgate changes`](docs/running.md#returning-to-an-earlier-configuration) now find the running server with or
+  without a final slash on the configuration folder.
 - [A manual page, and commands and options with the Tab key](docs/running.md#manual-page-and-shell-completion) in bash, zsh and fish.
 - [Colors for the configuration](editors/README.md) in VS Code, Vim and Neovim.
 - `jetgate status` no longer reports 0 visitors for the previous process in the first moment after a restart.
+
+### Documentation
+
+- The [sticky sessions example](docs/applications.md#sticky-sessions) now names the server to pause. The
+  [includes example](docs/applications.md#includes) requests the cart from the application and shows a message if it is unavailable.
 
 ## 1.0.0
 

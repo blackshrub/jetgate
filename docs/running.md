@@ -23,8 +23,9 @@ Use [When something is wrong](help.md) to trace a problem from the symptoms visi
 
 Run `jetgate top` to see server health within a second. The display lists problems first, including unavailable application servers,
 sites with errors and certificate issues. Below that, you can see requests per second, errors and response times for the busiest sites.
-[TCP](tcp.md) and [UDP](udp.md) services have a table of their own with open connections, new connections per second and traffic. "Errors"
-are connections for which no application was available, and "Refused" are clients that an access rule kept out.
+[TCP](tcp.md) and [UDP](udp.md) services have a table of their own with open connections, new connections per second and traffic.
+The "Errors" column counts connections that failed to reach an application during the interval, even if they opened earlier.
+"Refused" counts clients that an access rule kept out.
 Each recent refusal includes a reference number for `jetgate why`. The display covers the last 10 seconds and refreshes every second.
 Press `q` to quit.
 
@@ -69,7 +70,8 @@ If the files on disk differ from the running configuration, jetgate saves those 
 This backup can include edits that failed a reload. The command prints `jetgate changes` with the backup number for inspection
 and `jetgate back` with the number of the previous running configuration when available. Both commands include the process ID
 so they select the same server when several are running. For example, `jetgate back 11 4200` restores change 11 on process 4200.
-After a restart, use the new process ID or the configuration path in its place.
+After a restart, use the new process ID or the configuration path in its place. For a server started with `jetgate /etc/jetgate`,
+`jetgate changes /etc/jetgate` and `jetgate changes /etc/jetgate/` list the same history.
 
 jetgate always keeps the five newest changes. Older entries expire after 90 days or when the history exceeds 200 changes or
 100 MB of distinct file contents.

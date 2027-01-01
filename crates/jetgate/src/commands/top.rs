@@ -254,8 +254,7 @@ impl<'s> Picture<'s> {
             troubles.push(format!("{} has failed to answer {} of {} requests.", row.name, row.failed, row.answers));
         }
         for flow in flows.iter().filter(|flow| flow.failed > 0) {
-            let of = many(flow.new, "new connection");
-            troubles.push(format!("{} has reached no application for {} of {of}.", flow.name, flow.failed));
+            troubles.push(format!("{} has reached no application for {}.", flow.name, many(flow.failed, "connection")));
         }
         for (name, what) in &now.certificates {
             troubles.push(format!("The certificate of {name} {what}. See: jetgate certificates"));
@@ -595,4 +594,23 @@ fn a_service_counts_what_has_come_since_the_first_look() {
     // It was removed and added again.
     let flow = Flow::new("tcp://:3306", &now, &before, 2.0);
     assert_eq!((flow.new, flow.failed, flow.received), (10, 1, 2000.0));
+}
+
+#[test]
+fn a_connection_can_fail_in_a_later_interval() {
+    let sample = |at, service| Sample {
+        at,
+        connections: 0,
+        is_accepted: true,
+        certificates: Vec::new(),
+        applications: Vec::new(),
+        sites: BTreeMap::new(),
+        services: BTreeMap::from([("db".to_owned(), service)]),
+        refusals: String::new(),
+    };
+    let before = sample(Instant::now(), Service { open: 1, all: 10, ..Service::default() });
+    let now = sample(before.at + EVERY, Service { all: 10, failed: 1, ..Service::default() });
+    assert_eq!(Picture::new(&before, &now).troubles, ["db has reached no application for 1 connection."]);
+    let now = sample(before.at + EVERY, Service { all: 11, failed: 2, ..Service::default() });
+    assert_eq!(Picture::new(&before, &now).troubles, ["db has reached no application for 2 connections."]);
 }
