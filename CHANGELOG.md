@@ -45,6 +45,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   the text as the application had written it. It contained what `replace` takes away and what a condition in the page hides. jetgate now asks
   the application for [the whole page](docs/applications.md#response-rewriting) and changes it. Files that jetgate serves itself were not affected.
   Responses with some rows of a list, which PostgREST sends with status 206, still arrive, and `replace` now works in them.
+- **Long compressed downloads:** while jetgate compressed a long response of an application and the client took it quickly, the worker did not
+  look for new requests. A few such downloads at once could keep all other visitors waiting for seconds. Only servers that use io_uring were
+  affected. Now other requests have [their turn during the compression](docs/compression.md).
 - **Early Hints without end:** an application that kept sending 103 responses could fill the memory of the server if a browser did not read
   them. jetgate now forwards [about 16 KB of hints](docs/order.md#predictive-loading) for each request.
 - **Line breaks in messages:** if a page with `includes` had a part that could not be included, the message showed the address of the page with

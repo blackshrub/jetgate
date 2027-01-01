@@ -379,7 +379,8 @@ pub struct Runtime {
 /// A ring as the workers need it.
 pub fn ring() -> io::Result<IoUring> {
     let mut builder = IoUring::builder();
-    builder.setup_single_issuer().setup_defer_taskrun().setup_submit_all().setup_cqsize(2048);
+    // With the flag a worker also hears what has come while some of its tasks go on and on. Otherwise only a call that waits does.
+    builder.setup_single_issuer().setup_defer_taskrun().setup_taskrun_flag().setup_submit_all().setup_cqsize(2048);
     builder.build(256)
 }
 
@@ -1518,6 +1519,33 @@ pub mod tests {
         }
         for (before, all) in in_both(begin_all) {
             assert!(before < 5 && all == 40, "{before} of {all}");
+        }
+    }
+
+    #[test]
+    fn what_comes_in_is_heard_while_another_task_goes_on_and_on() {
+        async fn listen() -> usize {
+            let (mut other, own) = pair();
+            let is_heard = Rc::new(Cell::new(false));
+            let heard = is_heard.clone();
+            here().spawn(async move {
+                own.receive().await.unwrap();
+                heard.set(true);
+            });
+            give_way().await;
+            give_way().await;
+            other.write_all(b"Hello").unwrap();
+            let mut rounds = 0;
+            while !is_heard.get() && rounds < 200 {
+                // The kernel gets something to do in each round, as when a long answer is compressed and sent.
+                here().spawn(sleep(Duration::from_secs(60)));
+                give_way().await;
+                rounds += 1;
+            }
+            rounds
+        }
+        for rounds in in_both(listen) {
+            assert!(rounds < 10, "{rounds}");
         }
     }
 
