@@ -124,6 +124,9 @@ example.com {
 }
 ```
 
+The request headers `Expect` and `Trailer` end at jetgate. It sends `100 Continue` to the client itself, so the application never has to wait
+for a body or refuse one in advance.
+
 Use [`app-proxy`](applications.md#source-address-and-proxy-protocol) if your application expects the PROXY protocol. This also works
 [without HTTP](tcp.md#client-address-for-the-application).
 

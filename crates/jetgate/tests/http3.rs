@@ -313,10 +313,12 @@ fn everything_works_over_http3_too() {
             assert!(client.answer(stream).body == sent);
         }
         // It is told to go on before it sends the body.
-        let stream = client.ask("POST", "/app/echo", &[("content-length", "5"), ("expect", "100-continue")], false);
+        let stream = client.ask("POST", "/app/echo", &[("content-length", "5"), ("expect", "100-continue"), ("trailer", "x-sum")], false);
         client.until(|client| client.answers[&stream].interim == ["100"]);
         client.data(stream, b"hello", true);
         assert_eq!(client.answer(stream).body, b"hello");
+        // The application does not hear of it: one that answers without it would take the body for the next request.
+        assert!(!application.saw("\r\nexpect:") && !application.saw("\r\ntrailer:"));
         // An application may answer before it has the whole body.
         let stream = client.ask("POST", "/app/early", &[], false);
         client.data(stream, b"only the start", false);

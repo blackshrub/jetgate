@@ -34,6 +34,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   this line but no body. If it refused the WebSocket and kept the connection, it took the start of the next request for the body. Other
   visitors could receive wrong responses, and a stranger could reach pages behind `deny` and behind a login. In version 1.0.0, the firewall
   refuses such a request, so only blocks without it are affected. Now [a WebSocket with a body is refused](docs/applications.md) everywhere.
+- **`Expect` over HTTP/2 and HTTP/3:** the application received this header together with the whole body. If it answered with an error before
+  it had read the body and kept the connection, it took the body for the next request. Other visitors could receive wrong responses, and a
+  stranger could reach pages behind access rules. In version 1.0.0, the firewall refused every attack of this kind that we tried. `Expect`
+  and `Trailer` [now end at jetgate](docs/behind.md#what-the-application-learns) over every version of HTTP.
 - **Tokens in cookies and in the query:** with `token keys.json { from cookie session }`, a request with a second token under a name such as
   `session ` with a space, or `access.token` beside `access_token`, reached the application with both, although many applications read
   these names as the same. An application that left the signature to jetgate could believe a forged token. Such a request now

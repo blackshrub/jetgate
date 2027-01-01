@@ -741,6 +741,11 @@ pub fn request_of<'a>(
                 if has_odd && !name.iter().all(|&c| is_plain(c)) {
                     lines.odd |= 1 << (fields.count - 1);
                 }
+                // They end here, as over HTTP/1.1. An application that refuses without "100 Continue" may expect no body, and would take
+                // the one that it gets for the next request.
+                if matches!(name, b"expect" | b"trailer") {
+                    lines.ends |= 1 << (fields.count - 1);
+                }
             }
         }
     }
