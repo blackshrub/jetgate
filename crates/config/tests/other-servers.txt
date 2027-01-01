@@ -458,6 +458,7 @@ nginx others: acme, acme_client, acme_client_path, acme_dns_port, acme_hook, acm
 = haproxy keywords monitor-uri: monitor-uri /up
 = haproxy keywords option tcp-check: option tcp-check
 = haproxy keywords retries: retries 2
+= haproxy keywords retry-on: retry-on conn-failure 503
 = apache mod_http2 H2EarlyHints: H2EarlyHints On
 = apache mod_proxy ProxyPass: ProxyPass / http://127.0.0.1:3000/
 = apache mod_proxy ProxyPassMatch: ProxyPassMatch ^/(a|b)/(.*)$ http://127.0.0.1:3000/$1/$2

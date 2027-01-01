@@ -371,6 +371,13 @@ impl<'a> Sites<'a> {
             return;
         }
         if lists::DONE.iter().any(|(of, names)| is_it(of, names)) {
+            if first == "retry-on" {
+                if let Err((at, why)) = retry_reasons(line) {
+                    self.wrong(at, why, "Write retry-on conn-failure 503 to try another server, or retry-on none to try only once.");
+                } else if let Some(reason) = line.words.iter().find(|word| word.text == "0rtt-rejected") {
+                    self.note(reason.at, "jetgate leaves out this retry condition", "0rtt-rejected");
+                }
+            }
             if first == "retries" && attempts(line).is_none() {
                 self.wrong(
                     line.at(),
@@ -567,34 +574,45 @@ fn attempts(line: &Line) -> Option<(&Word, u32)> {
     Some((count, count.text.parse::<u32>().ok()?.checked_add(1)?))
 }
 
-/// When a request goes to another server.
-fn retry(to: &Part) -> Option<Line> {
-    let retries = to.last("retries");
-    let tries = retries.and_then(attempts);
-    let reasons = to.last("retry-on").filter(|line| line.words.len() > 1);
-    let line = reasons.or(retries)?;
-    let off = |line: &Line| Some(make(line, "retry", vec![word(&line.words[0], "off")]));
-    if matches!(tries, Some((_, 1))) {
-        return off(line);
+/// Check the words of HAProxy before writing a jetgate line. The two have different names for the same failures.
+fn retry_reasons(line: &Line) -> Result<Vec<Word>, (At, String)> {
+    let reasons = &line.words[1..];
+    if reasons.is_empty() {
+        return Err((line.at(), "\"retry-on\" needs at least one condition".to_owned()));
     }
     let mut words = Vec::<Word>::new();
-    if reasons.is_none() {
-        words.push(word(&line.words[0], "failure"));
-    }
-    for reason in reasons.into_iter().flat_map(|line| &line.words[1..]) {
+    for reason in reasons {
         let ours: &[&str] = match &*reason.text {
-            "none" => return off(line),
+            "none" if reasons.len() == 1 => &[],
+            "none" => return Err((reason.at, "\"none\" must stand alone after \"retry-on\"".to_owned())),
             "conn-failure" | "empty-response" | "junk-response" => &["failure"],
             "response-timeout" => &["timeout"],
             "all-retryable-errors" => &["failure", "timeout", "500", "502", "503", "504"],
             "0rtt-rejected" => &[],
-            other => &[other],
+            code @ ("401" | "403" | "404" | "408" | "421" | "425" | "429" | "500" | "501" | "502" | "503" | "504") => &[code],
+            other => return Err((reason.at, format!("\"retry-on\" does not accept \"{other}\""))),
         };
         for text in ours {
             if !words.iter().any(|word| word.text == *text) {
                 words.push(word(reason, *text));
             }
         }
+    }
+    Ok(words)
+}
+
+/// When a request goes to another server.
+fn retry(to: &Part) -> Option<Line> {
+    let retries = to.last("retries");
+    let tries = retries.and_then(attempts);
+    let reasons = to.last("retry-on");
+    let line = reasons.or(retries)?;
+    let mut words = match reasons {
+        Some(reasons) => retry_reasons(reasons).ok()?,
+        None => vec![word(&line.words[0], "failure")],
+    };
+    if words.is_empty() || matches!(tries, Some((_, 1))) {
+        return Some(make(line, "retry", vec![word(&line.words[0], "off")]));
     }
     words.extend(tries.into_iter().flat_map(|(from, tries)| [word(from, "tries"), word(from, tries.to_string())]));
     Some(make(line, "retry", words))

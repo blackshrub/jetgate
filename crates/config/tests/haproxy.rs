@@ -195,6 +195,47 @@ fn retries_count_attempts_after_the_first() {
 }
 
 #[test]
+fn each_retry_condition_has_to_make_sense_in_haproxy() {
+    let source = |lines: &str| format!("defaults\n mode http\nlisten data\n bind :8080\n {lines}\n server a 127.0.0.1:9000\n");
+    let said = file(
+        "retry-order",
+        "defaults\n mode http\n retries 2\n retry-on 502\nlisten data\n bind :8080\n retry-on 504\n retry-on 503\n server a 127.0.0.1:9000\n",
+    );
+    assert!(said.problems.is_empty(), "{:?}", said.problems);
+    let retry: Vec<_> = said.lines.lines().map(str::trim).filter(|line| line.starts_with("retry ")).collect();
+    assert_eq!(retry, ["retry 503 tries 3"]);
+    for (index, (line, why)) in [
+        ("retry-on", "needs at least one condition"),
+        ("retry-on none 503", "must stand alone"),
+        ("retry-on 411", "does not accept \"411\""),
+        ("retry-on off\n retry-on 503", "does not accept \"off\""),
+        ("retry-on bad\n retries 0", "does not accept \"bad\""),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let said = file(&format!("bad-reason-{index}"), &source(line));
+        assert!(said.problems.iter().any(|text| text.starts_with("5: ") && text.contains(why)), "{:?}", said.problems);
+    }
+    for (index, (line, want)) in [
+        ("conn-failure 503", "failure 503"),
+        ("none", "off"),
+        ("0rtt-rejected", "off"),
+        ("0rtt-rejected response-timeout 504", "timeout 504"),
+        ("empty-response conn-failure 503 503", "failure 503"),
+        ("401 403 404 408 421 425 429 500 501 502 503 504", "401 403 404 408 421 425 429 500 501 502 503 504"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let said = file(&format!("reason-{index}"), &source(&format!("retry-on {line}")));
+        assert!(said.problems.is_empty(), "{:?}", said.problems);
+        assert!(said.lines.contains(&format!("    retry {want}\n")), "{}", said.lines);
+        assert_eq!(said.notes.iter().any(|text| text.contains("0rtt-rejected")), line.contains("0rtt-rejected"));
+    }
+}
+
+#[test]
 fn the_retry_count_of_a_tcp_service_does_not_go_unnoticed() {
     let said = file("tcp-tries", "defaults\n mode tcp\n retries 0\nlisten data\n bind :8500\n server s 127.0.0.1:11\n");
     assert!(said.problems.is_empty(), "{:?}", said.problems);

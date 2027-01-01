@@ -504,6 +504,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   `server_name ~^(.+)\.example\.com$`. jetgate refused such a file with "is not the name of a site".
 - Each [HAProxy backend](docs/applications.md#migrating-from-haproxy) keeps its own WebSocket idle timeout.
   A `timeout tunnel` on the default backend could shorten the wait on another backend from 15 minutes to five.
+- When an [HAProxy file](docs/switching.md#haproxy) contains an empty or invalid `retry-on` line, jetgate shows which condition to
+  change, even when a later line replaces it.
 - [Caddy](docs/switching.md#caddy) paths such as `.//books` stay relative to the file that names them. A repeated slash could make
   jetgate look in `/books` instead.
 - [`jetgate try`](docs/switching.md#try-it-first) shows before the move how jetgate would answer. It starts beside the current server, on

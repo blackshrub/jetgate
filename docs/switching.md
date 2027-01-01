@@ -386,6 +386,8 @@ visitor with one server. [Migrating from HAProxy](applications.md#migrating-from
 
 In an HTTP backend, `retries 2` allows two more attempts after the first. jetgate counts the first one too, so the line becomes
 `retry failure tries 3`. With `retry-on conn-failure 503`, it becomes `retry failure 503 tries 3`. `retries 0` turns retries off.
+Each `retry-on` line needs at least one condition. Write `retry-on none` on its own to disable retries. jetgate reports and skips
+`0rtt-rejected`. With no other condition on that line, the result is `retry off`.
 In `mode tcp`, jetgate tries each available server once and tells you that `retries` and `retry-on` have no effect.
 
 With `setenv SHOP_PATHS "/api /v2"` in `global`, the condition `acl is_api path_beg "${SHOP_PATHS[*]}"` matches paths beginning
