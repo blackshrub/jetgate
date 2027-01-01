@@ -1328,9 +1328,15 @@ fn folder<'s>(known: &mut Known<'s>, mut path: Vec<u8>) -> Option<Next<'s>> {
         let place = known.file(&path)?;
         return Some(Next::List(path, place));
     };
-    if known.site.find(&new).number == known.area.block || file.is_none() && known.turns == TURNS {
+    // An absolute index is a path to follow even when it belongs to this block.
+    if file.is_none() && known.turns == TURNS {
+        return None;
+    }
+    if let Some(file) = file
+        && known.site.find(&new).number == known.area.block
+    {
         known.find_at(new);
-        return file.map(|file| found_there(known, AtHand::File(file)));
+        return Some(found_there(known, AtHand::File(file)));
     }
     known.go_to(new, None);
     Some(go(known))

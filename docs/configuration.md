@@ -142,6 +142,12 @@ rules.
 In the example above, every response includes the header. Only clients on `10.0.0.0/8` can access the reports. Because `/images/*` takes
 precedence over any suffix, put the `*.svg` rule for this folder inside that block. Write paths in full even inside a block.
 
+### Index pages
+
+With `files /var/www/shop`, the line `index welcome.html` tells jetgate to look for `welcome.html` in each requested folder.
+For `/guide/` it looks for `/var/www/shop/guide/welcome.html`. To use one page for every folder, write `index /welcome.html`.
+jetgate follows that path from the site root, applies its settings and keeps the original query. The browser address stays the same.
+
 ### Named blocks and internal paths
 
 Clients cannot request a block whose name starts with `@` directly. Directives such as `try` and `errors` can send requests there. In

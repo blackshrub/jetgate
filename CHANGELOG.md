@@ -441,6 +441,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Reliability and HTTP
 
+- An [index page](docs/configuration.md#index-pages) such as `index /welcome.html` now works when the folder and the page share
+  a configuration block. Previously, `/` could return 404 even when `/welcome.html` returned 200.
 - [Folder listings](docs/access.md#folder-listings) and [built-in errors](docs/errors.md#default-responses) now respect the weights in
   `Accept`. A client that prefers JSON to HTML receives JSON even when it lists HTML first.
 - A [cluster server](docs/cluster.md#failures) now remembers a purge that arrives before the first count from its sender.

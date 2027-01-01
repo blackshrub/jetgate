@@ -76,6 +76,25 @@ fn files_come_as_browsers_want_them() {
 }
 
 #[test]
+fn an_absolute_index_follows_its_path_even_in_the_same_block() {
+    let config = r#"example.org {
+        listen 127.0.0.1:0
+        rules off
+        files www
+        index /welcome.html
+        /guide/ { index /start }
+        /start { respond 200 "page {query.id}" }
+        /loop/ { index /loop/ }
+    }"#;
+    let files = [("www/welcome.html", "abc"), ("www/guide/a.txt", "guide"), ("www/loop/a.txt", "loop")];
+    let server = Server::with(config, &files);
+    has(&ask(&server, "/", ""), &["200 OK", "\r\n\r\nabc"]);
+    has(&ask(&server, "/", "Range: bytes=-1\r\n"), &["206 ", "content-range: bytes 2-2/3", "\r\n\r\nc"]);
+    has(&ask(&server, "/guide/?id=42", ""), &["200 OK", "\r\n\r\npage 42"]);
+    has(&ask(&server, "/loop/", ""), &["404 "]);
+}
+
+#[test]
 fn an_equal_size_edit_in_the_same_second_changes_the_tag() {
     let config = "workers 1\nexample.org {\nlisten 127.0.0.1:0\nrules off\nfiles www\n}";
     let server = Server::with(config, &[("www/a.txt", "first")]);
