@@ -243,13 +243,25 @@ fn decode(s: &[u8], out: &mut Vec<u8>, plus: u8) {
 }
 
 fn url_decode_uni(s: &[u8], out: &mut Vec<u8>, unicode: Option<&UnicodeMap>) {
+    decode_letters(s, out, |code, low, out| {
+        let mapped = unicode.map_or(-1, |m| m.0[usize::from(code)]);
+        out.push(u8::try_from(mapped).unwrap_or(low));
+    });
+}
+
+/// The same, but a letter beyond Latin stays what it is. Only its last byte would make signs of every Russian word.
+pub fn decode_percent(s: &[u8], out: &mut Vec<u8>) {
+    decode_letters(s, out, keep_letter);
+}
+
+/// `letter` writes what `%u0041` stands for. It gets the number and its last byte.
+fn decode_letters(s: &[u8], out: &mut Vec<u8>, letter: impl Fn(u16, u8, &mut Vec<u8>)) {
     let mut i = 0;
     while i < s.len() {
         if s[i] == b'%' {
             if matches!(s.get(i + 1), Some(b'u' | b'U')) {
                 if let Some((code, low)) = hex4(s, i + 2) {
-                    let mapped = unicode.map_or(-1, |m| m.0[usize::from(code)]);
-                    out.push(u8::try_from(mapped).unwrap_or(low));
+                    letter(code, low, out);
                     i += 6;
                 } else {
                     out.extend_from_slice(&s[i..i + 2]);
@@ -365,6 +377,25 @@ fn octal(s: &[u8], i: usize) -> Option<(u8, usize)> {
 }
 
 fn js_decode(s: &[u8], out: &mut Vec<u8>) {
+    decode_escapes(s, out, |_, low, out| out.push(low));
+}
+
+/// The same, but a letter beyond Latin stays what it is, as in `decode_percent`.
+pub fn decode_script(s: &[u8], out: &mut Vec<u8>) {
+    decode_escapes(s, out, keep_letter);
+}
+
+/// Writes the letter with this number. `low`: its last byte, or the plain letter that looks like a wide one.
+fn keep_letter(code: u16, low: u8, out: &mut Vec<u8>) {
+    match code {
+        0..=0xff | 0xff01..=0xff5e => out.push(low),
+        _ => out
+            .extend_from_slice(char::from_u32(u32::from(code)).unwrap_or(char::REPLACEMENT_CHARACTER).encode_utf8(&mut [0; 4]).as_bytes()),
+    }
+}
+
+/// `letter` writes what `\u0041` stands for. It gets the number and its last byte.
+fn decode_escapes(s: &[u8], out: &mut Vec<u8>, letter: impl Fn(u16, u8, &mut Vec<u8>)) {
     let mut i = 0;
     while i < s.len() {
         if s[i] != b'\\' || i + 1 >= s.len() {
@@ -374,9 +405,9 @@ fn js_decode(s: &[u8], out: &mut Vec<u8>) {
         }
         let c = s[i + 1];
         if c == b'u'
-            && let Some((_, b)) = hex4(s, i + 2)
+            && let Some((code, low)) = hex4(s, i + 2)
         {
-            out.push(b);
+            letter(code, low, out);
             i += 6;
         } else if c == b'x'
             && let Some(b) = hex2(s, i + 2)

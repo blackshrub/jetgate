@@ -32,6 +32,37 @@ const HARMLESS: [(&str, &[&str]); 20] = [
     ("yarn", &["", "build", "dev", "install", "run", "start", "test"]),
 ];
 
+/// Programs that do nothing without an argument and tell nothing about the machine. In a text about them their names stand in code: "How do I leave `vi`?"
+/// Those that do tell something, as `id`, `ls` and `env`, are how somebody finds out whether a shell reads the text.
+const NAMED: [&str; 86] = [
+    "adduser", "apt", "apt-get", "awk", "bash", "bc", "busybox", "cat", "cd", "chmod", "chown", "chroot", "cp", "cpio", "crontab", "csh",
+    "curl", "cut", "dash", "dd", "diff", "dnf", "dpkg", "echo", "egrep", "emacs", "eval", "exec", "expect", "fdisk", "gawk", "gcc", "gdb",
+    "go", "grep", "gunzip", "gzip", "head", "java", "jq", "kill", "ksh", "less", "ln", "locate", "man", "mawk", "mkdir", "mkfs", "more",
+    "mv", "nano", "nc", "nmap", "node", "nohup", "openssl", "passwd", "perl", "pgrep", "ping", "printf", "python", "python3", "rm", "rpm",
+    "rsync", "ruby", "scp", "sed", "sftp", "sh", "sleep", "sort", "ssh", "strace", "su", "sudo", "tar", "tcsh", "tmux", "umount", "vi",
+    "vim", "wget", "xterm",
+];
+
+/// Files and folders in which programs keep what somebody has set.
+const SETTINGS: [&str; 16] = [
+    "~/.bash_profile",
+    "~/.bashrc",
+    "~/.config",
+    "~/.emacs",
+    "~/.gitconfig",
+    "~/.inputrc",
+    "~/.local",
+    "~/.login",
+    "~/.muttrc",
+    "~/.nanorc",
+    "~/.profile",
+    "~/.screenrc",
+    "~/.tmux.conf",
+    "~/.vim",
+    "~/.vimrc",
+    "~/.zshrc",
+];
+
 /// These take so many names of branches or services that are already there.
 const NAMING: [(&str, usize); 11] = [
     ("branch", 1),
@@ -135,8 +166,17 @@ fn is_harmless(code: &[u8]) -> bool {
         let name = tag.strip_prefix('/').unwrap_or(tag).trim_end_matches([' ', '/']);
         return TAGS.contains(&name);
     }
-    if FOLDERS.contains(&code.strip_suffix('/').unwrap_or(code)) {
+    let name = ["/usr/bin/", "/usr/local/bin/", "/usr/sbin/", "/bin/", "/sbin/"]
+        .iter()
+        .find_map(|folder| code.strip_prefix(folder))
+        .unwrap_or(code);
+    if NAMED.contains(&name) || FOLDERS.contains(&code.strip_suffix('/').unwrap_or(code)) {
         return true;
+    }
+    // ~/.vimrc holds what somebody has set, and is no program.
+    let is_path = |rest: &str| rest.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-/.".contains(&c)) && !rest.contains("..");
+    if SETTINGS.iter().filter_map(|name| code.strip_prefix(name)).any(|rest| rest.is_empty() || rest.starts_with('/') && is_path(rest)) {
+        return !["sh", "py", "pl", "rb"].iter().any(|end| code.rsplit_once('.').is_some_and(|(_, known)| known == *end));
     }
     let is_name = |word: &str| {
         word.starts_with(|c: char| c.is_ascii_alphanumeric()) && word.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-/:".contains(&c))
@@ -192,6 +232,10 @@ mod tests {
             "/usr/local/bin/",
             "<br />",
             "yarn",
+            "vi",
+            "/usr/bin/perl",
+            "~/.vimrc",
+            "~/.config/app/a.conf",
         ] {
             assert_eq!(read(&format!("Please run `{code}` first.")).as_deref(), Some("Please run `code` first."), "{code}");
         }
@@ -246,6 +290,10 @@ mod tests {
             "<svg>",
             "datex",
             "npm run -c",
+            "~/.local/bin/a.sh",
+            "~/.config/../x",
+            "/usr/bin/env",
+            "/opt/a",
         ] {
             assert_eq!(read(&format!("Please run `{code}` first.")), None, "{code}");
         }

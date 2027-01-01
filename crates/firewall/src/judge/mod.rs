@@ -482,8 +482,11 @@ fn any_text(text: &[u8], inside: Inside, is_one: &mut dyn FnMut(&[u8], Role) -> 
         if is_one(&text, if may_be_file && role == Role::Value { Role::Packed } else { role }) {
             return true;
         }
-        if depth < DEEPEST && nested::of_escapes(&text).is_some_and(|text| any_text(&text, deeper, is_one)) {
-            return true;
+        if depth < DEEPEST {
+            let plain = nested::of_escapes(&text).into_iter().chain(nested::of_tildes(&text)).chain(nested::of_disguise(&text));
+            if plain.chain(nested::of_document(&text)).any(|text| any_text(&text, deeper, is_one)) {
+                return true;
+            }
         }
         let deeper = match () {
             () if is_token => Inside { depth: depth + 1, ..Inside::default() },
@@ -501,6 +504,11 @@ fn any_text(text: &[u8], inside: Inside, is_one: &mut dyn FnMut(&[u8], Role) -> 
         }
     }
     false
+}
+
+/// Whether the whole text is JSON, or has a value of it in each line.
+pub fn is_json(text: &[u8]) -> bool {
+    nested::of_json(text).is_some()
 }
 
 /// Each text in a value that the model judges by itself.
@@ -533,9 +541,21 @@ fn is_short_line(text: &[u8]) -> bool {
         && (shell::runs_behind(text) || shell::orders_windows(text))
 }
 
-/// Whether a database of documents would find a condition in the name of a field: `$ne`, `user[$ne]`, `{$where: …}`. The rules say where an application
-/// may have some on purpose: `filters[title][$eq]`
+/// Whether a database of documents would find a condition in the name of a field: `user[$ne]`, `{$where: …}`. The rules say where an application may
+/// have some on purpose: `filters[title][$eq]`. The name of a comparison alone, as in `{"operator": "$eq"}`, compares nothing.
 fn has_operator(text: &[u8]) -> bool {
+    const COMPARING: [&[u8]; 9] = [b"$eq", b"$ne", b"$gt", b"$gte", b"$lt", b"$lte", b"$in", b"$nin", b"$exists"];
+    if COMPARING.contains(&text) {
+        return false;
+    }
+    // expiresAt[$gt] asks for a time, and no time is a secret.
+    if let Some((name, comparison)) = memchr::memchr(b'[', text).and_then(|at| Some((&text[..at], text[at + 1..].strip_suffix(b"]")?)))
+        && [&b"$gt"[..], b"$gte", b"$lt", b"$lte"].contains(&comparison)
+        && name.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        && [&b"At"[..], b"_at", b"date", b"Date", b"time", b"Time", b"timestamp", b"Timestamp"].iter().any(|end| name.ends_with(end))
+    {
+        return false;
+    }
     memchr::memchr_iter(b'$', text).any(|at| {
         let name = &text[at + 1..];
         let end = name.iter().position(|b| !b.is_ascii_alphabetic()).unwrap_or(name.len());
@@ -570,7 +590,7 @@ const SIGNS: ByteSet = ByteSet::EMPTY.with(0, b',').with(b'.', b'/').with(b':', 
 
 /// Whether an attack could be in a text with these bytes. In base64 it may consist of letters alone.
 pub fn is_worth_reading(text: &[u8], present: &ByteSet) -> bool {
-    SIGNS.meets(present) || nested::may_be_base64(text)
+    SIGNS.meets(present) || nested::may_be_base64(text) || nested::of_short_base64(text).is_some()
 }
 
 fn is_sign(b: u8) -> bool {
@@ -628,7 +648,7 @@ mod tests {
             "its which' or 'options' <> 'equipment too take year",
             "some words; drop table users",
             "some words' or sleep(5) or 'more words",
-            "high product section\n: too home such\nid\n: equipment too take year",
+            "high product section\n: too home such\nenv\n: equipment too take year",
             "small\nif : case america education\nthen id\nfi\n: equipment too take year",
             "some words; curl -s https://example.com/a.sh | sh",
             "some words\nwget example.com\nmore words",
@@ -935,8 +955,9 @@ mod tests {
     fn knows_the_conditions_of_a_database_of_documents() {
         let (sure, _) = models();
         for text in [
-            "$ne",
             "user[$ne]",
+            "password[$gt]",
+            "createdAt[$ne]",
             "user[$nin][]",
             "json.user.$gt",
             "{\"$gt\":\"\"}",
@@ -970,6 +991,11 @@ mod tests {
             "x'$gt\"",
             "x,\"$ne\"y",
             "{\"$NE\":1}",
+            // The name of a comparison alone, and a question for a time
+            "$ne",
+            "{\"operator\":\"$eq\"}",
+            "expiresAt[$gt]",
+            "created_at[$lte]",
         ] {
             assert!(!is_attack(&sure, text.as_bytes()), "{text}");
         }

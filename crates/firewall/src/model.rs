@@ -4,7 +4,7 @@
 //! The text is read once, from its start to its end. At each character two tables say how much more often the last three and the last five
 //! characters stand in attacks than in ordinary requests. This adds up, fades slowly, and never falls below zero, and the highest point counts.
 //! So an ordinary text before or behind an attack cannot hide it, however long it is.
-use crate::transform::Transform;
+use crate::transform::{self, Transform};
 use std::{
     borrow::Cow,
     sync::{Arc, Mutex, PoisonError, Weak},
@@ -127,17 +127,15 @@ impl Model {
 
 /// The text, and what becomes of it when an application decodes it: addresses, pages, scripts.
 pub fn views(text: &[u8]) -> impl Iterator<Item = Cow<'_, [u8]>> {
-    let steps = [
-        (b'%', Transform::UrlDecodeUni),
-        (b'&', Transform::HtmlEntityDecode),
-        (b'\\', Transform::JsDecode),
-        (b'%', Transform::UrlDecodeUni),
-    ];
+    let of_page = |s: &[u8], out: &mut Vec<u8>| Transform::HtmlEntityDecode.apply(s, out, None);
+    type Step = fn(&[u8], &mut Vec<u8>);
+    let steps: [(u8, Step); 4] =
+        [(b'%', transform::decode_percent), (b'&', of_page), (b'\\', transform::decode_script), (b'%', transform::decode_percent)];
     let mut now = Cow::Borrowed(text);
     std::iter::once(now.clone()).chain(steps.into_iter().filter_map(move |(sign, step)| {
         memchr::memchr(sign, &now)?;
         let mut next = Vec::new();
-        step.apply(&now, &mut next, None);
+        step(&now, &mut next);
         (next != *now).then(|| {
             now = Cow::Owned(next);
             now.clone()
@@ -199,5 +197,8 @@ mod tests {
         assert_eq!(all("%3Cb%3E"), ["%3Cb%3E", "<b>"]);
         assert_eq!(all("%26lt;b"), ["%26lt;b", "&lt;b", "<b"]);
         assert_eq!(all("100% sure & \\u0061"), ["100% sure & \\u0061", "100% sure & a"]);
+        // Old scripts write letters like this.
+        assert_eq!(all("%u0424%u0430")[1..], ["Фа"]);
+        assert_eq!(all("%u003cb%u003e")[1..], ["<b>"]);
     }
 }

@@ -492,7 +492,9 @@ fn named(name: &[u8]) -> Host {
             && name[name.len() - known.len()..].eq_ignore_ascii_case(known.as_bytes())
             && (name.len() == known.len() || name[name.len() - known.len() - 1] == b'.')
     };
-    if HIDDEN.iter().chain(&TESTERS).any(|known| is_of(known)) {
+    // The address stands in front of these: 127.0.0.1.nip.io. They are sites of their own as well.
+    let is_alone = || ["nip.io", "sslip.io", "xip.io", "1u.ms", "rbndr.us"].iter().any(|known| name.eq_ignore_ascii_case(known.as_bytes()));
+    if HIDDEN.iter().chain(&TESTERS).any(|known| is_of(known)) && !is_alone() {
         Host::Hidden
     } else if INSIDE.iter().any(|known| is_of(known)) || is_of("svc.cluster.local") {
         Host::Inside
@@ -527,7 +529,8 @@ fn of_four(address: Ipv4Addr, is_plain: bool) -> Host {
     let is_inside = address.is_loopback()
         || address.is_private()
         || address.is_link_local()
-        || address.octets()[0] == 0
+        // 00.00.00.01 is the number of a version, and leads nowhere.
+        || address.is_unspecified()
         || matches!(address.octets(), [100, 64..=127, ..]);
     if is_of_cloud || address.is_unspecified() || is_inside && !is_plain {
         Host::Hidden
@@ -704,6 +707,8 @@ mod tests {
             "http://a1b2.oastify.com/x",
             "x7.burpcollaborator.net",
             "http://abc.oast.fun",
+            "http://10.0.0.1.nip.io/",
+            "http://0.0.0.0/",
         ]
         .into_iter()
         .filter(|text| !leads_inside(text.as_bytes()));
@@ -789,6 +794,10 @@ mod tests {
             "nip.io.example.com",
             "http://hotnip.io/",
             "https://example.com/latest/news",
+            "nip.io",
+            "https://sslip.io",
+            "Version 00.00.00.01",
+            "0.0.1.5",
         ]
         .into_iter()
         .filter(|text| leads_inside(text.as_bytes()));

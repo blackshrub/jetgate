@@ -400,6 +400,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Exceptions at their own addresses:** what the engine accepts for the interfaces of language models, databases, Terraform and OpenTofu applies
   only at the [addresses of these interfaces](docs/firewall.md#what-is-checked), and not behind the name of a program, as in
   `/search.php/v1/completions`.
+- **Look-alike letters:** the engine also examines words that [only look English](docs/firewall.md#how-the-engine-decides), such as `ѕelect` with a
+  Cyrillic `ѕ`, and words with invisible characters inside.
+- **XML documents:** the engine examines [each element by itself](docs/firewall.md#what-is-checked). A refusal names the element, and an exception can
+  apply to it alone.
 - **Values in Base64:** the engine [decodes them](docs/firewall.md#how-the-engine-decides), also the parts of a login token, and examines the text
   inside. A file that a program sends as Base64 within JSON or XML passes.
 - **Forms in any body:** the engine also looks for a form in a body that starts like UTF-16 text and in one of the type `multipart/mixed`, because

@@ -18,7 +18,12 @@ struct Reader<'a> {
 
 /// The texts in a GraphQL document, and its comments: nothing else in it can hold what somebody else would run. Nothing: it is none.
 pub fn of_graphql(s: &[u8]) -> Option<Vec<Cow<'_, [u8]>>> {
-    let first = s.iter().position(|c| !c.is_ascii_whitespace())?;
+    let mut first = s.iter().position(|c| !c.is_ascii_whitespace())?;
+    // Editors know the language by a comment in the first line: #graphql
+    while s[first] == b'#' {
+        first += memchr::memchr(b'\n', &s[first..])?;
+        first += s[first..].iter().position(|c| !c.is_ascii_whitespace())?;
+    }
     if s[first] != b'{' && ![&b"query"[..], b"mutation", b"subscription", b"fragment"].iter().any(|word| s[first..].starts_with(word)) {
         return None;
     }
@@ -52,7 +57,13 @@ pub fn of_form(s: &[u8]) -> Option<Vec<Cow<'_, [u8]>>> {
     };
     let mut texts = Vec::new();
     let mut count = 0;
-    for part in form.split(|c| matches!(c, b'&' | b'\n' | b'\r')).filter(|part| !part.is_empty()) {
+    // Programs that count visitors put a group of fields between two names: c.&a=1&.c&b=2
+    let is_end_of_group = |part: &[u8]| {
+        part.strip_prefix(b".")
+            .or(part.strip_suffix(b"."))
+            .is_some_and(|name| !name.is_empty() && name.iter().all(u8::is_ascii_alphanumeric))
+    };
+    for part in form.split(|c| matches!(c, b'&' | b'\n' | b'\r')).filter(|part| !part.is_empty() && !is_end_of_group(part)) {
         let (name, value) = part.split_at(part.iter().position(|c| *c == b'=')?);
         let is_closed = |open: u8, close: u8| value.iter().filter(|c| **c == open).count() == value.iter().filter(|c| **c == close).count();
         if name.is_empty()
@@ -73,7 +84,7 @@ pub fn of_form(s: &[u8]) -> Option<Vec<Cow<'_, [u8]>>> {
             let (mut plain, mut inside) = (Vec::new(), Vec::new());
             crate::transform::url_decode(part, &mut plain);
             crate::transform::url_decode(&value[1..], &mut inside);
-            if of_json(&inside).is_none() && super::shell::runs(&plain) {
+            if of_json(&inside).is_none() && !super::shell::is_remark(&inside) && super::shell::runs(&plain) {
                 texts.push(plain.into());
             }
         }
@@ -109,9 +120,12 @@ pub fn of_loose(s: &[u8]) -> Vec<Cow<'_, [u8]>> {
         }
         // A text that does not end is none.
         let Some(text) = inside.get(..end).filter(|_| end < inside.len()) else { break };
-        if text.contains(&b'\\') {
+        // {'$ne': 1} has a condition, and {'operator': '$ne'} only its name.
+        if text.starts_with(b"$") && inside[end + 1..].trim_ascii_start().starts_with(b":") {
+            texts.push([b"\"", text, b"\":"].concat().into());
+        } else if text.contains(&b'\\') {
             let mut plain = Vec::with_capacity(text.len());
-            crate::transform::Transform::JsDecode.apply(text, &mut plain, None);
+            crate::transform::decode_script(text, &mut plain);
             texts.push(plain.into());
         } else {
             texts.push(text.into());
@@ -142,6 +156,9 @@ pub fn may_be_base64(s: &[u8]) -> bool {
 /// The texts that an application finds when it decodes a value in base64, and whether they are the parts of a token for a login. What comes out of an ordinary word or number is no text, and neither is a
 /// packed record with some words in it, such as the beacons of advertisers.
 pub fn of_base64(s: &[u8]) -> (Vec<Vec<u8>>, bool) {
+    if matches!(s.len(), 8 | 12) {
+        return (of_short_base64(s).into_iter().collect(), false);
+    }
     if !may_be_base64(s) {
         return (Vec::new(), false);
     }
@@ -153,12 +170,33 @@ pub fn of_base64(s: &[u8]) -> (Vec<Vec<u8>>, bool) {
     // /a/PHNjcmlwdD4: each folder of a path may be a text. As a whole it could begin with a slash, too.
     let folders = s.strip_prefix(b"/").map(|path| path.split(|c| *c == b'/')).into_iter().flatten();
     let parts = s.split(|c| *c == b'.').chain(folders.filter(|folder| !folder.contains(&b'.')));
-    let decoded = parts.filter(|part| part.len() >= SHORTEST).map(|part| {
+    // In a form that nobody has encoded a plus sign arrives as a blank, and some programs put it back. A sentence has more blanks.
+    let with_plus = |part: &&[u8]| {
+        let blanks = memchr_iter(b' ', part).count();
+        blanks > 0 && blanks * 12 <= part.len() && memchr::memchr2(b'\n', b'\r', part).is_none()
+    };
+    let parts = parts.filter(|part| part.len() >= SHORTEST);
+    let parts = parts.flat_map(|part| {
+        let again = Some(part).filter(with_plus).map(|part| part.iter().map(|c| if *c == b' ' { b'+' } else { *c }).collect());
+        [Some(Cow::Borrowed(part)), again.map(Cow::Owned)].into_iter().flatten()
+    });
+    let decoded = parts.map(|part| {
         let mut text = Vec::with_capacity(part.len() / 4 * 3 + 3);
-        base64_decode(part, true, &mut text);
+        base64_decode(&part, true, &mut text);
         text
     });
     (decoded.filter(|text| is_text(text)).collect(), is_token)
+}
+
+/// A word of 8 or 12 signs is a word. Only when it opens as a whole text with the signs of a program in it, somebody has packed one: `cHJvbXB0KDEp`
+pub fn of_short_base64(s: &[u8]) -> Option<Vec<u8>> {
+    let is_sign = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=');
+    if !matches!(s.len(), 8 | 12) || !s.iter().all(is_sign) {
+        return None;
+    }
+    let mut text = Vec::with_capacity(9);
+    base64_decode(s, true, &mut text);
+    (text.iter().all(|c| matches!(c, b' '..=b'~')) && text.iter().filter(|c| b"<>(){}'\"`;|&$#*".contains(c)).count() > 1).then_some(text)
 }
 
 /// What programs in Java, JavaScript and others read where a text has letters in the form \u0074\u0068. Nobody writes four of them in a row who could
@@ -182,6 +220,243 @@ pub fn of_escapes(s: &[u8]) -> Option<Vec<u8>> {
     Some(text)
 }
 
+/// The same for letters in the form ~27~20, as some programs for offices write them in addresses.
+pub fn of_tildes(s: &[u8]) -> Option<Vec<u8>> {
+    memchr(b'~', s)?;
+    let digit = |c: u8| char::from(c).to_digit(16).and_then(|n| u8::try_from(n).ok());
+    let letter = |rest: &[u8]| Some(digit(*rest.first()?)? << 4 | digit(*rest.get(1)?)?);
+    let (mut text, mut count, mut rest) = (Vec::with_capacity(s.len()), 0, s);
+    while let Some(at) = memchr(b'~', rest) {
+        text.extend_from_slice(&rest[..at]);
+        text.push(letter(&rest[at + 1..])?);
+        rest = &rest[at + 3..];
+        count += 1;
+    }
+    text.extend_from_slice(rest);
+    (count > 3).then_some(text)
+}
+
+/// The text without what is only there to hide its words from a reader: signs within a word that nobody sees (`un\u{200b}ion`), letters in two bytes
+/// that need one (`%c0%af` is a slash for some decoders), blanks that an address drops (`java&Tab;script`), the borders of texts in a list that a
+/// program joins (`uni\",\"on`), and signs of which other programs make plain ones (`\u{2bc}` is a quote for Windows). Where nothing but letters that
+/// look like English ones keeps a text from being plain, as in `\u{455}elect`, it is read as it looks.
+pub fn of_disguise(s: &[u8]) -> Option<Vec<u8>> {
+    if !s.is_ascii()
+        && let Some(text) = as_it_looks(s)
+    {
+        return Some(text);
+    }
+    const DROPPED: [&[u8]; 2] = [b"&Tab;", b"&NewLine;"];
+    const BORDER: &[u8] = b"\\\",\\\"";
+    let has = |sign: &[u8]| memchr::memmem::find(s, sign).is_some();
+    // An object in JSON that is a text itself has names, a list of words has none.
+    let is_list = || s.len() <= 256 && has(BORDER) && !has(b"\":") && !has(b"{");
+    if s.is_ascii() && (memchr::memchr2(b'&', b'\\', s).is_none() || !DROPPED.iter().any(|sign| has(sign)) && !is_list()) {
+        return None;
+    }
+    let is_word = |at: Option<usize>| at.and_then(|at| s.get(at)).is_some_and(u8::is_ascii_alphanumeric);
+    let hidden = |at: usize| -> Option<(usize, Option<u8>)> {
+        match &s[at..] {
+            [b'&', ..] => DROPPED.iter().find(|sign| s[at..].starts_with(sign)).map(|sign| (sign.len(), None)),
+            [b'\\', ..] => {
+                let is_border = s[at..].starts_with(BORDER) && is_word(at.checked_sub(1)) && is_word(Some(at + BORDER.len()));
+                is_border.then_some((BORDER.len(), None))
+            }
+            [high @ (0xC0 | 0xC1), low @ 0x80..=0xBF, ..] => Some((2, Some(high << 6 | low & 0x3F))),
+            [0xE0, high @ (0x80 | 0x81), low @ 0x80..=0xBF, ..] => Some((3, Some(high << 6 | low & 0x3F))),
+            [0xE2, 0x80, 0x8B..=0x8F, ..] | [0xE2, 0x81, 0xA0..=0xA4, ..] | [0xEF, 0xBB, 0xBF, ..]
+                if is_word(at.checked_sub(1)) && (is_word(Some(at + 3)) || s.get(at + 3) == Some(&b',')) =>
+            {
+                Some((3, None))
+            }
+            [0xC2, 0xAD, ..] if is_word(at.checked_sub(1)) && is_word(Some(at + 2)) => Some((2, None)),
+            rest => plain_sign(rest).map(|(sign, length)| (length, Some(sign))),
+        }
+    };
+    let may_hide = |c: &u8| matches!(c, b'&' | b'\\' | 0xC0..=0xC2 | 0xCA | 0xCB | 0xCD | 0xE0..=0xE3 | 0xEF);
+    let first = s.iter().enumerate().find(|(at, c)| may_hide(c) && hidden(*at).is_some())?.0;
+    let (mut text, mut at) = (s[..first].to_vec(), first);
+    while let Some(c) = s.get(at) {
+        let (length, letter) = may_hide(c).then_some(at).and_then(hidden).unwrap_or((1, Some(*c)));
+        text.extend(letter);
+        at += length;
+    }
+    Some(text)
+}
+
+/// The plain sign that a program makes of the one at the beginning, and its length: Windows when it writes a text in the alphabet of Western Europe,
+/// and everybody who brings texts into a normal form (NFKC).
+fn plain_sign(s: &[u8]) -> Option<(u8, usize)> {
+    let length = if *s.first()? < 0xE0 { 2 } else { 3 };
+    let sign = match s {
+        [0xCA, 0xB9 | 0xBC, ..] | [0xCB, 0x88, ..] | [0xE2, 0x80, 0xB2, ..] => b'\'',
+        [0xCA, 0xBA, ..] => b'"',
+        [0xCB, 0x8B, ..] | [0xE1, 0xBF, 0xAF, ..] | [0xE2, 0x80, 0xB5, ..] => b'`',
+        [0xCD, 0xBE, ..] => b';',
+        [0xE2, 0x81, 0x84, ..] | [0xE2, 0x88, 0x95, ..] => b'/',
+        [0xE2, 0x88, 0x96, ..] => b'\\',
+        [0xE2, 0x88, 0xA3, ..] | [0xE2, 0x9D, 0x98, ..] => b'|',
+        [0xE2, 0x8C, 0xA9, ..] | [0xE3, 0x80, 0x88, ..] => b'<',
+        [0xE2, 0x8C, 0xAA, ..] | [0xE3, 0x80, 0x89, ..] => b'>',
+        [0xE2, 0x80, 0xA4, ..] => b'.',
+        [0xE2, 0x81, 0xBD, ..] | [0xE2, 0x82, 0x8D, ..] => b'(',
+        [0xE2, 0x81, 0xBE, ..] | [0xE2, 0x82, 0x8E, ..] => b')',
+        // The small signs
+        [0xEF, 0xB9, small @ 0x90..=0xAB, ..] => match small {
+            0x90 | 0x91 => b',',
+            0x92 => b'.',
+            0x94 => b';',
+            0x95 => b':',
+            0x96 => b'?',
+            0x97 => b'!',
+            0x99 => b'(',
+            0x9A => b')',
+            0x9B => b'{',
+            0x9C => b'}',
+            0x9F => b'#',
+            0xA0 => b'&',
+            0xA1 => b'*',
+            0xA2 => b'+',
+            0xA3 => b'-',
+            0xA4 => b'<',
+            0xA5 => b'>',
+            0xA6 => b'=',
+            0xA8 => b'\\',
+            0xA9 => b'$',
+            0xAA => b'%',
+            0xAB => b'@',
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((sign, length))
+}
+
+/// The same text in plain letters, if each of the others looks like one of them or becomes one in Windows: letters of Russian and Greek, and the wide
+/// ones of Chinese and Japanese texts.
+fn as_it_looks(s: &[u8]) -> Option<Vec<u8>> {
+    let letter = |rest: &[u8]| -> Option<(u8, usize)> {
+        let twin = match rest {
+            [0xEF, 0xBC, wide @ 0x81..=0xBF, ..] => return Some((wide - 0x60, 3)),
+            [0xEF, 0xBD, wide @ 0x80..=0x9E, ..] => return Some((wide - 0x20, 3)),
+            [0xD0, letter, ..] => match letter {
+                0x85 => b'S',
+                0x86 => b'I',
+                0x88 => b'J',
+                0x90 => b'A',
+                0x92 => b'B',
+                0x95 => b'E',
+                0x9A => b'K',
+                0x9C => b'M',
+                0x9D => b'H',
+                0x9E => b'O',
+                0xA0 => b'P',
+                0xA1 => b'C',
+                0xA2 => b'T',
+                0xA5 => b'X',
+                0xB0 => b'a',
+                0xB5 => b'e',
+                0xBA => b'k',
+                0xBE => b'o',
+                _ => return None,
+            },
+            [0xD1, letter, ..] => match letter {
+                0x80 => b'p',
+                0x81 => b'c',
+                0x82 => b't',
+                0x83 => b'y',
+                0x85 => b'x',
+                0x95 => b's',
+                0x96 => b'i',
+                0x98 => b'j',
+                _ => return None,
+            },
+            [0xD2, 0xBB, ..] => b'h',
+            [0xD4, letter, ..] => match letter {
+                0x81 => b'd',
+                0x9B => b'q',
+                0x9D => b'w',
+                _ => return None,
+            },
+            [0xCE, letter, ..] => match letter {
+                0x91 => b'A',
+                0x92 => b'B',
+                0x93 => b'G',
+                0x95 => b'E',
+                0x96 => b'Z',
+                0x97 => b'H',
+                0x98 | 0xA4 => b'T',
+                0x99 => b'I',
+                0x9A => b'K',
+                0x9C => b'M',
+                0x9D => b'N',
+                0x9F | 0xA9 => b'O',
+                0xA1 => b'P',
+                0xA3 => b'S',
+                0xA5 => b'Y',
+                0xA6 => b'F',
+                0xA7 => b'X',
+                0xB1 => b'a',
+                0xB4 => b'd',
+                0xB5 => b'e',
+                0xB9 => b'i',
+                0xBA => b'k',
+                0xBD => b'v',
+                0xBF => b'o',
+                _ => return None,
+            },
+            [0xCF, letter, ..] => match letter {
+                0x80 | 0x81 => b'p',
+                0x83 => b's',
+                0x84 => b't',
+                0x85 => b'u',
+                0x86 => b'f',
+                0x87 => b'x',
+                _ => return None,
+            },
+            _ => return plain_sign(rest),
+        };
+        Some((twin, 2))
+    };
+    // Most texts in another alphabet end this at their first word.
+    let (mut text, mut at) = (Vec::new(), 0);
+    while let Some(c) = s.get(at) {
+        let (sign, length) = if c.is_ascii() { (*c, 1) } else { letter(&s[at..])? };
+        text.push(sign);
+        at += length;
+    }
+    Some(text)
+}
+
+/// The texts in a document that is a value itself: XML, or what PHP writes when it stores something, `a:1:{s:2:"id";s:8:"1 or 1=1";}`
+pub fn of_document(s: &[u8]) -> Vec<Vec<u8>> {
+    let s = s.trim_ascii_start();
+    let mut texts = Vec::new();
+    if s.starts_with(b"<?xml") {
+        // What comes before a mistake has been read.
+        _ = crate::body::xml::parse_with(s, DEEPEST, &mut Vec::new(), crate::body::xml::Mode::On, &mut |_, _, value| {
+            texts.push(value.to_vec());
+            Ok(())
+        });
+        return texts;
+    }
+    let mut rest = if memchr(b'"', s).is_some() { s } else { b"" };
+    while let Some(at) = memchr::memmem::find(rest, b":\"") {
+        let (front, text) = (&rest[..at], &rest[at + 2..]);
+        let digits = front.iter().rev().take_while(|c| c.is_ascii_digit()).count();
+        rest = text;
+        if digits == 0 || digits > 7 || !front[..at - digits].ends_with(b"s:") {
+            continue;
+        }
+        let length = front[at - digits..].iter().fold(0, |sum, c| 10 * sum + usize::from(c - b'0'));
+        if text.get(length) == Some(&b'"') {
+            texts.push(text[..length].to_vec());
+            rest = &text[length..];
+        }
+    }
+    texts
+}
+
 fn is_text(s: &[u8]) -> bool {
     std::str::from_utf8(s).is_ok_and(|s| !s.bytes().any(|c| c.is_ascii_control() && !matches!(c, b'\t' | b'\r' | b'\n')))
 }
@@ -193,8 +468,11 @@ pub fn of_json(s: &[u8]) -> Option<Vec<Cow<'_, [u8]>>> {
         return None;
     }
     let mut r = Reader { s, at: 0, texts: Vec::new() };
-    r.json()?;
-    (r.at == s.len()).then_some(r.texts)
+    // One value in each line, as programs report what they have counted
+    while r.at < s.len() {
+        r.json()?;
+    }
+    Some(r.texts)
 }
 
 impl<'a> Reader<'a> {
@@ -425,7 +703,8 @@ impl<'a> Reader<'a> {
         if bracket == b'{' {
             (self.next()? == b'"').then_some(())?;
             let name = self.quoted()?;
-            self.texts.push(name);
+            // {"$ne": 1} has a condition, and {"operator": "$ne"} only its name.
+            self.texts.push(if name.starts_with(b"$") { [b"\"", &name[..], b"\":"].concat().into() } else { name });
             (self.next()? == b':').then_some(())?;
             self.at += 1;
         }
@@ -487,7 +766,7 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{of_escapes, of_form, of_graphql, of_json, of_loose};
+    use super::{of_disguise, of_document, of_escapes, of_form, of_graphql, of_json, of_loose, of_short_base64, of_tildes};
 
     #[test]
     fn reads_letters_that_are_written_as_numbers() {
@@ -508,6 +787,9 @@ mod tests {
         assert_eq!(texts("en=click&t=5\r\nen=scroll&t=6").unwrap(), ["click", "5", "scroll", "6"]);
         // Where a shell runs what stands behind a blank, the name has to stay in front of it. JSON is taken apart later.
         assert_eq!(texts("a=1&b=2+id").unwrap(), ["1", "2+id", "b=2 id"]);
+        // Names around a group of fields, and a remark that no shell would run.
+        assert_eq!(texts("c.&a=1&.c&b=2").unwrap(), ["1", "2"]);
+        assert_eq!(texts("a=1&b=fe+id").unwrap(), ["1", "fe+id"]);
         // An escaped name is shorter than it looks.
         assert_eq!(texts("a%5B%5D=1&b[$ne]=2 3").unwrap(), ["a%5B%5D", "1", "b[$ne]", "2 3"]);
         assert_eq!(texts("a=1&b=Nice (and near)").unwrap(), ["1", "Nice (and near)"]);
@@ -547,7 +829,7 @@ mod tests {
             assert_eq!(texts(query), Some(none.clone()), "{query}");
         }
         assert_eq!(
-            texts("{ a(b: \"x\\\"\\u003cy\", c: \"\"\"two\nlines\"\"\") } # end"),
+            texts("#graphql\n{ a(b: \"x\\\"\\u003cy\", c: \"\"\"two\nlines\"\"\") } # end"),
             Some(vec!["x\"<y".into(), "two\nlines".into(), " end".into()])
         );
     }
@@ -577,6 +859,69 @@ mod tests {
     }
 
     #[test]
+    fn opens_a_short_word_only_when_it_holds_signs_of_a_program() {
+        let text = |s: &str| of_short_base64(s.as_bytes()).map(|text| String::from_utf8(text).unwrap());
+        assert_eq!(text("YCRpZGA=").as_deref(), Some("`$id`"));
+        assert_eq!(text("PGI+YTwvYj4=").as_deref(), Some("<b>a</b>"));
+        for word in ["Password", "dGVzdA==", "abcdefgh1234", "x", "", "PGI+YTwvYj4", "`$id`;id"] {
+            assert_eq!(text(word), None, "{word}");
+        }
+    }
+
+    #[test]
+    fn reads_letters_behind_a_tilde() {
+        let text = |s: &str| of_tildes(s.as_bytes()).map(|text| String::from_utf8(text).unwrap());
+        assert_eq!(text("~27~20or~20~27a").as_deref(), Some("' or 'a"));
+        for none in ["a~b", "~/a/~b", "~41~42", "~4", "", "~27~20or~20~27~"] {
+            assert_eq!(text(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn reads_what_only_looks_like_something_else() {
+        let text = |s: &str| of_disguise(s.as_bytes()).map(|text| String::from_utf8_lossy(&text).into_owned());
+        for (hidden, plain) in [
+            // Letters of Russian and Greek between English ones, and wide ones
+            ("un\u{456}on s\u{435}lect", "union select"),
+            ("\u{3c5}nion", "union"),
+            ("\u{ff1c}b\u{ff1e}", "<b>"),
+            // Signs of which Windows and the normal form of a text make plain ones
+            ("x\u{2bc} or 1", "x' or 1"),
+            ("\u{2044}etc\u{2215}passwd", "/etc/passwd"),
+            ("a\u{fe54}id", "a;id"),
+            // Signs that nobody sees
+            ("sel\u{200b}ect", "select"),
+            ("scr\u{ad}ipt \u{4f60}", "script \u{4f60}"),
+            ("java&Tab;script", "javascript"),
+            (r#"uni\",\"on"#, "union"),
+        ] {
+            assert_eq!(text(hidden).as_deref(), Some(plain), "{hidden}");
+        }
+        assert_eq!(of_disguise(b"..\xc0\xafetc \xe4").as_deref(), Some(&b"../etc \xe4"[..]));
+        for other in [
+            "",
+            "union",
+            "\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}",
+            "\u{4f60}\u{597d}",
+            "caf\u{e9}",
+            r#"{\"a\":\"b\",\"c\":1}"#,
+            "a & b",
+        ] {
+            assert_eq!(text(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn takes_the_texts_out_of_a_document() {
+        let texts = |s: &str| of_document(s.as_bytes()).iter().map(|text| String::from_utf8_lossy(text).into_owned()).collect::<Vec<_>>();
+        assert_eq!(texts("<?xml version=\"1.0\"?><a><b>1 or 2</b><c>d</c></a>"), ["1 or 2", "d"]);
+        assert_eq!(texts("a:1:{s:2:\"id\";s:5:\"a\";'b\";}"), ["id", "a\";'b"]);
+        for none in ["", "<a>b</a>", "s:3:\"ab\"", "css:5:\"a", "s:\"a\"", "s:99999999:\"a\""] {
+            assert_eq!(texts(none), [""; 0], "{none}");
+        }
+    }
+
+    #[test]
     fn takes_the_texts_out_of_what_is_almost_json() {
         let texts = |s: &str| of_loose(s.as_bytes()).iter().map(|text| String::from_utf8_lossy(text).into_owned()).collect::<Vec<_>>();
         assert_eq!(texts(" {id:'1\\' or 1=1', \"a\": \"b\\n'\",} "), ["1' or 1=1", "a", "b\n'"]);
@@ -593,13 +938,17 @@ mod tests {
             .map(|t| String::from_utf8_lossy(t).into_owned())
             .collect();
         assert_eq!(texts, ["a", "x\ny", "b\"", "' or 1=1"]);
+        // Programs that count write one value in each line, and a name with a $ is a condition.
+        let more: Vec<_> =
+            of_json(b"{\"a\":1}\n{\"$ne\":\"$eq\"}").unwrap().iter().map(|t| String::from_utf8_lossy(t).into_owned()).collect();
+        assert_eq!(more, ["a", "\"$ne\":", "$eq"]);
         // What stands between the texts is no JSON, so an application would read it in another way.
         for text in [
             r#"{"a"#,
             r#""a""#,
             r#"{"a": 1; id}"#,
             r#"{"a": "b" or 1=1}"#,
-            r#"{"a": 1}{"b": 2}"#,
+            r#"{"a": 1}, {"b": 2}"#,
             r#"["a" "b"]"#,
             r#"{'a': 1}"#,
             r#"["a",]"#,

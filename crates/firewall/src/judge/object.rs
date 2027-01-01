@@ -38,7 +38,7 @@ const NAMES: [(Place, &str); 5] = [
         "__proto__ getRuntime ProcessBuilder ScriptEngineManager URLClassLoader GroovyShell GroovyClassLoader MethodClosure ObjectInputStream XMLDecoder JdbcRowSetImpl TemplatesImpl InvokerTransformer InstantiateTransformer \
          child_process mainModule execSync execFileSync spawnSync WScript.Shell Shell.Application Scripting.FileSystemObject ADODB.Stream ADODB.Connection MSXML2.XMLHTTP MSXML2.ServerXMLHTTP ObjectDataProvider \
          TypeConfuseDelegate LosFormatter ObjectStateFormatter BinaryFormatter NetDataContractSerializer System.Diagnostics.Process System.Reflection.Assembly System.IO.File System.IO.Directory \
-         System.IO.StreamReader System.IO.FileInfo System.IO.DirectoryInfo System.Net.WebClient System.Net.Sockets.TcpClient System.Management.Automation DownloadString DownloadFile Server.ScriptTimeout \
+         System.IO.StreamReader System.IO.FileInfo System.IO.DirectoryInfo System.Net.WebClient System.Net.Sockets.TcpClient System.Management.Automation Server.ScriptTimeout \
          java.lang.Runtime java.lang.System java.lang.Process java.lang.Class java.lang.Thread java.lang.ClassLoader java.io.File java.io.FileInputStream java.io.FileOutputStream java.io.FileWriter java.io.FileReader \
          java.io.InputStreamReader java.io.BufferedReader java.net.URL java.net.Socket java.net.ServerSocket java.net.InetAddress java.net.Inet4Address java.net.Inet6Address java.net.InetSocketAddress java.net.URLClassLoader java.util.Scanner \
          java.util.PriorityQueue java.util.logging.FileHandler java.util.jar.JarFile java.util.ServiceLoader",
@@ -52,12 +52,12 @@ const NAMES: [(Place, &str); 5] = [
          org.apache.cocoon. org.apache.logging.log4j.core. org.apache.myfaces. org.apache.velocity. org.apache.wicket. org.springframework.context.support. org.springframework.util. org.springframework.expression. \
          org.springframework.core. org.springframework.beans. org.springframework.cglib. org.springframework.jndi. org.springframework.aop. org.springframework.transaction.jta. org.springframework.web.context. org.hibernate. \
          org.codehaus.groovy. org.codehaus.jackson. org.jboss. org.python. org.mozilla.javascript. org.yaml.snakeyaml. org.eclipse.jetty. org.ajax4jsf. org.richfaces. groovy.lang. groovy.util. ognl.Ognl bsh.Interpreter bsh.servlet. bsh.util. freemarker.template. \
-         com.mchange. ch.qos.logback. com.opensymphony. com.caucho. com.zaxxer. com.ibatis. com.alibaba.fastjson. com.alibaba.druid. com.alibaba.citrus. oracle.jdbc. clojure.core clojure.lang. clojure.java. System.Runtime.Serialization. System.Windows.Data. System.Windows.Markup. \
+         com.mysql.jdbc.interceptors. com.mysql.cj.jdbc.interceptors. cn.hutool. com.mchange. ch.qos.logback. com.opensymphony. com.caucho. com.zaxxer. com.ibatis. com.alibaba.fastjson. com.alibaba.druid. com.alibaba.citrus. oracle.jdbc. clojure.core clojure.lang. clojure.java. System.Runtime.Serialization. System.Windows.Data. System.Windows.Markup. \
          System.Web.UI. System.Configuration.Install. System.Data.Services. System.Security.Principal. System.Security.Claims. System.Workflow. Microsoft.VisualStudio.Text.Formatting. Microsoft.Win32. Microsoft.PowerShell.",
     ),
     (
         Place::Call,
-        "getClass forName newInstance getMethod getDeclaredMethod defineClass loadLibrary Runtime.exec System.getProperty System.getenv System.exit System.load request.getParameter request.getHeader response.getWriter \
+        "DownloadString DownloadFile getClass forName newInstance getMethod getDeclaredMethod defineClass loadLibrary Runtime.exec System.getProperty System.getenv System.exit System.load request.getParameter request.getHeader response.getWriter \
          out.println out.print Response.Write Response.End Request.Form Request.QueryString Request.Item Server.CreateObject Server.MapPath Server.Execute ExecuteGlobal WScript.CreateObject \
          os.system os.popen os.execute io.popen IO.popen IO.read IO.readlines File.read File.open Kernel.exec Kernel.system Process.spawn Process.start Open3.capture2 Open3.capture3 Dir.glob Dir.entries subprocess.run \
          subprocess.call subprocess.check_output subprocess.check_call subprocess.Popen subprocess.getoutput commands.getoutput pty.spawn os.listdir os.getcwd os.getenv os.execl os.execv os.spawnl platform.uname pickle.loads marshal.loads \
@@ -108,7 +108,9 @@ pub fn takes_hold(s: &[u8]) -> bool {
                     && !is_own_object(&s[found.start()..])
             }
             Place::Word => is_start && !is_letter(behind.first()) && !is_place(),
-            Place::Class => is_start && front.last() != Some(&b'.') && !is_place() && !is_report(behind),
+            Place::Class => {
+                is_start && front.last() != Some(&b'.') && !is_place() && !is_report(behind) && !is_resource(front, &s[found.start()..])
+            }
             // "Add support for Runtime.exec (#695)"
             Place::Call => is_start && matches!(behind.trim_ascii_start(), [b'(', rest @ ..] if rest.first() != Some(&b'#')) && !is_place(),
         }
@@ -117,6 +119,11 @@ pub fn takes_hold(s: &[u8]) -> bool {
         || runs_ruby(s)
         || orders_driver(s)
         || runs_groovy(s)
+}
+
+/// Whether the name of the class stands in the address of a style or a picture, as Wicket writes them: `/wicket/resource/org.apache.wicket.Page/a.css`
+fn is_resource(front: &[u8], class: &[u8]) -> bool {
+    (front.ends_with(b"/resource/") || front.ends_with(b"/resources/")) && class.starts_with(b"org.apache.wicket.")
 }
 
 /// The address of a database with an order for its driver, which runs or fetches something as soon as somebody tests the connection:
@@ -225,7 +232,7 @@ fn is_report(rest: &[u8]) -> bool {
 /// The name of a class and nothing else, where an application asks which one to build: `{"@type":"java.lang.Runtime"}`
 pub fn is_class(s: &[u8]) -> bool {
     /// How such names begin, so that all others cost nothing.
-    const STARTS: [&[u8]; 13] = [
+    const STARTS: [&[u8]; 14] = [
         b"java.",
         b"javax.",
         b"com.",
@@ -233,6 +240,7 @@ pub fn is_class(s: &[u8]) -> bool {
         b"sun.",
         b"jdk.",
         b"ch.",
+        b"cn.",
         b"groovy.",
         b"ognl.",
         b"bsh.",
@@ -598,6 +606,9 @@ mod tests {
             "_$$ND_FUNC$$_function(){}()",
             "<!--#exec cmd=\"id\" -->",
             "<esi:include src='//example.com/a'/>",
+            "cn.hutool.core.util.RuntimeUtil",
+            "com.mysql.cj.jdbc.interceptors.ServerStatusDiffInterceptor",
+            "a.DownloadString('b')",
         ]
         .into_iter()
         .filter(|text| !takes_hold(text.as_bytes()));
@@ -663,6 +674,8 @@ mod tests {
             "the file.open button",
             "execute order 66",
             "faced00051",
+            "/wicket/resource/org.apache.wicket.Page/styles/a-ver-1.css",
+            "Use DownloadString for a text and DownloadFile for a file",
         ]
         .into_iter()
         .filter(|text| takes_hold(text.as_bytes()));

@@ -59,23 +59,24 @@ struct Names {
 
 /// Reports every part to `emit`. Headers and fields may take `limit` bytes.
 pub fn parse(content_type: &[u8], body: &[u8], limit: usize, emit: &mut Emit) -> Report {
-    parse_with(content_type, body, limit, None, emit)
+    parse_with(content_type, body, limit, None, false, emit)
 }
 
-/// Beyond the file limit rules still see the sizes and names of the remaining files.
-pub fn parse_with(content_type: &[u8], body: &[u8], limit: usize, file_limit: Option<usize>, emit: &mut Emit) -> Report {
+/// Beyond the file limit rules still see the sizes and names of the remaining files. `is_loose`: a boundary may have a # in it, which the standard does
+/// not allow. Some programs that count visitors write one, and everybody reads it as it is.
+pub fn parse_with(content_type: &[u8], body: &[u8], limit: usize, file_limit: Option<usize>, is_loose: bool, emit: &mut Emit) -> Report {
     let mut r = Report::default();
     let mut crlf = false;
     let remaining = file_limit.filter(|n| *n > 0).unwrap_or(usize::MAX);
-    r.error = read(content_type, body, limit, remaining, &mut crlf, &mut r, emit).err();
+    r.error = boundary(content_type, is_loose, &mut r).and_then(|line| read(line, body, limit, remaining, &mut crlf, &mut r, emit)).err();
     if crlf && r.flags.has(Var::MultipartLfLine) {
         r.flag(Var::MultipartCrlfLfLines);
     }
     r
 }
 
-fn read(content_type: &[u8], body: &[u8], limit: usize, mut remaining: usize, crlf: &mut bool, r: &mut Report, emit: &mut Emit) -> Result {
-    let delimiter = [b"--", boundary(content_type, r)?].concat();
+fn read(boundary: &[u8], body: &[u8], limit: usize, mut remaining: usize, crlf: &mut bool, r: &mut Report, emit: &mut Emit) -> Result {
+    let delimiter = [b"--", boundary].concat();
     let find = memmem::Finder::new(&delimiter);
     let mut part: Option<Part> = None;
     // Whether a line before the first boundary looks like one.
@@ -163,7 +164,7 @@ fn skip(s: &[u8], over: impl Fn(u8) -> bool) -> &[u8] {
 }
 
 /// Reads the boundary from the content type.
-fn boundary<'a>(content_type: &'a [u8], r: &mut Report) -> Result<&'a [u8]> {
+fn boundary<'a>(content_type: &'a [u8], is_loose: bool, r: &mut Report) -> Result<&'a [u8]> {
     let lower = content_type.to_ascii_lowercase();
     let last_equals = memchr::memrchr(b'=', &lower).unwrap_or(0);
     let mut found = memmem::find_iter(&lower, b"boundary");
@@ -198,11 +199,11 @@ fn boundary<'a>(content_type: &'a [u8], r: &mut Report) -> Result<&'a [u8]> {
             value = value.trim_ascii_end();
         }
         // Outside of quotes, some backends end the value at any other character.
-        if has_space || !value.iter().all(|b| b.is_ascii_alphanumeric() || b"+_-.".contains(b)) {
+        if has_space || !value.iter().all(|b| b.is_ascii_alphanumeric() || b"+_-.".contains(b) || *b == b'#' && is_loose) {
             r.flag(Var::MultipartInvalidQuoting);
         }
     }
-    let valid = |b: &u8| b.is_ascii_alphanumeric() || b"'()+_,-./:=? ".contains(b);
+    let valid = |b: &u8| b.is_ascii_alphanumeric() || b"'()+_,-./:=? ".contains(b) || *b == b'#' && is_loose;
     if value.is_empty() || value.len() > 70 || !value.iter().all(valid) || value.ends_with(b" ") {
         return Err("Multipart: Invalid boundary in C-T (characters).");
     }
@@ -537,7 +538,7 @@ mod tests {
                       \0\xff\r\n1\n2\r\n--x1\r\nContent-Disposition: form-data; name=g; filename=c\r\n\r\n3\r\n--x1--\r\n";
         for cap in [None, Some(0), Some(1), Some(2)] {
             let mut got = Vec::new();
-            let r = parse_with(TYPE, body, 1000, cap, &mut |v, n, d| {
+            let r = parse_with(TYPE, body, 1000, cap, false, &mut |v, n, d| {
                 got.push((v, n.to_vec(), d.to_vec()));
                 Ok(())
             });
@@ -583,6 +584,10 @@ mod tests {
         assert!(run(TYPE, &part.replace("Content-Disposition", "X-Other")).0.error.is_some());
         let r = parse(TYPE, part.as_bytes(), 1000, &mut |_, _, _| Ok(()));
         assert!(flag(&r, Var::MultipartLfLine));
+        // Some programs send a # in it, and only the own engine takes that.
+        let (kind, part) = (&b"multipart/form-data; boundary=x#1"[..], part.replace("x1", "x#1"));
+        assert!(parse_with(kind, part.as_bytes(), 1000, None, false, &mut |_, _, _| Ok(())).error.is_some());
+        assert_eq!(parse_with(kind, part.as_bytes(), 1000, None, true, &mut |_, _, _| Ok(())).error, None);
     }
 
     #[test]

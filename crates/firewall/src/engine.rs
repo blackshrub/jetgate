@@ -5,7 +5,7 @@ use crate::{
     body::{self, guess, guess::Guess, json, message, multipart, xml},
     filter::{Filter, Known, Quick, Scratch, Views, What},
     fold::{Fold, looks_at_last_match},
-    judge::effort,
+    judge::{self, effort},
     memo::Memo,
     memory::{Facts, Kept, Memory, Opened},
     operator::Operator,
@@ -13,7 +13,7 @@ use crate::{
     program::{Change, Control, Link, Mode, Name, Outcome, PHASES, Pick, Processor, Program, Remember, Rule, SetVar, Target},
     secret,
     template::{Names, Piece, Template, number},
-    transform::{Transform, base64_decode, percent_decode},
+    transform::{Transform, base64_decode, percent_decode, url_decode},
     vars::{Source, Var, VarSet},
 };
 use std::{
@@ -1282,6 +1282,12 @@ impl Inspection {
             self.arguments_left = self.arguments_left.checked_sub(1).ok_or(body::TOO_MANY)?;
             self.arguments_size += name.len() + value.len();
         }
+        // a[b c]=1 is a list for PHP, and what stands in the brackets is a text like any other.
+        if p.settings.reads_loosely {
+            for key in keys(name) {
+                self.add_pair(p, to, key, None);
+            }
+        }
         // Nobody sends a file in an address.
         if to != Source::BODY {
             self.add_pair(p, to, name, value);
@@ -1294,9 +1300,21 @@ impl Inspection {
     }
 
     fn read_arguments(&mut self, p: &Program, text: &[u8], to: [Source; 2]) {
-        match body::arguments(text, p.settings.separator, |name, value| self.add_argument(p, to, name, Some(value))) {
+        let mut is_cut = false;
+        let read = body::arguments(text, p.settings.separator, |name, value| {
+            is_cut |= is_no_name(name);
+            self.add_argument(p, to, name, Some(value))
+        });
+        match read {
             Ok(valid) => self.bad_url_encoding |= !valid,
             Err(e) => self.complain(e),
+        }
+        // /?<a onclick=b()> is one text, not a field with the name `<a onclick`. A page that shows its own address shows it whole.
+        // JSON that arrives as a form is read as JSON already.
+        if is_cut && p.settings.reads_loosely && memchr::memchr2(b'=', p.settings.separator, text).is_some() && !judge::is_json(text) {
+            let mut whole = Vec::with_capacity(text.len());
+            url_decode(text, &mut whole);
+            self.add_pair(p, to, &whole, None);
         }
     }
 
@@ -1351,7 +1369,15 @@ impl Inspection {
             let is = |other: &[u8]| name.len() == other.len() && name.eq_ignore_ascii_case(other);
             if is(b"cookie") {
                 let to = [RequestCookies, RequestCookiesNames].map(Source::from);
-                body::cookies(value, |name, value| self.add_pair(p, to, name, Some(value)));
+                let mut is_cut = false;
+                body::cookies(value, |name, value| {
+                    is_cut |= is_no_name(name) || value.windows(2).any(|pair| pair[0] == b'<' && pair[1].is_ascii_alphabetic());
+                    self.add_pair(p, to, name, Some(value));
+                });
+                // A tag with a `;` in it. Programs that show or keep this header take it whole.
+                if is_cut && p.settings.reads_loosely {
+                    self.add_pair(p, to, value, None);
+                }
             } else if is(b"content-type") {
                 // The application may read either of two, so neither hides the other.
                 if typed {
@@ -1533,9 +1559,11 @@ impl Inspection {
                     && !kind.to_ascii_lowercase().windows(8).any(|w| w == b"boundary")
                     && !whole.trim_ascii_start().starts_with(b"--")
                 {
+                    // An object for a program needs no form around it.
+                    self.add(p, RequestBody, b"", &whole[..whole.len().min(64)]);
                     return self.read_unnamed(p, b"text/plain", whole, true);
                 }
-                self.multipart = multipart::parse_with(&kind, whole, limit, s.upload_limit, &mut |var, name, value| {
+                self.multipart = multipart::parse_with(&kind, whole, limit, s.upload_limit, s.reads_loosely, &mut |var, name, value| {
                     if var == FilesTmpContent {
                         if !s.save_uploads && !s.keep_uploads {
                             // What a file is stands at its beginning.
@@ -1613,10 +1641,17 @@ impl Inspection {
     /// Reads XML that nobody has announced.
     fn read_document(&mut self, p: &Program, body: &[u8]) -> body::Result {
         let body = &*if p.settings.reads_loosely { xml::in_version_1_0(body) } else { body.into() };
-        let mut text = Vec::new();
-        xml::parse(body, 512, &mut text, &mut |name, value| {
-            self.add(p, Var::XmlAttributes, name, value);
+        let (mut text, mode) = (Vec::new(), self.xml_arguments);
+        xml::parse_with(body, 512, &mut text, mode, &mut |var, name, value| {
+            if var == Var::ArgsPost {
+                return self.add_argument(p, Source::BODY, name, Some(value));
+            }
+            self.add(p, var, name, value);
             Ok(())
+        })
+        .map_err(|why| match why {
+            Cow::Borrowed(why) => why,
+            Cow::Owned(_) => "XML: unknown entity",
         })?;
         self.add(p, Var::Xml, b"", &guess::in_utf8(body));
         self.add(p, Var::XmlText, b"", &text);
@@ -2655,6 +2690,29 @@ fn trim_blanks(mut value: &[u8]) -> &[u8] {
 /// A content type without its parameters.
 fn media_type(value: &[u8]) -> &[u8] {
     trim_blanks(value.split(|b| *b == b';').next().unwrap_or_default())
+}
+
+/// Whether no field has this name: it is the beginning of a text with a `=` in it.
+fn is_no_name(name: &[u8]) -> bool {
+    name.iter().any(|c| matches!(c, b'<' | b'"' | b'\'' | b'`' | b'('))
+}
+
+/// What stands in brackets behind the name of a field and is no name itself: `a[1 or 2][b]`. PHP takes what comes up to the next `]`. A document
+/// that arrives as a form begins with a bracket or a quote, not with a name.
+fn keys(name: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let is_usual = |c: &u8| c.is_ascii_alphanumeric() || *c >= 0x80 || b"_-.:@/$#".contains(c);
+    let front = memchr::memchr(b'[', name).unwrap_or(0);
+    let mut rest = if front > 0 && name[..front].iter().all(is_usual) { &name[front..] } else { &[] };
+    std::iter::from_fn(move || {
+        loop {
+            let (_, behind) = rest.split_at(memchr::memchr(b'[', rest)? + 1);
+            let (key, behind) = behind.split_at(memchr::memchr(b']', behind)?);
+            rest = behind;
+            if !key.iter().all(is_usual) {
+                return Some(key);
+            }
+        }
+    })
 }
 
 /// The target of a request without a fragment and without `http://host` or a lone `http:` before the path.

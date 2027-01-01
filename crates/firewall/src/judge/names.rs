@@ -28,24 +28,26 @@ static UNIX: LazyLock<Names> = LazyLock::new(|| {
              ipcalc iptables irb iwconfig java javac jjs journalctl jq jrunscript jshell ksh ksshell kubectl launchctl ldapsearch ldconfig lftp lldb ln \
              loginctl losetup lsattr lscpu lshw lsmod lsof lspci lsusb ltrace lua luajit lynx mawk md5sum mkdir mkfifo mkfs mknod mktemp mmap modprobe \
              locate logname lsb_release lwp-download lwp-request killall mongo mongodump mongosh mosquitto msfvenom mtr mutt mv mysql mysqladmin mysqldump nano nasm nawk nc ncat ncftp netcat nft nginx nmap nmcli \
-             nohup npm npx nsenter nslookup ntpdate octave od openssl openvpn parted passwd perl perl5 pg_dump pg_dumpall pgrep php php-cgi php-fpm php5 php7 \
+             nohup npm npx nsenter nslookup ntpdate octave od openssl openvpn parted passwd perl perl5 printenv pg_dump pg_dumpall pgrep php php-cgi php-fpm php5 php7 \
              php8 pico pidof pip pip3 pkexec pkill pmap pnpm podman printf psftp psql pstree ptx puppet python python2 python3 qemu rake rbash \
              perf pidstat pexec pwsh rlwrap run-parts readelf readlink realpath redis-cli restic rmdir rm rmmod rpm rsync rtorrent rustc rvim scp screen scutil sed setfacl setsid sftp sh sha1sum \
              sha256sum sha512sum shred smbclient smbmap socat sqlite3 sqlmap ssh ssh-keygen ssh-keyscan sshpass ssh-agent sshfs start-stop-daemon stdbuf strace \
              su sudo swapon sysctl systemctl systemd-run tac taskset tclsh tcpdump tcsh telnet terraform tftp tmux toybox traceroute truncate tshark \
              timedatectl torify torsocks twistd unsquashfs update-alternatives uudecode uuencode unalias unshare unxz unzip useradd userdel usermod valgrind vi vigr vim vimdiff vipw virsh visudo wget wget2 whoami whois \
-             x-terminal-emulator xargs xterm xxd xz xzcat yarn yum zcat zgrep zip zsh zypper",
+             x-terminal-emulator xargs xterm xxd xz xzcat yarn yum zcat zgrep zip zsh zypper \
+             bwrap capsh choom chrt cpulimit dbus-run-session dbus-send dtach eatmydata fakeroot faketime firejail linux32 linux64 logsave mapfile prlimit proxychains \
+             proxychains4 readarray runcon runuser setarch setpriv systemd-cat systemd-inhibit unbuffer xvfb-run",
         ),
         (
             Use::Alone,
             "df dir dmesg du export free groups halt history hostname htop id ifconfig ip iostat jobs last lastlog ls lsblk mount netstat nproc \
-             poweroff printenv ps pwd reboot route sar shutdown ss umount uname unset uptime users vdir vmstat w who",
+             poweroff ps pwd reboot route sar shutdown ss umount uname unset uptime users vdir vmstat w who",
         ),
         (
             Use::Word,
-            ". apt at aws batch bind brew bun cat cc chpass column comm command compress convert cut date diff dig docker ed ex expand expect fetch file \
-             find fish fold gh git go head helm host install join kotlin less link links logger look lp mail make man more nice nl node open \
-             pacman paste patch pr print rev ruby scala script select service set snap sort source split stat strings svn tail tar tee top tree tr type \
+            ". apt at aws batch bind brew builtin bun cat cc chpass column comm command compress convert cut date diff dig docker ed ex expand expect fetch file \
+             find fish flock fold gh git go head helm host install join kotlin less link links logger look lp mail make man more nice nl node open \
+             pacman paste patch pr print rev ruby scala script select service set sg snap sort source split stat strings svn tail tar tee top trap tree tr type uniq \
              unlink watch wall whereis which wish write yes",
         ),
         (Use::Number, "factor init kill ping ping6 seq sleep usleep timeout tty"),
@@ -71,8 +73,17 @@ pub fn needs_more(name: &[u8]) -> bool {
         b"grep",
         b"sed",
         b"awk",
+        b"eventcreate",
     ]
     .contains(&name)
+}
+
+/// Commands that do nothing without another word, or tell only what is no secret. Most of them are names of fields and words of everybody's too.
+/// None of these: what starts a shell, lists files, folders, programs, visitors or connections, and the words that hold a program together.
+pub fn is_small(name: &[u8]) -> bool {
+    const OTHER: [&[u8]; 11] = [b"sh", b"su", b"ls", b"ps", b"du", b"ss", b"w", b"if", b"fi", b"do", b"in"];
+    name.len() < 3 && !name.is_empty() && name.iter().all(u8::is_ascii_alphabetic) && !OTHER.contains(&name)
+        || [&b"free"[..], b"groups", b"jobs", b"uptime", b"ver"].contains(&name)
 }
 
 /// Whether a command whose name is a word gets an order that is none of a sentence: `docker ps`
@@ -81,11 +92,79 @@ pub fn is_order(name: &[u8], word: &[u8]) -> bool {
         b"aws" => &["s3", "ec2", "iam", "sts", "ssm", "lambda", "configure", "secretsmanager"],
         b"docker" => &["ps", "run", "exec", "images", "inspect", "pull", "build", "cp", "logs", "rm", "rmi", "info", "version"],
         b"git" => &["clone", "config", "init", "log", "status", "checkout", "fetch", "pull", "push"],
+        b"composer" => &["require", "global", "create-project", "exec", "install", "run-script", "update"],
+        b"gem" => &["install", "exec", "fetch", "push", "server"],
+        b"go" => &["run", "install", "generate", "tool"],
         b"ip" => &["a", "addr", "address", "r", "route", "link", "neigh"],
+        b"pip" => &[
+            "install",
+            "uninstall",
+            "download",
+            "freeze",
+            "inspect",
+            "list",
+            "show",
+            "check",
+            "config",
+            "search",
+            "cache",
+            "index",
+            "wheel",
+            "hash",
+            "lock",
+            "debug",
+            "help",
+        ],
+        b"puppet" => &["apply", "agent", "module", "resource"],
+        b"route" => &["add", "change", "del", "delete", "flush", "get", "print"],
         b"snap" | b"brew" | b"apt" | b"helm" => &["install", "list", "remove", "update"],
         _ => &[],
     };
     known.iter().any(|known| word == known.as_bytes())
+}
+
+/// Commands that nobody writes in an English sentence, but in one of another language: "su casa", "-ar, -er, -ir", "od rana".
+pub fn is_foreign(name: &[u8]) -> bool {
+    [
+        &b"su"[..],
+        b"ar",
+        b"sed",
+        b"od",
+        b"ash",
+        b"dash",
+        b"hub",
+        b"alias",
+        b"screen",
+        b"gem",
+        b"zip",
+        b"octave",
+        b"composer",
+        b"puppet",
+        b"parted",
+        b"truncate",
+        b"java",
+        b"axel",
+        b"perf",
+        b"mv",
+        b"tac",
+        b"dd",
+        b"env",
+        b"echo",
+        b"locate",
+    ]
+    .contains(&name)
+}
+
+/// Small commands, and words of everybody's that tell who is there and which way a message takes. People write each of them on a line of its own,
+/// and so do pages for the names of their pictures: groups, history, route.
+pub fn is_line(name: &[u8]) -> bool {
+    is_small(name) || is_everyday(name) && !acts(name) || name == b"w"
+}
+
+/// Whether the command stops the machine or starts a shell, without another word.
+pub fn acts(name: &[u8]) -> bool {
+    [&b"reboot"[..], b"halt", b"poweroff", b"shutdown", b"init", b"sh", b"bash", b"zsh", b"dash", b"ksh", b"csh", b"ash", b"busybox"]
+        .contains(&name)
 }
 
 /// These are words of everybody's: "Fast & free"

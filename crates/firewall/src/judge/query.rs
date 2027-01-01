@@ -4,7 +4,7 @@ use memchr::{memchr, memmem};
 
 /// Whether such a question would be another one because of the text.
 pub fn runs(s: &[u8]) -> bool {
-    adds_filter(s) || names_rule(s) || walks_document(s) || runs_in_database(s)
+    adds_filter(s) || opens_filter(s) || names_rule(s) || walks_document(s) || runs_in_database(s)
 }
 
 fn is_name(c: &u8) -> bool {
@@ -25,12 +25,29 @@ fn adds_filter(s: &[u8]) -> bool {
             b')' => {
                 let rest = &s[at + 1..];
                 let rest = &rest[length_of(rest, |c| matches!(c, b')' | b' '))..];
-                return rest.strip_prefix(b"(").is_some_and(|rest| begins_filter(rest, s.len() <= 64));
+                // admin*)((|userpassword=*)
+                let brackets = length_of(rest, |c| *c == b'(');
+                return brackets > 0 && begins_filter(&rest[brackets..], s.len() <= 64);
             }
             _ => {}
         }
     }
     false
+}
+
+/// What a name for a directory never is, though nothing in it closes a bracket and opens the next one: `*(|(objectclass=*)`, `*()|&'`, and `*))` with
+/// a byte 0 behind it, where programs in C stop reading.
+fn opens_filter(s: &[u8]) -> bool {
+    let s = s.trim_ascii();
+    if s.len() > 256 {
+        return false;
+    }
+    let star = length_of(s, |c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'@'));
+    let Some(rest) = s[star..].strip_prefix(b"*") else { return false };
+    let ends = rest.strip_suffix(b"\0").or_else(|| rest.strip_suffix(b"%00"));
+    ends.is_some_and(|rest| !rest.is_empty() && rest.iter().all(|c| matches!(c, b')' | b'(' | b'|' | b'&' | b' ')))
+        || rest.starts_with(b"(") && begins_filter(rest[1..].trim_ascii_start(), false)
+        || star == 0 && s.len() > 4 && b"()|&".iter().all(|sign| rest.contains(sign)) && rest.iter().all(|c| b"()|&!*'\"#".contains(c))
 }
 
 /// `userPassword:2.5.13.18:=a`: a comparison by the number of a rule, which only a directory knows.
@@ -48,7 +65,11 @@ fn names_rule(s: &[u8]) -> bool {
 fn begins_filter(s: &[u8], is_short: bool) -> bool {
     let s = &s[length_of(s, |c| *c == b' ')..];
     match s {
-        [b'&' | b'|' | b'!', rest @ ..] => matches!(rest.trim_ascii_start().first(), None | Some(b'(' | b')')),
+        [b'&' | b'|' | b'!', rest @ ..] => {
+            let rest = rest.trim_ascii_start();
+            let name = length_of(&rest[..rest.len().min(64)], is_name);
+            matches!(rest.first(), None | Some(b'(' | b')')) || name > 2 && matches!(&rest[name..], [b'=', value, ..] if *value != b'=')
+        }
         _ => {
             let name = length_of(&s[..s.len().min(64)], is_name);
             let rest = &s[name..];
@@ -201,7 +222,10 @@ fn runs_in_database(s: &[u8]) -> bool {
     // Behind a value and its quote.
     let quote = s.iter().position(|c| matches!(c, b'\'' | b'"'));
     let rest = match quote {
-        Some(at) => &s[at + 1..],
+        // ' } ], $comment:'a': the pipeline ends, and the next setting follows.
+        Some(at) if sets_option(&s[at + 1..]) => return true,
+        // '' && this.a is the same as ' && this.a where a program doubles quotes.
+        Some(at) => &s[at + length_of(&s[at..], |c| *c == s[at])..],
         None => &s[length_of(s, u8::is_ascii_digit)..],
     };
     let rest = &rest[length_of(rest, |c| matches!(c, b' ' | b')' | b'}'))..];
@@ -224,6 +248,21 @@ fn runs_in_database(s: &[u8]) -> bool {
         b"throw" => behind.starts_with(b"new "),
         _ => false,
     }
+}
+
+/// `} ], $comment: …` and `}, "$where": …`
+fn sets_option(s: &[u8]) -> bool {
+    let closed = length_of(s, |c| matches!(c, b' ' | b')' | b'}' | b']'));
+    s[..closed].iter().any(|c| matches!(c, b'}' | b']'))
+        && s[closed..].strip_prefix(b",").is_some_and(|rest| {
+            let rest = rest.trim_ascii_start();
+            let quoted = length_of(rest, |c| matches!(c, b'\'' | b'"'));
+            rest[quoted..].strip_prefix(b"$").is_some_and(|rest| {
+                let name = length_of(rest, u8::is_ascii_alphabetic);
+                let behind = &rest[name + length_of(&rest[name..], |c| matches!(c, b'\'' | b'"' | b' '))..];
+                name > 1 && behind.starts_with(b":")
+            })
+        })
 }
 
 #[cfg(test)]
@@ -267,6 +306,13 @@ mod tests {
             "db.users.drop()",
             "';return(true);'",
             "'});db.a.insert({b:1});//",
+            "x*)((|uid=*)",
+            "*(|(cn=*)",
+            "*()|&'",
+            "*))\0",
+            "*))%00",
+            "' } ], $comment:'x'",
+            "'' && this.a.match(/b/)//",
         ]
         .into_iter()
         .filter(|text| !runs(text.as_bytes()));
@@ -315,6 +361,12 @@ mod tests {
             "she said \"ok\"; for me",
             "return policy",
             "'; returned goods",
+            "*",
+            "**bold** (see below)",
+            "*.txt",
+            "(*) required",
+            "a*(b+c)",
+            "5* (excellent)",
         ]
         .into_iter()
         .filter(|text| runs(text.as_bytes()));

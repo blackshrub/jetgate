@@ -55,6 +55,10 @@ characters that is entirely Base64 is decoded, and so are the parts of a login t
 inside. If the decoded bytes are not text, or only a part of the value is Base64, the value is examined as it was sent. Four or more letters in
 a row that are written as numbers, such as `\u0065\u0076\u0061\u006c`, are also examined as the letters that a program in Java or JavaScript reads there.
 
+Some Cyrillic and Greek letters look like English ones. If a text consists of English letters and such look-alikes, as `ѕelect` does with its Cyrillic
+`ѕ`, the readers examine it the way it looks. Invisible characters inside a word do not hide it either. Ordinary texts in Russian, Greek or any
+other language are read as they are.
+
 Programs send files as Base64 within JSON and XML, such as a script for a repository, a Secret of Kubernetes or something attached to a mail.
 The engine lets these files pass: it does not examine a decoded text of several lines there. In a text of one line, it looks only for what
 changes a database query from within and for a path that leads out of its folder. So it still protects the record IDs of GraphQL, which are
@@ -142,10 +146,13 @@ and the values of a JSON or XML document.
 - **User submissions:** people can mention a system file in a sentence. The firewall accepts HTML from editors and email when its
   tags and attributes cannot run code, and a drawing (SVG) with styles and animations. It rejects scripts, also in an XML document or a page that
   is the whole body of a request. With the engine, an embedded video passes, and a form that sends a password to another server does not.
+- **Numbers and names:** with the engine, `2 or 3 people`, `Portland, OR 97201` and `Sam Curl & Tom Cat` pass, although they contain words of SQL and
+  the names of programs. `1 or 1` is refused.
 - **Comments about programs:** with the engine, a comment may mention everyday commands between backquotes, such as `` `npm install` `` or
   `` `git push origin main` ``. A command that installs a named package or reads a file is refused there. If your users write about all kinds of
   commands, use [`profile markdown`](#interfaces-and-kinds-of-text).
-- **XML:** the engine reads documents of version 1.0 and 1.1, the OWASP rules only those of version 1.0. In SOAP, a job of Jenkins or any other
+- **XML:** the engine reads documents of version 1.0 and 1.1, the OWASP rules only those of version 1.0. It examines the text of each element by itself,
+  under a name such as `xml.order.note`, which the log shows and an [exception](#custom-rules-and-exceptions) can use. In SOAP, a job of Jenkins or any other
   document that no browser shows as a page, an element may be called `script`.
 - **Language models:** people ask them about code, commands and SQL. The texts of a call to `/v1/chat/completions`, `/v1/completions`,
   `/v1/embeddings` and the interfaces of Azure, Gemini, Vertex AI and Bedrock are therefore not taken for attacks. Neither are the arguments of

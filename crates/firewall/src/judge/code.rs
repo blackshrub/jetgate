@@ -31,6 +31,8 @@ struct Acts {
     commands: bool,
     /// Brackets are open at its end.
     is_open: bool,
+    /// It puts the name of something together from many pieces.
+    hides_name: bool,
 }
 
 impl Acts {
@@ -135,6 +137,7 @@ static HOLDERS: Words = Words::new(&[
     "frames",
     "opener",
     "navigator",
+    "navigation",
     "localstorage",
     "sessionstorage",
     "string",
@@ -282,6 +285,17 @@ pub fn runs(s: &[u8], kind: Kind) -> bool {
         || places(s, b"${").any(|at| read(&s[at + 2..], kind, false, Some(b"}")).is_some_and(|(acts, _)| acts.reach()))
 }
 
+/// Whether the text calls something whose name it puts together from many pieces: `[][(![]+[])[+[]]+(![]+[])[!+[]+!+[]]+…]()`. Nobody writes so for
+/// people to read.
+pub fn is_riddle(s: &[u8]) -> bool {
+    memchr::memchr_iter(b'+', s).nth(5).is_some()
+        && memchr(b'[', s).is_some()
+        && memchr(b'(', s).is_some()
+        && [false, true]
+            .into_iter()
+            .any(|is_value| read(s, Kind::Page, is_value, None).is_some_and(|(acts, _)| acts.hides_name && acts.calls))
+}
+
 /// Whether words end a text in quotes and code with comments in it goes on: `some words';/*a*/location/*b*/=name//`. A script that somebody shows
 /// to others has signs of code in front of its first quote too.
 pub fn goes_on(s: &[u8]) -> bool {
@@ -295,9 +309,15 @@ pub fn goes_on(s: &[u8]) -> bool {
 /// What stands behind `javascript:`. Whatever cannot be read, and could call something, counts too.
 pub fn runs_in_address(s: &[u8]) -> bool {
     match read(s, Kind::Page, false, None) {
-        Some((acts, _)) => acts.reach() || acts.calls && begins_with_comment(s),
+        Some((acts, _)) => acts.reach() || acts.calls && (begins_with_comment(s) || holds_tag(s)),
         None => s.iter().any(|c| matches!(c, b'(' | b'`' | b'=')) && !is_idle(s),
     }
+}
+
+/// Whether a text in quotes begins a tag. A browser shows what such an address gives back as a page: `javascript:decodeURI("<svg onload="+a+">")`
+fn holds_tag(s: &[u8]) -> bool {
+    memchr::memchr_iter(b'<', s)
+        .any(|at| s.get(at + 1).is_some_and(u8::is_ascii_alphabetic) && s[..at].iter().any(|c| matches!(c, b'"' | b'\'' | b'`')))
 }
 
 /// What stands in an attribute such as onload. The functions of the page itself say nothing: onclick="showMenu(this)". `is_foreign`: the attribute
@@ -333,6 +353,65 @@ pub(super) fn opens_page(s: &[u8]) -> bool {
         && parts
             .iter()
             .all(|part| among(part, &["window", "document", "self", "this", "top", "parent", "location", "href", "replace", "assign"]))
+}
+
+/// Whether the text is one function from its beginning to its end that nobody calls: `function(a){b(a)}` or `()=>{b()}`. Put into a script as it is, it
+/// does nothing. Templates and patterns can hide where a function ends, so with one of them nothing is certain.
+pub(super) fn is_uncalled(s: &[u8]) -> bool {
+    let s = s.trim_ascii();
+    let rest = s.strip_prefix(b"async").map_or(s, <[u8]>::trim_ascii_start);
+    let (rest, is_arrow) = match rest.strip_prefix(b"function") {
+        Some(rest) => (rest.trim_ascii_start(), false),
+        None => (rest, true),
+    };
+    let rest = &rest[rest.iter().take_while(|c| is_name(**c)).count()..];
+    let inside = |c: &u8| is_name(*c) || matches!(c, b',' | b'.') || c.is_ascii_whitespace();
+    let rest = match rest.strip_prefix(b"(") {
+        Some(names) => names[names.iter().take_while(|c| inside(c)).count()..].strip_prefix(b")"),
+        None => is_arrow.then_some(rest),
+    };
+    let Some(rest) = rest.map(<[u8]>::trim_ascii_start) else { return false };
+    let Some(body) = (if is_arrow { rest.strip_prefix(b"=>").map(<[u8]>::trim_ascii_start) } else { Some(rest) }) else { return false };
+    if effort::spend(body.len() / 4) {
+        return false;
+    }
+    let (mut at, mut depth) = (0, 0usize);
+    while let Some(c) = body.get(at) {
+        match c {
+            b'{' => depth += 1,
+            b'}' if depth == 1 => return at + 1 == body.len(),
+            b'}' => depth -= 1,
+            b'"' | b'\'' => loop {
+                at += 1;
+                match body.get(at) {
+                    Some(b'\\') => at += 1,
+                    Some(b'\r' | b'\n') | None => return false,
+                    Some(end) if end == c => break,
+                    _ => {}
+                }
+            },
+            b'/' if depth > 0 && body.get(at + 1) == Some(&b'*') => match memmem::find(&body[at + 2..], b"*/") {
+                Some(length) => at += length + 3,
+                None => return false,
+            },
+            b'/' if depth > 0 && body.get(at + 1) == Some(&b'/') => {
+                let line = &body[at..];
+                // Two more signs end a line in a script.
+                let other = memmem::find_iter(line, b"\xe2\x80").find(|end| matches!(line.get(end + 2), Some(0xa8 | 0xa9)));
+                match memchr::memchr2(b'\r', b'\n', line).into_iter().chain(other).min() {
+                    Some(length) => at += length,
+                    None => return false,
+                }
+            }
+            b'/' | b'`' | b'\\' => return false,
+            // <!-- and --> begin comments as well.
+            b'-' | b'!' if matches!(body.get(at + 1..at + 3), Some(b"->" | b"--")) => return false,
+            _ if depth == 0 => return false,
+            _ => {}
+        }
+        at += 1;
+    }
+    false
 }
 
 /// Whether the page itself is a value here: a={x:document}, or y=top;y[x]()
@@ -418,12 +497,19 @@ impl Reader<'_> {
         while let Some(c) = self.s.get(at) {
             match c {
                 b'\\' => at += 1,
+                // `${`a`}lert`: a text within a text
+                b'$' if quote == b'`' && self.kind == Kind::Page && self.s.get(at + 1) == Some(&b'{') => {
+                    at = end_of_part(self.s, at + 2).unwrap_or(at);
+                }
                 b'\n' if quote != b'`' && self.kind != Kind::Php => {
                     self.at = at;
                     return None;
                 }
                 c if *c == quote => {
                     self.at = at + 1;
+                    if quote == b'`' && self.kind == Kind::Page {
+                        self.parts(&self.s[start..at]);
+                    }
                     return Some(());
                 }
                 _ => {}
@@ -433,6 +519,16 @@ impl Reader<'_> {
         self.at = self.s.len();
         // The program closes it. Behind code that has done something already it may be as long as it likes.
         (self.s.len() - start < 32 || self.acts.reach()).then_some(())
+    }
+
+    /// What stands within a text between backquotes, where there can be no other one: `${alert}`
+    fn parts(&mut self, text: &[u8]) {
+        for at in places(text, b"${") {
+            if let Some((acts, _)) = read(&text[at + 2..], Kind::Page, false, Some(b"}")) {
+                self.acts.reaches |= acts.reaches;
+                self.acts.calls |= acts.calls;
+            }
+        }
     }
 
     fn code(&mut self, mut is_value: bool, end: Option<&[u8]>) -> Option<()> {
@@ -463,10 +559,15 @@ impl Reader<'_> {
             let Some(&c) = self.s.get(self.at) else {
                 // Brackets that are open here are closed by the program.
                 self.acts.is_open = !open.is_empty();
-                return (end.is_none() && (is_value || may_miss || has_ended && open.is_empty()) && open.len() < 4).then_some(());
+                // What a value is missing for, as in '+alert(1)+', the program has too.
+                let goes_on = self.kind == Kind::Page && self.acts.reach();
+                return (end.is_none() && (is_value || may_miss || goes_on || has_ended && open.is_empty()) && open.len() < 4)
+                    .then_some(());
             };
             if is_value {
                 match c {
+                    // This [answer](https://a.example/b) is a link in Markdown. No argument begins with a name and a colon.
+                    b'(' if self.follows(b"(http://") || self.follows(b"(https://") => return None,
                     b'(' => {
                         let name = callee.take().map_or(&b""[..], |(from, to)| &self.s[from..to]);
                         head = HEADS.has(name);
@@ -522,9 +623,13 @@ impl Reader<'_> {
                                 !effort::spend(inside.len() / 8)
                                     && inside.contains(&b'+')
                                     && (inside.iter().any(|c| matches!(c, b'\'' | b'"' | b'`'))
-                                        || after_blanks(&self.s[self.at..]).starts_with(b"("))
+                                        || after_blanks(&self.s[self.at..]).starts_with(b"(")
+                                        || memchr::memchr_iter(b'+', inside).nth(5).is_some())
                             };
-                            self.acts.reaches |= self.kind != Kind::Php && is_made();
+                            if self.kind != Kind::Php && is_made() {
+                                self.acts.reaches = true;
+                                self.acts.hides_name |= memchr::memchr_iter(b'+', inside).nth(5).is_some();
+                            }
                             (callee, is_part) = (Some((from, self.at - 1)), true);
                         }
                         // Behind if (…) and behind a block a new statement can begin.
@@ -609,7 +714,7 @@ impl Reader<'_> {
                         if sign == b"="
                             && let Some((from, to)) = callee.take()
                         {
-                            self.acts.sets |= is_part || among(&self.s[from..to], &["location", "onerror"]);
+                            self.acts.sets |= is_part || among(&self.s[from..to], &["location", "onerror", "formaction", "srcdoc"]);
                         }
                         callee = None;
                         self.acts.computes |= !matches!(sign, b"," | b"." | b":" | b"=");
@@ -759,11 +864,40 @@ impl Reader<'_> {
         }
         match rest {
             [b'(' | b'`', ..] => CALLABLE.has(word),
-            [b'[', ..] => HOLDERS.has(word) || among(word, &["this", "name"]),
+            [b'[', ..] => HOLDERS.has(word) || among(word, &["this", "name", "attributes"]),
             [b'.', of @ ..] | [b'?', b'.', of @ ..] => HOLDERS.has(word) && (!word.eq_ignore_ascii_case(b"document") || is_of_document(of)),
-            _ => is_set && among(word, &["location", "name"]),
+            _ => is_set && among(word, &["location", "name", "formaction", "srcdoc"]),
         }
     }
+}
+
+/// Where the part of a text between backquotes ends that begins at `from`, behind its `${`. Nobody puts more than a few into one another.
+fn end_of_part(s: &[u8], from: usize) -> Option<usize> {
+    let mut open = vec![b'{'];
+    let mut at = from;
+    while let Some(c) = s.get(at) {
+        match (open.last()?, c) {
+            (_, b'\\') => at += 1,
+            (b'`', b'`') => _ = open.pop(),
+            (b'`', b'$') if s.get(at + 1) == Some(&b'{') => {
+                open.push(b'{');
+                at += 1;
+            }
+            (b'{', b'`' | b'{') => open.push(*c),
+            (b'{', b'}') => {
+                open.pop();
+                if open.is_empty() {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+        if open.len() > 8 {
+            return None;
+        }
+        at += 1;
+    }
+    None
 }
 
 /// What comes behind blanks and comments.
@@ -962,6 +1096,9 @@ pub fn in_template(s: &[u8]) -> bool {
         }
         if let Some((acts, length)) = read(inside, Kind::Template, false, Some(close)) {
             let text = inside[..length - close.len()].trim_ascii();
+            if open == b"[[" && (asks_documents(text) || is_selector(text)) {
+                continue;
+            }
             // What only few languages have around their code has to look like code.
             let is_code = matches!(open, b"{{" | b"{%" | b"${" | b"<%" | b"<%=" | b"[[") || !text.iter().any(|c| b"`?!;~^\\".contains(c));
             let has_text = is_code && has_words(text);
@@ -989,6 +1126,58 @@ pub fn in_template(s: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// Whether the text chooses elements of a page by an attribute, as in a name that Tailwind makes: `.\[\&\[src\^\=\'data\:image\/bmp\'\]\]`
+fn is_selector(text: &[u8]) -> bool {
+    let name = text.iter().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')).count();
+    let (attribute, rest) = text.split_at(name);
+    let rest = rest.first().filter(|c| b"^$*~|".contains(c)).map_or(rest, |_| &rest[1..]);
+    let Some([quote @ (b'\'' | b'"'), inside @ ..]) = rest.strip_prefix(b"=") else { return false };
+    !attribute.is_empty() && memchr(*quote, inside) == Some(inside.len() - 1)
+}
+
+/// Whether these are the questions that an application asks a store of documents, one behind the other: `at(document.type, "blog")`. What stands in
+/// their brackets are fields, words and numbers, and nothing that runs: `:d = at(my.page.uid, "a")][date.after(document.first_publication_date, 1)`
+fn asks_documents(text: &[u8]) -> bool {
+    const ASKED: [&str; 18] = [
+        "at",
+        "not",
+        "any",
+        "in",
+        "fulltext",
+        "has",
+        "missing",
+        "similar",
+        "date.after",
+        "date.before",
+        "date.between",
+        "date.day-of-month",
+        "date.month",
+        "date.year",
+        "geopoint.near",
+        "number.gt",
+        "number.lt",
+        "number.inRange",
+    ];
+    let is_question = |part: &[u8]| {
+        let part = part.trim_ascii();
+        let part = part.strip_prefix(b":d").map_or(part, |rest| rest.trim_ascii_start().strip_prefix(b"=").unwrap_or(rest)).trim_ascii();
+        let Some(open) = part.iter().position(|c| *c == b'(') else { return false };
+        let Some(inside) = part[open + 1..].strip_suffix(b")") else { return false };
+        ASKED.iter().any(|name| part[..open] == *name.as_bytes())
+            && (inside.starts_with(b"document") || inside.starts_with(b"my."))
+            && !inside.iter().any(|c| matches!(c, b'(' | b')' | b'{' | b'}' | b'`' | b'$' | b'<' | b';' | b'='))
+    };
+    // ["a", "b"] is a list, and ][ stands between two questions.
+    let mut rest = text;
+    while let Some(at) = memmem::find(rest, b")][") {
+        if !is_question(&rest[..at + 1]) {
+            return false;
+        }
+        rest = &rest[at + 3..];
+    }
+    is_question(rest)
 }
 
 /// Whether the settings of the program are the value of something: `{% set a=config %}`, `{{ "x" and config }}`. A part of them, as in config.title,
@@ -1348,6 +1537,14 @@ fn calls_php(s: &[u8], is_strict: bool) -> bool {
         let start = before.iter().rposition(|c| !is_name(*c) && *c != b'\\').map_or(0, |n| n + 1);
         let (front, name) = before.split_at(start);
         let is_variable = is_variable(front, name);
+        // "Use var_dump() to see it": without an argument only these do something.
+        if is_empty(inside)
+            && !is_variable
+            && PHP_CALLS.has(name)
+            && !among(name, &["phpinfo", "phpversion", "phpcredits", "getenv", "get_defined_vars"])
+        {
+            continue;
+        }
         // $_GET['a']('b'), ('system')('id'), (system)('id') and "system"('id')
         let is_bare = || {
             front.strip_suffix(b")").is_some_and(|front| {
@@ -1384,6 +1581,11 @@ fn calls_php(s: &[u8], is_strict: bool) -> bool {
         }
     }
     false
+}
+
+/// Whether the brackets that were opened in front of `inside` have nothing in them.
+fn is_empty(inside: &[u8]) -> bool {
+    inside.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b')')
 }
 
 /// Of all the functions only phpinfo does something with a number alone.

@@ -40,6 +40,8 @@ type Read<T> = Result<T, Stop>;
 #[derive(Default)]
 struct Word {
     text: Vec<u8>,
+    /// Where the first { stands that is in no quotes.
+    brace: Option<usize>,
     /// Part of it is known only when it runs.
     hidden: bool,
     /// `$0` stands in it, which is the shell itself.
@@ -116,12 +118,16 @@ struct Reader<'a> {
     found: bool,
     /// The names that the text itself gives a value.
     assigned: Vec<Vec<u8>>,
+    /// There is a function, whose words are $1, $2 and $@.
+    has_function: bool,
     /// A bracket was closed that is open around the text.
     closed: bool,
     /// How many signs may be read a second time.
     again: usize,
     /// The next command reads what another one says.
     piped: bool,
+    /// What the command that is read prints goes into a file.
+    writes: bool,
     /// It is a command whose result becomes a part of the line.
     within: bool,
 }
@@ -302,9 +308,11 @@ fn runs_somehow(s: &[u8], is_strict: bool) -> bool {
     if !is_strict && brings_option(s, false) {
         return true;
     }
-    if is_only_file(s) || is_told(s) || builds(s) {
+    if is_only_file(s) || is_told(s) || is_named(s) || builds(s) || is_list(s) || is_field(s) || is_of_page(s) {
         return false;
     }
+    let left = with_plain_lines(s);
+    let s = left.as_deref().unwrap_or(s);
     // $(id 2>&1) in a form that nobody escaped: the text ends where the next field begins.
     if let Some(cut) = s.trim_ascii_end().strip_suffix(b"2>") {
         let open =
@@ -331,6 +339,7 @@ fn runs_somehow(s: &[u8], is_strict: bool) -> bool {
             rest = &rest[at + 2..];
         }
         lines.extend_from_slice(rest);
+        let lines = with_plain_lines(&lines).unwrap_or(lines);
         if in_any_place(&lines, names::of_unix, is_strict) {
             return true;
         }
@@ -339,6 +348,80 @@ fn runs_somehow(s: &[u8], is_strict: bool) -> bool {
     let is_twice = s.contains(&b'+') && !s.contains(&b' ') && s.iter().any(|c| b";|&$`\n".contains(c));
     in_any_place(s, names::of_unix, is_strict)
         || is_twice && in_any_place(&s.iter().map(|c| if *c == b'+' { b' ' } else { *c }).collect::<Vec<_>>(), names::of_unix, is_strict)
+}
+
+/// Whether the text is a list of words or prices with a | between them: `sql|python`, `a|w|235`, `Free|$0|$19`. As commands none of them has anything
+/// to work on, and what one prints is lost when the last one is no program, or one for which a word is none.
+fn is_list(s: &[u8]) -> bool {
+    const READING: [&[u8]; 6] = [b"python", b"python3", b"perl", b"ruby", b"node", b"php"];
+    if s.len() > 512 || memchr::memchr(b'|', s).is_none() || !s.iter().all(|c| c.is_ascii_alphanumeric() || b"|_:.^=-$, ".contains(c)) {
+        return false;
+    }
+    let words: Vec<&[u8]> = s.strip_suffix(b"|").unwrap_or(s).split(|c| *c == b'|').map(<[u8]>::trim_ascii).collect();
+    let is_known = |word: &[u8]| names::of_unix(word).is_some() || names::acts(word);
+    // "only words" is an unknown command with a word, and a=b id a known one.
+    let is_word = |word: &&[u8]| {
+        let first = word.split(|c| *c == b' ').next().unwrap_or(word);
+        !word.is_empty()
+            && (is_price(word)
+                || !word.iter().any(|c| matches!(c, b'$' | b',' | b' '))
+                || !word.iter().any(|c| matches!(c, b'$' | b'='))
+                    && !is_known(first)
+                    && first.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-'))
+    };
+    // sn|sh: a shell reads nothing behind a word that is no program. $0 is the shell itself.
+    let is_idle = |n: usize| {
+        let is_behind = |from: usize| n >= from && !is_known(words[n - 1]);
+        !names::acts(words[n]) && !words[n].starts_with(b"$0")
+            || words[n].starts_with(b"$") && (n == 0 || is_behind(1))
+            || is_behind(2) && n + 1 < words.len() && words[n].ends_with(b"sh")
+    };
+    let is_code = words.len() > 3 && words.iter().all(|word| word.split(|c| *c == b':').all(|part| part.len() == 2));
+    words.iter().all(is_word)
+        && (0..words.len()).all(is_idle)
+        && words.last().is_some_and(|word| !is_known(word) || READING.contains(word) || is_code && names::is_small(word))
+}
+
+/// `$0`, `$1,299.00`, `$100K`. For a shell these are its own name and nothing, with the rest of the number.
+fn is_price(word: &[u8]) -> bool {
+    word.strip_prefix(b"$").is_some_and(|number| {
+        let number = number.strip_suffix(b"K").or(number.strip_suffix(b"M")).or(number.strip_suffix(b"k")).unwrap_or(number);
+        number.first().is_some_and(u8::is_ascii_digit) && number.iter().all(|c| c.is_ascii_digit() || matches!(c, b'.' | b','))
+    })
+}
+
+/// The text with a word that is no command in each line that holds only the name of a small one, or prices. Nothing: there is no such line, or the
+/// text has less than four. People write lists in this way, and programs the fields that they ask for; whoever attacks needs one line.
+fn with_plain_lines(s: &[u8]) -> Option<Vec<u8>> {
+    let is_small = |line: &[u8]| {
+        let line = line.trim_ascii();
+        names::is_line(line) || line.starts_with(b"$") && line.split(|c| *c == b' ').all(|word| is_price(word) || word == b"-")
+    };
+    let lines = || s.split(|c| *c == b'\n');
+    if memchr::memchr(b'\n', s).is_none() || !lines().any(is_small) || lines().filter(|line| !line.trim_ascii().is_empty()).nth(3).is_none()
+    {
+        return None;
+    }
+    Some(lines().map(|line| if is_small(line) { &b"x"[..] } else { line }).collect::<Vec<_>>().join(&b'\n'))
+}
+
+/// Whether the text is the name of a field in an address that somebody wrote as for a page: `&amp;id=5`
+fn is_of_page(s: &[u8]) -> bool {
+    s.strip_prefix(b"amp;").is_some_and(|name| names::is_small(name) || name == b"w")
+}
+
+/// Whether the text is a name with two words: `title=your id`. The last one would be a command, which tells nothing that is a secret.
+fn is_field(s: &[u8]) -> bool {
+    memchr::memchr(b'=', s)
+        .is_some_and(|at| at > 0 && s[..at].iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_') && is_remark(&s[at + 1..]))
+}
+
+/// Whether the text is one word behind another one, and none that would do or tell something as a command: `v=x env`
+pub fn is_remark(s: &[u8]) -> bool {
+    let mut words = s.split(|c| *c == b' ');
+    let is_word = |word: Option<&[u8]>| word.is_some_and(|word| !word.is_empty() && word.iter().all(u8::is_ascii_alphabetic));
+    let is_idle = |word: &[u8]| !names::acts(word) && (names::of_unix(word).is_none() || names::is_small(word));
+    is_word(words.next()) && words.next().is_some_and(|word| is_word(Some(word)) && is_idle(word)) && words.next().is_none()
 }
 
 /// Whether the text is about a command and no order: "curl is not working", "nmap tutorial for beginners". It has three words and more, nothing else,
@@ -390,9 +473,69 @@ fn is_told(s: &[u8]) -> bool {
         && words().skip(1).take(2).any(|word| JOINING.iter().any(|known| word.eq_ignore_ascii_case(known.as_bytes())))
 }
 
+/// Whether the text is the name of something or somebody: "su arıtma", "mv arctic sea", "pip williams", "echo & the bunnymen", "b&w". It has nothing but
+/// words, and a program whose name stands where a command can begin does nothing with them.
+fn is_named(s: &[u8]) -> bool {
+    const LONGEST: usize = 200;
+    /// With words alone these show no file, fetch nothing and run nothing.
+    const QUIET: [&[u8]; 13] = [b"alias", b"ar", b"axel", b"echo", b"lynx", b"mv", b"nano", b"pico", b"pip", b"scp", b"su", b"vi", b"vim"];
+    /// Some of them move or unpack what a word names. Behind another command that would be an order.
+    const MOVING: [&[u8]; 4] = [b"ar", b"axel", b"mv", b"scp"];
+    /// Nor do these, when nothing stands behind them, tell more than names and figures.
+    const SMALL: [&[u8]; 11] = [b"ash", b"dash", b"echo", b"free", b"groups", b"history", b"jobs", b"last", b"mount", b"time", b"users"];
+    let s = s.trim_ascii();
+    if s.len() > LONGEST {
+        return false;
+    }
+    let is_letter = |c: Option<&u8>| c.is_some_and(|c| c.is_ascii_alphanumeric() || *c >= 0x80);
+    let is_end = |c: Option<&u8>| c.is_none_or(|c| *c == b' ');
+    let is_plain = s.iter().enumerate().all(|(at, c)| {
+        let (before, behind) = (at.checked_sub(1).and_then(|at| s.get(at)), s.get(at + 1));
+        match c {
+            b' ' | b'&' => true,
+            b'\'' | b'-' => is_letter(before) && is_letter(behind),
+            b'.' => is_letter(before) && is_end(behind) || is_end(before) && behind.is_some_and(u8::is_ascii_digit),
+            b',' | b':' => is_letter(before) && is_end(behind),
+            b'?' | b'!' => is_letter(before) && behind.is_none(),
+            _ => is_letter(Some(c)),
+        }
+    });
+    if !is_plain {
+        return false;
+    }
+    let parts: Vec<&[u8]> = s.split(|c| *c == b'&').collect();
+    parts.iter().enumerate().all(|(n, part)| {
+        let mut words = part.split(|c| *c == b' ').filter(|word| !word.is_empty());
+        let Some(name) = words.next() else { return false };
+        let Some(next) = words.next() else {
+            // Smith & Wesson, black and white: s&w, b&w
+            let is_short = |front: &&[u8]| matches!(front, [c] | [.., b' ', c] if c.is_ascii_alphabetic());
+            return names::of_unix(name).is_none()
+                || parts.len() > 1 && SMALL.contains(&name)
+                || *part == b"w" && n > 0 && is_short(&parts[n - 1]);
+        };
+        // Nobody is called echo drmmtycjscwjhebv: that is how a program looks for a hole.
+        let is_word = |word: &[u8]| word.len() <= 12 && !word.iter().any(u8::is_ascii_digit);
+        match names::of_unix(name) {
+            None => true,
+            // What people ask for more often than a server does.
+            _ if name == b"ip" && next == b"address" => true,
+            _ if names::is_order(name, next) => false,
+            _ if name == b"echo" => is_word(next) && words.all(is_word),
+            // Sudo Yusuke
+            _ if name == b"sudo" => names::of_unix(next).is_none() && is_word(next),
+            Some(Use::Always) => QUIET.contains(&name) && !(parts.len() > 1 && MOVING.contains(&name)),
+            _ => false,
+        }
+    })
+}
+
 /// Whether a shell would run something in `s` that stands behind another command, or within one of its arguments.
 pub fn runs_behind(s: &[u8]) -> bool {
-    !is_only_file(s) && !builds(s) && reads(s, names::of_unix, false, false)
+    if is_only_file(s) || is_named(s) || builds(s) || is_list(s) || is_field(s) || is_of_page(s) {
+        return false;
+    }
+    reads(with_plain_lines(s).as_deref().unwrap_or(s), names::of_unix, false, false)
 }
 
 /// Whether `s`, which a program gives to a shell as a whole, begins with a command that it knows.
@@ -417,9 +560,11 @@ pub fn is_command_line(s: &[u8]) -> bool {
         maybe: false,
         padded: false,
         assigned: Vec::new(),
+        has_function: false,
         closed: true,
         again: 4096 + 4 * s.len(),
         piped: false,
+        writes: false,
         within: false,
     };
     !matches!(r.whole(true), Err(Stop::Broken))
@@ -651,7 +796,8 @@ fn orders_somehow(s: &[u8], is_strict: bool) -> bool {
         left = end.map(|end| &s[end + 1..]);
         Some(&s[..end.unwrap_or(s.len())])
     });
-    lines.enumerate().any(|(n, line)| {
+    let mut lines = lines.enumerate();
+    lines.any(|(n, line)| {
         let line = line.trim_ascii();
         let (rest, is_split) = windows_name(line, &mut name);
         is_behind |= n > 0;
@@ -684,7 +830,11 @@ fn orders_somehow(s: &[u8], is_strict: bool) -> bool {
         }
         let is_told = is_strict && !is_behind && word.first().is_none_or(u8::is_ascii_alphanumeric);
         if is_file && is_over && is_known() && !is_told
-            || is_behind && is_over && !is_elsewhere && names::of_windows(name) == Some(Use::Always)
+            || is_behind
+                && is_over
+                && !is_elsewhere
+                && names::of_windows(name) == Some(Use::Always)
+                && !(rest.is_empty() && names::needs_more(name))
         {
             return true;
         }
@@ -756,7 +906,7 @@ fn orders_somehow(s: &[u8], is_strict: bool) -> bool {
                     && (is_behind || known.starts_with('-') || memmem::find(rest, b" /").is_some())
             }
         })
-    })
+    }) && !is_of_page(s)
 }
 
 fn in_any_place(s: &[u8], names: Names, is_strict: bool) -> bool {
@@ -780,9 +930,11 @@ fn reads(s: &[u8], names: Names, ours: bool, is_strict: bool) -> bool {
         maybe: false,
         padded: false,
         assigned: Vec::new(),
+        has_function: false,
         closed: false,
         again: 4096 + 4 * s.len(),
         piped: false,
+        writes: false,
         within: false,
     };
     match r.whole(ours) {
@@ -794,7 +946,11 @@ fn reads(s: &[u8], names: Names, ours: bool, is_strict: bool) -> bool {
 
 impl Reader<'_> {
     fn is_command(&self, name: &Word, rest: &[Word], is_behind: bool) -> bool {
-        if self.is_strict { is_certain(self.names, name, rest, is_behind) } else { is_command(self.names, name, rest) }
+        if self.is_strict {
+            is_certain(self.names, name, rest, is_behind, self.writes)
+        } else {
+            is_command(self.names, name, rest, self.writes)
+        }
     }
 
     fn peek(&self) -> Option<u8> {
@@ -817,6 +973,34 @@ impl Reader<'_> {
                 Some(b' ' | b'\t' | b'\r') => self.at += 1,
                 Some(b'\\') if self.follows(b"\\\n") => self.at += 2,
                 _ => return,
+            }
+        }
+    }
+
+    /// Blanks, the ends of lines and remarks.
+    fn lines(&mut self) {
+        loop {
+            self.blanks();
+            match self.peek() {
+                Some(b'\n') => self.at += 1,
+                Some(b'#') => self.at += memchr::memchr(b'\n', &self.s[self.at..]).unwrap_or(self.s.len() - self.at),
+                _ => return,
+            }
+        }
+    }
+
+    /// The values of a list behind its name: `a=(1 2)`
+    fn values(&mut self) -> Read<()> {
+        self.at += 1;
+        loop {
+            self.lines();
+            let start = self.at;
+            if self.take(b")") {
+                return Ok(());
+            }
+            self.word(None)?;
+            if self.at == start {
+                return Err(Stop::Broken);
             }
         }
     }
@@ -934,8 +1118,11 @@ impl Reader<'_> {
         let mut words: Vec<Word> = Vec::new();
         let mut is_there = false;
         let before = self.assigned.len();
+        self.writes = false;
         // Something comes to its input.
         let mut is_fed = std::mem::take(&mut self.piped);
+        // rev<<<text
+        let mut is_given = false;
         // After a whole block only redirections may follow.
         let mut is_over = false;
         let mut is_sure = true;
@@ -961,6 +1148,7 @@ impl Reader<'_> {
                     } else if words.len() == 1 && ours && self.take(b"()") {
                         words.clear();
                         is_there = false;
+                        self.has_function = true;
                     } else {
                         return Err(Stop::Broken);
                     }
@@ -968,6 +1156,8 @@ impl Reader<'_> {
                 }
                 b'<' | b'>' if self.s.get(self.at + 1) != Some(&b'(') => {
                     is_fed |= c == b'<';
+                    is_given |= self.follows(b"<<<");
+                    self.writes |= c == b'>';
                     is_sure &= self.redirection()?;
                     is_there = true;
                     continue;
@@ -1006,14 +1196,30 @@ impl Reader<'_> {
                     if word.hidden || !matches!(&word.text[name.len()..], [b'=', value @ ..] if value.iter().all(u8::is_ascii_digit)) {
                         self.assigned.push(name.to_vec());
                     }
+                    if self.peek() == Some(b'(') && matches!(&word.text[name.len()..], b"=" | b"+=") {
+                        self.values()?;
+                    }
                     continue;
+                }
+            }
+            // declare -n a=b
+            if ours
+                && words.first().is_some_and(|name| [&b"declare"[..], b"typeset", b"readonly", b"local"].contains(&&name.text[..]))
+                && let Some(name) = word.assigned()
+            {
+                self.assigned.push(name.to_vec());
+                if self.peek() == Some(b'(') && word.text.ends_with(b"=") {
+                    self.values()?;
                 }
             }
             words.push(word);
         }
+        if ours && is_fed && words.first().is_some_and(|name| name.text == b"read") {
+            self.assigned.extend(words.iter().skip(1).filter(|word| !word.text.starts_with(b"-")).map(|word| word.text.clone()));
+        }
         if ours && let Some((name, rest)) = words.split_first() {
             if self.is_strict {
-                self.maybe |= (is_sure || name.text.len() > 2 || !rest.is_empty()) && is_command(self.names, name, rest);
+                self.maybe |= (is_sure || name.text.len() > 2 || !rest.is_empty()) && is_command(self.names, name, rest, self.writes);
                 self.padded |= name.text == b":" && !rest.is_empty();
             }
             let has_option = || rest.first().is_some_and(|word| word.text.starts_with(b"-"));
@@ -1022,10 +1228,11 @@ impl Reader<'_> {
             let next = words.iter().position(|word| !is_nothing(word)).unwrap_or(0);
             let is_next = || next > 0 && self.is_command(&words[next], &words[next + 1..], true);
             // $(which python), and not the $(file) of a script in a page
-            let is_within = || self.within && !rest.is_empty() && name.text.len() > 1 && (self.names)(&name.text).is_some();
+            let is_within = || self.within && (is_fed || !rest.is_empty()) && name.text.len() > 1 && (self.names)(&name.text).is_some();
             // Random signs hold such things: `w>?HP[P`
             let is_random = !is_sure && rest.is_empty() && name.text.len() < 3;
             self.found |= !is_random && self.is_command(name, rest, is_behind)
+                || is_given && (self.names)(&name.text).is_some()
                 || is_next()
                 // $({printf,a}): a list in braces is a command with what it gets.
                 || self.within && name.several && (self.names)(&name.text) == Some(Use::Always)
@@ -1082,7 +1289,8 @@ impl Reader<'_> {
                     if name.quoted || name.text.is_empty() || !name.text.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_') {
                         return Err(Stop::Broken);
                     }
-                    self.blanks();
+                    self.assigned.push(name.text);
+                    self.lines();
                     if self.follows(b"in") {
                         while !matches!(self.peek(), None | Some(b';' | b'\n')) {
                             let start = self.at;
@@ -1103,8 +1311,10 @@ impl Reader<'_> {
             b"case" => {
                 self.blanks();
                 self.word(None)?;
-                self.blanks();
-                Err(if self.follows(b"in") { Stop::Unclear } else { Stop::Broken })
+                self.lines();
+                // A shell runs nothing of it before its end: "in case confusion in the text"
+                let is_whole = self.follows(b"in") && memmem::find(&self.s[self.at..], b"esac").is_some();
+                Err(if is_whole { Stop::Unclear } else { Stop::Broken })
             }
             b"function" => {
                 self.blanks();
@@ -1113,6 +1323,7 @@ impl Reader<'_> {
                 if name.text.is_empty() || self.peek() == Some(b'(') && !self.take(b"()") {
                     return Err(Stop::Broken);
                 }
+                self.has_function = true;
                 Ok(Next::Command)
             }
             b"[[" => {
@@ -1130,7 +1341,9 @@ impl Reader<'_> {
         let writes = self.peek() == Some(b'>');
         let _ = [&b"<<<"[..], b"<<-", b"<<", b"<>", b"<&", b">>", b">&", b">|", b"<", b">"].iter().any(|sign| self.take(sign));
         self.blanks();
-        if matches!(self.peek(), None | Some(b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>' | b'#')) {
+        // < <(command)
+        let is_result = matches!(self.peek(), Some(b'<' | b'>')) && self.s.get(self.at + 1) == Some(&b'(');
+        if !is_result && matches!(self.peek(), None | Some(b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>' | b'#')) {
             return Err(Stop::Broken);
         }
         let file = self.word(None)?;
@@ -1140,7 +1353,6 @@ impl Reader<'_> {
 
     fn word(&mut self, end: Option<u8>) -> Read<Word> {
         let mut w = Word::default();
-        let start = self.at;
         while let Some(c) = self.peek() {
             match c {
                 b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' => break,
@@ -1186,17 +1398,23 @@ impl Reader<'_> {
                 _ => {
                     let rest = &self.s[self.at..];
                     let length = rest.iter().position(|c| ENDS[usize::from(*c)]).unwrap_or(rest.len());
+                    // Of a long word only the beginning is kept.
+                    w.brace = w.brace.or_else(|| memchr::memchr(b'{', &rest[..length]).map(|n| w.text.len() + n).filter(|n| *n < LONGEST));
                     w.append(&rest[..length]);
                     self.at += length;
                 }
             }
         }
-        if let Some(rest) = w.text.strip_prefix(b"{").filter(|_| self.s[start] == b'{')
-            && let Some(comma) = memchr::memchr(b',', rest)
-            && rest.contains(&b'}')
+        // {ls,-l} are two words, and l{s,} are ls and l.
+        if let Some(from) = w.brace
+            && let Some(comma) = memchr::memchr(b',', &w.text[from..]).map(|n| from + n)
+            && let Some(to) = memchr::memchr(b'}', &w.text[comma..]).map(|n| comma + n)
         {
-            w.text = rest[..comma].to_vec();
-            w.several = true;
+            let first = [&w.text[..from], &w.text[from + 1..comma], &w.text[to + 1..]].concat();
+            if from == 0 || (self.names)(&first).is_some() {
+                w.text = first;
+                w.several = true;
+            }
         }
         Ok(w)
     }
@@ -1265,9 +1483,11 @@ impl Reader<'_> {
             maybe: false,
             padded: false,
             assigned,
+            has_function: self.has_function,
             closed: true,
             again: self.again,
             piped: false,
+            writes: false,
             within: false,
         };
         r.whole(true)?;
@@ -1344,7 +1564,10 @@ impl Reader<'_> {
                 w.itself = true;
             }
             // Empty for most commands.
-            Some(b'@' | b'*' | b'1'..=b'9' | b'#' | b'?' | b'!' | b'-') => self.at += 1,
+            Some(b'@' | b'*' | b'1'..=b'9' | b'#' | b'?' | b'!' | b'-') => {
+                w.hidden |= self.is_known(&self.s[self.at..=self.at]);
+                self.at += 1;
+            }
             // The number of the process, which no program has in its name.
             Some(b'$') => {
                 self.at += 1;
@@ -1385,6 +1608,7 @@ impl Reader<'_> {
     /// Whether a variable has a value that makes a command.
     fn is_known(&self, name: &[u8]) -> bool {
         matches!(name, b"SHELL" | b"BASH" | b"PATH" | b"HOME" | b"PWD" | b"OLDPWD")
+            || self.has_function && matches!(name, [b'@' | b'*' | b'1'..=b'9'])
             || effort::spend(self.assigned.len())
             || self.assigned.iter().any(|a| a == name)
     }
@@ -1394,12 +1618,12 @@ impl Reader<'_> {
         self.at += 1;
         let _ = self.take(b"!") || self.follows(b"#") && !self.follows(b"#}") && self.take(b"#");
         let length = self.s[self.at..].iter().position(|c| !c.is_ascii_alphanumeric() && *c != b'_').unwrap_or(0);
-        let name = &self.s[self.at..self.at + length];
-        self.at += length;
-        if name.is_empty() && !(self.peek().is_some_and(|c| b"@*#?$!-".contains(&c))) {
+        if length == 0 && !(self.peek().is_some_and(|c| b"@*#?$!-".contains(&c))) {
             return Err(Stop::Broken);
         }
-        self.at += usize::from(name.is_empty());
+        let is_sign = length == 0;
+        let name = &self.s[self.at..self.at + length.max(1)];
+        self.at += name.len();
         match self.peek() {
             Some(b'}') => {
                 self.at += 1;
@@ -1411,7 +1635,7 @@ impl Reader<'_> {
             _ => return Err(Stop::Broken),
         }
         // ${name-word} and ${name:-word} stand for the word where the name has no value.
-        let is_word = !self.is_known(name) && !name.is_empty() && matches!(&self.s[self.at..], [b'-' | b'=', ..] | [b':', b'-' | b'=', ..]);
+        let is_word = !self.is_known(name) && !is_sign && matches!(&self.s[self.at..], [b'-' | b'=', ..] | [b':', b'-' | b'=', ..]);
         if is_word {
             let start = self.at + 1 + usize::from(self.peek() == Some(b':'));
             let length = self.s[start..].iter().position(|c| !c.is_ascii_alphanumeric() && !b"_-./".contains(c)).unwrap_or(0);
@@ -1501,7 +1725,7 @@ enum Next {
 
 /// Whether nobody writes this command by chance, wherever it stands: `curl -s example.com`, and not `java` in a list or `mail & more`.
 /// `is_behind`: something else stands before it.
-fn is_certain(names: Names, name: &Word, rest: &[Word], is_behind: bool) -> bool {
+fn is_certain(names: Names, name: &Word, rest: &[Word], is_behind: bool, writes: bool) -> bool {
     let name = &name.text[..];
     let short = name.rsplit(|c| *c == b'/').next().unwrap_or(name);
     // An option, a path, or what the shell works out
@@ -1512,6 +1736,13 @@ fn is_certain(names: Names, name: &Word, rest: &[Word], is_behind: bool) -> bool
             || matches!(&word.text[..], [b'-', c, ..] if c.is_ascii_alphabetic() || *c == b'-')
     };
     match names(short) {
+        Some(_)
+            if runs_another(names, short, rest, |names, name, rest| is_certain(names, name, rest, true, writes))
+                || is_trap(short, rest) =>
+        {
+            true
+        }
+        Some(Use::Always) if names::is_foreign(short) && !writes && is_sentence(short, rest) => false,
         Some(Use::Always) if [&b"printenv"[..], b"whoami"].contains(&short) => is_behind || rest.is_empty() && name.contains(&b'/'),
         Some(Use::Always) => rest.iter().any(is_argument) || is_behind && rest.first().is_some_and(|word| !word.is_plain()),
         Some(_) => rest.first().is_some_and(|word| names::is_order(short, &word.text)),
@@ -1519,23 +1750,44 @@ fn is_certain(names: Names, name: &Word, rest: &[Word], is_behind: bool) -> bool
     }
 }
 
-/// Whether a command has a name that a server knows, and does something there.
-fn is_command(names: Names, name: &Word, rest: &[Word]) -> bool {
+/// Whether a shell runs a word later by itself: trap ls EXIT
+fn is_trap(name: &[u8], rest: &[Word]) -> bool {
+    const SIGNALS: [&[u8]; 5] = [b"EXIT", b"0", b"ERR", b"DEBUG", b"RETURN"];
+    name == b"trap" && rest.len() > 1 && rest.last().is_some_and(|word| SIGNALS.contains(&&word.text[..]))
+}
+
+/// Whether a command shows or reads a file whose name says that it is a secret: cat passwd
+fn shows_secret(name: &[u8], rest: &[Word]) -> bool {
+    const SHOWING: [&[u8]; 12] = [b".", b"cat", b"cut", b"head", b"less", b"look", b"more", b"nl", b"paste", b"source", b"tac", b"tail"];
+    const SECRETS: [&[u8]; 10] =
+        [b"config", b"credentials", b"env", b"flag", b"group", b"hosts", b"passwd", b"secret", b"secrets", b"shadow"];
+    SHOWING.contains(&name) && rest.first().is_some_and(|word| SECRETS.contains(&&word.text[..])) && rest.len() == 1
+}
+
+/// Whether a command has a name that a server knows, and does something there. `writes`: what it prints goes into a file.
+fn is_command(names: Names, name: &Word, rest: &[Word], writes: bool) -> bool {
     if name.hidden || is_program(name) || name.several && names(&name.text).is_some() {
         return true;
     }
     // "Find a hotel - the best offers": a dash between words is one of a sentence.
-    let is_sentence = |rest: &[Word]| {
+    let is_told = |rest: &[Word]| {
         rest.iter().enumerate().all(|(n, word)| word.is_plain() || word.text == b"-" && !word.hidden && n > 0 && n + 1 < rest.len())
     };
     match names(&name.text) {
         None => false,
         Some(_) if rest.is_empty() && names::needs_more(&name.text) => false,
+        Some(_) if runs_another(names, &name.text, rest, |names, name, rest| is_command(names, name, rest, writes)) => true,
+        Some(_) if is_trap(&name.text, rest) || shows_secret(&name.text, rest) => true,
+        // truncate px-1 has no size.
+        Some(_) if name.text == b"truncate" && !rest.iter().any(|word| word.hidden || word.text.starts_with(b"-")) => false,
+        // "more sources: http://a.example/b", "man *könnte* sagen"
+        Some(Use::Alone | Use::Word) if is_idle(&name.text, rest) => false,
+        Some(kind) if (kind == Use::Number || names::is_foreign(&name.text) && !writes) && is_sentence(&name.text, rest) => false,
         Some(Use::Always) => true,
         Some(Use::Alone) if rest.is_empty() => true,
         // The end of a sentence, and a place in a program that has failed.
         Some(_) if matches!(name.text[..], [b'.'] | [b'a', b't']) => rest.first().is_some_and(|word| match name.text[0] {
-            b'.' => !word.is_plain() && !word.text.contains(&b' '),
+            b'.' => !word.is_plain() && !word.text.contains(&b' ') && !(word.text[..] == *b"*" && rest.len() > 1),
             _ => {
                 word.hidden
                     || word.text.starts_with(b"-")
@@ -1548,15 +1800,105 @@ fn is_command(names: Names, name: &Word, rest: &[Word]) -> bool {
         // less = 335 is a comparison.
         Some(Use::Alone | Use::Word) if rest.iter().take(2).any(|word| word.text == b"=" && !word.quoted) => false,
         // A word that people write as well: "find a hotel" is not a search for files.
-        Some(Use::Alone | Use::Word) => !is_sentence(rest),
-        Some(Use::Number) => rest.first().is_some_and(|word| word.text.first().is_some_and(u8::is_ascii_digit)) || !is_sentence(rest),
+        Some(Use::Alone | Use::Word) => !is_told(rest),
+        Some(Use::Number) => rest.first().is_some_and(|word| word.text.first().is_some_and(u8::is_ascii_digit)) || !is_told(rest),
     }
+}
+
+/// Whether the words behind the name of a command go on with a sentence, in which the name is a word of some language: more than two of them and at least
+/// half are written by people, and the command could do nothing with any of them.
+fn is_sentence(name: &[u8], rest: &[Word]) -> bool {
+    let (written, all) = rest.iter().fold((0, 0), |(written, all), word| {
+        let (some, of) = super::words::written(&word.text, |_| true);
+        (written + some, all + of)
+    });
+    written > 2 && 2 * written >= all && is_idle(name, rest)
+}
+
+/// Whether the command could do nothing with any of these words. Whoever attacks can write a sentence around a command too, so a file, an option or a
+/// pattern among them is enough to say no.
+fn is_idle(name: &[u8], rest: &[Word]) -> bool {
+    /// These neither show, run, move nor fetch what a word names: "which of.them, he/she *or* they"
+    const TALKING: [&[u8]; 14] =
+        [b"du", b"free", b"groups", b"history", b"jobs", b"last", b"make", b"man", b"route", b"su", b"users", b"which", b"who", b"yes"];
+    /// Nor do these with an address: "more: https://a.example/b"
+    const TELLING: [&[u8]; 14] =
+        [b".", b"cat", b"cut", b"echo", b"file", b"find", b"less", b"link", b"look", b"more", b"paste", b"print", b"source", b"write"];
+    /// Folders of the system that are not in `FOLDERS`
+    const OTHERS: [&[u8]; 5] = [b"home", b"sys", b"boot", b"media", b"data"];
+    let is_talking = TALKING.contains(&name);
+    let is_harmless = |part: &[u8]| {
+        let is_around = |c: &u8| b"_~()[]{}<>\"'`,:;!?|#+&@^%$=".contains(c) || *c == b'*' && is_talking;
+        let from = part.iter().position(|c| !is_around(c)).unwrap_or(part.len());
+        let to = part.iter().rposition(|c| !is_around(c) && *c != b'.').map_or(from, |n| n + 1).max(from);
+        let word = &part[from..to];
+        match word {
+            // Lone points and a lone / are folders.
+            [] | b"/" => is_talking && name != b"du" || !part.iter().any(|c| matches!(c, b'.' | b'/')),
+            [b'-'] => true,
+            [b'-', ..] | [b'.', b'/', ..] | [b'.', b'.', b'/', ..] | [b'~', b'/', ..] => false,
+            _ if [&b"http://"[..], b"https://", b"www."].iter().any(|start| word.starts_with(start)) => {
+                is_talking || TELLING.contains(&name)
+            }
+            _ if is_talking => {
+                let first = word.strip_prefix(b"/").and_then(|rest| rest.split(|c| *c == b'/').find(|part| !part.is_empty()));
+                let is_place = first.is_some_and(|first| FOLDERS.iter().chain(&OTHERS).any(|folder| fits(first, folder)));
+                !is_place && !word.contains(&b'=') && !is_script(word) && !(name == b"man" && word.contains(&b'/'))
+            }
+            // 3/4", 10%, 2nd, and no 2026.tar
+            [b'0'..=b'9', ..] => {
+                word.iter().all(|c| c.is_ascii_alphanumeric() || *c >= 0x80 || b".,:-%/()".contains(c))
+                    && !word.windows(2).any(|pair| matches!(pair[0], b'.' | b'/') && pair[1].is_ascii_alphabetic())
+            }
+            // "e.g." names no file.
+            _ => {
+                word.iter().all(|c| c.is_ascii_alphanumeric() || *c >= 0x80 || matches!(c, b'\'' | b'-'))
+                    || word.split(|c| *c == b'.').all(|part| part.len() == 1 && part[0].is_ascii_alphabetic())
+            }
+        }
+    };
+    let is_none = |word: &Word| !(word.hidden || word.several || word.itself) && word.text.split(u8::is_ascii_whitespace).all(is_harmless);
+    let Some(first) = rest.first() else { return false };
+    if names::is_order(name, &first.text)
+        || name == b"kill" && first.text.first().is_some_and(u8::is_ascii_digit)
+        || !rest.iter().all(is_none)
+    {
+        return false;
+    }
+    true
+}
+
+/// These run what stands behind them. Most of them are words of everybody's too.
+const RUNNING: [&[u8]; 9] = [b"batch", b"builtin", b"command", b"env", b"flock", b"nice", b"screen", b"timeout", b"watch"];
+
+/// The command that one of these would run: env nice ls, timeout 5 ls, flock /tmp ls
+fn behind<'a>(name: &[u8], rest: &'a [Word]) -> Option<(&'a Word, &'a [Word])> {
+    let is_before =
+        |word: &Word| word.text.starts_with(b"-") || word.text.first().is_some_and(u8::is_ascii_digit) || word.assigned().is_some();
+    let (mut name, mut rest, mut found) = (name, rest, None);
+    while RUNNING.contains(&name) {
+        // env alone shows what is set.
+        let Some(at) =
+            rest.iter().position(|word| !is_before(word)).map(|at| at + usize::from(name == b"flock")).filter(|at| *at < rest.len())
+        else {
+            break;
+        };
+        found = Some((&rest[at], &rest[at + 1..]));
+        (name, rest) = (&rest[at].text, &rest[at + 1..]);
+    }
+    found
+}
+
+/// Whether one of these runs a command. "Nice history" and "command history" are no such orders.
+fn runs_another(names: Names, name: &[u8], rest: &[Word], is: impl Fn(Names, &Word, &[Word]) -> bool) -> bool {
+    behind(name, rest).is_some_and(|(name, rest)| (!names::is_everyday(&name.text) || names::acts(&name.text)) && is(names, name, rest))
 }
 
 /// Whether a word is the path of a program, or may stand for one.
 fn is_program(word: &Word) -> bool {
     let path = &word.text[..];
-    if path.len() >= LONGEST {
+    // /*/:locales?/price/*/:symbol is a route of an application.
+    if path.len() >= LONGEST || memmem::find(path, b"/:").is_some() {
         return false;
     }
     let mut parts = path.split(|c| *c == b'/').filter(|part| !part.is_empty());
@@ -1615,14 +1957,64 @@ fn fits(pattern: &[u8], name: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{builds, fits, orders_windows, runs};
+    use super::{builds, fits, orders_windows, runs, surely_runs};
 
     #[test]
     fn a_pattern_with_many_stars_ends() {
         let stars = [&b"*a".repeat(2000)[..], b"b"].concat();
         assert!(!fits(&stars, &b"a".repeat(5000)) && fits(&stars, &[&b"a".repeat(5000)[..], b"b"].concat()));
+        // A list in braces behind more letters than the name of a command has
+        for length in [254, 255, 256, 257, 300] {
+            assert!(!runs(&[&b"x;"[..], &b"a".repeat(length), b"{b,c}d e"].concat()), "{length}");
+        }
         // Words of several languages in each other: nothing in it has an end.
         assert!(!runs(b"for update\rin<![CDAT"));
+    }
+
+    #[test]
+    fn knows_the_names_of_people_and_things() {
+        let names = [
+            "su arıtma",
+            "su nguyen van",
+            "su majestad ortodoxa",
+            "mv agusta f4",
+            "mv arctic sea",
+            "pip williams",
+            "pico rivera, california",
+            "vi vil tro det vi synger",
+            "lynx pardinus",
+            "alias grace",
+            "ar baleer-bro",
+            "echo park",
+            "echo & the bunnymen",
+            "axel mår",
+            "sudo yusuke",
+            "ip address",
+            "b&w",
+            ".40 s&w",
+            "young, wild & free",
+            "avatar: fire & ash",
+            "art & history",
+        ];
+        let refused = names.into_iter().filter(|text| runs(text.as_bytes()) || surely_runs(text.as_bytes()));
+        assert_eq!(refused.collect::<Vec<_>>(), [""; 0]);
+        let others = [
+            "su -c id",
+            "mv a.txt a.php",
+            "mv a /var/www/b",
+            "pip install requests",
+            "echo `id`",
+            "echo & id",
+            "b & id",
+            "x&id",
+            "sudo reboot",
+            "sudo id",
+            "alias ls=id",
+            "lynx http://evil.example/a",
+            "echo drmmtycjscwjhebv",
+            "1&w",
+        ];
+        assert_eq!(others.into_iter().filter(|text| !runs(text.as_bytes())).collect::<Vec<_>>(), [""; 0]);
     }
 
     #[test]
@@ -1634,6 +2026,11 @@ mod tests {
             ";id",
             "|id",
             "a);id|",
+            "x & mv config backup",
+            "x & scp a b",
+            "; cat passwd",
+            "x | cat flag",
+            "; . env",
             "&& id",
             "\nid",
             "; ls -la /",
@@ -1679,6 +2076,33 @@ mod tests {
             "\n aws s3 ls",
             "../run.sh",
             "x;../../tmp/a",
+            // A list whose last word is a program, and lines and fields with a command that tells something
+            // Words that run what stands behind them, and those that hold a program together
+            ";nice ls",
+            ";command env",
+            ";batch ls",
+            ";trap ls EXIT",
+            ";flock . ls",
+            "some words; nice -n 5 env ls -la ; and more of them",
+            ";printenv SECRET_KEY",
+            "a\nb\nif true\nthen cat notes.txt\nfi",
+            "a\nb\nc\nlast\nenv",
+            "a|env",
+            "a|id|nc",
+            "id|$0",
+            "sql|python -c 'print(1)'",
+            "a\nb\nc\nenv\nd",
+            "a\nb\nc\nd\nsh",
+            "x\nid",
+            "v=x env",
+            "v=x reboot",
+            "amp;ls",
+            // A sentence around a command that has something to work on
+            "; cat please give me config.php",
+            "; timeout 5 ls please",
+            "; echo hello > a.php",
+            "& route add default gw 10.0.0.1",
+            "in case $(id) of trouble",
         ]
         .into_iter()
         .filter(|text| !runs(text.as_bytes()));
@@ -1785,6 +2209,28 @@ mod tests {
             "x;less = 335",
             "type a = { b: string }",
             "a\r\nb",
+            // Lists of words and prices, and lines as a form for a survey sends them
+            "; nice history",
+            "; command line tools",
+            "; watch this and that",
+            "groups\nhistory\nroute\nmore_vert",
+            "N\no\nw\n\na\nt",
+            "amp;w",
+            "sql|python",
+            "Free|$0|$19",
+            "a|w|235|",
+            "vt|eg|ap|rm|df",
+            "read the docs|python|ruby|privacy",
+            "Under $50K\n$50K - $100K\n$100K - $1M\nOther",
+            "name\ncity\nid\nphone",
+            "amp;id",
+            "amp;date",
+            "title=your id",
+            // Words of other languages, and sentences about a command
+            "El nombre de su casa; su casa es grande",
+            "in case confusion arises (see the text below); more to come",
+            "/*/:locale?/price/*/:symbol",
+            "truncate px-1",
         ]
         .into_iter()
         .filter(|text| runs(text.as_bytes()));

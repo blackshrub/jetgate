@@ -5,6 +5,24 @@ pub fn places<'a>(s: &'a [u8], what: &'static [u8]) -> impl Iterator<Item = usiz
     super::effort::tries(memchr::memchr_iter(what[0], s).filter(move |at| s[*at..].starts_with(what)))
 }
 
+/// How many words of a text are written by people, and how many it has: letters, with the signs of a sentence and of Markdown around them. Chinese and
+/// Japanese have no blanks between words, so a long one counts more than once.
+pub fn written(s: &[u8], counts: impl Fn(&[u8]) -> bool) -> (usize, usize) {
+    super::effort::spend(s.len() / 4);
+    s.split(u8::is_ascii_whitespace).filter(|word| !word.is_empty()).fold((0, 0), |(written, all), word| {
+        let is_around = |c: &u8| b"*_~()[]{}<>\"'`.,:;!?#".contains(c);
+        let from = word.iter().position(|c| !is_around(c)).unwrap_or(word.len());
+        let to = word.iter().rposition(|c| !is_around(c)).map_or(from, |n| n + 1);
+        let word = &word[from..to];
+        let is_one = word.len() > 1
+            && word.iter().all(|c| c.is_ascii_alphabetic() || *c >= 0x80 || matches!(c, b'\'' | b'-'))
+            && !word.starts_with(b"-")
+            && counts(word);
+        let times = if is_one && word[0] >= 0x80 { 1 + word.len() / 12 } else { 1 };
+        (written + if is_one { times } else { 0 }, all + times)
+    })
+}
+
 /// Words of fewer than 48 signs, in small or large letters. A reader asks for every name in a text, and most names are none of them.
 pub struct Words {
     all: &'static [&'static str],

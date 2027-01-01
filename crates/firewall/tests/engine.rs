@@ -212,6 +212,9 @@ fn an_object_of_a_program_is_found_in_every_type_and_a_long_file_passes() {
             ("POST /upload", FILE, &long),
             ("PUT /files/a.jpg", "image/jpeg", &long),
             ("PUT /files/a.zip", "", &long),
+            // Whoever stores a file names it as he likes, and fetches it again.
+            ("PUT /backup.zip", "", &long),
+            ("GET /files/backup.zip", "", b""),
             ("POST /upload", FILE, &object),
             ("POST /upload", FILE, &tag),
             ("POST /upload", "", &list),
@@ -337,6 +340,143 @@ fn a_file_is_what_its_name_says() {
     check(
         &right.each_ref().map(|body| ("POST /upload", parts, &body[..])),
         &wrong.each_ref().map(|(body, rule)| ("POST /upload", parts, &body[..], *rule)),
+    );
+}
+
+/// A line of a list as a field of a form: \n, \r, \t and \x41 stand for a sign.
+fn as_field(line: &str) -> Vec<u8> {
+    let (mut text, mut rest) = (b"text=".to_vec(), line.bytes());
+    while let Some(one) = rest.next() {
+        let sign = match (one, if one == b'\\' { rest.next() } else { None }) {
+            (_, Some(b'n')) => b'\n',
+            (_, Some(b'r')) => b'\r',
+            (_, Some(b't')) => b'\t',
+            (_, Some(b'x')) => {
+                let digits = [rest.next().unwrap(), rest.next().unwrap()];
+                u8::from_str_radix(std::str::from_utf8(&digits).unwrap(), 16).unwrap()
+            }
+            (_, Some(other)) => other,
+            (one, None) => one,
+        };
+        text.extend_from_slice(format!("%{sign:02x}").as_bytes());
+    }
+    text
+}
+
+fn missed(list: &'static str) -> Vec<&'static str> {
+    let firewall = Firewall::new(load(&source::engine()).unwrap_or_else(|errors| panic!("{}", errors[0])));
+    list.lines().filter(|line| found(&firewall, "POST /a", FORM, &as_field(line)).is_none()).collect()
+}
+
+/// Each line of `shell.txt` makes dash or bash run `curl evil.example` when an application puts it behind a command of its own. All of them were run.
+#[test]
+fn every_way_to_write_a_command_is_found() {
+    assert_eq!(missed(include_str!("shell.txt")), [""; 0]);
+}
+
+/// Each line of `sql.txt` changes what a query does that has it in place of a number or of a text in quotes. All of them were run: by MariaDB, MySQL,
+/// PostgreSQL or SQLite.
+#[test]
+fn every_way_to_change_a_query_is_found() {
+    assert_eq!(missed(include_str!("sql.txt")), [""; 0]);
+}
+
+/// What scanners send, and beside each the request of somebody else that looks like it.
+#[test]
+fn what_scanners_send_is_refused_and_its_neighbours_pass() {
+    let parts = "multipart/form-data; boundary=x";
+    let file = |kind: &str, name: &str, content: &str| {
+        format!(
+            "--x\r\nContent-Disposition: form-data; name=\"f\"; filename=\"{name}\"\r\nContent-Type: {kind}\r\n\r\n{content}\r\n--x--\r\n"
+        )
+        .into_bytes()
+    };
+    let (picture, program) =
+        (file("image/png", "a.bin", "GIF89a <?xpacket begin?>"), file("image/png", "a.bin", "<%eval request(\"a\")%>"));
+    check(
+        &[
+            ("GET /a?cmd=date", "", b""),
+            ("GET /a?command=list", "", b""),
+            ("GET /uploads/alfalfa.php", "", b""),
+            ("GET /docs/shell.html", "", b""),
+            ("GET /a?q=250+*+300", "", b""),
+            ("GET /a?t=%7Bif:name%7Da%7Bend+if%7D", "", b""),
+            ("GET /a?_session=1&SERVER=2", "", b""),
+            ("GET /a?to=forward:ann@example.com&view=forward", "", b""),
+            ("GET /a;v=1.js", "", b""),
+            ("GET /search/5%22%20pipe", "", b""),
+            ("GET /a?url=//cdn.example.com/a.js&next=/a/b&home=https://example.com/&img=///img/a.png", "", b""),
+            ("GET /a?a%3Cb=1", "", b""),
+            ("GET /a?b=1&%0A%20%20%20size=1", "", b""),
+            ("GET /include/menu.inc", "", b""),
+            ("GET /2019..2020/a", "", b""),
+            ("POST /a", "application/x-www-form-urlencoded; charset=x-user-defined", b"a=1"),
+            ("POST /a", "application/json, charset=utf-8", b"{}"),
+            ("POST /upload", parts, &picture),
+        ],
+        &[
+            ("GET /a?shell_cmd=date", "", b"", 202060),
+            ("GET /a?syscmd=dir", "", b"", 202060),
+            ("GET /uploads/wso.php", "", b"", 202070),
+            ("GET /c99.php", "", b"", 202070),
+            ("GET /a.php.suspected", "", b"", 202070),
+            ("GET /a?q=print(208091271%2B207321594)", "", b"", 202061),
+            ("GET /a?q=expr+8854+%2B+9523", "", b"", 202061),
+            ("GET /a?t=%7Bif:1)system(1);if(1%7D%7Bend+if%7D", "", b"", 202062),
+            ("GET /a?_SESSION[user]=1", "", b"", 202063),
+            ("GET /a?GLOBALS[a]=b", "", b"", 202063),
+            ("GET /a?view=forward:/admin/a.jsp", "", b"", 202064),
+            ("GET /login.php::$DATA", "", b"", 202065),
+            ("GET /admin/;.js", "", b"", 202065),
+            ("GET /search/%22%3E%3Cimg%20src=x%3E", "", b"", 202067),
+            ("GET /a?url=///example.com", "", b"", 202068),
+            ("GET /a?url=/%5Cexample.com", "", b"", 202068),
+            ("GET /a?url=https:example.com", "", b"", 202068),
+            ("GET /?%3Csvg%20onload=alert(1)%3E", "", b"", 202069),
+            ("GET /a%0a.php", "", b"", 202071),
+            ("GET /a?b=1&%0d%0aSet-Cookie:%20a=1", "", b"", 202002),
+            ("GET /wp-config.php.save", "", b"", 202007),
+            ("GET /config.inc", "", b"", 202007),
+            ("GET /backup/shop.sql.gz", "", b"", 200027),
+            ("GET /a/b../c", "", b"", 202045),
+            ("POST /a", "application/x-www-form-urlencoded; charset=ibm037", b"a=1", 202005),
+            ("POST /upload", parts, &program, 202066),
+        ],
+    );
+}
+
+/// `%u0424` is a letter of a word in some programs, and `%uff1c` is a < for others.
+#[test]
+fn letters_are_read_as_an_application_decodes_them() {
+    check(
+        &[
+            ("GET /a?q=%u0424%u0430%u0431%u0440%u0438%u043A%u0430", "", b""),
+            ("GET /a?q=%D0%A4%D0%B0%D0%B1%D1%80%D0%B8%D0%BA%D0%B0+%D0%B8+%D1%81%D0%BA%D0%BB%D0%B0%D0%B4", "", b""),
+            ("GET /a?q=%CE%95%CE%BB%CE%BB%CE%AC%CE%B4%CE%B1+%E6%9D%B1%E4%BA%AC", "", b""),
+        ],
+        &[
+            ("GET /a?q=%u003cscript%u003ealert(1)%u003c/script%u003e", "", b"", 202026),
+            ("GET /a?q=%uff1cscript%uff1ealert(1)%uff1c/script%uff1e", "", b"", 202026),
+            ("GET /a?q=%u02bc+or+1%3D1--+", "", b"", 202024),
+            // <script> with a Cyrillic c and letters of full width: a program that makes them plain shows a tag.
+            (
+                "GET /a?q=%EF%BC%9C%EF%BD%93%EF%BD%83%EF%BD%92%EF%BD%89%EF%BD%90%EF%BD%94%EF%BC%9Ealert(1)%EF%BC%9C/script%EF%BC%9E",
+                "",
+                b"",
+                202026,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_document_is_read_text_by_text() {
+    let of = |a: &str, b: &str| format!("<?xml version=\"1.0\"?><order><name>{a}</name><note>{b}</note></order>").into_bytes();
+    let (plain, two) = (of("Ann O'Neil", "5 &lt; 6 and it's fine"), of("1 union", "select the best"));
+    let (query, page) = (of("ann", "' or 1=1-- "), of("&lt;img src=x onerror=alert(1)>", "a"));
+    check(
+        &[("POST /a", "application/xml", &plain), ("POST /a", "text/xml", &two)],
+        &[("POST /a", "application/xml", &query, 202024), ("POST /a", "text/xml", &page, 202026)],
     );
 }
 
@@ -871,6 +1011,23 @@ fn a_document_under_the_type_of_a_form_is_read_as_a_document() {
             ("POST /orders", FORM, &wide(&of(" encoding='UTF-16LE'", attack)), 202024),
             ("POST /orders", FORM, &utf32, 200002),
             ("POST /orders", FORM, mainframe, 200002),
+        ],
+    );
+}
+
+#[test]
+fn a_text_that_is_no_field_is_read_whole() {
+    check(
+        &[
+            ("GET /?a[b]=c&d.e=f&utf8=%E2%9C%93&%24top=5", "", b""),
+            ("GET /?gid=0%23", "", b""),
+            ("GET /?%7B%22page%22%3A%22a%3Db%22%7D", "", b""),
+            ("POST /a", FORM, b"q=a+%3C+b&note=5%22+wide"),
+        ],
+        &[
+            ("GET /?<x+onmouseup=alert(1)>click+this", "", b"", 202026),
+            ("GET /?%3Cx%20onclick=alert(1)%3E", "", b"", 202026),
+            ("POST /a", FORM, b"<x onmouseup=alert(1)>click this", 202026),
         ],
     );
 }

@@ -115,6 +115,9 @@ const PROGRAM_FILES: &[u8] = b"program files";
 /// Whether the whole text is a path to a file of the server, from its first folder or out of the present one: `/etc/hosts`, `../logs/access_log`.
 /// No page needs that.
 pub fn is_way_out(s: &[u8]) -> bool {
+    if s.len() <= 6 || s.len() > 512 || memchr::memchr2(b'/', b'\\', s).is_none() {
+        return false;
+    }
     let begins = || matches!(s, [b'/', ..] | [_, b':', b'/' | b'\\', ..]) || s.get(..6).is_some_and(|s| s.eq_ignore_ascii_case(b"file:/"));
     let climbs = || s.starts_with(b"..") || memmem::find(s, b"/../").is_some() || memmem::find(s, b"\\..\\").is_some();
     // The folder for programs of Windows is the only one of a system with a space in its name.
@@ -129,8 +132,39 @@ pub fn is_way_out(s: &[u8]) -> bool {
             && s.iter().all(|c| matches!(c, b'.' | b'/' | b'\\'))
             && s.windows(3).filter(|w| matches!(*w, b"../" | b"..\\")).count() > 2
     };
-    s.len() > 6 && s.len() <= 512 && (begins() || climbs()) && (is_path() && names_system(s) || only_climbs())
+    (begins() || climbs()) && (is_path() && names_system(s) || only_climbs()) || leads_to_program(s)
 }
+
+/// Whether the whole text is a path that only somebody writes who wants to read or to replace a program: `../../../a/b.jsp`, `a\..\admin\login.php`,
+/// `WEB-INF/classes/a.properties`, `./config/config.php`. A page leads to pictures and styles like that, and seldom over so many folders.
+fn leads_to_program(s: &[u8]) -> bool {
+    /// Files with the passwords of a site
+    const SETTINGS: [&str; 8] = ["config", "configuration", "config.inc", "wp-config", "database", "db", "conn", "settings"];
+    if s.iter().any(|c| !(c.is_ascii_alphanumeric() || b"/\\.-_~".contains(c))) {
+        return false;
+    }
+    let is_slash = |c: &u8| matches!(c, b'/' | b'\\');
+    let Some(folder) = s.iter().rposition(is_slash) else { return false };
+    let name = s[folder + 1..].to_ascii_lowercase();
+    let (stem, ending) = name.split_at(name.iter().rposition(|c| *c == b'.').unwrap_or(name.len()));
+    let ending = ending.strip_prefix(b".").unwrap_or_default();
+    let is_among = |names: &[&str], name: &[u8]| names.iter().any(|known| name == known.as_bytes());
+    let is_program = is_among(&RUN, ending);
+    let steps = s.split(is_slash).filter(|part| *part == b"..").count();
+    let in_windows = || memmem::find(s, b"\\..\\").is_some();
+    let first = s.split(is_slash).find(|part| !matches!(*part, b"" | b"." | b"..")).unwrap_or_default();
+    // /shop/config.php is a page that somebody asks for, and /var/www/shop/config.php a file.
+    let is_page = || s.starts_with(b"/") && !is_among(&["var", "usr", "srv", "opt", "home"], first);
+    steps > 2 && !ending.is_empty() && !is_among(&SHOWN, ending)
+        || is_program && (steps > 1 || in_windows() || is_among(&SETTINGS, stem) && !is_page())
+        || first.eq_ignore_ascii_case(b"web-inf") && !ending.is_empty() && !is_program && !is_among(&SHOWN, ending)
+}
+
+/// Endings of programs that a server runs when somebody asks for them.
+const RUN: [&str; 20] = [
+    "php", "php3", "php4", "php5", "php7", "phtml", "phar", "asp", "aspx", "ashx", "asmx", "ascx", "jsp", "jspx", "jspf", "cfm", "cgi",
+    "pl", "war", "jar",
+];
 
 /// Commands that show a file, or make another one of it.
 const READING: [&str; 34] = [
@@ -248,6 +282,12 @@ const KEPT: [&str; 34] = [
 ];
 const PROGRAMS: [&str; 7] = ["php", "asp", "aspx", "jsp", "py", "rb", "js"];
 
+/// What a page may lead to with a path like this.
+const SHOWN: [&str; 24] = [
+    "jpg", "jpeg", "png", "gif", "svg", "webp", "avif", "ico", "bmp", "css", "js", "mjs", "map", "json", "html", "htm", "woff", "woff2",
+    "ttf", "mp4", "webm", "mp3", "pdf", "vtt",
+];
+
 /// Whether a path leads to a file that belongs to the server and not to a page: `../logs/access_log`, `../../config.php`, `c:/a/web.config`
 fn climbs_to_server(path: &[u8]) -> bool {
     /// The first folders in which a server has what is not for visitors, and other ways to such places.
@@ -257,11 +297,6 @@ fn climbs_to_server(path: &[u8]) -> bool {
     const SYSTEM: [&str; 24] = [
         "etc", "usr", "var", "proc", "opt", "volumes", "root", "home", "boot", "sys", "lib", "windows", "winnt", "inetpub", "apache",
         "apache2", "xampp", "conf", "logs", "web-inf", "meta-inf", ".ssh", ".git", ".aws",
-    ];
-    /// What a page may lead to with a path like this.
-    const SHOWN: [&str; 24] = [
-        "jpg", "jpeg", "png", "gif", "svg", "webp", "avif", "ico", "bmp", "css", "js", "mjs", "map", "json", "html", "htm", "woff",
-        "woff2", "ttf", "mp4", "webm", "mp3", "pdf", "vtt",
     ];
     let first = path.strip_prefix(b"/").and_then(|rest| Some((rest, rest.iter().position(|c| *c == b'/')?)));
     let own = first
@@ -368,13 +403,20 @@ pub fn adds_line(s: &[u8]) -> bool {
         [0xe5, 0x98, 0x8a | 0x8d, ..] => 3,
         _ => 0,
     };
-    let Some(end) = memchr::memchr3_iter(b'\r', b'\n', 0xe5, s).find(|at| is_end(&s[*at..]) > 0) else { return is_request(s) };
+    // One line alone adds nothing. Some scripts send theirs in a field of the head: "POST https://a.example/b HTTP/1.1"
+    let Some(end) = memchr::memchr3_iter(b'\r', b'\n', 0xe5, s).find(|at| is_end(&s[*at..]) > 0) else { return false };
     let first = s[..end].trim_ascii();
     // Parts of a body, each with a head of its own, or the head of an answer as a whole, which the script of a page can read: only what it would
     // not find there is a line of somebody else.
     let is_parts = first.starts_with(b"--");
     let of_first = first.iter().take(40).take_while(|c| c.is_ascii_alphanumeric() || **c == b'-').count();
     let is_whole = of_first > 0 && first[of_first..].starts_with(b": ");
+    // Programs write the head of a request into a field in this way too: X-Goog-Api-Client:gl-js/\r\nContent-Type:text/plain\r\n
+    let is_line = |line: &[u8]| {
+        let name = line.iter().take(40).take_while(|c| c.is_ascii_alphanumeric() || **c == b'-').count();
+        name > 0 && line.get(name) == Some(&b':') && !line[name..].starts_with(b"://")
+    };
+    let is_list = || is_line(first) && s[end..].split(|c| matches!(c, b'\r' | b'\n')).all(|line| line.is_empty() || is_line(line));
     // Nothing but a name, a number or an address, as it stands in a field
     let is_field = !first.contains(&b' ');
     let is_value = is_field && !is_parts && !first.contains(&b':');
@@ -402,16 +444,22 @@ pub fn adds_line(s: &[u8]) -> bool {
         } else {
             rest
         };
+        // 1Location: what stood in front of it has been a number.
+        let rest = &rest[rest.iter().take(4).take_while(|c| c.is_ascii_digit()).count()..];
         let name = &rest[..rest.iter().take(40).take_while(|c| c.is_ascii_alphanumeric() || **c == b'-').count()];
         let value = rest[name.len()..].strip_prefix(b":").map(<[u8]>::trim_ascii_start);
         let among = |names: &[&str]| names.iter().any(|known| name.eq_ignore_ascii_case(known.as_bytes()));
         let is_head = value.is_some_and(|value| {
             let line = &value[..value.iter().take(256).position(|c| matches!(c, b'\r' | b'\n')).unwrap_or(value.len().min(256))];
             let leads = || line.starts_with(b"/") || line.starts_with(b"http") || line.starts_with(b"\\");
+            // No browser shows such a text as a page.
+            let is_plain =
+                || among(&["content-type"]) && ["text/plain", "application/json"].iter().any(|kind| line.starts_with(kind.as_bytes()));
             !line.is_empty()
                 && (ends_request && !is_parts && !name.is_empty()
                     || is_value && name.len() > 3 && name[..2].eq_ignore_ascii_case(b"x-")
                     || among(&HEADS)
+                        && !(is_plain() && is_list())
                         && !((is_parts || is_whole)
                             && !among(&[
                                 "set-cookie",
@@ -423,6 +471,7 @@ pub fn adds_line(s: &[u8]) -> bool {
                                 "transfer-encoding",
                                 "bcc",
                             ]))
+                    || is_whole && among(&["location", "refresh"]) && leads()
                     || is_field
                         && (among(&["location", "refresh", "link"]) && (leads() || line[0] == b'<' || line[0].is_ascii_digit())
                             || among(&["to", "cc", "from", "reply-to"]) && line.contains(&b'@')
@@ -575,7 +624,7 @@ const ETC: [&str; 71] = [
 
 #[cfg(test)]
 mod tests {
-    use super::{adds_line, is_way_out, names_system};
+    use super::{adds_line, is_way_out, leads_to_program, names_system};
 
     #[test]
     fn knows_the_files_of_a_system() {
@@ -696,6 +745,24 @@ mod tests {
     }
 
     #[test]
+    fn knows_a_path_that_leads_to_a_program() {
+        for path in [
+            "../../../shop/admin/index.jsp",
+            "a\\..\\admin\\login.php",
+            "WEB-INF/classes/app.properties",
+            "./config/config.php",
+            "../../a.war",
+        ] {
+            assert!(leads_to_program(path.as_bytes()), "{path}");
+        }
+        for path in
+            ["../../../img/a.png", "./config/config.js", "/shop/config.php", "../page.php", "src/config/app.ts", "../../see a.php", "a.php"]
+        {
+            assert!(!leads_to_program(path.as_bytes()), "{path}");
+        }
+    }
+
+    #[test]
     fn knows_a_path_that_climbs_to_the_server() {
         for path in [
             "../../../../../",
@@ -742,10 +809,13 @@ mod tests {
             "ann@example.com\nBcc: bob@example.com",
             "x\nTo: bob@example.com\nSubject: a",
             "0\r\n\r\nGET /admin HTTP/1.1\r\nHost: a",
-            "GET http://127.0.0.1/ HTTP/1.1",
             "--a\r\nSet-Cookie: b=c",
             "a: b\r\nSet-Cookie: b=c",
             "a b\rX-Forwarded-For: 127.0.0.1",
+            "Accept: a\r\nLocation: //evil.example/b",
+            "a:b\r\nContent-Type:text/html\r\n",
+            "a:b\r\nSet-Cookie:c=d\r\n",
+            "en\r\n1Location: http://example.com/",
         ] {
             assert!(adds_line(text.as_bytes()), "{text:?}");
         }
@@ -771,6 +841,9 @@ mod tests {
             "The server says\n\nHTTP/1.1 200 OK",
             "Answer:\nHTTP/1.1 500 Internal Server Error",
             "a\nHTTP/1.1 is old",
+            // One line adds nothing, and some programs write the head of a request into a field.
+            "POST https://example.com/a HTTP/1.1",
+            "X-Client:web/ a/1.2\r\nContent-Type:text/plain\r\nX-App:1:5:web:a\r\n",
         ] {
             assert!(!adds_line(text.as_bytes()), "{text:?}");
         }
