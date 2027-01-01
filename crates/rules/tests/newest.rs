@@ -367,7 +367,7 @@ impl Server {
             }
         };
         let source = Source::Owasp { releases, key: signer.key() };
-        let updates = Updates { loaded: Loaded::default(), folder: folder(name), source, client, wait: 3600, quiet: 0 };
+        let updates = Updates { loaded: Loaded::default(), folder: folder(name), source, client, wait: 3600, quiet: 0, usual: None };
         Self { updates, said: Vec::new() }
     }
 
@@ -379,7 +379,7 @@ impl Server {
         let (address, client) = serve(files);
         let source = Source::Engine { folder: format!("{address}/new"), keys: keys.keys(), group: 3 };
         let loaded = Loaded { set: Set::Engine, ..Loaded::default() };
-        Self { updates: Updates { loaded, folder: folder(name), source, client, wait: 60, quiet: 0 }, said: Vec::new() }
+        Self { updates: Updates { loaded, folder: folder(name), source, client, wait: 60, quiet: 0, usual: None }, said: Vec::new() }
     }
 
     /// Looks so many hours after the start.
@@ -460,6 +460,38 @@ fn an_urgent_engine_decides_after_minutes() {
     for (minute, asked) in [(17, 17), (31, 17), (32, 32)] {
         assert!(!server.look_after(minute * MINUTE, 0));
         assert_eq!(server.state().asked, Some(START + asked * MINUTE));
+    }
+}
+
+/// Attackers use the hole already, so the trial of an earlier version, which can take a week, does not hold up the repair.
+#[test]
+fn only_an_urgent_engine_takes_the_place_of_one_on_trial() {
+    for (name, newest, is_urgent) in [("overtakes", "1.99.2 urgent", true), ("waits", "1.99.2", false)] {
+        let mut server = Server::with_engine(name, newest, "");
+        let mut state = State { asked: Some(START), disagreements: 2, ..State::default() };
+        (state.used, state.trial) = (Some(version("1.99.1")), Some(START));
+        server.set(&state);
+        let file = Set::Engine.file(&server.updates.folder, state.used);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        for name in own::FILES {
+            fs::write(file.with_file_name(name), source::read(&Set::Engine.built_in().with_file_name(name)).unwrap()).unwrap();
+        }
+        assert!(!server.look_after(60, 0), "it has asked before its time");
+        assert_eq!(server.look(1, 0), is_urgent, "{:?}", server.said);
+        let (state, [earlier, new]) = (server.state(), ["1.99.1", "1.99.2"].map(version));
+        // The rules that had the last word keep it.
+        let expected = if is_urgent { (Some(new), None, Some(START + 3600), 0) } else { (Some(earlier), None, Some(START), 2) };
+        assert_eq!((state.used, state.before, state.trial, state.disagreements), expected);
+        assert_eq!((state.is_urgent, server.has("1.99.2"), server.said.len()), (is_urgent, is_urgent, is_urgent.into()));
+        server.set(&state);
+        if is_urgent {
+            assert!(server.look_after(3600 + 600, 0));
+            assert_eq!((server.state().used, server.state().trial), (Some(new), None));
+        } else {
+            assert!(!server.look(2, 0) && server.look(24, 0), "the trial has not ended after a day");
+            server.set(&server.state());
+            assert!(server.look(25, 0) && server.state().used == Some(new), "{:?}", server.said);
+        }
     }
 }
 
@@ -615,7 +647,7 @@ fn a_command_asks_at_once() {
     assert!(server.look(0, 0) && server.has("4.99.1"));
     // One trial comes after the other.
     let why = obey(&mut server, Wish::Now).unwrap_err();
-    assert!(why.contains("4.99.1 are on trial, and nobody is asked"), "{why}");
+    assert!(why.contains("4.99.1 are on trial. A newer version has to wait until that is over. To leave"), "{why}");
     let said = obey(&mut server, Wish::Back).unwrap();
     assert!(said.contains("in the program are in use again, and the version 4.99.1 is not taken any more"), "{said}");
     assert!(!server.has("4.99.1") && server.state().is_off);

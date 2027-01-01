@@ -85,7 +85,15 @@ pub fn start(live: &Live, before: Option<Running>) -> Option<Running> {
         let folder = state().join(set.folder());
         let folder = path::absolute(&folder).unwrap_or(folder);
         let wait = if is_off { u64::MAX } else { waits[set as usize] };
-        Ok(Updates { loaded, folder, source: Source::of(set), client: Client::new(&roots(), control.clone())?, wait, quiet: 0 })
+        Ok(Updates {
+            loaded,
+            folder,
+            source: Source::of(set),
+            client: Client::new(&roots(), control.clone())?,
+            wait,
+            quiet: 0,
+            usual: None,
+        })
     });
     let mut each: Vec<_> = each.collect::<Result<_, String>>().map_err(warn).ok()?;
     let own = control.clone();

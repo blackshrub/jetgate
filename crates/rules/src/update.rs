@@ -65,6 +65,8 @@ pub struct Updates {
     pub wait: u64,
     /// Until then nothing more is said about a state that cannot be written, in seconds since the start.
     pub quiet: u64,
+    /// A newer version that is not urgent, so it waits until the trial of the one in use is over and is not fetched again before that.
+    pub usual: Option<Version>,
 }
 
 /// How long a server waits after its start before it asks: each server has a time of its own, and a project that is asked once a day hears nothing
@@ -103,7 +105,13 @@ impl Updates {
             return true;
         }
         if state.trial.is_some() {
-            return self.go_on(state, now, refused, say);
+            if self.go_on(&mut state, now, refused, say) {
+                return true;
+            }
+            // Only the engine has urgent versions, and the trial of one is short.
+            if state.is_urgent || self.loaded.set != Set::Engine {
+                return false;
+            }
         }
         // A time that is still to come was written down with a wrong clock.
         let is_due = state.asked.is_none_or(|asked| asked > now.since_1970 || asked + self.loaded.set.pause() <= now.since_1970);
@@ -122,8 +130,9 @@ impl Updates {
         };
         let (is_done, text) = match (wish, state.used) {
             (Wish::Now, Some(version)) if state.trial.is_some() => {
+                let but = if self.loaded.set == Set::Engine { ", unless it is urgent" } else { "" };
                 return Err(format!(
-                    "The {name} {version} are on trial, and nobody is asked for newer ones before that is over. To leave them, say: jetgate rules back"
+                    "The {name} {version} are on trial. A newer version has to wait until that is over{but}. To leave them, say: jetgate rules back"
                 ));
             }
             (Wish::Now, _) => {
@@ -162,7 +171,7 @@ impl Updates {
     }
 
     /// Goes on with the trial. True if it is over.
-    fn go_on(&mut self, mut state: State, now: Now, refused: u64, say: &mut dyn FnMut(String)) -> bool {
+    fn go_on(&mut self, state: &mut State, now: Now, refused: u64, say: &mut dyn FnMut(String)) -> bool {
         let (known, today) = (state.clone(), Some(now.since_1970));
         // The clock may have been wrong.
         (state.trial, state.disagreed) = (state.trial.min(today), state.disagreed.min(today));
@@ -175,7 +184,7 @@ impl Updates {
         if is_over {
             state.end_trial();
         }
-        if state != known && !self.keep(&state, now, say) {
+        if *state != known && !self.keep(state, now, say) {
             return false;
         }
         if let (true, Some(version)) = (is_over, state.used) {
@@ -189,7 +198,7 @@ impl Updates {
         is_over
     }
 
-    /// Asks for a newer version and tries it out. True if the server is to use it.
+    /// Asks for a newer version and tries it out. During a trial only an urgent one counts. True if the server is to use it.
     fn ask(&mut self, mut state: State, now: Now, say: &mut dyn FnMut(String)) -> bool {
         let (today, set) = (now.since_1970, self.loaded.set);
         let name = set.name();
@@ -199,8 +208,22 @@ impl Updates {
             return false;
         }
         match self.newer(&state) {
+            Ok(Some((version, file))) if state.trial.is_some() && !Version::is_urgent(&file) => {
+                self.usual = Some(version);
+                // This removes what was fetched.
+                self.keep(&state, now, say);
+                false
+            }
             Ok(Some((version, file))) => {
+                // The new version takes the place of one on trial. The rules before both keep the last word.
+                let on_trial = state.trial.is_some().then(|| state.clone());
+                if on_trial.is_some() {
+                    state.go_back();
+                }
                 let result = trial::check(&file, &set.file(&self.folder, state.used));
+                if let (Err(_), Some(known)) = (&result, on_trial) {
+                    state = known;
+                }
                 state.said = None;
                 match &result {
                     Ok(()) => state.begin_trial(version, today, Version::is_urgent(&file)),
@@ -252,7 +275,8 @@ impl Updates {
     fn newer(&self, state: &State) -> Result<Option<(Version, PathBuf)>, String> {
         let Some(used) = state.used.or_else(|| self.loaded.set.in_program()) else { return Ok(None) };
         let newest = self.source.newest(&self.client, used)?;
-        let Some(version) = newest.filter(|version| !state.refused.contains(version)) else { return Ok(None) };
+        let has_to_wait = |version: &Version| state.trial.is_some() && self.usual == Some(*version);
+        let Some(version) = newest.filter(|version| !state.refused.contains(version) && !has_to_wait(version)) else { return Ok(None) };
         let rules = self.source.fetch(&self.client, version)?;
         let file = rules.store(&self.folder.join(version.to_string())).map_err(|errors| errors.join(" "))?;
         Ok(Some((version, file)))

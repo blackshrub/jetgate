@@ -289,11 +289,12 @@ and it tests new rules before they can affect a request. No manual intervention,
 | Distribution | Each server chooses one of ten groups at random when it starts. The groups receive a new version one after the other. | All servers can receive a new version on the same day |
 | Limits | The release comes from the jetgate project itself and brings its own settings. | Fetched rules can only check requests. jetgate refuses a release whose rules start a program, open a file outside of the release or change a setting such as `SecRuleEngine`. |
 | Test | The new rules must refuse 58 known attacks, accept 71 harmless requests, and use at most 1.5 times as much CPU time as the current rules. A version that fails is not tried again. One that was only too slow is tested again at the next query. The log gives the reason. | The same |
-| Trial | For at least one day and at most one week, a request is refused only if both the new and the current rules refuse it. The log marks every difference with "on trial". During a trial, no newer version of the same rules is fetched. | The same |
+| Trial | For at least one day and at most one week, a request is refused only if both the new and the current rules refuse it. The log marks every difference with "on trial". | The same |
 | Activation | The new rules decide alone. Connections, cache and limits are retained. The log says how many requests they alone would have refused. | The same |
 
 If attackers already use a hole that a new version of the engine closes, the version is marked as urgent. Its trial ends as soon as 10 minutes
-pass without a difference, and after an hour at the latest.
+pass without a difference, and after an hour at the latest. If an earlier version is still on trial, the urgent one takes its place at once.
+Other new versions wait until the trial is over.
 
 A version that needs other settings or a newer program is never installed automatically. For the engine, it is part of a new version of
 jetgate.
