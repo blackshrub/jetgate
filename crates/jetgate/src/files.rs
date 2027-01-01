@@ -1,7 +1,7 @@
 //! Files as answers. Small ones stay in memory, once for all workers, and the system sends the others by itself.
 use crate::{
     clock,
-    exchange::{Changes, drive},
+    exchange::{Changes, drive, is_good},
     http::{values, write_count, write_field, write_number, write_status},
     known::Known,
     links::{self, Rule},
@@ -530,10 +530,10 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
     }
 
     write_status(status, head);
-    let is_free = |name: &[u8]| !ready.dropped.has(name) && (known.extra.is_empty() || values(&known.extra, name).next().is_none());
+    let is_free = |name: &[u8]| known.extra.is_empty() || values(&known.extra, name).next().is_none();
     if status != 304 {
         if is_free(b"content-type") {
-            route::write_kind(settings, known.path(), "", head);
+            route::write_kind(known, status, "", head);
         }
         if let Some(length) = length {
             write_count(b"content-length", length, head);
@@ -546,19 +546,21 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
         let _ = write!(head, "content-range: bytes {}-{}/{}\r\n", all.start, all.end - 1, file.length);
     }
     if known.page_status.is_none() && !is_changed {
-        if is_free(b"last-modified") {
+        let keep = |name: &[u8], value: &[u8]| is_free(name) && !ready.dropped_for_own.takes(name, value, true);
+        if keep(b"last-modified", file.date.as_bytes()) {
             write_field(b"last-modified", file.date.as_bytes(), head);
         }
-        if is_free(b"etag") {
-            let etag = file.etag.as_bytes();
-            let marked = if status == 304 { Some(tags::held(known, etag, own.is_some())) } else { own.and_then(|_| tags::marked(etag)) };
-            write_field(b"etag", marked.as_deref().unwrap_or(etag), head);
+        let etag = file.etag.as_bytes();
+        let marked = if status == 304 { Some(tags::held(known, etag, own.is_some())) } else { own.and_then(|_| tags::marked(etag)) };
+        let tag = marked.as_deref().unwrap_or(etag);
+        if keep(b"etag", tag) {
+            write_field(b"etag", tag, head);
         }
-        if own.is_none() {
+        if own.is_none() && keep(b"accept-ranges", b"bytes") {
             head.extend_from_slice(b"accept-ranges: bytes\r\n");
         }
     }
-    if !offered.is_empty() && !ready.tells_vary[1] {
+    if !offered.is_empty() && !ready.tells_vary[usize::from(is_good(status))] {
         head.extend_from_slice(b"vary: accept-encoding\r\n");
     }
     Ok(Choice { status, what, range: all, changes })

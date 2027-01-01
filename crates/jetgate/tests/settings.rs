@@ -1116,6 +1116,35 @@ fn a_pattern_of_apache_sees_the_address_as_it_was_typed() {
 }
 
 #[test]
+fn headers_also_apply_to_generated_answers() {
+    for (line, name, listing, error, numbers) in [
+        ("hide Vary", "vary", "accept", "accept, accept-language", ""),
+        ("hide Vary\nheader Vary Origin ok", "vary", "Origin", "accept, accept-language", "Origin"),
+        ("hide Content-Type\nheader Content-Type text/csv ok", "content-type", "text/csv", "text/html; charset=utf-8", "text/csv"),
+        ("header -Vary", "vary", "", "", ""),
+        ("header Vary *", "vary", "*", "*", "*"),
+        ("header Vary Origin ok", "vary", "Origin", "accept, accept-language", "Origin"),
+        ("header +Vary accept", "vary", "accept", "accept, accept-language and accept", "accept"),
+        ("header Content-Type text/plain", "content-type", "text/plain", "text/plain", "text/plain"),
+        ("header Content-Type text/csv ok", "content-type", "text/csv", "text/html; charset=utf-8", "text/csv"),
+        ("header -Content-Type", "content-type", "", "", ""),
+    ] {
+        let config = format!(
+            "example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles www\nlist on\n{line}\n/missing {{ respond 404 }}\n/numbers {{ metrics }}\n}}"
+        );
+        let server = Server::with(&config, &[("www/pub/news.txt", "news")]);
+        for (path, expected, status) in [("/pub/", listing, 200), ("/missing", error, 404), ("/numbers", numbers, 200)] {
+            let answer = ask(&server, path, "Accept: text/html\r\n");
+            let (head, _) = answer.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{head}");
+            let fields = head.lines().filter_map(|line| line.split_once(": "));
+            let values: Vec<_> = fields.filter(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value).collect();
+            assert_eq!(values, expected.split(" and ").filter(|v| !v.is_empty()).collect::<Vec<_>>(), "{line} on {path}");
+        }
+    }
+}
+
+#[test]
 fn an_added_header_stands_beside_that_of_the_application() {
     // The path says which status, type and header the application answers with.
     let origin = Origin::new(|head, _, stream| {

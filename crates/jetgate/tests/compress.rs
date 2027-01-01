@@ -638,6 +638,77 @@ fn compression_uses_the_status_seen_by_the_visitor() {
 }
 
 #[test]
+fn hiding_application_headers_keeps_the_fields_of_files_and_direct_answers() {
+    let page = page(8192);
+    let data = page.clone();
+    let origin = Origin::new(move |_, _, stream| {
+        reply(
+            stream,
+            200,
+            "Content-Type: text/html\r\nVary: Cookie\r\nETag: \"app\"\r\nLast-Modified: Fri, 15 Jan 2027 08:00:00 GMT\r\n",
+            data.as_bytes(),
+        )
+    });
+    let config = format!(
+        "example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles www\nhide Content-Type Last-Modified ETag Vary\n\
+        /direct.html {{ respond 200 news }}\n/via {{ app {} }}\n}}\n",
+        origin.address
+    );
+    let server = Server::with(&config, &[("www/asset.html", &page)]);
+    assert_eq!(get(&server, "/direct.html", "").field("content-type"), "text/html");
+    for path in ["/asset.html", "/via"] {
+        let answer = get(&server, path, "Accept-Encoding: gzip\r\n");
+        assert_eq!(&*answer.text, page.as_bytes());
+        assert_eq!(&*answer.coding, "gzip");
+        assert_eq!(answer.field("vary"), "accept-encoding");
+        assert_eq!(answer.field("content-type"), if path == "/via" { "" } else { "text/html" });
+        for name in ["last-modified", "etag"] {
+            assert_eq!(answer.field(name).is_empty(), path == "/via", "{name} on {path}");
+        }
+    }
+}
+
+#[test]
+fn a_file_advertises_ranges_once_if_the_site_allows_it() {
+    for (lines, ranges) in [
+        ("header -Accept-Ranges", ""),
+        ("header Accept-Ranges none", "none"),
+        ("header +Accept-Ranges bytes\nheader +Content-Type text/html", "bytes"),
+    ] {
+        let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles www\n{lines}\n/direct.html {{ respond 200 news }}\n}}");
+        let server = Server::with(&config, &[("www/asset.html", "news")]);
+        let answer = get(&server, "/asset.html", "");
+        assert_eq!(answer.field("accept-ranges"), ranges);
+        assert_eq!(answer.field("content-type"), "text/html");
+        assert_eq!(get(&server, "/direct.html", "").field("content-type"), "text/html");
+        let partial = get(&server, "/asset.html", "Range: bytes=1-2\r\n");
+        assert_eq!(partial.status, 206);
+        assert_eq!(&*partial.text, b"ew");
+        assert_eq!(partial.field("accept-ranges"), ranges);
+    }
+}
+
+#[test]
+fn an_answer_variable_sees_the_type_set_by_the_site() {
+    let origin = Origin::new(|_, _, stream| reply(stream, 200, "Content-Type: text/html\r\n", b"news"));
+    for (line, expected) in
+        [("header +Content-Type text/html", "text/html"), ("header Content-Type text/csv ok", "text/csv"), ("header -Content-Type", "")]
+    {
+        let text = format!(
+            "example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles www\n{line}\nheader X-Seen {{answer.content-type}}\n\
+            /direct.html {{ respond 200 news }}\n/via {{ app {} }}\n}}",
+            origin.address
+        );
+        let server = Server::with(&text, &[("www/asset.html", "news")]);
+        for path in ["/asset.html", "/direct.html", "/via"] {
+            let answer = get(&server, path, "");
+            assert_eq!(answer.field("content-type"), expected, "{path} {line}");
+            assert_eq!(answer.field("x-seen"), expected, "{path} {line}");
+        }
+    }
+}
+
+#[test]
 fn files_get_smaller_too() {
     let (small, large) = (page(5000), page(3 << 20));
     let huge = page(17 << 20);

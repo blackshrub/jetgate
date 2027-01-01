@@ -173,6 +173,8 @@ pub struct Lines {
     pub filled: Vec<(String, Text, bool)>,
     /// Headers of an application's answer that end here.
     pub dropped: Dropped,
+    /// Generated answers follow `header` and `expires`. `hide` applies to the application only.
+    pub dropped_for_own: Dropped,
     /// Headers of a request that the application does not get, or gets as we write them.
     pub replaced: Names,
     pub added: Vec<u8>,
@@ -342,6 +344,7 @@ impl Lines {
         if settings.expires.is_some() {
             ["expires", "cache-control"].into_iter().for_each(|name| ready.dropped.add(name, false));
         }
+        ready.dropped_for_own = ready.dropped.clone();
         settings.hidden.iter().for_each(|name| ready.dropped.add(name.clone(), true));
         // The name alone: a version would tell an attacker which known holes to try. Where a line lets the application say what it is, or
         // sets or removes one of these headers, that line decides.
@@ -360,7 +363,6 @@ impl Lines {
             .into_iter()
             .for_each(|name| ready.dropped_if_known.add(name, true));
         let is_vary = |name: &str| name.eq_ignore_ascii_case("vary");
-        let is_hidden = settings.hidden.iter().any(|name| is_vary(name));
         let tells = settings.headers.iter().filter(|line| is_vary(&line.name)).filter(|line| match &line.change {
             Change::Set(text) | Change::Add(text) => {
                 text.as_fixed().is_some_and(|list| ["*", CODINGS].iter().any(|word| has_word(list.as_bytes(), word)))
@@ -368,7 +370,8 @@ impl Lines {
             Change::Remove => true,
         });
         let tells: Vec<bool> = tells.map(|line| line.always).collect();
-        ready.tells_vary = [is_hidden || tells.contains(&true), is_hidden || !tells.is_empty()];
+        // An application can lose its Vary through hide. Compression here still depends on Accept-Encoding.
+        ready.tells_vary = [tells.contains(&true), !tells.is_empty()];
         ready.dropped_if_smaller = ready.dropped.clone();
         ["content-length", "content-encoding", "accept-ranges", "etag"]
             .into_iter()

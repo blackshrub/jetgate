@@ -708,6 +708,11 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - The [alerts library](docs/metrics.md#recommended-alerts) used to shorten a command after 300 characters. A command such as
   `tail` with a long file name now appears in full if it fits in the message. Email carries even a long list of commands without
   exceeding the line limit of SMTP.
+- [Response headers](docs/headers.md) can now replace or remove `Vary` on built-in error pages and folder listings.
+  Setting `Content-Type` on a listing or the metrics page used to send two values.
+- [Hiding a header from the application](docs/headers.md) used to remove it from local files and direct answers too.
+  Files now follow `header` lines for `Accept-Ranges`. Adding the same type or range twice sends one copy.
+- A [header value](docs/headers.md) such as `{answer.content-type}` now sees a fixed type set by another `header` line.
 - When a [request names the application](docs/applications.md#an-address-that-depends-on-the-request), jetgate now checks its DNS again even if it keeps using the same
   connection. New requests could stay on the former address after the application moved.
 - After the clock moves back, a new [alert](docs/metrics.md#recommended-alerts) can now leave when the ten-minute limit allows. It used

@@ -14,7 +14,17 @@ example.com {
 ```
 
 - Values can include request variables such as `{host}` or `{cache}`.
+- A variable in a header value can read a header with a fixed value. For example, with `header Content-Type text/csv`,
+  `header X-Format {answer.content-type}` sends `X-Format: text/csv`. jetgate reads those values before it adds headers
+  that use variables.
 - A path block inherits the site's `header` lines. Add `header none` to the block to discard them.
+- The lines also apply to built-in error pages, folder listings and metrics. For example, `header Vary *` replaces the default
+  `Vary` on a folder listing. If you set `Vary` yourself, keep the fields that distinguish the responses. By default a listing
+  varies by `Accept` and an HTML error page by both `Accept` and `Accept-Language`. A `hide` line removes a header from
+  the application's response and leaves these defaults in place.
+- `hide Content-Type` leaves the type of a local file or a `respond` answer in place. To remove the type on those answers too,
+  use `header -Content-Type`. Likewise, `hide Vary` keeps the `Vary: Accept-Encoding` that jetgate adds for compression.
+- On a file that supports ranges, `header -Accept-Ranges` removes the announcement. The server still handles range requests.
 
 ## Headers removed by default
 

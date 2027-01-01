@@ -1534,10 +1534,17 @@ pub fn kind_or<'s>(settings: &'s Settings, path: &[u8], other: &'s str) -> &'s s
 }
 
 /// Writes the type of what is sent, with its alphabet if it is a text.
-pub fn write_kind(settings: &Settings, path: &[u8], other: &str, out: &mut Vec<u8>) {
+pub fn write_kind(known: &Known, status: u16, other: &str, out: &mut Vec<u8>) {
+    let before = out.len();
     out.extend_from_slice(b"content-type: ");
-    write_kind_value(settings, path, other, out);
-    out.extend_from_slice(b"\r\n");
+    let start = out.len();
+    write_kind_value(&known.area.settings, known.path(), other, out);
+    // Compare the whole value, including any charset, with a line added by the site.
+    if known.setup.ready(known.area).dropped_for_own.takes(b"content-type", &out[start..], exchange::is_good(status)) {
+        out.truncate(before);
+    } else {
+        out.extend_from_slice(b"\r\n");
+    }
 }
 
 /// The same value for a file in a response and in a WebDAV listing.

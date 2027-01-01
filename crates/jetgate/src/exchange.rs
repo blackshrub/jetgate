@@ -1716,6 +1716,13 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
     }
 }
 
+/// Keeps a default field unless a header line removes it, replaces it or adds the same value.
+fn write_default(known: &Known, status: u16, name: &[u8], value: &[u8], head: &mut Vec<u8>) {
+    if !known.setup.ready(known.area).dropped_for_own.takes(name, value, is_good(status)) {
+        write_field(name, value, head);
+    }
+}
+
 /// Answers with the first error that there was. Whoever only asks beside a request needs no words.
 async fn refuse(client: &mut Client<'_>, plan: &mut Plan<'_>) -> io::Result<()> {
     let known = &mut plan.known;
@@ -1724,14 +1731,12 @@ async fn refuse(client: &mut Client<'_>, plan: &mut Plan<'_>) -> io::Result<()> 
         return say(client, known, status, None, ("", Vec::new())).await;
     }
     let (kind, text) = errors::text(known, status, known.why.as_ref().and_then(|why| why.number));
-    // Only the page for people has a language. A cache between here and the visitor has to know that.
-    let vary: &[u8] = if kind.starts_with("text/html") { b"vary: accept, accept-language\r\n" } else { b"vary: accept\r\n" };
-    known.extra.extend_from_slice(vary);
     let mut head = Text::new();
     http::write_start(status, text.len(), &mut head);
-    if !known.setup.ready(known.area).dropped.takes(b"content-type", b"", false) {
-        write_field(b"content-type", kind.as_bytes(), &mut head);
-    }
+    write_default(known, status, b"content-type", kind.as_bytes(), &mut head);
+    // Only the page for people has a language. A cache between here and the visitor has to know that.
+    let vary: &[u8] = if kind.starts_with("text/html") { b"accept, accept-language" } else { b"accept" };
+    write_default(known, status, b"vary", vary, &mut head);
     send_text(client, known, status, head, text.into()).await
 }
 
@@ -1748,8 +1753,8 @@ async fn say(client: &mut Client<'_>, known: &mut Known<'_>, status: u16, to: Op
     }
     let mut head = Text::new();
     http::write_start(status, text.len(), &mut head);
-    if !text.is_empty() && !known.setup.ready(known.area).dropped.takes(b"content-type", b"", is_good(status)) {
-        route::write_kind(&known.area.settings, known.path(), kind, &mut head);
+    if !text.is_empty() {
+        route::write_kind(known, status, kind, &mut head);
     }
     if let Some(to) = to.filter(|to| http::is_value(to)) {
         write_field(b"location", to, &mut head);
@@ -1775,10 +1780,8 @@ async fn lead_to_tls(client: &mut Client<'_>, known: &mut Known<'_>, status: u16
 async fn send_numbers(client: &mut Client<'_>, known: &mut Known<'_>, is_short: bool, text: Arc<[u8]>) -> io::Result<()> {
     let mut head = Text::new();
     http::write_start(200, text.len(), &mut head);
-    write_field(b"content-type", if is_short { b"text/plain" } else { numbers::KIND }, &mut head);
-    if !known.setup.ready(known.area).dropped.has(b"cache-control") {
-        write_field(b"cache-control", b"no-store", &mut head);
-    }
+    write_default(known, 200, b"content-type", if is_short { b"text/plain" } else { numbers::KIND }, &mut head);
+    write_default(known, 200, b"cache-control", b"no-store", &mut head);
     add_lines(known, 200, true, &mut head);
     let length = text.len();
     // The numbers come from another thread. A scrape must not add a spare buffer to this worker's pool.
@@ -1790,8 +1793,8 @@ async fn send_numbers(client: &mut Client<'_>, known: &mut Known<'_>, is_short: 
 async fn send_list(client: &mut Client<'_>, known: &mut Known<'_>, made: list::Made) -> io::Result<()> {
     let mut head = Text::new();
     http::write_start(200, made.text.len(), &mut head);
-    write_field(b"content-type", made.kind, &mut head);
-    write_field(b"vary", b"accept", &mut head);
+    write_default(known, 200, b"content-type", made.kind, &mut head);
+    write_default(known, 200, b"vary", b"accept", &mut head);
     if made.is_cut {
         // A program cannot read the line that people see.
         write_field(b"x-incomplete", b"true", &mut head);
@@ -1877,9 +1880,6 @@ fn add_lines(known: &mut Known, status: u16, is_own: bool, head: &mut Vec<u8>) {
         let start = head.iter().position(|&c| c == b'\n').map_or(0, |end| end + 1);
         known.answer_lines = head[start..].to_vec();
     };
-    if ready.wants_answer {
-        keep_lines(known, head);
-    }
     head.extend_from_slice(&ready.every);
     if !known.is_beside {
         offer_quic(known, head);
@@ -1889,6 +1889,10 @@ fn add_lines(known: &mut Known, status: u16, is_own: bool, head: &mut Vec<u8>) {
         if let Some(expires) = known.area.settings.expires {
             setup.write_expires(expires, head);
         }
+    }
+    // A variable such as {answer.content-type} sees the fixed headers the visitor gets.
+    if ready.wants_answer {
+        keep_lines(known, head);
     }
     for (name, value, is_for_all) in &ready.filled {
         if is_good || *is_for_all {
