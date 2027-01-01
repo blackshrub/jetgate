@@ -298,6 +298,31 @@ fn upload(server: &Server, target: &str, size: usize, has_length: bool, between:
 }
 
 #[test]
+fn a_copy_does_not_hold_up_a_streamed_upload() {
+    let (address, notes) = listener();
+    let (got, received) = mpsc::channel();
+    let second = Origin::new(move |head, _, stream| {
+        got.send(target(head).to_owned()).unwrap();
+        reply(stream, 200, "", b"");
+    });
+    let server = Server::answering(&format!("app {address}\nbuffer requests off\ncopy {}", second.address), None);
+    for has_length in [true, false] {
+        let target = format!("/copy/{has_length}");
+        let size = 150_000;
+        let answer = upload(&server, &target, size, has_length, || {
+            notes.wait(&format!("{target} has begun"));
+            assert_eq!(second.count(&target), 0);
+        });
+        let kind = if has_length { "with a length" } else { "chunked" };
+        assert_eq!(answer, format!("{size} bytes {kind}, true"));
+        assert_eq!(received.recv_timeout(PATIENCE).unwrap(), target);
+        let copies = second.asked(&target);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].split_once("\r\n\r\n").unwrap().1, String::from_utf8_lossy(&body(size)));
+    }
+}
+
+#[test]
 fn an_application_gets_a_request_once_it_is_whole() {
     let (address, notes) = listener();
     let lines = "/off/* {\nbuffer requests off\n}\n/some/* {\nbuffer requests 2MB\n}\n/all/* {\nbuffer requests unlimited\n}";

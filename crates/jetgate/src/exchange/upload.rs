@@ -1,5 +1,5 @@
 //! Takes in the body of a request, and brings it to an application.
-use super::{ANSWER_HEAD, Client, Plan, fault, fault::Fault, fault_of_client, first_words, hints, script};
+use super::{ANSWER_HEAD, Client, Plan, beside, fault, fault::Fault, fault_of_client, first_words, hints, script};
 use crate::{
     http::{self, Body, Head},
     part::{Part, Pieces, Text},
@@ -330,6 +330,7 @@ async fn send_held(client: &Client<'_>, plan: &mut Plan<'_>, link: &Socket, fram
     let mut kept = Kept::of(plan);
     let mut part = kept.next().await?;
     while !part.is_empty() {
+        beside::collect(plan, &part);
         here().limit(time);
         if link.send(framing.frame(part), false).await.is_err() {
             return Ok(Held::Refused);
@@ -390,6 +391,7 @@ pub async fn send_body(
         if settings.upload > 0 && plan.known.body > settings.upload {
             return Ok(Err(Fault::of_client(413)));
         }
+        beside::collect(plan, &part);
         let is_over = part.is_empty();
         let part = if is_over { framing.end() } else { framing.frame(part) };
         here().limit(times.app_send);

@@ -504,6 +504,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Reliability and HTTP
 
+- Sending a [copy of an upload](docs/copy.md) no longer makes the first application wait for the whole body with
+  `buffer requests off`. The second application still gets the complete upload.
 - A [response speed](docs/applications.md#limiting-the-speed-of-a-response) such as `speed 5B` now allows five bytes per second.
   Rounding up every tenth of a second used to let ten bytes through.
 - [Redirects to an application's root](docs/applications.md#redirects-and-cookies) now use the public path even when the application

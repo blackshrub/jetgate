@@ -124,6 +124,8 @@ pub struct Plan<'s> {
     held: Part,
     more: Pieces,
     filed: Option<Box<Filed>>,
+    /// A second application wants the complete body while the first reads it as it comes.
+    copying: Option<Box<beside::Pending<'s>>>,
     weight: Weight,
     /// The memory for a body that the rules read, or for the list of a drive.
     share: Share,
@@ -226,6 +228,7 @@ impl<'s> Plan<'s> {
             held: Part::EMPTY,
             more: Pieces::default(),
             filed: None,
+            copying: None,
             weight: Weight::default(),
             share: Share::default(),
             is_call: false,
@@ -284,6 +287,15 @@ impl<'s> Plan<'s> {
 
     pub fn settings(&self) -> &'s Settings {
         &self.known.area.settings
+    }
+
+    /// Whether a script needs the whole body to learn its length and how much to receive before forwarding it.
+    fn hold_for(&self, app: &App) -> (bool, u64) {
+        let script = app.fcgi().is_some();
+        let has_length = matches!(self.body, Body::Length(_));
+        let has_to_end = script && !has_length;
+        let most = if has_to_end { u64::MAX } else { self.settings().held_request(script, has_length) };
+        (has_to_end, most)
     }
 
     /// What is answered if the application fails: an old page that is good enough then, or the error.
@@ -1341,7 +1353,8 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
         if !plan.known.copies.is_empty() && !is_grpc {
             let copies = mem::take(&mut plan.known.copies);
             plan.known.is_copied = true;
-            if let Some(instead) = Reused::beside(|| beside::copy(client, plan, copies)).await? {
+            let most = if let Next::Forward(app) = next { plan.hold_for(app).1 } else { MOST_HELD };
+            if let Some(instead) = Reused::beside(|| beside::copy(client, plan, copies, most)).await? {
                 next = instead;
             }
         }
@@ -2629,9 +2642,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
     }
     if !plan.known.gets && !plan.is_spent {
         let length = if let Body::Length(length) = plan.body { Some(length) } else { None };
-        // A script has to be told how long the body is.
-        let has_to_end = app.fcgi().is_some() && length.is_none();
-        let most = if has_to_end { u64::MAX } else { settings.held_request(app.fcgi().is_some(), length.is_some()) };
+        let (has_to_end, most) = plan.hold_for(app);
         if length.map_or(most > 0, |length| length <= most && length > plan.has_come()) {
             let hold = Hold { most, memory: IN_MEMORY, otherwise: if has_to_end { MOST_HELD } else { 0 }, packed: None };
             match Reused::beside(|| hold_body(client, plan, hold)).await? {
@@ -2874,7 +2885,10 @@ async fn ask<'s>(
             Some(_) => Framing::Plain,
             None => Framing::of(plan.body),
         };
-        Reused::beside(|| send_body(client, plan, link, framing, app.fcgi().is_none())).await?
+        let answer = Reused::beside(|| send_body(client, plan, link, framing, app.fcgi().is_none())).await?;
+        // An early answer ends the upload before there is a complete copy.
+        plan.copying = None;
+        answer
     };
     let mut part = match came {
         Ok(part) if part.is_empty() => return Ok(Asked::Nothing(Fault::closed())),
