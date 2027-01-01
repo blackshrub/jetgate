@@ -790,7 +790,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - [Built-in error pages](docs/errors.md#default-responses) now use the wildcard in `Accept-Language`. A browser that sends
   `en;q=0, *` receives the German page.
 - [Compression](docs/compression.md#content-types) now respects `Cache-Control: no-transform` and content digests set by a
-  `header` line on files and application responses.
+  `header` line on files and application responses. A `map` can use the status or file type. An application header also counts on cache hits.
+  A `304` response uses the same policy and `ETag` as the full response.
 - [Included files](docs/applications.md#includes) now read their own file name and query even when the page inserts them directly.
   An included application response can read variables the page set before including it.
   A page that waits for a part now sees the variables its replacement block sets. jetgate reports an error if the same command asks

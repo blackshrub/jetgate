@@ -1862,16 +1862,32 @@ fn is_for_one(how: &[u8]) -> bool {
     words.into_iter().any(|word| [&b"private"[..], b"no-store", b"no-cache"].iter().any(|own| word.eq_ignore_ascii_case(own)))
 }
 
-/// Adds the lines that the configuration asks for to the head of an answer. Our own answers also say when they were made.
-fn add_lines(known: &mut Known, status: u16, is_own: bool, head: &mut Vec<u8>) {
+/// Prepare the fields that a rule can read, in the order in which the visitor will see them.
+fn visible_lines<'a>(
+    known: &mut Known,
+    status: u16,
+    lines: impl Iterator<Item = http::Field<'a>>,
+    generated: impl FnOnce(bool, &mut Vec<u8>),
+) {
+    let dropped = &known.setup.ready(known.area).dropped;
+    known.status = known.page_status.unwrap_or(status);
+    let good = is_good(known.status);
+    let mut fields = mem::take(&mut known.answer_lines);
+    fields.clear();
+    for (name, value) in lines.filter(|(name, value)| !dropped.takes(name, value, good)) {
+        write_field(name, value, &mut fields);
+    }
+    generated(good, &mut fields);
+    site_lines(known, good, false, false, &mut fields);
+    known.answer_lines = fields;
+}
+
+/// Include the fixed headers when a rule reads the response. Advertise HTTP/3 only when sending it.
+pub(crate) fn site_lines(known: &Known, good: bool, is_own: bool, sending: bool, head: &mut Vec<u8>) {
     let setup = known.setup;
     let ready = setup.ready(known.area);
-    let is_good = is_good(status);
-    known.status = status;
-    // Before the answer leaves, so that the next guess finds this one counted.
-    known.begin_answer();
     // Another application has led here with headers of its own. They stand unless this answer or a line of the site says the same.
-    if let Some(led_with) = known.led_with.as_ref().filter(|_| is_good) {
+    if let Some(led_with) = known.led_with.as_ref().filter(|_| good) {
         let dropped = if is_own { &ready.dropped_for_own } else { &ready.dropped };
         for name in WITH_A_FILE {
             if http::values(head, name).next().is_none() {
@@ -1889,27 +1905,53 @@ fn add_lines(known: &mut Known, status: u16, is_own: bool, head: &mut Vec<u8>) {
         mark_private(known, head);
     }
     head.extend_from_slice(&known.cookies);
+    head.extend_from_slice(&ready.every);
+    if sending && !known.is_beside {
+        offer_quic(known, head);
+    }
+    if good {
+        head.extend_from_slice(&ready.good);
+        if let Some(expires) = known.area.settings.expires {
+            known.setup.write_expires(expires, head);
+        }
+    }
+}
+
+/// Adds the lines that the configuration asks for to the head of an answer. Our own answers also say when they were made.
+fn add_lines(known: &mut Known, status: u16, is_own: bool, head: &mut Vec<u8>) {
+    let setup = known.setup;
+    let ready = setup.ready(known.area);
+    let is_good = is_good(status);
+    // Use the same fields to write Cache-Control as to decide whether to compress.
+    // Otherwise a new length or coding can reverse the decision on the way out.
+    // A 304 describes the same representation as the corresponding 200.
+    let original_status = known.status;
+    // A part has its own length and Content-Range. It is never compressed here.
+    let same = status != 206 && (original_status == status || original_status == 200 && status == 304);
+    let mut original = (ready.policy_reads_answer && same && !known.answer_lines.is_empty()).then(|| mem::take(&mut known.answer_lines));
+    known.status = status;
+    // Before the answer leaves, so that the next guess finds this one counted.
+    known.begin_answer();
     let keep_lines = |known: &mut Known, head: &[u8]| {
         let start = head.iter().position(|&c| c == b'\n').map_or(0, |end| end + 1);
         known.answer_lines = head[start..].to_vec();
     };
-    head.extend_from_slice(&ready.every);
-    if !known.is_beside {
-        offer_quic(known, head);
-    }
-    if is_good {
-        head.extend_from_slice(&ready.good);
-        if let Some(expires) = known.area.settings.expires {
-            setup.write_expires(expires, head);
-        }
-    }
+    site_lines(known, is_good, is_own, true, head);
     // A variable such as {answer.content-type} sees the fixed headers the visitor gets.
     if ready.wants_answer {
         keep_lines(known, head);
     }
     for (name, value, is_for_all) in &ready.filled {
         if is_good || *is_for_all {
-            known.header_line(name, value, head);
+            if let Some(lines) = original.as_mut().filter(|_| name.eq_ignore_ascii_case("cache-control")) {
+                mem::swap(lines, &mut known.answer_lines);
+                known.status = original_status;
+                known.header_line(name, value, head);
+                known.status = status;
+                mem::swap(lines, &mut known.answer_lines);
+            } else {
+                known.header_line(name, value, head);
+            }
         }
     }
     if ready.wants_answer || known.is_beside {
@@ -2715,7 +2757,24 @@ impl Shape {
             (status, range) = files::wanted(known, &offer)?;
         }
         let (is_known, mut head) = (status == 304 && r.status == 200, Text::new());
-        // A part can only be one of the text as it is.
+        let converted = changes.as_ref().is_some_and(|changes| changes.is_converted());
+        let advertise = || has_parts && changes.is_none() && r.header(b"accept-ranges").is_none() && !ready.dropped.has(b"accept-ranges");
+        let offers = ready.policy_reads_answer && status != 206 && ready.smaller.as_ref().is_some_and(|smaller| smaller.fits(r.status, r));
+        if offers || is_known && ready.policy_reads_answer {
+            let settings = &known.area.settings;
+            visible_lines(known, r.status, r.headers.iter().copied(), |good, lines| {
+                tell_charset(settings, converted, lines);
+                if r.status == 200 && advertise() {
+                    lines.extend_from_slice(b"accept-ranges: bytes\r\n");
+                }
+                if let Some(age) = self.age.filter(|_| !ready.dropped.has(b"age")) {
+                    http::write_count(b"age", age, lines);
+                }
+                if offers {
+                    tell_forms(ready, good, false, r, lines);
+                }
+            });
+        }
         let forms = codings_for(known, r.status, r, !self.is_kept || ready.keeps_personal);
         let codings = forms.filter(|_| status != 206 && !is_known).unwrap_or(Codings::NONE);
         let is_smaller = !codings.is_empty();
@@ -2729,7 +2788,7 @@ impl Shape {
         let shown = known.page_status.unwrap_or(status);
         r.write(dropped, is_good(shown), &mut head);
         cookies::change(known, &mut head);
-        tell_charset(&known.area.settings, changes.as_ref().is_some_and(|changes| changes.is_converted()), &mut head);
+        tell_charset(&known.area.settings, converted, &mut head);
         match status {
             // Whoever gets one knows that there is no body, and no length may be there.
             204 => without(&mut head, b"content-length"),
@@ -2738,12 +2797,7 @@ impl Shape {
                 let (Range { start, end }, last) = (&range, range.end - 1);
                 let _ = write!(head, "content-length: {}\r\ncontent-range: bytes {start}-{last}/{length}\r\n", end - start);
             }
-            200 if has_parts
-                && !is_smaller
-                && changes.is_none()
-                && r.header(b"accept-ranges").is_none()
-                && !ready.dropped.has(b"accept-ranges") =>
-            {
+            200 if !is_smaller && advertise() => {
                 head.extend_from_slice(b"accept-ranges: bytes\r\n");
             }
             _ => {}

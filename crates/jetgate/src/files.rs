@@ -543,6 +543,43 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
     let lying = if settings.compress.ready_made && !is_changed { &entry.lying[..] } else { &[] };
     let own = ready.smaller.as_ref().filter(|own| own.fits_file(kind, plain.length));
     let offered = lying.iter().fold(own.map_or(Codings::NONE, |own| own.offered), |all, (coding, _)| all.with(*coding));
+    let describe = |known: &Known, file: &File, status: u16, made: bool, head: &mut Vec<u8>| {
+        let led_with = known.led_with.as_deref().filter(|_| is_good(status)).unwrap_or_default();
+        let is_free = |name: &[u8]| values(led_with, name).next().is_none();
+        if status != 304 && is_free(b"content-type") {
+            route::write_kind(known, status, "", head);
+        }
+        if known.page_status.is_none() && !is_changed {
+            let keep = |name: &[u8], value: &[u8]| is_free(name) && !ready.dropped_for_own.takes(name, value, true);
+            if keep(b"last-modified", file.date.as_bytes()) {
+                write_field(b"last-modified", file.date.as_bytes(), head);
+            }
+            let etag = file.etag.as_bytes();
+            let marked = if status == 304 { Some(tags::held(known, etag, made)) } else { if made { tags::marked(etag) } else { None } };
+            let tag = marked.as_deref().unwrap_or(etag);
+            if keep(b"etag", tag) {
+                write_field(b"etag", tag, head);
+            }
+            if !made && keep(b"accept-ranges", b"bytes") {
+                head.extend_from_slice(b"accept-ranges: bytes\r\n");
+            }
+        }
+        if !offered.is_empty() && !ready.tells_vary[usize::from(is_good(status))] {
+            head.extend_from_slice(b"vary: accept-encoding\r\n");
+        }
+    };
+    // A header can choose the original file by its type, date or size, even if a compressed copy is ready.
+    // A 304 leaves out the type and length even when compression is off.
+    if ready.policy_reads_answer && (!offered.is_empty() || !known.is_plain()) {
+        known.status = known.page_status.unwrap_or(200);
+        let mut lines = Vec::new();
+        describe(known, plain, known.status, false, &mut lines);
+        if !is_changed {
+            write_count(b"content-length", plain.length, &mut lines);
+        }
+        crate::exchange::site_lines(known, is_good(known.status), true, false, &mut lines);
+        known.answer_lines = lines;
+    }
     let codings = if offered.is_empty() || smaller::keep_body(known, 200) {
         Codings::NONE
     } else {
@@ -580,12 +617,8 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
     }
 
     write_status(status, head);
-    let led_with = known.led_with.as_deref().filter(|_| is_good(status)).unwrap_or_default();
-    let is_free = |name: &[u8]| values(led_with, name).next().is_none();
+    describe(known, file, status, own.is_some(), head);
     if status != 304 {
-        if is_free(b"content-type") {
-            route::write_kind(known, status, "", head);
-        }
         if let Some(length) = length {
             write_count(b"content-length", length, head);
         }
@@ -595,24 +628,6 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
     }
     if status == 206 {
         let _ = write!(head, "content-range: bytes {}-{}/{}\r\n", all.start, all.end - 1, file.length);
-    }
-    if known.page_status.is_none() && !is_changed {
-        let keep = |name: &[u8], value: &[u8]| is_free(name) && !ready.dropped_for_own.takes(name, value, true);
-        if keep(b"last-modified", file.date.as_bytes()) {
-            write_field(b"last-modified", file.date.as_bytes(), head);
-        }
-        let etag = file.etag.as_bytes();
-        let marked = if status == 304 { Some(tags::held(known, etag, own.is_some())) } else { own.and_then(|_| tags::marked(etag)) };
-        let tag = marked.as_deref().unwrap_or(etag);
-        if keep(b"etag", tag) {
-            write_field(b"etag", tag, head);
-        }
-        if own.is_none() && keep(b"accept-ranges", b"bytes") {
-            head.extend_from_slice(b"accept-ranges: bytes\r\n");
-        }
-    }
-    if !offered.is_empty() && !ready.tells_vary[usize::from(is_good(status))] {
-        head.extend_from_slice(b"vary: accept-encoding\r\n");
     }
     Ok(Choice { status, what, range: all, changes })
 }

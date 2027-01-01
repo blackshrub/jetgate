@@ -597,6 +597,126 @@ fn configured_headers_can_keep_the_original_bytes() {
 }
 
 #[test]
+fn a_map_can_keep_a_file_or_a_cached_answer_as_it_is() {
+    let text = page(5000);
+    let origin = application(text.clone());
+    for (source, pattern, file, miss, hit) in [
+        ("status", "200", true, true, true),
+        ("answer.content-type", "~*^text/html", true, true, true),
+        ("answer.last-modified", "~.+", true, false, false),
+        ("answer.x-style", "hold", true, true, true),
+        ("answer.date", "~.+", true, false, false),
+        ("answer.age", "~^[0-9]+$", false, false, true),
+        ("answer.vary", "~*^accept-encoding", true, true, true),
+        ("answer.content-length", "5000", true, true, true),
+        ("answer.content-encoding", "gzip", false, false, false),
+    ] {
+        let settings = format!(
+            "map {{policy}} from {{{source}}} {{\n{pattern} no-transform\nelse public\n}}\n\
+             example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles www\nheader X-Style hold ok\nheader +Vary Origin\nheader Cache-Control {{policy}}\nheader X-Status {{status}}\n\
+             /app/* {{\napp {}\ncache 5m\n}}\n}}",
+            origin.address
+        );
+        let server = Server::with(&settings, &[("www/test.html", &*text)]);
+        for (path, keep) in [("/test.html", file), ("/app/one", miss), ("/app/one", hit)] {
+            let first = get(&server, path, "Accept-Encoding: gzip\r\n");
+            assert_eq!(first.text, text.as_bytes());
+            let second = head(&server, path, "Accept-Encoding: gzip\r\n");
+            let confirmed = get(&server, path, "Accept-Encoding: gzip\r\nIf-None-Match: *\r\n");
+            assert_eq!(confirmed.status, 304, "{source} {path}");
+            assert_eq!(confirmed.field("x-status"), "304");
+            for key in ["cache-control", "etag"] {
+                assert!(!second.field(key).is_empty());
+                assert_eq!(confirmed.field(key), second.field(key), "{source} {path}\n{}", confirmed.head);
+            }
+            for (seen, plain) in [(first, keep), (second, if path == "/test.html" { file } else { hit })] {
+                assert_eq!(seen.field("cache-control"), if plain { "no-transform" } else { "public" }, "{source}\n{}", seen.head);
+                assert_eq!(seen.coding, if plain { "" } else { "gzip" }, "{source}\n{}", seen.head);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_small_file_and_a_cached_page_keep_their_policy_on_a_304() {
+    let text = page(32);
+    let origin = application(text.clone());
+    let config = format!(
+        "map {{policy}} from {{answer.content-length}} {{\n32 no-transform\nelse public\n}}\n\
+         example.org {{\nlisten 127.0.0.1:0\nrules off\ncompress off\nfiles www\nheader Cache-Control {{policy}}\n\
+         /app/* {{\napp {}\ncache 1m\n}}\n}}",
+        origin.address
+    );
+    let server = Server::with(&config, &[("www/test.html", &*text)]);
+    for path in ["/test.html", "/app/one"] {
+        let first = get(&server, path, "");
+        let next = get(&server, path, &format!("If-None-Match: {}\r\n", first.field("etag")));
+        assert_eq!(first.status, 200);
+        assert_eq!(next.status, 304);
+        assert_eq!(first.field("cache-control"), "no-transform");
+        assert_eq!(next.field("cache-control"), "no-transform", "{path}\n{}", next.head);
+    }
+}
+
+#[test]
+fn a_policy_can_use_the_charset_and_range_that_jetgate_supplies() {
+    let text = page(5000);
+    let origin = Origin::new(move |_, _, stream| {
+        let _ = stream
+            .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{text}", text.len()).as_bytes());
+    });
+    for (field, pattern) in [("content-type", "~*charset=utf-8"), ("accept-ranges", "bytes"), ("content-range", "~.+")] {
+        let site = format!(
+            "map {{policy}} from {{answer.{field}}} {{\n{pattern} no-transform\nelse public\n}}\n\
+             example.org {{\nlisten 127.0.0.1:0\nrules off\ncharset utf-8\nheader Cache-Control {{policy}}\n\
+             app {}\ncache 5m\nheader X-Cache {{cache}}\n}}",
+            origin.address
+        );
+        let server = Server::begin(&site, &[], false);
+        for cache in ["MISS", "HIT"] {
+            let seen = get(&server, "/page", "Accept-Encoding: gzip\r\n");
+            assert_eq!(seen.field("x-cache"), cache);
+            let keep = field != "content-range";
+            assert_eq!(seen.field("cache-control"), if keep { "no-transform" } else { "public" }, "{field}\n{}", seen.head);
+            assert_eq!(seen.coding, if keep { "" } else { "gzip" }, "{field}\n{}", seen.head);
+        }
+        if field == "content-range" {
+            let part = get(&server, "/page", "Range: bytes=10-99\r\nAccept-Encoding: gzip\r\n");
+            assert_eq!(part.status, 206);
+            assert_eq!(part.field("content-range"), "bytes 10-99/5000");
+            assert_eq!(part.field("cache-control"), "no-transform", "{}", part.head);
+        }
+    }
+}
+
+#[test]
+fn a_header_from_the_application_can_keep_the_original_bytes_on_hits_too() {
+    let text = page(5000);
+    let body = text.clone();
+    let origin = Origin::new(move |head, _, stream| {
+        let policy = if target(head) == "/a" { "no-transform" } else { "public" };
+        reply(stream, 200, &format!("{HTML}X-Policy: {policy}\r\n"), body.as_bytes());
+    });
+    for (line, kept) in [
+        ("header Cache-Control {answer.x-policy}", true),
+        ("header Cache-Control {answer.x-policy}\nhide X-Policy", false),
+        ("header Cache-Control {app.header.x-policy}\nhide X-Policy", true),
+    ] {
+        let server = before(&origin, &format!("cache 1m\nheader X-Cache {{cache}}\n{line}"), true);
+        for path in ["/a", "/b"] {
+            for state in ["MISS", "HIT"] {
+                let seen = get(&server, path, "Accept-Encoding: gzip\r\n");
+                assert_eq!(seen.field("x-cache"), state);
+                let plain = kept && path == "/a";
+                assert_eq!(seen.field("cache-control") == "no-transform", plain, "{line}\n{}", seen.head);
+                assert_eq!(seen.coding, if plain { "" } else { "gzip" }, "{line}\n{}", seen.head);
+                assert_eq!(seen.text, text.as_bytes());
+            }
+        }
+    }
+}
+
+#[test]
 fn a_header_for_successful_responses_only_leaves_errors_alone() {
     let text = page(5000);
     let body = text.clone();

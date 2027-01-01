@@ -94,6 +94,18 @@ The following responses are sent unchanged:
   This also applies to fields set by a `header` line. For example, `header Cache-Control no-transform` keeps the original bytes of
   a file even when a precompressed copy is available. With `header Cache-Control no-transform ok`, an application's `404`
   response can still be compressed because the header does not apply to it.
+
+  A value from the application also counts on cache hits. For example, `header Cache-Control {answer.x-policy}`
+  keeps the original bytes when the visible `X-Policy` says `no-transform`. To use that field even when you hide
+  it from the client, write `header Cache-Control {app.header.x-policy}`. A `map` can also use fixed headers you set
+  on the site, the status, the file's type or modification date, or the age of a cached response.
+  When jetgate adds `Vary: accept-encoding` and the site adds `Vary: Origin`, `{answer.vary}` reads them in that order.
+  For `Cache-Control`, `{answer.content-length}`, `{answer.content-encoding}` and `{answer.accept-ranges}` refer
+  to the response before compression. The content type includes any charset that jetgate adds. On a `206` response,
+  `{answer.content-range}` and `{answer.content-length}` describe the requested part.
+  When the response can vary by encoding, `Vary: Accept-Encoding` is available to the same rule on a file, a response
+  from the application and a cache hit. When jetgate confirms that the response has not changed, it uses
+  the same status and fields for this rule as for a full response. Other headers still see `{status}` as `304`.
 - event streams (`text/event-stream`, including `text/event-stream; charset=utf-8`). Other text types with a longer name, such as
   `text/event-stream-log`, can be compressed.
 - responses that compression would make longer

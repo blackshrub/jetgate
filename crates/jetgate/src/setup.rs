@@ -186,6 +186,8 @@ pub struct Lines {
     pub wants_reply: bool,
     /// The rules read the answers of an application.
     pub reads_answers: bool,
+    /// A Cache-Control line needs the visible headers before choosing a representation.
+    pub policy_reads_answer: bool,
     /// What is dropped from an answer if the visitor has it already.
     pub dropped_if_known: Dropped,
     /// The number of the store for the answers of the application, and how they are kept there.
@@ -411,6 +413,9 @@ impl Lines {
         let has_records = settings.rule_log.is_some() || audit.is_some_and(|audit| audit.file.is_some() || audit.folder.is_some());
         ready.wants_answer = has_records && audit.is_some_and(|audit| audit.is_possible)
             || later.iter().any(|value| matches!(value, Value::Answer(_) | Value::Map(_)));
+        ready.policy_reads_answer = ready.filled.iter().any(|(name, value, _)| {
+            name.eq_ignore_ascii_case("cache-control") && value.values().any(|word| matches!(word, Value::Answer(_) | Value::Map(_)))
+        });
         // A page for everybody is asked for as it is, and gets smaller here. The rules would have to unpack an answer that is
         // compressed, and nothing can be replaced or filled in.
         ready.reads_answers = settings.rules.is_some_and(|rules| firewalls[rules].firewall.program.settings.response_body);

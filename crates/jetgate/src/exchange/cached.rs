@@ -393,6 +393,23 @@ fn usual(known: &mut Known, page: &Stored, made: Option<&Made>, age: u64) -> (Te
         Some((whose, fits)) if *whose == block => *fits,
         _ => fits(smaller),
     });
+    if ready.wants_reply {
+        known.reply.lines = page.head().to_vec();
+    }
+    let advertise = || http::values(page.head(), b"accept-ranges").next().is_none() && !ready.dropped.has(b"accept-ranges");
+    if ready.policy_reads_answer && smaller.is_some() {
+        let settings = &known.area.settings;
+        super::visible_lines(known, 200, http::lines(page.head()), |good, lines| {
+            super::tell_charset(settings, false, lines);
+            tell_forms(ready, good, false, page.head(), lines);
+            if advertise() {
+                lines.extend_from_slice(b"accept-ranges: bytes\r\n");
+            }
+            if !ready.dropped.has(b"age") {
+                http::write_count(b"age", age, lines);
+            }
+        });
+    }
     let codings = smaller.map_or(Codings::NONE, |smaller| smaller.wanted(known, 200));
     let is_smaller = !codings.is_empty();
     let start = || {
@@ -405,7 +422,7 @@ fn usual(known: &mut Known, page: &Stored, made: Option<&Made>, age: u64) -> (Te
         if smaller.is_some() {
             tell_forms(ready, true, is_smaller, page.head(), &mut head);
         }
-        if !is_smaller && http::values(page.head(), b"accept-ranges").next().is_none() && !ready.dropped.has(b"accept-ranges") {
+        if !is_smaller && advertise() {
             head.extend_from_slice(b"accept-ranges: bytes\r\n");
         }
         head
@@ -418,9 +435,6 @@ fn usual(known: &mut Known, page: &Stored, made: Option<&Made>, age: u64) -> (Te
     }
     if !ready.dropped.has(b"age") {
         http::write_count(b"age", age, &mut head);
-    }
-    if ready.wants_reply {
-        known.reply.lines = page.head().to_vec();
     }
     super::add_lines(known, 200, false, &mut head);
     if known.is_head()
