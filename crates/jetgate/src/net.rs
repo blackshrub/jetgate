@@ -727,6 +727,8 @@ mod tests {
             fs::{lchown, symlink},
             net::UnixListener,
         },
+        thread,
+        time::Duration,
     };
 
     #[test]
@@ -749,7 +751,9 @@ mod tests {
         // What a server has left behind goes, and a new one takes its place.
         drop(sockets);
         assert!(path.exists());
-        drop(listeners_at(&path, 1).unwrap());
+        // A process that a test beside this one starts holds the sockets for a moment too.
+        let again = (0..500).find_map(|_| listeners_at(&path, 1).map_err(|_| thread::sleep(Duration::from_millis(10))).ok());
+        drop(again.expect("the place of a socket that nobody holds"));
         remove_socket(&path);
         assert!(!path.exists());
         let far = folder.join("x".repeat(108));
@@ -783,10 +787,15 @@ mod tests {
     #[test]
     fn datagrams_go_where_their_connection_is_and_new_clients_everywhere() {
         const WORKERS: usize = 96;
-        let free = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let address = free.local_addr().unwrap();
-        drop(free);
-        let sockets = datagrams(address, WORKERS, false).unwrap();
+        // A test beside this one can take a port between the moment when it is free again and the first socket here.
+        let on_a_free_port = |_| {
+            let address = UdpSocket::bind("127.0.0.1:0").and_then(|free| free.local_addr()).unwrap();
+            match datagrams(address, WORKERS, false) {
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => None,
+                sockets => Some((address, sockets.unwrap())),
+            }
+        };
+        let (address, sockets) = (0..20).find_map(on_a_free_port).expect("a free port");
         let sockets: Vec<UdpSocket> = sockets.into_iter().map(UdpSocket::from).collect();
         sockets.iter().for_each(|socket| socket.set_nonblocking(true).unwrap());
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
