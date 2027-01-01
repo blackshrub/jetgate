@@ -215,6 +215,25 @@ mod tests {
     }
 
     #[test]
+    fn workers_schedule_file_cleanup_even_without_a_log() {
+        use crate::runtime::tests::{in_both, task_count};
+
+        fn visit() -> usize {
+            let folder = folder("idle-files");
+            fs::write(folder.join("index.html"), "Welcome").unwrap();
+            let text = format!("log off\nrules off\nhttp://example.org {{\nfiles {}/\n}}\n", folder.display());
+            let before = task_count();
+            let answer = tried_in(&folder, "jetgate.conf", &text, "192.0.2.1", "GET http://example.org/index.html");
+            assert_eq!(answer.result, "200, a file");
+            task_count() - before
+        }
+
+        runtime::stand_in().unwrap();
+        assert_eq!(visit(), 0);
+        assert_eq!(in_both(|| async { visit() }), [1, 1]);
+    }
+
+    #[test]
     fn an_address_is_refused_or_let_in() {
         let site = "app http://127.0.0.1:3000\nlimit 10/s per client burst 5\n/admin/* {\nallow 192.0.2.7\ndeny all\n}";
         let refused = tried("address", site, "203.0.113.9", "GET http://example.org:8080/admin/x");

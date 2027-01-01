@@ -1085,7 +1085,11 @@ impl Setup {
     }
 
     /// What lies at a place in the file system. Nothing stands against links unless there is a rule.
-    pub fn look(&self, path: &[u8], rule: Option<Rule>, is_drive: bool) -> Rc<Entry> {
+    pub fn look(self: &Rc<Self>, path: &[u8], rule: Option<Rule>, is_drive: bool) -> Rc<Entry> {
+        // A file needs closing even without an access log. A request tried by the command line has no worker to do it.
+        if !self.is_tidied.get() && here().ring() >= 0 {
+            self.tidy();
+        }
         self.files.look(path, rule, is_drive, &self.live.shelf)
     }
 

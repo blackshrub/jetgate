@@ -347,6 +347,9 @@ A `log` line writes one line for each request to a file. It is valid above the s
 have the combined format that Apache and nginx use as well, so existing evaluation programs continue to work.
 In one entry, `{time}`, `{time.iso}` and `{time.unix}` all refer to the same moment, even when a field occurs twice.
 
+Use `log off` to disable the access log. On sites that serve static files, each worker can keep recently requested files
+open for reuse. Even with logging off, it releases idle files after about a minute. Downloads in progress can finish.
+
 ```jetgate
 log-format json '\{"time":"{time.iso}","client":"{client}","host":"{host}","request":"{method} {path}","status":{status},"bytes":{sent.body},"seconds":{seconds}}'
 

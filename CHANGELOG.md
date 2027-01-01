@@ -549,6 +549,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Reliability and HTTP
 
+- Workers now release idle static files after about a minute even with [access logging](docs/running.md#access-log) off.
+  Previously, files could stay open until the worker handled other requests or stopped.
 - Sending a [copy of an upload](docs/copy.md) no longer makes the first application wait for the whole body with
   `buffer requests off`. The second application still gets the complete upload.
 - A [response speed](docs/applications.md#limiting-the-speed-of-a-response) such as `speed 5B` now allows five bytes per second.
