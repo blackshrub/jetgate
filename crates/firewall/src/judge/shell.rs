@@ -102,6 +102,8 @@ type Names = fn(&[u8]) -> Option<Use>;
 
 struct Reader<'a> {
     s: &'a [u8],
+    /// Where its first sign stands that is no blank.
+    first: usize,
     names: Names,
     /// Only what is certainly no part of a sentence or a list counts.
     is_strict: bool,
@@ -122,6 +124,10 @@ struct Reader<'a> {
     piped: bool,
     /// It is a command whose result becomes a part of the line.
     within: bool,
+}
+
+fn first_sign(s: &[u8]) -> usize {
+    s.iter().position(|c| !c.is_ascii_whitespace()).unwrap_or(s.len())
 }
 
 /// Whether `s` is the name of a file with its folders and nothing else. Only one in a folder of programs is a command, or one that is a script.
@@ -402,6 +408,7 @@ pub fn is_command_line(s: &[u8]) -> bool {
     // The rest has to be a line of commands as well.
     let mut r = Reader {
         s: line,
+        first: first_sign(line),
         names: names::of_unix,
         is_strict: false,
         at: 0,
@@ -764,6 +771,7 @@ fn in_any_place(s: &[u8], names: Names, is_strict: bool) -> bool {
 fn reads(s: &[u8], names: Names, ours: bool, is_strict: bool) -> bool {
     let mut r = Reader {
         s,
+        first: first_sign(s),
         names,
         is_strict,
         at: 0,
@@ -922,7 +930,7 @@ impl Reader<'_> {
 
     /// Reads one command. Returns whether there was any.
     fn command(&mut self, open: &mut Vec<Block>, ours: bool, end: Option<u8>) -> Read<bool> {
-        let is_behind = !self.s[..self.at.min(self.s.len())].trim_ascii().is_empty();
+        let is_behind = self.at > self.first;
         let mut words: Vec<Word> = Vec::new();
         let mut is_there = false;
         let before = self.assigned.len();
@@ -1248,6 +1256,7 @@ impl Reader<'_> {
         let assigned = std::mem::take(&mut self.assigned);
         let mut r = Reader {
             s: &inside,
+            first: first_sign(&inside),
             names: self.names,
             is_strict: self.is_strict,
             at: 0,
@@ -1276,11 +1285,12 @@ impl Reader<'_> {
         match self.peek() {
             Some(b'(') => {
                 if self.follows(b"((") {
-                    let start = self.at;
+                    let (start, depth) = (self.at, self.depth);
                     self.at += 2;
                     match self.arithmetic(b"))") {
                         // $( (a) ) with nothing between the brackets
                         Err(Stop::Broken) => {
+                            self.depth = depth;
                             self.again = self.again.checked_sub(self.at.saturating_sub(start) + 1).ok_or(Stop::Unclear)?;
                             self.at = start;
                         }
@@ -1412,6 +1422,10 @@ impl Reader<'_> {
             }
         }
         // What stands behind it may have commands of its own.
+        self.depth += 1;
+        if self.depth > DEEPEST {
+            return Err(Stop::Unclear);
+        }
         let mut braces = 1;
         let mut inside = Word::default();
         while braces > 0 {
@@ -1437,6 +1451,7 @@ impl Reader<'_> {
                 _ => self.at += 1,
             }
         }
+        self.depth -= 1;
         w.hidden = true;
         Ok(name == b"IFS")
     }

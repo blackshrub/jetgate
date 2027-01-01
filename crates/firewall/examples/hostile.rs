@@ -105,6 +105,15 @@ const TEXTS: &[&str] = &[
     "__proto__",
     ".constructor",
     "aA1! ",
+    "\n+\n",
+    "n\\",
+    "<%=",
+    "=<svg",
+    "${a#",
+    "<iframe src=",
+    ";grant select",
+    ";copy ",
+    "&b=forward:",
 ];
 
 fn request(f: &Firewall, w: &mut Worker, t: &mut Inspection, target: &[u8], header: &[u8], kind: &[u8], body: &[u8]) {
@@ -184,6 +193,9 @@ fn main() {
         });
     }
     let plain = |kind: &str, body: Vec<u8>| [b"/".to_vec(), Vec::new(), kind.as_bytes().to_vec(), body];
+    measure("dots and signs behind one slash".into(), &|n| {
+        plain("application/x-www-form-urlencoded", [b"a=/".to_vec(), encode(&fill(b"..\x07", n))].concat())
+    });
     measure("many fields".into(), &|n| plain("application/x-www-form-urlencoded", fill(b"a=1&", n)));
     measure("many different fields".into(), &|n| {
         plain("application/x-www-form-urlencoded", (0..n / 10).flat_map(|i| format!("a{i}={i}&").into_bytes()).collect())

@@ -256,10 +256,12 @@ fn leads_somewhere(s: &[u8], with_programs: bool) -> bool {
             }
             if slashes < 2 {
                 // http:127.0.0.1 and http:/127.0.0.1 are read as addresses too.
-                let server = authority(address).server;
-                let is_loose = ["http", "https", "ftp"].iter().any(|word| scheme.eq_ignore_ascii_case(word.as_bytes()))
-                    && server.first().is_some_and(|c| c.is_ascii_digit() || *c == b'[');
-                return is_loose && (host(server) != Host::Outside || is_disguised(server))
+                let is_loose = || {
+                    let server = authority(address).server;
+                    server.first().is_some_and(|c| c.is_ascii_digit() || *c == b'[')
+                        && (host(server) != Host::Outside || is_disguised(server))
+                };
+                return ["http", "https", "ftp"].iter().any(|word| scheme.eq_ignore_ascii_case(word.as_bytes())) && is_loose()
                     || scheme.eq_ignore_ascii_case(b"netdoc") && slashes == 1;
             }
             // The program that opens the text finds another one there: the whole text is the address.

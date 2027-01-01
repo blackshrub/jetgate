@@ -111,14 +111,19 @@ fn takes_fields(s: &[u8]) -> bool {
 fn binds(s: &[u8]) -> bool {
     let Some(tag) = memchr(b'<', s) else { return false };
     effort::tries(memchr_iter(b'=', &s[tag..]).map(|at| tag + at)).any(|at| {
+        // A name ends where the value before it does, so nobody has to look further back.
         let name = &s[..at];
-        let name = &name[name.iter().rposition(|c| c.is_ascii_whitespace() || *c == b'/').map_or(0, |n| n + 1)..];
+        let name = &name[name.iter().rposition(|c| c.is_ascii_whitespace() || b"/='\"<>".contains(c)).map_or(0, |n| n + 1)..];
         let is_bound = [&b"ng-"[..], b"data-ng-", b"x-", b"v-", b"hx-on", b"@"]
             .iter()
             .any(|front| name.len() > front.len() && name[..front.len()].eq_ignore_ascii_case(front));
+        if !is_bound {
+            return false;
+        }
         let value = &s[at + 1..];
         let value = &value[..value.iter().position(|c| c.is_ascii_whitespace() || *c == b'>').unwrap_or(value.len())];
-        is_bound && !matches!(value.first(), Some(b'"' | b'\'')) && code::runs(&with_signs(value), Kind::Page)
+        effort::spend(value.len());
+        !matches!(value.first(), Some(b'"' | b'\'')) && code::runs(&with_signs(value), Kind::Page)
     })
 }
 
@@ -380,6 +385,7 @@ fn is_active(rest: &[u8], inside: &[u8], is_whole: bool, has_data: bool) -> bool
 /// A video or a map as every editor puts it into a text: an address on another server with a path, in quotes, and a size or the right to fill the
 /// screen. That page has no way into this one.
 fn is_embedded(inside: &[u8]) -> bool {
+    effort::spend(8 * inside.len());
     let address = |quote: u8| -> Option<&[u8]> {
         let at = memmem::find(&inside.to_ascii_lowercase(), &[b" src=", &[quote][..]].concat())? + 6;
         inside[at..].split(|c| *c == quote).next()

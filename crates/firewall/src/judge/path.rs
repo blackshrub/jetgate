@@ -250,7 +250,7 @@ fn leads_out(read: &Read) -> bool {
             continue;
         }
         let (mut steps, mut is_strange, mut is_loose) = (0, false, false);
-        loop {
+        let over = loop {
             let (from, mut dots) = (at, 0);
             let mut end = at;
             while is_dot(end) || dots > 0 && is_filler(end) && s[end] != b'%' {
@@ -267,17 +267,16 @@ fn leads_out(read: &Read) -> bool {
                 end += 1;
             }
             if dots < 2 || slash == end {
-                break;
+                break slash;
             }
             is_loose |= dots > 3;
             is_strange |= signs < slash || dots < signs - from || read.is_strange[from..end].contains(&true);
             steps += 1;
             at = end;
-        }
+        };
+        // No slash ends these dots, so none ends what begins between them either.
         if steps == 0 {
-            while is_dot(at) {
-                at += 1;
-            }
+            at = over;
             continue;
         }
         if steps > 1 && is_strange && !is_loose || (is_strange || is_loose) && is_place(&s[at..], false) {

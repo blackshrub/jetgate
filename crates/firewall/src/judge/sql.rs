@@ -793,6 +793,14 @@ impl<'a> Reader<'a> {
         at.is_some()
     }
 
+    /// Whether one of these words stands in what is left of the statement.
+    fn says(&self, words: &[&str]) -> bool {
+        let rest = &self.s[self.at..];
+        let rest = &rest[..memchr::memchr(b';', rest).unwrap_or(rest.len())];
+        effort::spend(4 * rest.len());
+        words.iter().any(|word| rest.windows(word.len()).any(|w| w.eq_ignore_ascii_case(word.as_bytes())))
+    }
+
     fn deeper(&mut self) -> Read<()> {
         self.depth += 1;
         if self.depth > DEEPEST { Err(Stop::Runs) } else { Ok(()) }
@@ -1443,7 +1451,7 @@ impl<'a> Reader<'a> {
                 ];
                 match first.to_ascii_uppercase().as_slice() {
                     b"DROP" | b"CREATE" | b"ALTER" | b"TRUNCATE" => among(w, &what),
-                    b"RENAME" => among(w, &["TABLE", "USER"]) && self.s[self.at..].windows(4).any(|w| w.eq_ignore_ascii_case(b" to ")),
+                    b"RENAME" => among(w, &["TABLE", "USER"]) && self.says(&[" to "]),
                     b"INSERT" | b"REPLACE" | b"MERGE" => is(w, "INTO"),
                     b"DELETE" => is(w, "FROM"),
                     b"UPDATE" => {
@@ -1475,9 +1483,7 @@ impl<'a> Reader<'a> {
                         !matches!(first.first(), Some(b'u' | b'U')) || matches!(self.next, End | Sign(b";"))
                     }
                     b"LOAD" => among(w, &["DATA", "XML", "EXTENSION"]),
-                    b"GRANT" | b"REVOKE" => [&b" to "[..], b" from ", b" on "]
-                        .iter()
-                        .any(|word| self.s[self.at..].windows(word.len()).any(|w| w.eq_ignore_ascii_case(word))),
+                    b"GRANT" | b"REVOKE" => self.says(&[" to ", " from ", " on "]),
                     b"DECLARE" | b"SET" => has_signs(),
                     b"IF" => decides(&self.s[self.at..]),
                     b"BEGIN" | b"BACKUP" | b"RESTORE" => has_signs() || among(w, &["TRAN", "TRANSACTION", "DATABASE", "LOG"]),
@@ -1508,6 +1514,7 @@ impl<'a> Reader<'a> {
 
 /// COPY users TO PROGRAM 'id': the database runs a command.
 fn copies_program(s: &[u8]) -> bool {
+    effort::spend(4 * s.len());
     // A comment parts two words like a blank.
     let mut plain = Vec::with_capacity(s.len());
     let mut rest = s;

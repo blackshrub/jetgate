@@ -793,6 +793,60 @@ mod tests {
         assert!(too_much.count() > 1);
     }
 
+    /// One bracket within the other, again and again: a reader that calls itself for each of them uses up its stack, and that ends the program.
+    #[test]
+    fn goes_no_deeper_than_its_stack_allows() {
+        let openings = [
+            "${a#",
+            "${a:-",
+            "\"${a[",
+            "{a[$",
+            "[${7",
+            "${lower:",
+            "$((",
+            "$(",
+            "`$(",
+            "((",
+            "$[",
+            "[",
+            "{",
+            "(",
+            "{\"a\":[",
+            "{\"$or\":[",
+            "(&(",
+            "//a[",
+            "(select ",
+            "select(",
+            "not ",
+            "case when ",
+            "1 or(",
+            "- ",
+            "explain ",
+            "begin ",
+            "`${",
+            "function(){",
+            "x=>(",
+            "a?b:",
+            "new ",
+            "!",
+            "if(a)",
+            "<a b=",
+            "<!--",
+            "{{",
+            "{%",
+            "O:1:\"a\":1:{i:0;",
+            "sudo ",
+            "if ",
+            "! ",
+            "T(a).b(",
+        ];
+        let read = move || {
+            let (_, doubtful) = models();
+            openings.iter().for_each(|opening| _ = search(&doubtful, opening.repeat((32 << 10) / opening.len()).as_bytes(), false));
+        };
+        std::thread::Builder::new().stack_size(256 << 10).spawn(read).unwrap().join().unwrap();
+    }
+
     #[test]
     fn a_lot_in_front_or_inside_hides_nothing() {
         let (_, doubtful) = models();
