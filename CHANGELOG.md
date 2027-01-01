@@ -471,6 +471,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   The check says what to do when a group has no server or the file defines no site.
   It can also point out a [missing space after a semicolon](docs/configuration.md#how-a-line-is-written).
 - A `#` in a quoted file name no longer hides an [nginx block](docs/switching.md#directives-of-nginx) on the same line.
+- During a [partial move from nginx](docs/switching.md#change-over), `jetgate switch` now rewrites a whole `listen` or `include`
+  directive even if it continues on the line after a comment.
   A jetgate log format such as `{method};http{status}` is no longer mistaken for an nginx block.
 - [`jetgate convert`](docs/switching.md) writes texts such as the `"{}"` in `return 200 "{}"`, and entries of a `map` such as `"#a" 1`. It
   stopped there with "cannot write this configuration".

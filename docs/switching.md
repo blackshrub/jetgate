@@ -132,6 +132,7 @@ seconds and then reverses the move if the difference persists. Raw TCP, TLS and 
   it, the previous list stays in use. Correct the reported error and repeat the `jetgate switch follow` command in the message.
   For this purpose, the other server reads a copy of its main file with the ending `.jetgate`, which jetgate renews whenever the original files
   change. Edit only the originals.
+  In the temporary nginx configuration, `switch` also handles a `listen` or `include` directive that continues after a comment.
   With Apache, HAProxy and OpenResty, all sites move or none.
 - **A site that cannot move is in the list with the reason**, and with the line in its file. With nginx, Angie and Caddy, the others can
   move without it.

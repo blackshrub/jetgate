@@ -527,9 +527,13 @@ impl Copy<'_> {
         while at < bytes.len() {
             match bytes[at] {
                 b'#' => {
-                    self.out.push_str(&text[start..at]);
-                    at = text[at..].find('\n').map_or(bytes.len(), |end| at + end);
-                    start = at;
+                    let end = text[at..].find('\n').map_or(bytes.len(), |end| at + end);
+                    // A listen or include can continue on the next line. Keep it together until we know what replaces it.
+                    if words.is_empty() {
+                        self.out.push_str(&text[start..at]);
+                        start = end;
+                    }
+                    at = end;
                 }
                 b';' => {
                     at += 1;
@@ -741,8 +745,8 @@ mod tests {
     fn nginx_gets_other_ports_and_nothing_else_changes() {
         let folder = std::env::temp_dir().join(format!("jetgate-beside-{}", std::process::id()));
         fs::create_dir_all(folder.join("sites")).unwrap();
-        let main = "events { }\nhttp {\n  include sites/*; # all { of; them\n  log_format own '$server_port \"{;}\"';\n}\nstream { server { listen 443; } }\n";
-        let site = "server {\n  listen 80; listen [::]:80; listen 10.0.0.5:443 ssl http2 reuseport default_server; listen 443 quic; listen 8081;\n  \
+        let main = "events { }\nhttp {\n  include # from here\n  sites/*; # all { of; them\n  log_format own '$server_port \"{;}\"';\n}\nstream { server { listen 443; } }\n";
+        let site = "server {\n  listen 80; listen # IPv6\n  [::]:80; listen 10.0.0.5:443 # TLS\n  ssl http2 reuseport default_server; listen 443 quic; listen 8081;\n  \
                     server_name a.example.com;\n  content_by_lua_block { local a = \"}\" -- }\n ngx.say({1}) }\n  proxy_set_header Port $server_port;\n  \
                     if ($host ~ \"^a{2}\") { return 301 https://${host}:${server_port}/; }\n}\nserver { server_name b.example.com; }\n";
         fs::write(folder.join("nginx.conf"), main).unwrap();
@@ -763,6 +767,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("real_ip_header proxy_protocol;") && !text.contains("include"), "{text}");
+        assert!(!text.contains("10.0.0.5:443") && !text.contains("[::]:80") && !text.contains("listen #"), "{text}");
     }
 
     #[test]
