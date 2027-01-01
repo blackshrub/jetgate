@@ -7,10 +7,11 @@ use super::{
     check, fail,
     found::{self, One, Source},
     give_up, go, inside, running,
-    screen::{Row, Screen, Tick},
+    screen::{Row, Screen, Tick, put},
+    signals,
 };
 use crate::{
-    USUAL, certificates,
+    USUAL,
     http::{self, Head},
     rights,
 };
@@ -25,6 +26,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tokens::json::quote;
+
+/// What a move keeps for the way back. Root acts on it, so it does not lie with the state of the server: that folder belongs to the user
+/// `jetgate` if systemd starts the server as this one.
+pub const KEPT: &str = "/var/lib/jetgate-switch";
 
 /// How long the new server has until each site answers as before.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -436,6 +441,7 @@ fn move_them(screen: &Screen, sources: &[Source], chosen: &[(usize, usize)], is_
             return false;
         }
     }
+    signals::during_a_move();
     let mut record = Record::read();
     let mut changes = Changes::default();
     let written = write(&sites, &mut changes);
@@ -465,6 +471,7 @@ fn move_them(screen: &Screen, sources: &[Source], chosen: &[(usize, usize)], is_
         }
         record.beside.extend(made.iter().map(Beside::service));
         record.write(&Record::path(), &mut changes)?;
+        go_on()?;
         Ok(files)
     });
     let files = match ready {
@@ -479,14 +486,23 @@ fn move_them(screen: &Screen, sources: &[Source], chosen: &[(usize, usize)], is_
 
     let stopped: Vec<&String> = fates.iter().filter_map(Fate::stops).collect();
     let was_running = running().is_some();
-    let done =
-        stopped.iter().try_for_each(|service| care.stop(service)).and_then(|()| made.iter().try_for_each(|beside| beside.start(care)));
-    let done = done.and_then(|()| if go(screen, care) { Ok(()) } else { Err("jetgate has not taken the sites over".to_owned()) });
-    let done = done.and_then(|()| {
+    let take_over = || {
+        for service in &stopped {
+            care.stop(service)?;
+            go_on()?;
+        }
+        for beside in &made {
+            beside.start(care)?;
+            go_on()?;
+        }
+        if !go(screen, care) {
+            return Err("jetgate has not taken the sites over".to_owned());
+        }
         let worse = worse(&asked);
-        if worse.is_empty() { Ok(()) } else { Err(worse.join("\n")) }
-    });
-    if let Err(why) = done {
+        if signals::is_settled() { if worse.is_empty() { Ok(()) } else { Err(worse.join("\n")) } } else { go_on() }
+    };
+    if let Err(why) = take_over() {
+        signals::during_the_way_back();
         screen.warn(why);
         changes.undo();
         made.into_iter().for_each(Beside::undo);
@@ -521,16 +537,21 @@ fn move_them(screen: &Screen, sources: &[Source], chosen: &[(usize, usize)], is_
             }
         }
     }
-    println!("\n  {} jetgate now.\n", screen.strong(format_args!("{} on", count(sites.len(), "site"))));
+    put(&format!("\n  {} jetgate now.\n\n", screen.strong(format_args!("{} on", count(sites.len(), "site")))));
     for (what, how) in [
         ("Go back", "jetgate switch back"),
         ("Look at them", "jetgate status, jetgate certificates"),
         ("Firewall", "jetgate why. Take out \"rules watch\" when it lists nobody who is welcome"),
     ] {
-        println!("  {}{how}", screen.quiet(format_args!("{what:<14}")));
+        put(&format!("  {}{how}\n", screen.quiet(format_args!("{what:<14}"))));
     }
-    println!("  {}{DOCS}switching/\n", screen.quiet(format_args!("{:<14}", "Read more")));
+    put(&format!("  {}{DOCS}switching/\n\n", screen.quiet(format_args!("{:<14}", "Read more"))));
     true
+}
+
+/// Each step of a move looks whether somebody has stopped it meanwhile.
+fn go_on() -> Result<(), String> {
+    if signals::is_stopped() { Err("The move was stopped before it was complete.".to_owned()) } else { Ok(()) }
 }
 
 /// Says what is about to happen.
@@ -742,7 +763,7 @@ fn worse(asked: &[Asked]) -> Vec<String> {
             let now = now.map_or_else(|| "not at all".to_owned(), |now| format!("with {now}"));
             (!is_fine).then(|| format!("{} answers {now} on port {}, and with {before} from {}.", one.site, one.port, one.server))
         };
-        let worse: Vec<String> = asked.iter().filter_map(compare).collect();
+        let worse: Vec<String> = asked.iter().take_while(|_| !signals::is_stopped()).filter_map(compare).collect();
         if worse.is_empty() || start.elapsed() > PATIENCE {
             return worse;
         }
@@ -762,7 +783,7 @@ pub struct Record {
 
 impl Record {
     fn path() -> PathBuf {
-        certificates::state().join("switched")
+        Path::new(KEPT).join("moved")
     }
 
     /// Whether a site of this service has moved, also when it has got one more name since then.
@@ -873,6 +894,7 @@ fn back(screen: &Screen, is_agreed: bool) -> bool {
         return false;
     }
     println!();
+    signals::during_the_way_back();
     if let Err(why) = keep_sites(&made, &kept()) {
         screen
             .warn(format_args!("{why}\nThe sites are still in place. Check the files and free space, then run jetgate switch back again."));
@@ -912,13 +934,13 @@ fn back(screen: &Screen, is_agreed: bool) -> bool {
             screen.warn(format_args!("The previous servers are back. Remove the old record {} by hand: {why}", Record::path().display()));
             return false;
         }
-        println!("\n  To move them once more: jetgate switch\n");
+        put("\n  To move them once more: jetgate switch\n\n");
     }
     is_fine
 }
 
 fn kept() -> PathBuf {
-    certificates::state().join("switched-back")
+    Path::new(KEPT).join("sites")
 }
 
 /// Save every site before stopping the server or removing any of its files.

@@ -150,6 +150,46 @@ echo 'server { listen 80; server_name two.example.com; no_such_line on; }' >/etc
 has /said 'two.example.com' 'cannot move' 'no_such_line' 'two.conf:1'
 CASE
 
+# Whoever stops a move, or loses the terminal in it, still has a web server.
+cat >"$work/stopped" <<'CASE'
+nginx_site
+mkdir -p /etc/systemd/system/jetgate.service.d
+printf '[Service]\nExecStartPre=/bin/sleep 3\n' >/etc/systemd/system/jetgate.service.d/slow.conf
+systemctl daemon-reload
+begins() { until [ "$(systemctl is-active jetgate)" = activating ]; do sleep 0.1; done; }
+ends() { while pgrep -f '^jetgate switch' >/dev/null; do sleep 0.1; done; }
+taken_back() {
+  has /said 'The move is taken back' 'nginx answers again'
+  is "$(page one.example.com)" one
+  is "$(systemctl is-active nginx jetgate | tr '\n' ' ')$(systemctl is-enabled nginx jetgate | tr '\n' ' ')" 'active inactive enabled disabled '
+  untouched_but_start_page
+  [ ! -e /var/lib/jetgate-switch ] || fail 'the list of a move that was taken back is there'
+}
+moved() {
+  is "$(page one.example.com)" one
+  is "$(systemctl is-active nginx jetgate | tr '\n' ' ')$(systemctl is-enabled nginx jetgate | tr '\n' ' ')" 'inactive active disabled enabled '
+  is "$(stat -c '%U %a' /var/lib/jetgate-switch)" 'root 700'
+}
+code=0; ask 'take over?=>\r' 'ahead?=>\r' 'Written=>\x03' 'taken back=>\x03' -- jetgate switch >/said || code=$?
+is $code 1
+taken_back
+jetgate switch --all --yes </dev/null >/said 2>&1 & begins; pkill -TERM -f '^jetgate switch'; ends
+taken_back
+# The window is closed, or the connection is lost.
+ask 'take over?=>\r' 'ahead?=>\r' 'never=>' -- jetgate switch >/dev/null & begins; pkill -KILL -f '^python3 /terminal'; ends
+moved
+# nginx takes its time to come back.
+mkdir -p /etc/systemd/system/nginx.service.d
+printf '[Service]\nExecStartPre=/bin/sleep 3\n' >/etc/systemd/system/nginx.service.d/slow.conf
+systemctl daemon-reload
+ask 'back?=>\r' 'again? no=>' -- jetgate switch back >/dev/null & until [ "$(systemctl is-active nginx)" = activating ]; do sleep 0.1; done
+pkill -TERM -f '^jetgate switch'; sleep 0.3; pkill -HUP -f '^jetgate switch'; ends
+is "$(page one.example.com)" one
+is "$(systemctl is-active nginx jetgate | tr '\n' ' ')$(systemctl is-enabled nginx jetgate | tr '\n' ' ')" 'active inactive enabled disabled '
+untouched_but_start_page
+[ ! -e /var/lib/jetgate-switch/moved ] || fail 'the list is still there'
+CASE
+
 cat >"$work/apache" <<'CASE'
 echo '<h1>of apache</h1>' >/var/www/html/index.html
 systemctl enable -q --now apache2
@@ -213,6 +253,6 @@ try() {
 }
 
 failed=0 waiting=''
-for case in ${2:-ask address leave line php nginx some return apache firewall}; do try "$case" & waiting="$waiting $!"; done
+for case in ${2:-ask address leave line php nginx some return stopped apache firewall}; do try "$case" & waiting="$waiting $!"; done
 for one in $waiting; do wait "$one" || failed=1; done
 exit $failed

@@ -120,6 +120,8 @@ seconds and then reverses the move if the difference persists. Raw TCP, TLS and 
 
 - **The files of the other servers stay as they are.** jetgate writes a file for each site to `/etc/jetgate/sites`.
   It saves the list needed by `jetgate switch back` before it stops any service. A failed move restores the previous list.
+- **You can stop a move at any time.** After Ctrl+C, jetgate starts the previous servers again and only then ends. If you lose the SSH
+  connection in the middle, the move goes on to its end. Later, `jetgate status` shows whether jetgate has the sites.
 - **Sites that you do not tick go on.** With nginx, Angie and Caddy 2.7 or newer, jetgate takes ports 80 and 443 and hands these sites on by
   their names, still encrypted. The other server keeps their certificates and sees the address of the visitor. A change in its files is
   live as soon as you save it, if that server finds no mistake in it. If jetgate cannot read the new site list or refuses to reload
@@ -142,7 +144,7 @@ If a move recreated a site file that you removed after an earlier move, the comm
 If copying fails, the earlier copies, active files and services stay in place.
 Correct the file permissions or free the disk space indicated by the error, then run the same command again.
 If the saved list of moved sites is empty or ends in the middle of an entry, restore the file named in the message from
-the last successful move before trying again.
+the last successful move before trying again. The list and the saved site files are in `/var/lib/jetgate-switch`, which only root can open.
 
 You can select a site by any of its names, including an alias that appears only in the HTTPS block.
 For scripts, `jetgate switch --json` prints the list, `jetgate switch shop.example.com --yes` moves one site, and `jetgate switch --all --yes`

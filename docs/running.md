@@ -562,7 +562,8 @@ The new machine then has valid certificates before the first visitor arrives. Ch
 ## Removing the package
 
 Your sites in `/etc/jetgate/sites`, the certificates in `/var/lib/jetgate`, the logs in `/var/log/jetgate` and the user `jetgate` remain
-when the package is removed. On Debian and Ubuntu, `apt purge jetgate` also deletes the certificates and the logs.
+when the package is removed. On Debian and Ubuntu, `apt purge jetgate` also deletes the certificates, the logs and what
+[`jetgate switch`](switching.md#change-over) has saved in `/var/lib/jetgate-switch`.
 
 ## Stopping the server
 

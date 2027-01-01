@@ -2,7 +2,7 @@
 use super::around::Listener;
 use crate::http::{self, Body, Chunks, Fields, Head};
 use std::{
-    io::{Read, Write as _},
+    io::{self, Read, Write as _},
     net::{Ipv4Addr, SocketAddr, TcpStream},
     time::{Duration, Instant},
 };
@@ -45,7 +45,7 @@ pub fn ask<T>(
         let mut part = [0; 16 * 1024];
         loop {
             left(&stream)?;
-            let length = stream.read(&mut part).ok()?;
+            let length = read(&mut stream, &mut part).ok()?;
             answer.extend_from_slice(&part[..length]);
             if let Some(found) = take(&mut answer, length == 0) {
                 return Some(found);
@@ -68,7 +68,7 @@ pub fn ask<T>(
         left(&stream)?;
         let start = input.len();
         input.resize(start + 20_000, 0);
-        let length = stream.read(&mut input[start..]).unwrap_or(0);
+        let length = read(&mut stream, &mut input[start..]).unwrap_or(0);
         if length == 0 {
             return take(&mut answer, true);
         }
@@ -79,6 +79,16 @@ pub fn ask<T>(
         if received.ready && !is_asked {
             session.send(&[request], &mut out).ok()?;
             is_asked = true;
+        }
+    }
+}
+
+/// A signal interrupts a read that has an end, and says nothing about the server.
+fn read(stream: &mut TcpStream, to: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match stream.read(to) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            done => return done,
         }
     }
 }

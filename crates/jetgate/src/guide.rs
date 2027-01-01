@@ -6,6 +6,7 @@ mod beside;
 mod found;
 mod inside;
 pub mod screen;
+mod signals;
 pub mod switch;
 
 use crate::{USUAL, commands::Place, control::Server, fail};
@@ -539,7 +540,7 @@ fn check(screen: &Screen, files: &[PathBuf]) -> Result<(), String> {
 fn give_up(screen: &Screen, changes: Changes, why: &str) -> bool {
     changes.undo();
     screen.warn(why);
-    println!("\n  Nothing was changed.");
+    screen::put("\n  Nothing was changed.\n");
     false
 }
 

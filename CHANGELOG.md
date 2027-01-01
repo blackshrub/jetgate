@@ -487,6 +487,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - [`jetgate switch`](docs/switching.md#change-over) lists the sites it finds on this machine. Choose which ones to move.
   The rest continue to run on nginx, Angie or Caddy behind jetgate. jetgate compares responses before and after the move
   and rolls back if the comparison fails. To return to the previous servers, run `jetgate switch back`.
+  Ctrl+C takes the move back before the command ends, and a lost SSH connection does not interrupt it. The list for the way back is in
+  `/var/lib/jetgate-switch`, which belongs to root even if the server runs as another user.
 - [`jetgate switch`](docs/switching.md#change-over) now gives `*.shop.example.com` and `any.shop.example.com`
   separate site files. Previously, the second file could stop the move.
 - [`jetgate switch back`](docs/switching.md#change-over) keeps the previous copies of site files if copying fails partway through.
