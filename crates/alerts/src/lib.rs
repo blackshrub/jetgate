@@ -292,14 +292,22 @@ impl List {
     fn hand_out(&mut self, now: u64) -> Vec<Message> {
         let mut out = Vec::new();
         for queue in &mut self.queues {
-            queue.sent.iter_mut().for_each(|at| *at = now.min(*at));
-            queue.sent.retain(|at| now - at < WINDOW);
+            // A restart must not start the same waiting period again after the clock went back.
+            queue.sent.retain_mut(|at| {
+                let keep = now.saturating_sub(*at) < WINDOW;
+                self.is_changed |= !keep || *at > now;
+                *at = now.min(*at);
+                keep
+            });
             let is_full = queue.sent.len() >= MOST;
             if is_full || queue.waiting.len() > MOST {
                 self.is_changed |= queue.join();
             }
             let Some(first) = queue.waiting.front_mut().filter(|first| !is_full && !first.sending) else { continue };
-            first.next = first.next.min(now + LONGEST_PAUSE);
+            if first.next > now + LONGEST_PAUSE {
+                first.next = now + LONGEST_PAUSE;
+                self.is_changed = true;
+            }
             if first.next <= now {
                 first.sending = true;
                 self.is_changed = true;

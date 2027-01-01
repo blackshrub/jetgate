@@ -116,6 +116,39 @@ fn a_corrected_start_survives_a_restart() {
 }
 
 #[test]
+fn a_restart_keeps_the_corrected_times_of_deliveries() {
+    let place = Place::new("delivery-clock");
+    let alerts = place.open();
+    for i in 0..MOST {
+        let at = 4000 + i as u64;
+        place.at(at);
+        alerts.once(&format!("k{i}"), "Notice.", "");
+        assert_eq!(place.told(&alerts, at), ["web1: Notice."]);
+    }
+    assert!(place.told(&alerts, 400).is_empty());
+    drop(alerts);
+    place.at(400 + WINDOW - 1);
+    let alerts = place.open();
+    alerts.once("update", "Update available.", "");
+    assert!(place.told(&alerts, 400 + WINDOW - 1).is_empty());
+    assert_eq!(place.told(&alerts, 400 + WINDOW), ["web1: Update available."]);
+}
+
+#[test]
+fn a_restart_keeps_the_corrected_time_of_a_retry() {
+    let place = Place::new("retry-clock");
+    let alerts = place.open();
+    place.at(4000);
+    alerts.once("a", "Notice.", "");
+    alerts.done(&alerts.due(&["a"])[0], again(Some(LONGEST_PAUSE)));
+    assert!(place.told(&alerts, 400).is_empty());
+    drop(alerts);
+    place.at(400 + LONGEST_PAUSE);
+    let alerts = place.open();
+    assert_eq!(place.told(&alerts, 400 + LONGEST_PAUSE), ["web1: Notice."]);
+}
+
+#[test]
 fn a_short_trouble_is_none_but_one_that_nobody_looked_at_is() {
     let place = Place::new("short");
     let alerts = place.open();

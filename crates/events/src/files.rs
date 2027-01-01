@@ -200,7 +200,8 @@ impl Files {
 
     fn fits(&self, part: &Part, head: &Head) -> bool {
         // A file covers a day at most, so that the limit in days also holds for a site with few events.
-        let room = part.size + head.size as u64 <= self.full && head.time.saturating_sub(part.earliest) < DAY;
+        let span = part.latest.max(head.time) - part.earliest.min(head.time);
+        let room = part.size + head.size as u64 <= self.full && span < DAY;
         head.number - part.first <= u32::MAX as u64 && (part.count == 0 || room)
     }
 

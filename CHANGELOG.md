@@ -419,6 +419,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   this address, and nothing else. Exceptions work beside the files of nginx, Apache, HAProxy and Caddy as well.
 - While the firewall only watches, `jetgate why` lists what it would have refused, so the exceptions can be there before it refuses anything.
 - [`jetgate explain`](docs/help.md#try-it-as-this-visitor) tries the request of one visitor and shows which line decides.
+- A [file of refusals](docs/help.md#a-visitor-is-refused) now covers at most one day even when the clock is set back.
+  Older entries can expire on time again.
 
 ### Changes of the configuration
 

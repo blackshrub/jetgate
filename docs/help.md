@@ -83,7 +83,8 @@ If that was a mistake, write this in a line of its own above that line, within t
 
 - `jetgate why` without a number lists the last 20 refusals, the newest first. A site with an error page of its own shows no number, but its
   refusals are in this list.
-- Refusals are stored in files that each cover up to one day. A file expires 30 days after its last refusal. The oldest files go sooner
+- Refusals are stored in files that each cover up to one day. If the clock is set back, jetgate starts a new file whenever the
+  times would span a day or more. A file expires 30 days after its last refusal. The oldest files go sooner
   if the total reaches 64 MB. Expired files are removed on startup, on writes and hourly while idle.
   A refusal contains the address of the visitor and the page without the query. A refusal by
   the firewall also contains up to 100 characters of what a rule has found, without passwords, tokens and cookies.

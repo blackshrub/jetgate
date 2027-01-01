@@ -257,6 +257,22 @@ fn files_go_after_their_days_even_when_no_more_events_arrive() {
 }
 
 #[test]
+fn a_file_covers_at_most_a_day_even_when_the_clock_goes_back() {
+    for count in [1, 2] {
+        let place = Place::new();
+        let mut files = open_files(&place, Limits { days: 3, ..LARGE });
+        for entries in [(1, 100 * DAY), (2, 90 * DAY)].chunks(count) {
+            assert_eq!(files.append(&mut batch(entries.iter().copied(), b"text")), 0);
+        }
+        let parts = files.parts();
+        let left = || lock(&parts).iter().map(|part| part.first).collect::<Vec<_>>();
+        assert_eq!(left(), [1, 2]);
+        files.prune(94 * DAY, 0);
+        assert_eq!(left(), [1]);
+    }
+}
+
+#[test]
 fn a_clock_that_goes_back_hides_no_event() {
     let place = Place::new();
     let mut files = open_files(&place, LARGE);
