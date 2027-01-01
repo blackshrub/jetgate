@@ -445,9 +445,6 @@ impl Changes {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return self.file(&path, &without_start_page(FIRST).unwrap_or_default()),
             Err(e) => return Err(format!("{} cannot be read: {e}", path.display())),
         };
-        if !text.lines().any(|line| line.trim_start().starts_with("include") && line.contains("sites/")) {
-            return Err(format!("{} does not read the folder of the sites. Add this line to it: include sites/*.conf", path.display()));
-        }
         if let Some(new) = without_start_page(&text).filter(|_| is_for_all) {
             replace(&path, &new)?;
             self.before.push((path, text));
@@ -481,6 +478,20 @@ fn without_start_page(text: &str) -> Option<String> {
     text.contains(page).then(|| text.replacen(page, "", 1))
 }
 
+/// A valid configuration may still leave out a file that setup or switch just wrote.
+fn includes_sites(sources: &config::tree::Sources, files: &[PathBuf]) -> Result<(), String> {
+    // Another include can lead back to the same file through ".." or a link.
+    let full = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let read: std::collections::HashSet<_> = sources.paths().map(full).collect();
+    if let Some(file) = files.iter().find(|file| !read.contains(&full(file))) {
+        return Err(format!(
+            "{USUAL}/jetgate.conf does not load {}. The site cannot start. Use `include sites/*.conf` for the sites and try again.",
+            file.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Reads all of the configuration, as a start does.
 fn check(screen: &Screen, files: &[PathBuf]) -> Result<(), String> {
     let mut found = Place::usual().read();
@@ -488,6 +499,7 @@ fn check(screen: &Screen, files: &[PathBuf]) -> Result<(), String> {
         return Err(found.checked.report(&found.path, false).trim_end().to_owned());
     }
     let sources = &found.checked.sources;
+    includes_sites(sources, files)?;
     let mut said = Vec::new();
     for note in &found.checked.notes {
         // Many sites from one server often have the same one. That the firewall watches at first stands below all of it.
@@ -663,6 +675,33 @@ mod tests {
                 assert!(checked.is_fine(), "{}", checked.report(Path::new("site.conf"), true));
             }
         }
+    }
+
+    #[test]
+    fn each_new_site_must_be_in_the_configuration() {
+        let folder = std::env::temp_dir().join(format!("jetgate-includes-{}", std::process::id()));
+        let main = folder.join("jetgate.conf");
+        let files = [folder.join("sites/shop.conf"), folder.join("sites/blog.conf")];
+        let mut changes = Changes::default();
+        changes.folder(&folder, 0o700).unwrap();
+        changes.folder(&folder.join("sites"), 0o700).unwrap();
+        changes.file(&files[0], "shop.example.com respond 200 shop\n").unwrap();
+        changes.file(&files[1], "blog.example.com respond 200 blog\n").unwrap();
+        changes.file(&main, "include sites/shop.conf\n").unwrap();
+        let check = || {
+            let checked = config::report::check(&folder);
+            assert!(checked.is_fine(), "{}", checked.report(&folder, false));
+            includes_sites(&checked.sources, &files)
+        };
+        let why = check().unwrap_err();
+        assert!(why.contains("sites/blog.conf") && why.contains("include sites/*.conf"), "{why}");
+        fs::write(&main, "include sites/*.conf\n").unwrap();
+        check().unwrap();
+        changes.file(&folder.join("sites/index.inc"), "include ../sites/*.conf\n").unwrap();
+        fs::write(&main, "include sites/index.inc\n").unwrap();
+        check().unwrap();
+        changes.undo();
+        assert!(!folder.exists());
     }
 
     #[test]

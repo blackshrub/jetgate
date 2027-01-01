@@ -38,6 +38,9 @@ The script installs the package for your Linux distribution and starts an intera
 Setup automatically detects applications listening on this machine, PHP-FPM and existing installations of nginx, Apache, HAProxy or Caddy.
 It asks for confirmation before writing anything. To add another site, run `sudo jetgate setup`.
 
+Both `setup` and `switch` check that jetgate reads every new site file. If a file is left out, the command undoes its changes.
+For example, if `/etc/jetgate/jetgate.conf` loads only `sites/shop.conf`, replace that line with `include sites/*.conf` and try again.
+
 jetgate obtains a certificate as soon as the domain points to this server and port 80 or 443 is reachable from the internet.
 The firewall protects the site from the first request.
 

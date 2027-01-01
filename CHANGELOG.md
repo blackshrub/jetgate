@@ -585,6 +585,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### On the command line
 
+- [`jetgate setup` and `jetgate switch`](docs/install.md) check that the configuration loads every new site file.
+  If it leaves one out, the command undoes its changes and shows how to include the file.
 - [Package builds and checks](docs/install.md#check-a-package) reject unknown targets and images before starting work.
   Upgrade checks use fresh packages when the programs are available and report missing packages.
   The container image lists both licenses. The manual and package description name the default firewall.
