@@ -732,6 +732,8 @@ pub fn request_of<'a>(
                 fields.push((b"host", value)).ok_or(431u16)?;
             }
             [b':', ..] => {}
+            // An application would wait for a body, which a WebSocket does not have, and take the start of the next request for it.
+            b"content-length" if upgrade.is_some() => {}
             _ => {
                 lines.names |= mark(name);
                 lines.expects |= name == b"expect" && value.eq_ignore_ascii_case(b"100-continue");
@@ -1134,6 +1136,16 @@ mod tests {
         let mut fields = Fields::new();
         let request = request_of(headers.into_iter(), false, b"HTTP/2", Body::NONE, || panic!("no upgrade"), &mut fields).unwrap();
         assert!(request.upgrade.is_none());
+    }
+
+    #[test]
+    fn no_application_waits_for_the_body_of_a_websocket() {
+        let all: [Field; 5] =
+            [(b":method", b"CONNECT"), (b":path", b"/"), (b":protocol", b"websocket"), (b":authority", b"a"), (b"content-length", b"28")];
+        let (mut fields, mut out) = (Fields::new(), Vec::new());
+        let request = request_of(all.into_iter(), false, b"HTTP/2", Body::Length(28), || &[b'A'; 24], &mut fields).unwrap();
+        request.write(&Names::default(), false, &mut out);
+        assert_eq!((request.body, out.as_slice()), (Body::NONE, &b"host: a\r\nsec-websocket-key: AAAAAAAAAAAAAAAAAAAAAAAA\r\n"[..]));
     }
 
     #[test]

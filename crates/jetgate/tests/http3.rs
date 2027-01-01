@@ -707,6 +707,23 @@ fn websockets_open_over_http3() {
     }
 }
 
+/// The application would take the start of the next request, which is somebody else's, for the body.
+#[test]
+fn a_websocket_over_http3_has_no_body() {
+    let application = Application::start();
+    let server = two_sites(&format!("app http://{}", application.address), "respond 200", &[], true);
+    let mut client = Client::new(&server);
+    let fields = [(":method", "CONNECT"), (":protocol", "websocket"), (":scheme", "https"), (":authority", "site.test")];
+    for length in ["0", "28"] {
+        let stream = client.start(&[&fields[..], &[(":path", "/upgrade"), ("content-length", length)]].concat(), false);
+        // H3_MESSAGE_ERROR
+        assert_eq!(client.answer(stream).reset, Some(0x10e), "{length}");
+    }
+    let other = client.get("/bytes/20");
+    assert!(client.answer(other).body == body(20));
+    assert!(!application.saw("/upgrade"));
+}
+
 #[test]
 fn messages_over_http3_pass_the_firewall_first() {
     let (origin, notes) = common::origin::talker();

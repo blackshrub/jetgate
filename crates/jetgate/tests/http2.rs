@@ -749,6 +749,22 @@ fn websockets_open_over_http2() {
     assert!(application.saw("\r\nsec-websocket-key: "));
 }
 
+/// The application would take the start of the next request, which is somebody else's, for the body.
+#[test]
+fn a_websocket_over_http2_has_no_body() {
+    let (application, server) = start(Some(RULES));
+    let mut client = Client::new(&server);
+    let fields = [(":method", "CONNECT"), (":protocol", "websocket"), (":scheme", "http"), (":authority", "example.org")];
+    for length in ["0", "28"] {
+        let stream = client.start(&[&fields[..], &[(":path", "/upgrade"), ("content-length", length)]].concat(), false);
+        // PROTOCOL_ERROR
+        assert_eq!(client.answer(stream).reset, Some(1), "{length}");
+    }
+    let other = client.get("/bytes/20");
+    assert!(client.answer(other).body == body(20));
+    assert!(!application.saw("/upgrade"));
+}
+
 /// A client can ask for something else in the same way. No application may take that for a question over HTTP.
 #[test]
 fn only_a_websocket_is_spoken_instead_of_http() {

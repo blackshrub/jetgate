@@ -13,6 +13,8 @@ example.com {
 For most applications, this is all you need. jetgate sends the client's address and the requested host name to the application server.
 It also supports WebSocket connections and uploads, and compresses responses.
 
+Over HTTP/2 and HTTP/3, a request that opens a WebSocket has no body. jetgate refuses one with a `Content-Length`.
+
 ## Server groups
 
 A group lists several application servers for the same site:

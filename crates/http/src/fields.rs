@@ -227,6 +227,10 @@ pub fn check_request(fields: &mut Fields, extended_connect: bool) -> Result<Opti
         if method != b"CONNECT" && protocol.is_some() {
             return Err(Invalid(":protocol without CONNECT"));
         }
+        // What follows is no body, and an application would take the start of the next request for it.
+        if protocol.is_some() && length.is_some() {
+            return Err(Invalid("content-length with :protocol"));
+        }
         // It stands for the whole server, and there is nothing else to ask about that.
         if path == b"*" && method != b"OPTIONS" {
             return Err(Invalid("wrong :path"));
@@ -419,6 +423,9 @@ mod tests {
     #[test]
     fn refuses_bad_requests() {
         assert!(check_request(&mut fields(&[CHAT]), false).is_err());
+        for length in ["0", "28"] {
+            assert!(check(&[CHAT, &[("content-length", length)]]).is_err(), "a WebSocket with a body of {length}");
+        }
         for i in 0..GET.len() {
             let rest = [&GET[..i], &GET[i + 1..]].concat();
             assert!(check(&[&rest]).is_err(), "without {}", GET[i].0);

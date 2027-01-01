@@ -30,6 +30,10 @@ These corrections are in the source code now and in the packages from version 2.
 the features named here, [build jetgate from source](docs/install.md#build-from-source) or apply what the
 [advisory](https://github.com/blackshrub/jetgate/security/advisories) for it recommends for version 1.0.0.
 
+- **WebSocket over HTTP/2 and HTTP/3:** a client could open a WebSocket and announce a body with `Content-Length`. The application received
+  this line but no body. If it refused the WebSocket and kept the connection, it took the start of the next request for the body. Other
+  visitors could receive wrong responses, and a stranger could reach pages behind `deny` and behind a login. In version 1.0.0, the firewall
+  refuses such a request, so only blocks without it are affected. Now [a WebSocket with a body is refused](docs/applications.md) everywhere.
 - **Tokens in cookies and in the query:** with `token keys.json { from cookie session }`, a request with a second token under a name such as
   `session ` with a space, or `access.token` beside `access_token`, reached the application with both, although many applications read
   these names as the same. An application that left the signature to jetgate could believe a forged token. Such a request now
