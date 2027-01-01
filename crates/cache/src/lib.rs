@@ -24,7 +24,7 @@ mod watch;
 pub use behind::{Behind, Index, Label, Removed};
 pub use carry::{Arrived, Leaving, News, PageId};
 pub use coming::{Coming, More};
-pub use dates::parse as read_date;
+pub use dates::{parse as read_date, parse_signed as read_file_date};
 pub use fill::Fill;
 pub use forms::{FORMS, Forms, KINDS, Making, Which};
 pub use near::{Held, Look, Near};

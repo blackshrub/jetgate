@@ -17,8 +17,9 @@ const PROPERTIES: [&str; 9] = [
     "supportedlock",
     "lockdiscovery",
 ];
-/// The end of the year 9999. Later times have no form in either kind of date.
-const LAST: u64 = 253_402_300_799;
+/// Both dates have a four-digit year.
+const FIRST: i64 = -62_135_596_800;
+const LAST: i64 = 253_402_300_799;
 
 /// A file or a folder.
 #[derive(Clone, Copy, Debug)]
@@ -28,7 +29,7 @@ pub struct Entry<'a> {
     pub is_folder: bool,
     pub size: u64,
     /// In seconds since 1970.
-    pub changed: u64,
+    pub changed: i64,
     /// With its quotes. Empty: it has none.
     pub etag: &'a [u8],
     /// The type of the content. Empty: it is not known.
@@ -248,32 +249,32 @@ fn shown(href: &[u8], out: &mut Vec<u8>) {
 }
 
 /// `Sun, 09 Sep 2001 01:46:40 GMT`
-fn modified(seconds: u64, out: &mut Vec<u8>) {
+fn modified(seconds: i64, out: &mut Vec<u8>) {
     const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let (days, year, month, day) = date(seconds);
-    let (name, month) = (DAYS[(days % 7) as usize], MONTHS[month as usize - 1]);
+    let (name, month) = (DAYS[days.rem_euclid(7) as usize], MONTHS[month as usize - 1]);
     let _ = write!(out, "{name}, {day:02} {month} {year:04} ");
     clock(seconds, out);
     put(out, " GMT");
 }
 
 /// `2001-09-09T01:46:40Z`
-fn created(seconds: u64, out: &mut Vec<u8>) {
+fn created(seconds: i64, out: &mut Vec<u8>) {
     let (_, year, month, day) = date(seconds);
     let _ = write!(out, "{year:04}-{month:02}-{day:02}T");
     clock(seconds, out);
     put(out, "Z");
 }
 
-fn clock(seconds: u64, out: &mut Vec<u8>) {
-    let seconds = seconds.min(LAST) % 86_400;
+fn clock(seconds: i64, out: &mut Vec<u8>) {
+    let seconds = seconds.clamp(FIRST, LAST).rem_euclid(86_400);
     let _ = write!(out, "{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
 }
 
 /// The days since 1970, and the year, the month and the day.
-fn date(seconds: u64) -> (u64, u64, u64, u64) {
-    let days = seconds.min(LAST) / 86_400;
+fn date(seconds: i64) -> (i64, i64, i64, i64) {
+    let days = seconds.clamp(FIRST, LAST).div_euclid(86_400);
     // Counted from March of the year 0, a leap day is the last day of its year. 400 years always have 146,097 days.
     let since = days + 719_468;
     let (era, day) = (since / 146_097, since % 146_097);
@@ -282,5 +283,5 @@ fn date(seconds: u64) -> (u64, u64, u64, u64) {
     let month = (5 * day + 2) / 153;
     let day = day - (153 * month + 2) / 5 + 1;
     let month = if month < 10 { month + 3 } else { month - 9 };
-    (days, era * 400 + year + u64::from(month <= 2), month, day)
+    (days, era * 400 + year + i64::from(month <= 2), month, day)
 }

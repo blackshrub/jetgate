@@ -48,7 +48,7 @@ struct Thing {
     is_folder: bool,
     size: u64,
     /// When it was changed, in seconds since 1970.
-    changed: u64,
+    changed: i64,
 }
 
 /// What a visitor of a block may see and change below it. Other blocks may answer for some of its files and folders.
@@ -188,7 +188,7 @@ fn read(place: &[u8], rule: Option<Rule>, is_open: impl Fn(&[u8], bool) -> bool)
         });
         // Whatever cannot be opened is not shown: a link that leads nowhere or may not be followed, and what is neither file nor folder.
         if let Some(about) = about.ok().filter(|about| (about.is_dir() || about.is_file()) && is_open(&name, about.is_dir())) {
-            let changed = u64::try_from(about.mtime()).unwrap_or_default();
+            let changed = about.mtime();
             things.push(Thing { name, is_folder: about.is_dir(), size: about.size(), changed });
         }
     }
@@ -205,7 +205,7 @@ fn sorted(mut things: Vec<Thing>) -> Vec<Thing> {
 fn json(things: &[Thing]) -> String {
     let mut out = "[".to_owned();
     for (n, Thing { name, is_folder, size, changed }) in things.iter().enumerate() {
-        let (name, changed) = (tokens::json::quote(&String::from_utf8_lossy(name)), clock::date(*changed));
+        let (name, changed) = (tokens::json::quote(&String::from_utf8_lossy(name)), clock::file_date(*changed));
         let kind = if *is_folder { "directory" } else { "file" };
         let comma = if n > 0 { "," } else { "" };
         let _ = write!(out, "{comma}\n{{\"name\":{name},\"type\":\"{kind}\",\"mtime\":\"{changed}\"");
@@ -233,7 +233,7 @@ fn page(path: &[u8], things: &[Thing], is_cut: bool) -> String {
             let _ = write!(rows, " <span>{}</span>", short(*size));
         }
         // Without the day of the week and the seconds.
-        let _ = writeln!(rows, " <span>{}</span></a>", clock::date(*changed).get(5..22).unwrap_or_default());
+        let _ = writeln!(rows, " <span>{}</span></a>", clock::file_date(*changed).get(5..22).unwrap_or_default());
     }
     let (mut title, mut note) = (String::new(), "");
     escape(path, &mut title);

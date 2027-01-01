@@ -53,10 +53,16 @@ fn civil(days: i64) -> (i64, usize, i64) {
 
 /// The date as HTTP writes it, from the seconds since 1970.
 pub fn date(seconds: u64) -> String {
-    let (day, second) = ((seconds / 86_400) as i64, seconds % 86_400);
+    file_date(seconds.min(i64::MAX as u64) as i64)
+}
+
+/// A file may have been changed before 1970. HTTP dates have a four-digit year.
+pub fn file_date(seconds: i64) -> String {
+    let seconds = seconds.clamp(-62_135_596_800, 253_402_300_799);
+    let (day, second) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
     let (year, month, date) = civil(day);
-    let weekday = DAYS[(day % 7) as usize];
-    format!("{weekday}, {date:02} {} {year} {:02}:{:02}:{:02} GMT", MONTHS[month], second / 3600, second / 60 % 60, second % 60)
+    let weekday = DAYS[day.rem_euclid(7) as usize];
+    format!("{weekday}, {date:02} {} {year:04} {:02}:{:02}:{:02} GMT", MONTHS[month], second / 3600, second / 60 % 60, second % 60)
 }
 
 /// A moment in thousandths of a second since 1970, as programs read it: 2026-12-28T03:00:00.123Z
@@ -67,8 +73,8 @@ pub fn iso(time: u64) -> String {
 }
 
 /// Read the same HTTP dates for file requests as for cache lifetimes.
-pub fn read_date(text: &[u8]) -> Option<u64> {
-    cache::read_date(text, since_1970() / 1000)
+pub fn read_date(text: &[u8]) -> Option<i64> {
+    cache::read_file_date(text, since_1970() / 1000)
 }
 
 fn local_time(second: u64) -> libc::tm {
@@ -235,12 +241,13 @@ mod tests {
     #[test]
     fn writes_and_reads_dates() {
         for (seconds, text) in [
+            (-1, "Wed, 31 Dec 1969 23:59:59 GMT"),
             (0, "Thu, 01 Jan 1970 00:00:00 GMT"),
             (951_782_400, "Tue, 29 Feb 2000 00:00:00 GMT"),
             (1_798_286_399, "Sat, 26 Dec 2026 11:59:59 GMT"),
             (4_102_444_800, "Fri, 01 Jan 2100 00:00:00 GMT"),
         ] {
-            assert_eq!((date(seconds).as_str(), read_date(text.as_bytes())), (text, Some(seconds)));
+            assert_eq!((file_date(seconds).as_str(), read_date(text.as_bytes())), (text, Some(seconds)));
         }
         for text in
             ["", "Sat, 26 Dec 2026", "Sat, 26 Foo 2026 12:39:59 GMT", "Sat, 99 Dec 2026 12:39:59 GMT", "Sat, 26 Dec 2026 12:39:59 WIB"]

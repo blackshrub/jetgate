@@ -176,6 +176,50 @@ fn a_folder_opens_as_a_drive() {
     assert_eq!(fs::read_to_string(server.folder.join("other.txt")).unwrap(), "outside");
 }
 
+#[test]
+fn the_drive_and_a_download_describe_the_same_file() {
+    for (setting, kind, is_recoded) in [
+        ("charset utf-8", "text/plain; charset=utf-8", false),
+        ("charset off", "text/plain", false),
+        ("charset utf-8\ntype \"text/plain; charset=us-ascii\" txt", "text/plain; charset=us-ascii", false),
+        ("charset utf-8 from utf-8 always\ntype \"text/plain; charset=koi8-r\" txt", "text/plain; charset=utf-8", false),
+        ("charset utf-8 from windows-1251\ntype \"text/plain; charset=koi8-r\" txt", "text/plain; charset=utf-8", true),
+        ("charset utf-8 from windows-1251\ntype \"text/plain; charset=other\" txt", "text/plain; charset=other", false),
+    ] {
+        let server = drive(setting, &[("www/notes.txt", "notes")]);
+        let file = server.folder.join("www/notes.txt");
+        fs::File::open(file).unwrap().set_modified(std::time::UNIX_EPOCH - Duration::from_secs(86_400)).unwrap();
+        let date = "Wed, 31 Dec 1969 00:00:00 GMT";
+        let get = ask(&server, "GET /files/notes.txt", "", "");
+        assert_eq!((get.status, get.field("content-type"), get.field("last-modified")), (200, Some(kind), (!is_recoded).then_some(date)));
+        for (target, depth) in [("notes.txt", 0), ("", 1)] {
+            let reply = ask(&server, &format!("PROPFIND /files/{target}"), &format!("Depth: {depth}\r\n"), "");
+            assert_eq!(reply.status, 207);
+            for (name, value) in [("getcontenttype", kind), ("getlastmodified", date)] {
+                assert!(reply.text.contains(&format!("<D:{name}>{value}</D:{name}>")), "{}", reply.text);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_old_file_can_change_before_1970() {
+    let server = drive("", &[("www/old.txt", "old")]);
+    let put = ask(&server, "PUT /files/page.txt", "X-OC-Mtime: -86400\r\n", "page");
+    assert_eq!((put.status, put.field("x-oc-mtime")), (201, Some("accepted")));
+    assert_eq!(fs::metadata(server.folder.join("www/page.txt")).unwrap().mtime(), -86_400);
+    let before = "Tue, 30 Dec 1969 23:59:59 GMT";
+    let same = "Wed, 31 Dec 1969 00:00:00 GMT";
+    let get = |field: &str| status(&server, "GET /files/page.txt", field, "");
+    assert_eq!(get(&format!("If-Modified-Since: {before}\r\n")), 200);
+    assert_eq!(get(&format!("If-Modified-Since: {same}\r\n")), 304);
+    assert_eq!(get(&format!("Range: bytes=0-1\r\nIf-Range: {before}\r\n")), 200);
+    assert_eq!(get(&format!("Range: bytes=0-1\r\nIf-Range: {same}\r\n")), 206);
+    let put = |when: &str| status(&server, "PUT /files/page.txt", &format!("If-Unmodified-Since: {when}\r\n"), "new");
+    assert_eq!(put(before), 412);
+    assert_eq!(put(same), 204);
+}
+
 /// Lists for programs: all properties, some, only their names, and what nobody has asked for.
 #[test]
 fn programs_get_a_list_of_what_is_there() {

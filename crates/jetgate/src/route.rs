@@ -1521,13 +1521,30 @@ pub fn kind_or<'s>(settings: &'s Settings, path: &[u8], other: &'s str) -> &'s s
 
 /// Writes the type of what is sent, with its alphabet if it is a text.
 pub fn write_kind(settings: &Settings, path: &[u8], other: &str, out: &mut Vec<u8>) {
-    let kind = kind_or(settings, path, other).as_bytes();
-    [b"content-type: ", kind].iter().for_each(|part| out.extend_from_slice(part));
-    if let Some(charset) = &settings.charset
-        && has_charset(kind)
-        && exchange::charset::stated(kind).is_none()
-    {
-        [b"; charset=", charset.as_bytes()].iter().for_each(|part| out.extend_from_slice(part));
-    }
+    out.extend_from_slice(b"content-type: ");
+    write_kind_value(settings, path, other, out);
     out.extend_from_slice(b"\r\n");
+}
+
+/// The same value for a file in a response and in a WebDAV listing.
+pub fn write_kind_value(settings: &Settings, path: &[u8], other: &str, out: &mut Vec<u8>) {
+    let kind = kind_or(settings, path, other).as_bytes();
+    let start = out.len();
+    out.extend_from_slice(kind);
+    let Some(charset) = settings.charset.as_ref().filter(|_| has_charset(kind)) else { return };
+    match exchange::charset::stated(kind) {
+        None => [b"; charset=", charset.as_bytes()].iter().for_each(|part| out.extend_from_slice(part)),
+        // A file with an unknown encoding stays as it is unless the configuration overrides it.
+        Some(place)
+            if settings
+                .recode
+                .as_ref()
+                .is_some_and(|r| r.is_always || encoding_rs::Encoding::for_label_no_replacement(&kind[place.clone()]).is_some()) =>
+        {
+            out.truncate(start + place.start);
+            out.extend_from_slice(charset.as_bytes());
+            out.extend_from_slice(&kind[place.end..]);
+        }
+        Some(_) => {}
+    }
 }

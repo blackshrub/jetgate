@@ -216,14 +216,14 @@ pub struct Wishes {
     pub matches: Option<Vec<u8>>,
     pub others: Option<Vec<u8>>,
     /// In seconds since 1970.
-    pub since: Option<u64>,
+    pub since: Option<i64>,
 }
 
 impl Wishes {
     fn hold(&self, old: Option<&Metadata>) -> bool {
         let etag = old.filter(|about| about.is_file()).map(files::etag);
         let is_there = |list: &Vec<u8>, weak_too| old.is_some() && names(&unmarked(list), etag.as_deref().map(str::as_bytes), weak_too);
-        let is_unchanged = |since: &u64| old.is_none_or(|about| u64::try_from(about.mtime()).unwrap_or_default() <= *since);
+        let is_unchanged = |since: &i64| old.is_none_or(|about| about.mtime() <= *since);
         match &self.matches {
             Some(list) if !is_there(list, false) => return false,
             None if !self.since.iter().all(is_unchanged) => return false,
@@ -1037,20 +1037,25 @@ impl Work {
         let mut text = Vec::with_capacity(1024 + 768 * found.len());
         let (now, length) = (now(), href.len());
         let (is_about_own, read) = (asked.is_about_own(), Cell::new(0));
-        let tell = |href: &[u8], place: &[u8], member: Option<&[u8]>, about: &Metadata, text: &mut Vec<u8>| {
+        let mut kind = Vec::new();
+        let mut tell = |href: &[u8], place: &[u8], member: Option<&[u8]>, about: &Metadata, text: &mut Vec<u8>| {
             let etag = if about.is_file() { files::etag(about) } else { String::new() };
             let said = if is_about_own { said_about(&folder, member) } else { Vec::new() };
             read.set(read.get() + said.len());
             let own = Properties::read(&said);
+            kind.clear();
+            if about.is_file() {
+                route::write_kind_value(&self.settings, place, "", &mut kind);
+            }
             // Only now, because everybody who changes something waits for the locks.
             let locks = locks();
             let entry = Entry {
                 href,
                 is_folder: about.is_dir(),
                 size: about.size(),
-                changed: u64::try_from(about.mtime()).unwrap_or_default(),
+                changed: about.mtime(),
                 etag: etag.as_bytes(),
-                kind: if about.is_file() { route::kind_of(&self.settings, place).as_bytes() } else { b"" },
+                kind: &kind,
                 locks: Some((&locks, place, now)),
                 own: &own,
             };

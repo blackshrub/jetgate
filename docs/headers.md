@@ -91,7 +91,8 @@ example.com {
 | A response with an encoding that jetgate does not know | The same text. The log names the encoding. |
 | A response that the application compresses without being asked to | The same text with `charset=windows-1251`. The log names the cause. |
 
-If an application reports the wrong encoding, use `charset utf-8 from windows-1251 always` to override it.
+If an application or a file type reports the wrong encoding, use `charset utf-8 from windows-1251 always` to override it.
+For files that are already in UTF-8, `charset utf-8 from utf-8 always` corrects the label without changing the text.
 
 - **Names:** all encodings of the [Encoding Standard](https://encoding.spec.whatwg.org/#names-and-labels) are available as the source.
   Visitors always receive UTF-8.

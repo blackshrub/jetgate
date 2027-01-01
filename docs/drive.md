@@ -142,6 +142,14 @@ copy or move. Whole folders can then not be copied, moved, deleted or locked, an
 
 ## Compatibility
 
+A file's `getcontenttype` property includes the same character set as a download. For example, with `charset utf-8`, a plain text
+file reports `text/plain; charset=utf-8`. A character set in the file type itself takes precedence unless
+[conversion or an explicit override](headers.md) changes it.
+
+A file can have a modification date before 1970. An upload with `X-OC-Mtime: -86400` sets the date to 31 December 1969 at
+midnight GMT. Conditional requests compare the full date, including for these older files. When jetgate converts the text for a
+download, the response omits `Last-Modified` and `ETag`. `getlastmodified` still gives the date of the file on disk.
+
 When a program sets a property with `PROPPATCH`, jetgate keeps its language even if `xml:lang` appears on a parent element.
 The program may include `xmlns:xml="http://www.w3.org/XML/1998/namespace"` or leave it out.
 

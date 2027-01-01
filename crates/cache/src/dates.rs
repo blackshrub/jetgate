@@ -1,6 +1,11 @@
 /// Seconds since 1970, from the three forms of RFC 9110, section 5.6.7.
 /// Only the obsolete two-digit year depends on the time of receipt (also in seconds).
 pub fn parse(text: &[u8], now: u64) -> Option<u64> {
+    parse_signed(text, now).map(|seconds| seconds.max(0) as u64)
+}
+
+/// File comparisons, unlike cache lifetimes, must distinguish dates before 1970.
+pub fn parse_signed(text: &[u8], now: u64) -> Option<i64> {
     let text = std::str::from_utf8(text).ok()?;
     let (day, month, year, time) = if let Some((weekday, rest)) = text.split_once(", ") {
         let (date, time) = rest.strip_suffix(" GMT")?.rsplit_once(' ')?;
@@ -32,12 +37,13 @@ pub fn parse(text: &[u8], now: u64) -> Option<u64> {
     let mut parts = time.split(':');
     let mut next = |most| number(parts.next().filter(|s| s.len() == 2)?, most);
     let (hour, minute, second) = (next(23)?, next(59)?, next(60)?);
-    let seconds = hour * 3600 + minute * 60 + second;
+    let seconds = (hour * 3600 + minute * 60 + second) as i64;
     let short = year.len() == 2;
     let mut year = number(year, 9999)?;
     if short {
         // Use the latest such year at most 50 years ahead of receipt.
         year += 1900;
+        let now = i64::try_from(now).unwrap_or(i64::MAX);
         while year < 9900 && days_since_1970(year + 50, month, day) * 86_400 + seconds <= now {
             year += 100;
         }
@@ -50,9 +56,6 @@ pub fn parse(text: &[u8], now: u64) -> Option<u64> {
     };
     if day == 0 || day > last || parts.next().is_some() {
         return None;
-    }
-    if year < 1970 {
-        return Some(0);
     }
     Some(days_since_1970(year, month, day) * 86_400 + seconds)
 }
@@ -68,11 +71,11 @@ fn number(text: &str, most: u64) -> Option<u64> {
     text.parse().ok().filter(|number| *number <= most)
 }
 
-/// Years start in March here, so that the day a leap year adds is the last one. Before 1970: zero.
-fn days_since_1970(year: u64, month: u64, day: u64) -> u64 {
-    let year = if month > 2 { year } else { year.saturating_sub(1) };
+/// Years start in March here, so that the day a leap year adds is the last one.
+fn days_since_1970(year: u64, month: u64, day: u64) -> i64 {
+    let year = year as i64 - i64::from(month <= 2);
     let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day;
-    (365 * year + year / 4 - year / 100 + year / 400 + day_of_year).saturating_sub(719_469)
+    365 * year + year.div_euclid(4) - year.div_euclid(100) + year.div_euclid(400) + day_of_year as i64 - 719_469
 }
 
 #[test]
@@ -86,6 +89,8 @@ fn reads_the_three_forms() {
     assert_eq!(parse(b"Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
     assert_eq!(parse(b"Tue, 29 Feb 2028 00:00:00 GMT"), Some(1_835_395_200));
     assert_eq!(parse(b"Fri, 01 Jan 1960 00:00:00 GMT"), Some(0));
+    assert_eq!(parse_signed(b"Fri, 01 Jan 1960 00:00:00 GMT", 0), Some(-315_619_200));
+    assert_eq!(parse_signed(b"Wed Dec 31 23:59:59 1969", 0), Some(-1));
     for text in [
         "Wed, 31 Apr 2030 00:00:00 GMT",
         "Sun,  6 Nov 1994 08:49:37 GMT",

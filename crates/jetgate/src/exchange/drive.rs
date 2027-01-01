@@ -266,7 +266,10 @@ async fn put(client: &mut Client<'_>, plan: &mut Plan<'_>, work: Arc<Work>) -> i
 
 /// When the content of a file has changed, if the program says it, and whether it wants to hear that this was understood.
 fn time_of(known: &Known) -> (Option<SystemTime>, bool) {
-    let time = |seconds: u64| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds));
+    let time = |seconds: i64| {
+        let by = Duration::from_secs(seconds.unsigned_abs());
+        if seconds < 0 { SystemTime::UNIX_EPOCH.checked_sub(by) } else { SystemTime::UNIX_EPOCH.checked_add(by) }
+    };
     let own = known.header(b"x-oc-mtime").next().and_then(|value| std::str::from_utf8(value).ok()?.trim().split('.').next()?.parse().ok());
     if let Some(own) = own.and_then(time) {
         return (Some(own), true);

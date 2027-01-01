@@ -1,7 +1,7 @@
 //! Files as answers. Small ones stay in memory, once for all workers, and the system sends the others by itself.
 use crate::{
     clock,
-    exchange::{self, Changes, drive},
+    exchange::{Changes, drive},
     http::{values, write_count, write_field, write_number, write_status},
     known::Known,
     links::{self, Rule},
@@ -98,7 +98,7 @@ pub struct File {
     is_settled: bool,
     pub is_program: bool,
     pub length: u64,
-    modified: u64,
+    modified: i64,
     /// The same as a date, and the name of this very content.
     pub date: String,
     etag: String,
@@ -218,7 +218,7 @@ impl File {
         }
         let id = Id::of(&about);
         let is_settled = id.is_settled(now);
-        let modified = u64::try_from(id.modified.0).unwrap_or(0);
+        let modified = id.modified.0;
         let shared = shelf.share(id, is_settled, &file);
         let is_held = shared.bytes.is_some();
         Ok(Self {
@@ -227,7 +227,7 @@ impl File {
             is_program: about.mode() & 0o111 != 0,
             length: id.size,
             modified,
-            date: clock::date(modified),
+            date: clock::file_date(modified),
             etag: etag(&about),
             content: if is_held { Content::Held(Rc::new(Held(shared.clone(), Own::default()))) } else { Content::Open(Arc::new(file)) },
             shared,
@@ -413,7 +413,7 @@ fn range(text: &[u8], length: u64) -> Option<Result<Range<u64>, ()>> {
 pub struct Offer<'a> {
     pub etag: Option<&'a [u8]>,
     /// When it was changed, as its head says it and in seconds since 1970.
-    pub changed: Option<(&'a [u8], u64)>,
+    pub changed: Option<(&'a [u8], i64)>,
     /// Nothing if nobody knows it yet.
     pub length: Option<u64>,
 }
@@ -530,9 +530,6 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
     if status != 304 {
         if is_free(b"content-type") {
             route::write_kind(settings, known.path(), "", head);
-            if changes.as_ref().is_some_and(|changes| changes.is_converted()) {
-                exchange::tell_charset(settings, true, head);
-            }
         }
         if let Some(length) = length {
             write_count(b"content-length", length, head);

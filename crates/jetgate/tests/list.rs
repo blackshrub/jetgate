@@ -131,6 +131,15 @@ fn programs_get_json() {
 }
 
 #[test]
+fn lists_keep_dates_before_1970() {
+    let server = start("list on", &[("www/pub/notes.txt", "notes")]);
+    let file = File::open(server.folder.join("www/pub/notes.txt")).unwrap();
+    file.set_modified(UNIX_EPOCH - Duration::from_secs(1)).unwrap();
+    has(&ask(&server, "/pub/", PAGE), &["31 Dec 1969 23:59"]);
+    has(&ask(&server, "/pub/", JSON), &["\"mtime\":\"Wed, 31 Dec 1969 23:59:59 GMT\""]);
+}
+
+#[test]
 fn links_are_shown_if_they_may_be_followed() {
     let files = [("outside/far.txt", "1234"), ("www/on/a.txt", ""), ("www/off/a.txt", ""), ("www/own/a.txt", "")];
     let server = start("list on\n/off/* { links off }\n/own/* { links same-owner }", &files);

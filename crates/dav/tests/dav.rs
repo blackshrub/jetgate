@@ -453,11 +453,13 @@ fn answers_about_files_and_folders() {
     assert_eq!(answer(|out| entry(&these(&["displayname"]), &root, out))[1], "propstat/prop/displayname=/");
 
     for (changed, modified, created) in [
+        (i64::MIN, "Mon, 01 Jan 0001 00:00:00 GMT", "0001-01-01T00:00:00Z"),
+        (-1, "Wed, 31 Dec 1969 23:59:59 GMT", "1969-12-31T23:59:59Z"),
         (0, "Thu, 01 Jan 1970 00:00:00 GMT", "1970-01-01T00:00:00Z"),
         (951_782_400, "Tue, 29 Feb 2000 00:00:00 GMT", "2000-02-29T00:00:00Z"),
         (4_107_542_399, "Sun, 28 Feb 2100 23:59:59 GMT", "2100-02-28T23:59:59Z"),
         (4_107_542_400, "Mon, 01 Mar 2100 00:00:00 GMT", "2100-03-01T00:00:00Z"),
-        (u64::MAX, "Fri, 31 Dec 9999 23:59:59 GMT", "9999-12-31T23:59:59Z"),
+        (i64::MAX, "Fri, 31 Dec 9999 23:59:59 GMT", "9999-12-31T23:59:59Z"),
     ] {
         let lines = answer(|out| entry(&these(&["getlastmodified", "creationdate"]), &Entry { changed, ..file(b"/a") }, out));
         assert_eq!(lines[1..3], [format!("propstat/prop/getlastmodified={modified}"), format!("propstat/prop/creationdate={created}")]);
