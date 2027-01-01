@@ -243,6 +243,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   folders that jetgate had created. The usual folder `/var/lib/jetgate` of the packages was not affected.
 - **Folder of a `cache-store`:** if the folder of one store was inside the folder of another, a worker process that an attacker had taken over
   could make jetgate create a folder in a place that only root can change. The worker processes now create such folders themselves.
+- **Programs with the same user as jetgate:** if `user` named a user that other programs also have, such as `www-data` for the PHP scripts of a
+  site, one of these programs could stop or pause the whole server, although root had started it. This is
+  [no longer possible](docs/running.md#user-and-permissions). The packages create a user of their own, `jetgate`, and were not affected as
+  long as the configuration did not name another one.
 - **UDP services:** a client with many ports, or datagrams with a forged sender, could use up all UDP ports of the machine. New clients and
   the DNS lookups of other programs then failed. jetgate now uses at most three quarters of the ports, and a flood ends its own sessions
   first. [Many clients](docs/udp.md#many-clients) describes the order.

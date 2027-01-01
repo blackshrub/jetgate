@@ -6,8 +6,17 @@ use std::{
     os::unix::{ffi::OsStrExt, fs::PermissionsExt, net::UnixStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
+
+/// What the server does to a program before it starts.
+static PREPARE: OnceLock<fn(&mut Command)> = OnceLock::new();
+
+/// Has this done to every program from now on.
+pub fn prepare_with(what: fn(&mut Command)) {
+    PREPARE.get_or_init(|| what);
+}
 
 pub struct Helper(PathBuf);
 
@@ -45,14 +54,18 @@ impl Helper {
         }
         let (mut input, output) = UnixStream::pair()?;
         input.set_read_timeout(Some(left))?;
-        let mut child = Command::new(&self.0)
+        let mut command = Command::new(&self.0);
+        command
             .arg(OsStr::from_bytes(value))
             .env_clear()
             .current_dir("/")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
-            .stdout(OwnedFd::from(output))
-            .spawn()?;
+            .stdout(OwnedFd::from(output));
+        PREPARE.get().into_iter().for_each(|prepare| prepare(&mut command));
+        let mut child = command.spawn()?;
+        // It holds the other end, which has to close with the program.
+        drop(command);
         let mut byte = [0];
         let approved = input.read_exact(&mut byte).is_ok() && byte[0] == b'1';
         // A scanner can stall even after it has produced the verdict.

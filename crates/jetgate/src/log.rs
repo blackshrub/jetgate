@@ -106,7 +106,12 @@ pub fn can_create(path: &Path) -> io::Result<()> {
     // SAFETY: the text ends with a zero, and lives until the call is over.
     match unsafe { libc::faccessat(libc::AT_FDCWD, folder.as_ptr(), libc::W_OK | libc::X_OK, libc::AT_EACCESS) } {
         0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
+        _ => {
+            let error = io::Error::last_os_error();
+            // Linux before version 5.8 answers for the real user of a thread, and a worker has another one. A file without a name shows it.
+            let file = File::options().write(true).custom_flags(libc::O_TMPFILE).open(path.parent().unwrap_or(path));
+            file.map(|_| ()).map_err(|_| error)
+        }
     }
 }
 

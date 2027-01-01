@@ -421,6 +421,10 @@ user jetgate
 
 This user should have no other purpose on the machine. jetgate reports at the start if the user has no access to a folder of a site.
 
+Sometimes other programs have the same user, for example the PHP scripts of a site as `www-data`. They cannot stop or pause jetgate, or reduce
+the number of files that it may open. They can still change the pages in a [cache on disk](cache.md#cache-on-disk) and the priority of the
+threads, so a separate user remains the better choice.
+
 On Debian and Ubuntu, the first installation of the package adds the user to the group `www-data`, because only this group may open the
 socket of PHP-FPM. jetgate can then also read files that are open to this group only, for example a configuration with the password of a
 database. If your sites do not need this, type `gpasswd --delete jetgate www-data` and `jetgate restart`. No later update repeats it.

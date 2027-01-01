@@ -212,6 +212,9 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     mates::find(&live).unwrap_or_else(|why| fail(why));
     // A folder that somebody only wants to see is often one that nobody else may read.
     let rights = if shown.is_some() { None } else { Rights::find(&live.config).unwrap_or_else(|why| fail(why)) };
+    if rights.is_some() {
+        firewall::inspect::prepare_with(crate::rights::prepare);
+    }
     complain(rights.as_ref(), &live, &base).iter().for_each(|text| say::warning!("{text}"));
     net::expect_connections((workers * CONNECTIONS).clamp(4 * CONNECTIONS, 64 * CONNECTIONS));
     let mut gift = line.as_ref().map(|line| Gift::receive(line).unwrap_or_else(|why| fail(why)));

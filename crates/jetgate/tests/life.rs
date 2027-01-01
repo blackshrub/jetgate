@@ -11,9 +11,10 @@ use std::{
         unix::{
             fs::{lchown, symlink},
             net::{SocketAddr as Local, UnixDatagram},
+            process::CommandExt,
         },
     },
-    process::Command,
+    process::{Command, Stdio},
     ptr,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     thread,
@@ -995,6 +996,11 @@ fn it_keeps_only_the_rights_that_it_needs() {
                 others += 1;
             } else {
                 assert_eq!(own, 0, "{status}");
+                // Programs of that user, for example scripts of PHP, cannot end or stop the whole server with a signal to one of its threads.
+                let thread = task.file_name().unwrap().to_str().unwrap();
+                let mut kill = Command::new("sh");
+                kill.args(["-c", "kill -0 \"$1\"", "sh", thread]).uid(65534).gid(65534).stderr(Stdio::null());
+                assert!(!kill.status().unwrap().success(), "{status}");
                 workers += 1;
             }
         }

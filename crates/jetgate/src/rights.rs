@@ -5,8 +5,12 @@ use std::{
     ffi::{CStr, CString, OsStr},
     fs::File,
     io, mem,
-    os::{fd::AsRawFd, unix::ffi::OsStrExt},
+    os::{
+        fd::AsRawFd,
+        unix::{ffi::OsStrExt, process::CommandExt},
+    },
     path::{Path, PathBuf},
+    process::Command,
     ptr, thread,
 };
 
@@ -14,6 +18,10 @@ use std::{
 const USUAL: [&str; 3] = ["jetgate", "www-data", "nobody"];
 /// What the system calls nobody, for a container without any names.
 const NOBODY: u32 = 65534;
+/// A number that no user of a machine has: systemd and the distributions keep it free. Whoever has the real or the saved user of a thread may
+/// send a signal to it, and the signal meets the whole server, or take its open files from it. Workers often share their user with others, such
+/// as the scripts of a PHP-FPM, so these two are somebody else.
+const OUT_OF_REACH: u32 = 65531;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rights {
@@ -220,16 +228,31 @@ impl Rights {
     }
 
     /// Makes this thread that user, with all that it asks the kernel for from now on. The others stay who they are, so this goes past the
-    /// library of the system, which would change all of them.
+    /// library of the system, which would change all of them. No other process of that user can end or stop the server by it.
     pub fn take(&self) -> io::Result<()> {
         let (user, main) = (self.user, self.groups.first().copied().unwrap_or(NOBODY));
         // SAFETY: the list is as long as it is said to be, and the kernel copies it.
         unsafe {
             checked(libc::syscall(libc::SYS_setgroups, self.groups.len(), self.groups.as_ptr()))?;
             checked(libc::syscall(libc::SYS_setresgid, main, main, main))?;
-            checked(libc::syscall(libc::SYS_setresuid, user, user, user))
+            checked(libc::syscall(libc::SYS_setresuid, OUT_OF_REACH, user, OUT_OF_REACH))
+                // A container may know only a few numbers.
+                .or_else(|_| checked(libc::syscall(libc::SYS_setresuid, user, user, user)))
         }
     }
+}
+
+/// A program that a worker starts is that user in every way. Shells would go on as the real one otherwise.
+pub fn prepare(program: &mut Command) {
+    let be_one = || {
+        // SAFETY: the calls take numbers only.
+        unsafe {
+            let user = libc::geteuid();
+            checked(libc::syscall(libc::SYS_setresuid, user, user, user))
+        }
+    };
+    // SAFETY: between the two processes, it only calls the kernel.
+    unsafe { program.pre_exec(be_one) };
 }
 
 /// The first folder on the way to this one, or itself, that whoever asks may not enter.
@@ -241,10 +264,8 @@ pub fn closed(folder: &Path) -> Option<PathBuf> {
 
 /// Whether whoever asks may enter this folder. One that is not there keeps nobody out.
 fn can_enter(folder: &Path) -> bool {
-    let Ok(path) = CString::new(folder.as_os_str().as_bytes()) else { return true };
-    // SAFETY: the text ends with a zero, and lives until the call is over.
-    let result = unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, 0) };
-    result == 0 || io::Error::last_os_error().kind() != io::ErrorKind::PermissionDenied
+    // The kernel has to go through it for that. The call that asks for rights only would answer for the real user.
+    !folder.join(".").metadata().is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
 }
 
 /// Nobody but its user and its group can change what this process makes from now on, whatever it was started with.
@@ -312,6 +333,47 @@ mod tests {
         assert_eq!(nobody.with(|| fs::read(path).is_ok()), Some(false));
         assert!(fs::read(&secret).is_ok());
         fs::remove_file(secret).unwrap();
+    }
+
+    #[test]
+    fn nobody_else_with_that_user_reaches_the_thread() {
+        // SAFETY: this call only reads.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let nobody = Rights { name: "nobody".into(), user: NOBODY, groups: vec![NOBODY] };
+        let ask = || {
+            // SAFETY: the calls take numbers, and there is room for the answer. The child only calls the kernel.
+            unsafe {
+                let thread = libc::gettid();
+                let work = |answer: &mut io::PipeWriter| {
+                    let who = NOBODY;
+                    libc::syscall(libc::SYS_setresuid, who, who, who);
+                    let mut limit = mem::zeroed();
+                    let limits = libc::prlimit(thread, libc::RLIMIT_NOFILE, ptr::null(), &raw mut limit);
+                    let results = [libc::geteuid() == who, libc::kill(thread, 0) == 0, limits == 0];
+                    let _ = io::Write::write_all(answer, &results.map(u8::from));
+                };
+                crate::net::apart(work).unwrap()
+            }
+        };
+        let as_before = || {
+            // SAFETY: the call takes numbers only.
+            unsafe { libc::syscall(libc::SYS_setresuid, NOBODY, NOBODY, NOBODY) };
+            ask()
+        };
+        assert_eq!(nobody.with(ask), Some(vec![1, 0, 0]));
+        assert_eq!(nobody.with(as_before), Some(vec![1, 1, 1]), "this test sees it");
+        let script = "id -u; id -ru";
+        let run = |is_prepared| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            if is_prepared {
+                prepare(&mut command);
+            }
+            String::from_utf8(command.output().unwrap().stdout).unwrap()
+        };
+        assert_eq!(nobody.with(|| run(true)).unwrap(), format!("{NOBODY}\n{NOBODY}\n"));
     }
 
     #[test]
