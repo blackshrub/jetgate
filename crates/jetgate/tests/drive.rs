@@ -220,6 +220,16 @@ fn an_old_file_can_change_before_1970() {
     assert_eq!(put(same), 204);
 }
 
+#[test]
+fn an_upload_keeps_the_second_that_contains_the_date() {
+    let server = drive("", &[("www/old.txt", "old")]);
+    for (when, seconds) in [("-1.500", -2), ("-1.000", -1), ("-0.0001", -1), ("-0.0", 0), ("0.5", 0)] {
+        let put = ask(&server, "PUT /files/page.txt", &format!("X-OC-Mtime: {when}\r\n"), "page");
+        assert_eq!(put.field("x-oc-mtime"), Some("accepted"), "{when}");
+        assert_eq!(fs::metadata(server.folder.join("www/page.txt")).unwrap().mtime(), seconds, "{when}");
+    }
+}
+
 /// Lists for programs: all properties, some, only their names, and what nobody has asked for.
 #[test]
 fn programs_get_a_list_of_what_is_there() {

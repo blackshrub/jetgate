@@ -147,7 +147,8 @@ file reports `text/plain; charset=utf-8`. A character set in the file type itsel
 [conversion or an explicit override](headers.md) changes it.
 
 A file can have a modification date before 1970. An upload with `X-OC-Mtime: -86400` sets the date to 31 December 1969 at
-midnight GMT. Conditional requests compare the full date, including for these older files. When jetgate converts the text for a
+midnight GMT. For a fraction, jetgate keeps the second the time falls in. For example, `X-OC-Mtime: -0.5` sets the date to
+23:59:59 GMT that day. Conditional requests compare the full date, including for these older files. When jetgate converts the text for a
 download, the response omits `Last-Modified` and `ETag`. `getlastmodified` still gives the date of the file on disk.
 
 When a program sets a property with `PROPPATCH`, jetgate keeps its language even if `xml:lang` appears on a parent element.

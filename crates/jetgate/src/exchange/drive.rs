@@ -270,7 +270,17 @@ fn time_of(known: &Known) -> (Option<SystemTime>, bool) {
         let by = Duration::from_secs(seconds.unsigned_abs());
         if seconds < 0 { SystemTime::UNIX_EPOCH.checked_sub(by) } else { SystemTime::UNIX_EPOCH.checked_add(by) }
     };
-    let own = known.header(b"x-oc-mtime").next().and_then(|value| std::str::from_utf8(value).ok()?.trim().split('.').next()?.parse().ok());
+    // File dates name the second that contains the instant. Half a second before 1970 belongs to second -1.
+    let own = known.header(b"x-oc-mtime").next().and_then(|value| {
+        let text = std::str::from_utf8(value).ok()?.trim();
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+        let seconds: i64 = whole.parse().ok()?;
+        if !fraction.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let before = whole.starts_with('-') && fraction.bytes().any(|b| b != b'0');
+        seconds.checked_sub(i64::from(before))
+    });
     if let Some(own) = own.and_then(time) {
         return (Some(own), true);
     }
