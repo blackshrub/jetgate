@@ -1,5 +1,5 @@
 //! What an `include` of nginx finds, and what it does not.
-use config::report::check;
+use config::report::{Kind, check};
 use std::{fs, path::Path};
 
 /// How many sites jetgate finds in a folder with one of its own, an empty `conf.d` and a site in `sites`. FOLDER is where it stands.
@@ -30,4 +30,38 @@ fn a_copy_is_read_where_it_lies() {
     // It never finds the file that it stands in.
     assert_eq!(sites("copy-empty", "/etc/nginx-of-another-server/conf.d/*.conf"), 1);
     assert_eq!(sites("copy-itself", "/etc/nginx-of-another-server/*.conf"), 1);
+}
+
+#[test]
+fn punctuation_in_a_value_does_not_choose_the_language() {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("punctuation.conf");
+    for start in [
+        r#"pid "a#b.pid";"#,
+        "pid 'a{b.pid';",
+        r"pid a\#b.pid;",
+        r##"pid "a\"#b.pid";"##,
+        "pid 'a;b.pid';",
+        "pid joe's.pid;",
+        "pid a#b.pid;",
+        r"pid a\{b.pid;",
+        r#"pid '"a';"#,
+    ] {
+        fs::write(&path, format!("{start} http {{ server {{ listen 8080; return 204; }} }}")).unwrap();
+        let checked = check(&path);
+        assert!(checked.config.is_some(), "{start}: {}", checked.report(&path, true));
+        assert_eq!(checked.kind, Kind::Nginx);
+    }
+    for line in [
+        "header X-Example 'one; server { two }'",
+        "header X-Example yes # ; http {",
+        "header X-Example one;http",
+        "log-format compact {method};http{status}",
+        "log-format compact START;server{status}",
+        "log-format compact {method};http{token.https://example.org/roles;v=1}",
+    ] {
+        fs::write(&path, format!("{line}\nexample.com:8080 {{\nrespond 204\n}}")).unwrap();
+        let checked = check(&path);
+        assert_eq!(checked.kind, Kind::Own, "{line}");
+        assert!(checked.config.is_some(), "{line}: {}", checked.report(&path, true));
+    }
 }

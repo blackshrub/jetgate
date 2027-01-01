@@ -256,6 +256,9 @@ A value in a `map` keeps its spelling.
 | UDP | `listen ... udp`, `proxy_responses`, `proxy_timeout` | [UDP](udp.md#migrating-from-nginx) |
 | Signals and command line | `-t`, `-T`, `-c`, `-g`, `-s reload` | [Operation](running.md#migrating-from-nginx) |
 
+A quoted file name may contain a `#`. For example, you can keep `pid "/tmp/a#b.pid";` and the opening `http {`
+on the same line. The comment sign inside the quotation marks is part of the name.
+
 ## Apache
 
 jetgate reads virtual hosts, folders, access rules, logins, redirects, headers, expiry times, error pages and `.htaccess` files. The

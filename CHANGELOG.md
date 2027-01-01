@@ -357,6 +357,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Moving from another web server
 
+- A `#` in a quoted file name no longer hides an [nginx block](docs/switching.md#directives-of-nginx) on the same line.
+  A jetgate log format such as `{method};http{status}` is no longer mistaken for an nginx block.
 - [`jetgate convert`](docs/switching.md) writes texts such as the `"{}"` in `return 200 "{}"`, and entries of a `map` such as `"#a" 1`. It
   stopped there with "cannot write this configuration".
 - An Apache configuration or a [`.htaccess` file](docs/switching.md#apache) with many lines is read faster. A `.htaccess` of 64 KB with a mistake

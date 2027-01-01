@@ -251,6 +251,16 @@ fn is_name(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'?')
 }
 
+/// A name between braces. The opening brace has already been read.
+pub(crate) fn braced_name(rest: &str) -> Option<&str> {
+    // Whoever makes the tokens names the claims, also with a space or like an address.
+    let is_claim = ["token.", "token-header.", "login."].iter().any(|start| rest.starts_with(start));
+    let is_cookie = rest.starts_with("cookie.");
+    let is_end = |byte| if is_claim { byte == b'}' } else { !(is_name(byte) || is_cookie && byte == b'*') };
+    let end = rest.bytes().position(is_end)?;
+    (end != 0 && rest.as_bytes()[end] == b'}').then(|| &rest[..end])
+}
+
 impl Text {
     pub fn fixed(text: impl Into<String>) -> Self {
         let text = text.into();
@@ -276,22 +286,17 @@ impl Text {
                 }
                 continue;
             }
-            // Whoever makes the tokens names the claims, also with a space or like an address.
-            let is_claim = ["token.", "token-header.", "login."].iter().any(|start| rest.starts_with(start));
-            let is_cookie = rest.starts_with("cookie.");
-            let is_end = |byte| if is_claim { byte == b'}' } else { !(is_name(byte) || is_cookie && byte == b'*') };
-            let end = rest.bytes().position(is_end).unwrap_or(rest.len());
-            if end == 0 || rest.as_bytes().get(end) != Some(&b'}') {
+            let Some(name) = braced_name(rest) else {
                 fixed.push('{');
                 at += 1;
                 continue;
-            }
-            let value = value(&rest[..end], known).ok_or_else(|| (at + 1, rest[..end].to_owned()))?;
+            };
+            let value = value(name, known).ok_or_else(|| (at + 1, name.to_owned()))?;
             if !fixed.is_empty() {
                 pieces.push(Piece::Fixed(std::mem::take(&mut fixed)));
             }
             pieces.push(Piece::Value(value));
-            at += end + 2;
+            at += name.len() + 2;
         }
         fixed.push_str(&text[at..]);
         if !fixed.is_empty() {

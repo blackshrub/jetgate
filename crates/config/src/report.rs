@@ -127,26 +127,55 @@ fn is_apache(path: &Path, text: &str) -> bool {
 
 /// nginx puts its sites into blocks named "server", and ends its lines with a semicolon. Several of its lines may stand on one.
 fn is_nginx(text: &str) -> bool {
+    let block = |word: &str| matches!(word, "server" | "http" | "events" | "stream" | "mail" | "upstream" | "location" | "geo" | "types");
     let (mut depth, mut semicolons, mut others) = (0, 0, 0);
-    for line in text.lines().map(|line| line.split('#').next().unwrap_or("").trim()).filter(|line| !line.is_empty()) {
-        if depth == 0 {
+    let (mut quote, mut bare) = (None, false);
+    for mut line in text.lines().map(str::trim) {
+        if quote.is_none() && (line.is_empty() || line.starts_with('#')) {
+            continue;
+        }
+        if bare && line.starts_with('{') {
+            return true;
+        }
+        let outside = depth == 0;
+        let mut start = 0;
+        let mut chars = line.char_indices();
+        while let Some((at, c)) = chars.next() {
+            let starts_word = || at == 0 || line[..at].ends_with([' ', '\t', ';', '{', '}', '\'', '"']);
+            match c {
+                '\\' => {
+                    chars.next();
+                }
+                _ if quote == Some(c) => quote = None,
+                _ if quote.is_some() => {}
+                '\'' | '"' if starts_word() => quote = Some(c),
+                '#' if starts_word() => {
+                    line = line[..at].trim_end();
+                    break;
+                }
+                ';' => start = at + 1,
+                '}' => {
+                    depth -= 1;
+                    start = at + 1;
+                }
+                '{' => {
+                    // A log format such as `{method};http{status}` has a value here, not a block.
+                    if depth == 0
+                        && block(line[start..at].split_whitespace().next().unwrap_or(""))
+                        && (start == 0 || value::braced_name(&line[at + 1..]).is_none())
+                    {
+                        return true;
+                    }
+                    depth += 1;
+                }
+                _ => {}
+            }
+        }
+        bare = depth == 0 && quote.is_none() && block(line[start..].trim());
+        if outside {
             semicolons += i32::from(line.ends_with(';'));
             others += i32::from(!line.ends_with([';', '{', '}']));
         }
-        let (mut inside, mut is_quoted) = (depth, false);
-        let is_end = |c| {
-            is_quoted ^= c == '"';
-            !is_quoted && matches!(c, ';' | '{' | '}')
-        };
-        for part in line.split_inclusive(is_end).map(str::trim) {
-            let first = part.split([' ', '\t', '{', ';']).next().unwrap_or("");
-            let is_block = inside == 0 && (part == first || part.ends_with('{'));
-            if is_block && matches!(first, "server" | "http" | "events" | "stream" | "mail" | "upstream" | "location" | "geo" | "types") {
-                return true;
-            }
-            inside += i32::from(part.ends_with('{')) - i32::from(part.ends_with('}'));
-        }
-        depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
     }
     semicolons > others
 }
