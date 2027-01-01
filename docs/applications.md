@@ -422,6 +422,10 @@ encode `<` in the text of their users, because a comment in such a text would be
 | `if expr="$arg_lang = de"`, `elif`, `else`, `endif` | Conditions, also with patterns: `$arg_lang = /^(de\|at)$/` |
 | `config timefmt="%d.%m.%Y" errmsg=""` | The form of dates, and the text that appears instead of a part that is not available |
 
+- Each included page reads its own address. If `/index.html?lang=en` includes `/menu.html?lang=de`, the menu reads `menu.html` for
+  `DOCUMENT_NAME` and `de` for `arg_lang`. The outer page still reads `index.html` and `en`.
+- An application response reads the variables in effect at the instruction that included it. A later change on the outer page does
+  not affect the response. Changes in the response stay local to it.
 - jetgate fetches up to eight parts from applications at the same time and sends them in the order of the page. What stands before the first
   of them reaches the browser at once.
 - A page shows its visitor only what the visitor may open: `deny`, `login` and `ask` also apply to included addresses. A path with

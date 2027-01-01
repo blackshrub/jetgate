@@ -494,6 +494,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   visitor. They were lost.
 - [Folder listings](docs/access.md#folder-listings) and [built-in errors](docs/errors.md#default-responses) now respect the weights in
   `Accept`. A client that prefers JSON to HTML receives JSON even when it lists HTML first.
+- [Included files](docs/applications.md#includes) now read their own file name and query even when the page inserts them directly.
+  An included application response can read variables the page set before including it.
 - A [cluster server](docs/cluster.md#failures) now remembers a purge that arrives before the first count from its sender.
   A change in the order of the messages could cause the server to clear all its caches.
 

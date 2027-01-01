@@ -84,6 +84,11 @@ pub struct Variables {
 }
 
 impl Variables {
+    /// What an independent part may read while the page continues, if anything.
+    pub fn snapshot(&self) -> Option<Self> {
+        (!self.values.is_empty()).then(|| self.clone())
+    }
+
     fn get(&self, name: &str) -> Option<&[u8]> {
         self.values.get(&name.to_ascii_lowercase()).map(Vec::as_slice)
     }

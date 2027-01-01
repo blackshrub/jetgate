@@ -204,6 +204,47 @@ fn a_mistake_costs_one_part_and_the_log_says_why() {
 }
 
 #[test]
+fn each_included_page_reads_its_own_name_and_query() {
+    let origin = application();
+    let files = [
+        (
+            "www/index.html",
+            concat!(
+                r#"<!--#block name="empty" -->none<!--#endblock --><!--#include virtual="/menu.html?lang=de" -->|"#,
+                r#"<!--#include virtual="/menu.html?lang=de" set="menu" --><!--#echo var="menu" -->|"#,
+                r#"<!--#include virtual="/menu.html?lang=de" stub="empty" -->|"#,
+                r#"<!--#echo var="DOCUMENT_NAME" -->:<!--#echo var="arg_lang" -->"#,
+            ),
+        ),
+        (
+            "www/menu.html",
+            concat!(
+                r#"<!--#echo var="DOCUMENT_NAME" -->:<!--#echo var="arg_lang" -->"#,
+                r#"<!--#block name="empty" -->/<!--#echo var="arg_lang" --><!--#endblock -->"#,
+                r#"<!--#include virtual="/app/empty" stub="empty" -->"#,
+            ),
+        ),
+    ];
+    let server = site(&origin, "includes on", &files);
+    assert_eq!(page(&server, "/index.html?lang=en", ""), "menu.html:de/de|menu.html:de/de|menu.html:de/de|index.html:en");
+}
+
+#[test]
+fn a_part_from_an_application_sees_the_variables_at_the_time_of_the_include() {
+    let origin = Origin::new(|_, _, stream| {
+        let part = br#"<!--#echo var="title" default="missing" --><!--#set var="title" value="changed" -->"#;
+        reply(stream, 200, HTML, part);
+    });
+    let index = concat!(
+        r#"<!--#set var="title" value="Shop" --><!--#include virtual="/app/title" -->|"#,
+        r#"<!--#set var="title" value="Cart" --><!--#include virtual="/app/title" set="part" -->"#,
+        r#"<!--#echo var="part" -->|<!--#echo var="title" -->"#,
+    );
+    let server = site(&origin, "includes on", &[("www/index.html", index)]);
+    assert_eq!(page(&server, "/", ""), "Shop|Cart|Cart");
+}
+
+#[test]
 fn a_captured_file_shares_variables_and_keeps_nested_parts_in_order() {
     let origin = application();
     let files = [

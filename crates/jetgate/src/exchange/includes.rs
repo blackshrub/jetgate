@@ -47,7 +47,9 @@ const MOST_COMPARED: usize = 1 << 20;
 const LONGEST_PATTERN: usize = 1024;
 
 /// A page, and what it is called.
-struct Source<'t> {
+struct Source<'t, 's> {
+    /// An inline file has its own address and query, but the sender still belongs to the outer page.
+    file: Option<&'t Rc<Known<'s>>>,
     text: &'t [u8],
     path: &'t [u8],
     /// Since when it is as it is, if somebody knows that.
@@ -70,7 +72,7 @@ pub async fn send(client: &mut Client<'_>, known: &mut Known<'_>, text: &[u8], m
     let mut walk =
         Walk { client, known, sender, left: within.left, ready: Vec::new(), pieces: VecDeque::new(), head: None, compared: Cell::new(0) };
     let variables = within.variables.as_deref().map(RefCell::take).unwrap_or_default();
-    let variables = walk.page(Source { text, path: &path, modified, deep }, variables).await?;
+    let variables = walk.page(Source { file: None, text, path: &path, modified, deep }, variables).await?;
     if let Some(shared) = within.variables {
         shared.replace(variables);
     }
@@ -106,12 +108,12 @@ pub fn leave(known: &Known) {
 }
 
 /// What the visitor gets, in the order of the page.
-enum Piece {
+enum Piece<'s> {
     Text(Vec<u8>),
     Coming {
         errand: Coming,
         target: Vec<u8>,
-        stub: Option<Stub>,
+        stub: Option<Stub<'s>>,
         /// What is shown if it does not come.
         mistake: Vec<u8>,
         path: Vec<u8>,
@@ -119,7 +121,9 @@ enum Piece {
 }
 
 /// What a page has in place of a part that does not come or is empty.
-struct Stub {
+struct Stub<'s> {
+    file: Option<Rc<Known<'s>>>,
+    modified: Vec<u8>,
     text: Vec<u8>,
     variables: Variables,
     deep: u8,
@@ -169,7 +173,7 @@ struct Walk<'a, 'c, 's> {
     left: Rc<Cell<u32>>,
     /// Is sent next.
     ready: Vec<u8>,
-    pieces: VecDeque<Piece>,
+    pieces: VecDeque<Piece<'s>>,
     /// How parts are asked for, once the first one is.
     head: Option<Rc<Text>>,
     compared: Cell<usize>,
@@ -177,12 +181,13 @@ struct Walk<'a, 'c, 's> {
 
 impl<'s> Walk<'_, '_, 's> {
     /// Goes through a page from its first byte to its last. Returns the variables, which the page around it shares.
-    async fn page(&mut self, own: Source<'_>, variables: Variables) -> io::Result<Variables> {
+    async fn page(&mut self, own: Source<'_, 's>, variables: Variables) -> io::Result<Variables> {
         let mut page = Page::new(own.text, Limits::default());
         page.variables = variables;
         let mut groups = Vec::new();
         loop {
-            let names = &mut Names { known: self.known, modified: own.modified, groups: &mut groups, compared: &self.compared };
+            let known = own.file.map_or(&*self.known, Rc::as_ref);
+            let names = &mut Names { known, modified: own.modified, groups: &mut groups, compared: &self.compared };
             match page.next(names) {
                 None => return Ok(page.variables),
                 Some(Step::Text(range)) => self.say(&own.text[range]),
@@ -212,7 +217,7 @@ impl<'s> Walk<'_, '_, 's> {
         fault::say(format!("The page {}: {why}", String::from_utf8_lossy(path)), self.known);
     }
 
-    async fn include(&mut self, page: &mut Page<'_>, own: &Source<'_>, wish: Wish) -> io::Result<()> {
+    async fn include(&mut self, page: &mut Page<'_>, own: &Source<'_, 's>, wish: Wish) -> io::Result<()> {
         let left = self.left.get();
         let limit = match () {
             () if own.deep >= DEEPEST => Some("pages include each other more than 10 deep, as when a page includes itself"),
@@ -246,7 +251,9 @@ impl<'s> Walk<'_, '_, 's> {
                 match text {
                     Ok(Some(text)) if is_page && wish.set.is_none() && wish.stub.is_none() && !text.is_empty() => {
                         let variables = mem::take(&mut page.variables);
-                        let inner = Source { text: &text, path: asked.path(), modified: modified.as_bytes(), deep: within.deep };
+                        let file = Rc::new(asked);
+                        let inner =
+                            Source { file: Some(&file), text: &text, path: file.path(), modified: modified.as_bytes(), deep: within.deep };
                         page.variables = Box::pin(self.page(inner, variables)).await?;
                         return Ok(());
                     }
@@ -269,9 +276,17 @@ impl<'s> Walk<'_, '_, 's> {
                 while self.under_way() >= AT_ONCE {
                     self.advance().await?;
                 }
-                let errand = self.start(head, target.clone(), within);
+                // An application can still be answering when the page changes its variables.
+                let variables = page.variables.snapshot().map(|values| Rc::new(RefCell::new(values)));
+                let errand = self.start(head, target.clone(), Within { variables, ..within });
                 if wish.set.is_none() {
-                    let stub = wish.stub.map(|text| Stub { text, variables: page.variables.clone(), deep: own.deep + 1 });
+                    let stub = wish.stub.map(|text| Stub {
+                        file: own.file.cloned(),
+                        modified: own.modified.to_vec(),
+                        text,
+                        variables: page.variables.clone(),
+                        deep: own.deep + 1,
+                    });
                     let (mistake, path) = (page.mistake().to_vec(), own.path.to_vec());
                     self.pieces.push_back(Piece::Coming { errand, target, stub, mistake, path });
                     while wish.wait && !self.pieces.is_empty() {
@@ -303,9 +318,9 @@ impl<'s> Walk<'_, '_, 's> {
     }
 
     /// Shows what the page has in place of a part.
-    async fn instead(&mut self, page: &mut Page<'_>, own: &Source<'_>, stub: &[u8]) -> io::Result<()> {
+    async fn instead(&mut self, page: &mut Page<'_>, own: &Source<'_, 's>, stub: &[u8]) -> io::Result<()> {
         let variables = mem::take(&mut page.variables);
-        let inner = Source { text: stub, path: own.path, modified: own.modified, deep: own.deep + 1 };
+        let inner = Source { file: own.file, text: stub, path: own.path, modified: own.modified, deep: own.deep + 1 };
         page.variables = Box::pin(self.page(inner, variables)).await?;
         Ok(())
     }
@@ -345,9 +360,10 @@ impl<'s> Walk<'_, '_, 's> {
                 }
                 match (result, stub) {
                     (Ok(text), stub) if !text.is_empty() || stub.is_none() => self.ready.extend_from_slice(&text),
-                    (_, Some(Stub { text, variables, deep })) => {
+                    (_, Some(Stub { file, modified, text, variables, deep })) => {
                         let rest = mem::take(&mut self.pieces);
-                        Box::pin(self.page(Source { text: &text, path: &path, modified: b"", deep }, variables)).await?;
+                        let inner = Source { file: file.as_ref(), text: &text, path: &path, modified: &modified, deep };
+                        Box::pin(self.page(inner, variables)).await?;
                         self.pieces.extend(rest);
                     }
                     (_, None) => self.ready.extend_from_slice(&mistake),
