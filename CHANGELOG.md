@@ -14,6 +14,9 @@ meant in version 1.0.0.
   [the engine of jetgate](docs/firewall.md#how-the-engine-decides). To keep the OWASP rules, write `rules owasp` after the update.
   Version 1.0.0 does not know this line and does not start with it. [From version 1 to version 2](docs/compatibility.md#from-version-1-to-version-2)
   shows the steps, also for an update during which the OWASP rules never pause.
+- **Rule files of your own:** the values of JSON and XML documents are now checked even if no rule chooses a processor for the body. The
+  OWASP rules can refuse requests that they did not read before. [From version 1 to version 2](docs/compatibility.md#from-version-1-to-version-2)
+  shows how to try this first.
 - **Metrics:** `jetgate_rules_info`, `jetgate_rules_trial_refusals`, `jetgate_rules_asked_timestamp_seconds` and `jetgate_rules_trouble` have
   the additional label `set`, because the engine and the OWASP rules are updated separately. Check queries and alerts that compare or add
   up these metrics.

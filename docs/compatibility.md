@@ -39,12 +39,21 @@ replacement.
 
 ## From version 1 to version 2
 
-Two things changed their meaning. The [list of changes](../CHANGELOG.md#changes-since-100) also names the bug fixes that change behavior.
+Three things changed their meaning. The [list of changes](../CHANGELOG.md#changes-since-100) also names the bug fixes that change behavior.
 
 | | Version 1.0.0 | Version 2 |
 | --- | --- | --- |
 | `rules on`, also without this line | OWASP Core Rule Set | [Engine of jetgate](firewall.md#how-the-engine-decides). `rules owasp` is the OWASP Core Rule Set. |
 | Metrics `jetgate_rules_*` | Labels `version` and `state`, or none | The additional label `set`, which names the engine or the OWASP rules |
+| Rule files of your own that choose no processor for the body, with `SecRuleEngine` and `modsecurity_rules_file` | JSON and XML documents are not read | Their values are checked, whatever the `Content-Type` says |
+
+**With rule files of your own**, rules can now refuse a request because of a value in a JSON document that they did not see before. Error
+reports are an example, because they quote the requests and the code of others. Try the update with `SecRuleEngine DetectionOnly` and read
+the log. If an address takes such documents, leave out their body there:
+
+```modsecurity
+SecRule REQUEST_FILENAME "@rx ^/api/[0-9]+/envelope/$" "id:1,phase:1,pass,nolog,ctl:requestBodyAccess=Off"
+```
 
 **To use the engine**, update and run `jetgate check`. It lists exceptions for OWASP rules that have no effect on the engine.
 
