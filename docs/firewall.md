@@ -216,13 +216,21 @@ sites, for one site or for a path:
 rules responses on
 ```
 
-HTML pages and plain texts are checked, up to 512 KB of each. A longer page is delivered after its first 512 KB have been checked. The client
-receives a page only after the check, so the line is best placed at paths that do not send their pages piece by piece. A rule file can set
-other limits with `SecResponseBodyLimit` and `SecResponseBodyMimeType`.
+HTML, XHTML, XML, JSON and plain texts from an application are checked, up to 512 KB of each, and so is a response without a type. A longer
+page is delivered after its first 512 KB have been checked. The client receives a page only after the check, so the line is best placed at
+paths that do not send their pages piece by piece. A rule file can set other limits with `SecResponseBodyLimit` and `SecResponseBodyMimeType`.
 
-A page that the application has already compressed with gzip, deflate, Brotli or Zstandard is unpacked for the check. The client receives it
-exactly as the application sent it. If the compressed data is damaged or incomplete, everything before that point is checked, because browsers
-display it.
+- **Parts of a page:** a client that asks for some bytes of a page with `Range` receives the whole page with status 200, because the rules
+  cannot judge a part. jetgate asks the application for it, which can mean a second request. Images, videos and other types that the rules do
+  not read still arrive in parts.
+- **Pages made of parts:** with `includes`, each part that an application sends is checked as well. The page shows its error text in place of
+  a part that is refused.
+- **Encodings:** UTF-16, UTF-32 and EBCDIC are read like UTF-8. UTF-7 is not read.
+- **Not checked:** files that jetgate serves itself, and other types such as JavaScript, CSV and event streams.
+
+A page that the application has already compressed with gzip, deflate, Brotli or Zstandard is unpacked for the check, also if it was
+compressed more than once. The client receives it exactly as the application sent it. If the compressed data is damaged or incomplete,
+everything before that point is checked, because browsers display it.
 
 ### WebSocket messages
 

@@ -182,6 +182,8 @@ pub struct Lines {
     /// Somebody wants to know the header lines of the answer afterwards, or those of the application's.
     pub wants_answer: bool,
     pub wants_reply: bool,
+    /// The rules read the answers of an application.
+    pub reads_answers: bool,
     /// What is dropped from an answer if the visitor has it already.
     pub dropped_if_known: Dropped,
     /// The number of the store for the answers of the application, and how they are kept there.
@@ -408,10 +410,10 @@ impl Lines {
             || later.iter().any(|value| matches!(value, Value::Answer(_) | Value::Map(_)));
         // A page for everybody is asked for as it is, and gets smaller here. The rules would have to unpack an answer that is
         // compressed, and nothing can be replaced or filled in.
-        let is_read = settings.rules.is_some_and(|rules| firewalls[rules].firewall.program.settings.response_body);
+        ready.reads_answers = settings.rules.is_some_and(|rules| firewalls[rules].firewall.program.settings.response_body);
         let is_filled_in = settings.includes.as_ref().is_some_and(|includes| includes.of_apps);
         if settings.cache.store.is_some() && gets_smaller
-            || is_read
+            || ready.reads_answers
             || !settings.replace.is_empty()
             || settings.recode.is_some()
             || is_filled_in
@@ -509,6 +511,8 @@ impl Judge {
         if set.responses == Some(true) {
             // A long page leaves after its start is judged. Otherwise nobody would get it.
             text += "SecResponseBodyLimitAction ProcessPartial\n";
+            // A client can often choose in which of these forms it gets a page. A file of the administrator may name others.
+            text += "SecResponseBodyMimeType text/plain text/html text/xml application/xml application/json +xml +json null\n";
         }
         // An exception only counts for rules behind it.
         text += &config::allowed::rules(&set.allowed, FIRST_EXCEPTION);

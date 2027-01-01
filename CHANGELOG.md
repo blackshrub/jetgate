@@ -41,6 +41,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Look-around in the configuration:** an expression such as `^/(?!api/)` in a path or an `if` line could take 30 to 160 ms for one long
   address or cookie, and other visitors waited. Now it has [5 ms for each value](docs/access.md#conditions), and a request that needs more
   is refused.
+- **Responses in parts and in other formats:** `rules responses on` checked only whole pages in HTML and plain text. A client could still
+  receive an error message of a database by asking for the page in parts with `Range`, or as JSON or XML if the application offers that. It
+  also passed without a type, with two types, in UTF-16, compressed twice, and in a part that `includes` brings into a page. Now
+  [all of these are checked](docs/firewall.md#responses).
 - **Secrets in the records of the firewall:** `rules log` and `SecAuditLog` showed the values of session ids, signatures, private keys and
   names such as `otpCode` or `userPin`, and passwords inside an address or inside JSON in a form field. They now
   [appear as `***`](docs/firewall.md#audit-log).

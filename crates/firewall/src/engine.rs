@@ -696,7 +696,7 @@ impl Firewall {
             }
             t.add(&self.program, Var::OutboundDataError, b"", if is_cut { b"1" } else { b"0" });
             t.add(&self.program, Var::ResponseContentLength, b"", seen.len().to_string().as_bytes());
-            t.add(&self.program, Var::ResponseBody, b"", seen);
+            t.add(&self.program, Var::ResponseBody, b"", &crate::body::guess::in_ascii(seen));
             t.keep_for_audit(b'E', seen);
         }
         self.phase(w, t, 4)
@@ -1883,16 +1883,15 @@ impl Inspection {
         use Var::*;
         self.add(p, ResponseProtocol, b"", protocol);
         self.add(p, ResponseStatus, b"", status.to_string().as_bytes());
-        let mut kind = &b"null"[..];
+        let is_type = |name: &[u8]| name.eq_ignore_ascii_case(b"content-type");
         for (name, value) in headers {
             let value = trim_blanks(value);
             self.add_pair(p, [ResponseHeaders, ResponseHeadersNames].map(Source::from), name, Some(value));
-            if name.eq_ignore_ascii_case(b"content-type") {
-                kind = media_type(value);
-                self.add(p, ResponseContentType, b"", kind);
+            if is_type(name) {
+                self.add(p, ResponseContentType, b"", media_type(value));
             }
         }
-        self.response_fits = p.settings.response_types.iter().any(|t| t.as_bytes().eq_ignore_ascii_case(kind));
+        self.response_fits = p.settings.reads_response(headers.iter().filter(|(name, _)| is_type(name)).map(|(_, value)| *value));
     }
 
     /// Writes the texts an operator has to see: the value after all transformations, or after each one.
@@ -2756,7 +2755,7 @@ fn trim_blanks(mut value: &[u8]) -> &[u8] {
 }
 
 /// A content type without its parameters.
-fn media_type(value: &[u8]) -> &[u8] {
+pub(crate) fn media_type(value: &[u8]) -> &[u8] {
     trim_blanks(value.split(|b| *b == b';').next().unwrap_or_default())
 }
 

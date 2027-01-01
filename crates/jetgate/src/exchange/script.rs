@@ -163,7 +163,7 @@ pub fn request(plan: &Plan<'_>, app: &App, fcgi: &Fcgi, whole: bool) -> Result<B
     }
     let tags = if plan.asks_page { Vec::new() } else { tags::given(known, replaced) };
     let is_whole =
-        !plan.asks_page && !Changes::can_ask_again(known, plan.body) && Changes::are_wanted(known, true) && Changes::asks_for_bytes(known);
+        !plan.asks_page && !Changes::can_ask_again(known, plan.body) && Changes::need_all(known) && Changes::asks_for_bytes(known);
     let is_replaced = |name: &[u8]| {
         is_whole && name.eq_ignore_ascii_case(b"range")
             || replaced.has(name)

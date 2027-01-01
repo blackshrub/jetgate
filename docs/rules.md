@@ -181,7 +181,7 @@ The defaults are those of a rule file of your own.
 | `SecResponseBodyAccess` | `Off` | Whether the body of a response is read |
 | `SecResponseBodyLimit` | 524288 | How much of it is read, in bytes |
 | `SecResponseBodyLimitAction` | `Reject` | `ProcessPartial` checks the beginning and sends the response |
-| `SecResponseBodyMimeType`, `SecResponseBodyMimeTypesClear` | `text/plain text/html` | The types that are read |
+| `SecResponseBodyMimeType`, `SecResponseBodyMimeTypesClear` | `text/plain text/html`, and with the line `rules responses on` also XML and JSON | The types that are read. `+json` stands for all types that end like that, and `null` for a response without a type. |
 | `SecTmpSaveUploadedFiles` | `Off` | Saves uploaded files for the time of the check, for `FILES_TMPNAMES` |
 | `SecUploadKeepFiles`, `SecUploadDir`, `SecUploadFileMode` | `Off`, the temporary folder, `0600` | Keeps uploaded files |
 | `SecUploadFileLimit` | no limit | Number of uploaded files that are collected |

@@ -5,7 +5,7 @@ use crate::{
     buffers::Kind,
     clock, errors,
     files::{self, Offer, Sent},
-    http::{self, Body, Chunks, Head, write_field},
+    http::{self, Body, Chunks, Head, Headers, write_field},
     http1,
     known::{Known, Reply, Visitor, bare, climbs, encode, is_condition, keep_in_line, port},
     later::Later,
@@ -713,6 +713,7 @@ async fn inspect_slowly<'s>(plan: &mut Plan<'s>) -> Option<Next<'s>> {
     let owned = |(name, value): &(Cow<[u8]>, &[u8])| (name.to_vec(), value.to_vec());
     let both: Vec<_> = with_both_names(known, settings, r.headers).iter().map(owned).collect();
     let (client, server, head, judge) = (known.client, known.visitor.server, head.to_vec(), known.setup.live.judge(number));
+    let is_counted = is_counted(known, number);
     let mut t = known.setup.inspections.borrow_mut().pop().unwrap_or_default();
     let work = move |worker: &mut engine::Worker| {
         let mut fields = http::Fields::new();
@@ -727,7 +728,7 @@ async fn inspect_slowly<'s>(plan: &mut Plan<'s>) -> Option<Next<'s>> {
             server,
             watch,
             purpose,
-            is_counted: false,
+            is_counted,
         };
         let mut verdict = judge.firewall().request_head(worker, &mut t, &request);
         if verdict == Verdict::Pass && is_whole {
@@ -760,7 +761,7 @@ fn inspect_at_once<'s>(plan: &mut Plan<'s>, r: &http::Request) -> Option<Next<'s
         server: known.visitor.server,
         watch: settings.watch,
         purpose,
-        is_counted: false,
+        is_counted: is_counted(known, number),
     };
     let is_whole = r.body == Body::NONE;
     let mut verdict = firewall.request_head(&mut watch.borrow_mut(), &mut t, &request);
@@ -784,6 +785,11 @@ fn go_by_head<'s>(
     plan.known.read_by = Some((number, purpose, settings.watch));
     let verdict = plan.second_opinion(verdict, is_whole, |_, _, _, _| Verdict::Pass);
     plan.follow(&verdict)
+}
+
+/// Whether these rules have counted the request before. For a part of a page they look at it once more, to read what the part shows.
+fn is_counted(known: &Known, number: usize) -> bool {
+    known.within.is_some() && known.read_by.is_some_and(|(before, ..)| before == number)
 }
 
 /// If names with underscores pass, an application may take them for those with hyphens. So the rules read them in both ways. Nothing: there
@@ -880,11 +886,14 @@ impl<'s> Plan<'s> {
     fn is_unread(&self, next: &Next) -> bool {
         let (known, settings) = (&self.known, self.settings());
         let Some(rules) = settings.rules else { return false };
+        // A part of a page shows what its own application says. The rules have read the request of the visitor, and not that.
+        let is_open = known.within.is_some() && self.inspection.is_none() && known.setup.ready(known.area).reads_answers;
         // What passes as a page passes as anything else. Those that only watch have let everything pass.
-        let is_read = known.read_by.is_some_and(|(number, purpose, watch)| {
-            let is_alike = || purpose == Purpose::Page || purpose == self::purpose(known, || purpose == Purpose::Call);
-            number == rules && is_alike() && (!watch || settings.watch)
-        });
+        let is_read = !is_open
+            && known.read_by.is_some_and(|(number, purpose, watch)| {
+                let is_alike = || purpose == Purpose::Page || purpose == self::purpose(known, || purpose == Purpose::Call);
+                number == rules && is_alike() && (!watch || settings.watch)
+            });
         // Whoever is refused by a limit gets a text or a file for it without costing any more.
         let is_for_them = match next {
             Next::Forward(_) | Next::Drive(..) | Next::Ask(_) => true,
@@ -1021,8 +1030,7 @@ fn request_for(known: &Known, r: &http::Request, app: &App, asks_page: bool) -> 
     let is_without = known.gets && r.body != Body::NONE;
     let tags = if asks_page { Vec::new() } else { tags::given(known, replaced) };
     let cookies = sticky::cookies_for(known, app, replaced);
-    let is_whole =
-        !asks_page && !Changes::can_ask_again(known, r.body) && Changes::are_wanted(known, true) && Changes::asks_for_bytes(known);
+    let is_whole = !asks_page && !Changes::can_ask_again(known, r.body) && Changes::need_all(known) && Changes::asks_for_bytes(known);
     if is_without || is_whole || !tags.is_empty() || cookies.is_some() {
         let mut without = replaced.clone();
         if is_whole {
@@ -1942,11 +1950,15 @@ struct Packed {
     messages: Option<Packing>,
 }
 
+/// The names in the lines `Content-Encoding`, in the order in which somebody has packed.
+fn ways<'a>(lines: impl Iterator<Item = &'a [u8]>) -> impl Iterator<Item = &'a [u8]> {
+    lines.flat_map(|line| line.split(|byte| *byte == b',')).map(<[u8]>::trim_ascii)
+}
+
 impl Packed {
     fn of(known: &Known) -> Self {
-        let names = known.header(b"content-encoding").flat_map(|line| line.split(|byte| *byte == b',')).map(<[u8]>::trim_ascii);
         let mut packed = Self::default();
-        for name in names {
+        for name in ways(known.header(b"content-encoding")) {
             packed.ways.extend(Packing::named(name));
             packed.is_in_pieces |= name.eq_ignore_ascii_case(b"aws-chunked");
         }
@@ -2157,7 +2169,7 @@ struct Answer {
     /// The rules want to see the body before anybody gets it.
     is_watched: bool,
     /// How its body is packed, if the rules read it and know how.
-    packing: Option<Packing>,
+    packing: Vec<Packing>,
     /// It comes from a script.
     records: Option<Box<Records>>,
     /// So much of it does not wait for a slow visitor.
@@ -2180,7 +2192,7 @@ impl Answer {
             upgrades: false,
             reading: None,
             is_watched: false,
-            packing: None,
+            packing: Vec::new(),
             records: None,
             ahead,
             learner: None,
@@ -2326,23 +2338,25 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], retry_since:
     }
     let can_ask_again = !plan.asks_page && Changes::can_ask_again(&plan.known, plan.body);
     if r.status == 206 && Changes::are_in_part(&plan.known, &r, can_ask_again && Changes::asks_for_bytes(&plan.known)) {
-        // Nobody can say which part of a changed page this is, and it may show what the change hides.
+        // Nobody can say which part of a changed page this is, and it may show what the change hides. In pieces, the rules would find nothing.
         if can_ask_again {
             return Read::Again(true);
         }
-        let why = "it sends a part of a page that was asked for as a whole, and the lines \"replace\", \"includes\" and \"charset\" need all of it";
+        let why = "it sends a part of a page that was asked for as a whole, and the lines \"replace\", \"includes\", \"charset\" and \"rules responses\" \
+                   need all of it";
         Fault::new(502, why, Reason::Invalid).log(&plan.known);
         return Read::Stop(plan.failed(app, 502), false);
     }
-    let (mut is_watched, mut packing) = (false, None);
+    let (mut is_watched, mut packing) = (false, Vec::new());
     if let Some((number, t)) = plan.inspection.as_mut().filter(|_| !plan.is_judged) {
         let (firewall, watch) = setup.firewall(*number);
         let mut headers = Cow::Borrowed(r.headers);
         if firewall.program.settings.response_body {
-            packing = r.header(b"content-encoding").and_then(Packing::named);
+            packing = ways(r.all(b"content-encoding")).filter_map(Packing::named).collect();
+            packing.reverse();
         }
-        if packing.is_some() {
-            headers.to_mut().retain(|(name, _)| is_for_rules(name, packing));
+        if !packing.is_empty() {
+            headers.to_mut().retain(|(name, _)| is_for_rules(name, &packing));
         }
         let is_read = |t: &Inspection| t.wants_response_body() && r.body != Body::NONE && !upgrades;
         let judge = |firewall: &engine::Firewall, watch: &mut engine::Worker, t: &mut Inspection| match firewall.response_head(
@@ -3270,7 +3284,7 @@ async fn deliver<'s>(
         source.link.confirm();
     }
     if is_watched {
-        match Reused::beside(|| inspect_answer(plan, app, &mut source, &mut part, packing, last)).await? {
+        match Reused::beside(|| inspect_answer(plan, app, &mut source, &mut part, &packing, last)).await? {
             Ok(is_last) => last = is_last,
             Err(next) => return Ok(Some(next)),
         }
@@ -3436,8 +3450,8 @@ async fn deliver<'s>(
 }
 
 /// Whether the rules hear of this line of an answer. They read the text of a packed one, and would leave it out if they knew.
-fn is_for_rules(name: &[u8], packing: Option<Packing>) -> bool {
-    packing.is_none() || !name.eq_ignore_ascii_case(b"content-encoding")
+fn is_for_rules(name: &[u8], packing: &[Packing]) -> bool {
+    packing.is_empty() || !name.eq_ignore_ascii_case(b"content-encoding")
 }
 
 /// Holds an answer until the rules have seen as much of its body as they want to. Returns whether that was all of it.
@@ -3446,7 +3460,7 @@ async fn inspect_answer<'s>(
     app: &'s App,
     source: &mut Source,
     part: &mut Part,
-    packing: Option<Packing>,
+    packing: &[Packing],
     mut last: bool,
 ) -> io::Result<Result<bool, Next<'s>>> {
     let setup = plan.known.setup;
@@ -3463,7 +3477,14 @@ async fn inspect_answer<'s>(
         }
     }
     // One byte more than the rules read tells them that there is more. What is not packed, whatever it says, is read as it is.
-    let text = packing.map(|packing| packing.unpack(part, limit.saturating_add(1))).filter(|text| !text.is_empty());
+    let mut text: Option<Vec<u8>> = None;
+    for way in packing {
+        let inner = way.unpack(text.as_deref().unwrap_or(part), limit.saturating_add(1));
+        if inner.is_empty() {
+            break;
+        }
+        text = Some(inner);
+    }
     let seen = text.as_deref().unwrap_or(part);
     let verdict = if firewall.is_slow(4) {
         let (number, mut t, seen, judge) = (*number, mem::take(t), seen.to_vec(), setup.live.judge(*number));

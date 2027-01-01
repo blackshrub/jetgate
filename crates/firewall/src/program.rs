@@ -90,6 +90,28 @@ pub struct Settings {
     pub local_offset: fn(u64) -> i64,
 }
 
+impl Settings {
+    /// Whether the rules read an answer with these lines `Content-Type`. Of several types a client takes the one it likes, so each one counts. An
+    /// answer without a type that means something has the name `null`, and a name such as `+json` stands for all types that end like that.
+    pub fn reads_response<'a>(&self, lines: impl Iterator<Item = &'a [u8]>) -> bool {
+        const NO_TYPE: [&[u8]; 3] = [b"*/*", b"unknown/unknown", b"application/unknown"];
+        let is_read = |kind: &[u8]| {
+            self.response_types.iter().map(String::as_bytes).any(|wanted| match kind.len().checked_sub(wanted.len()) {
+                Some(start) if start == 0 || wanted.starts_with(b"+") => kind[start..].eq_ignore_ascii_case(wanted),
+                _ => false,
+            })
+        };
+        let kinds = lines.flat_map(|line| line.split(|byte| *byte == b',')).map(crate::engine::media_type);
+        let mut has_type = false;
+        let mut named = kinds.filter(|kind| kind.contains(&b'/') && !NO_TYPE.iter().any(|none| none.eq_ignore_ascii_case(kind)));
+        let is_named = named.any(|kind| {
+            has_type = true;
+            is_read(kind)
+        });
+        is_named || !has_type && is_read(b"null")
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -1390,6 +1412,22 @@ mod tests {
 
     fn load(text: &str) -> Result<Program, Vec<String>> {
         load_text(text, Path::new("t.conf")).map_err(|e| e.iter().map(ToString::to_string).collect())
+    }
+
+    #[test]
+    fn answers_are_read_by_each_type_that_a_client_may_take() {
+        let settings = |types: &str| load(&format!("SecResponseBodyMimeType {types}\n")).unwrap().settings;
+        let (one, all) = (settings("text/html"), settings("text/html +json null"));
+        let reads = |settings: &Settings, lines: &[&str]| settings.reads_response(lines.iter().map(|line| line.as_bytes()));
+        for lines in [&["text/html"][..], &["TEXT/HTML ; charset=utf-8"], &["image/png", "text/html"], &["text/html, image/png"]] {
+            assert!(reads(&one, lines) && reads(&all, lines), "{lines:?}");
+        }
+        for lines in [&["application/problem+json"][..], &[], &[""], &["*/*"], &["html"], &["application/unknown;a=b"]] {
+            assert!(!reads(&one, lines) && reads(&all, lines), "{lines:?}");
+        }
+        for lines in [&["image/png"][..], &["application/json"], &["text/htm"], &["text/html2"], &["a/b", "x"]] {
+            assert!(!reads(&one, lines) && !reads(&all, lines), "{lines:?}");
+        }
     }
 
     #[test]
