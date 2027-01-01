@@ -38,7 +38,7 @@ The `check` directive in a group opens a TCP connection to the same port. DNS se
 | --- | --- | --- |
 | `allow 10.0.0.0/8` | Only these addresses get an answer. `deny` keeps single ones out. | everybody |
 | `answers 1` | A session ends after so many answers to each datagram. | only `timeout idle` ends it |
-| `timeout idle 5s` | A session ends when nothing has moved for so long. | 60 seconds |
+| `timeout idle 5s` | A session ends when nothing has moved for so long. A later reply does not reach the client. | 60 seconds |
 | `app-from 10.0.0.9` | Datagrams leave for the servers from this address of the machine. | the system chooses |
 | `log /var/log/jetgate/dns.log` | Writes a line for each session, and one a minute for each client that is refused. | no log |
 

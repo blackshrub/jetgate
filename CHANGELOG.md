@@ -600,6 +600,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   proxy in a private network. Before, one client could pretend to be many and make the pages of the others larger.
 - **UDP services:** a [server](docs/udp.md) that does not answer in time now stops receiving questions at once. Before, some could still go
   there after the log had reported it.
+  A reply that arrives after `timeout idle` now stays out of the session even if the worker has yet to close it.
 - Each worker now allocates space for the headers and references to [compressed versions of a cached page](docs/cache.md#default-functions)
   only when it needs them.
 - The [disk cache](docs/cache.md#cache-on-disk) now observes limits below 1 MiB and makes room before writing a larger file after a reload.
