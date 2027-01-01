@@ -101,7 +101,8 @@ every boot:
 systemctl enable --now jetgate
 ```
 
-On Alpine, the command is `rc-update add jetgate && rc-service jetgate start`. A start page answers on port 80 until a site takes its place.
+On Alpine, the command is `rc-update add jetgate && rc-service jetgate start`. The start page on port 80 shows a sample
+configuration and the commands to check it and reload jetgate.
 Create the file `/etc/jetgate/sites/shop.conf`:
 
 ```jetgate

@@ -731,6 +731,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Documentation
 
+- The [start page](docs/install.md#first-site-by-hand) now fits the example configuration and reload command on narrow screens
+  without horizontal scrolling.
+- The manual page shows [how to quote a header](docs/help.md#try-it-as-this-visitor) so `jetgate explain` reads its name and value
+  together.
 - The [sticky sessions guide](docs/applications.md#sticky-sessions) shows how to keep a client on one replica.
 - [Response rewriting](docs/applications.md#response-rewriting) shows how to match both cases of accented letters with `replace`.
 - [A server without any root permissions](docs/running.md#user-and-permissions): the page now has all lines for systemd and the commands for the

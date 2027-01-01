@@ -18,7 +18,8 @@ li{display:grid;grid-template-columns:2rem minmax(0,1fr);gap:.6rem .5rem;counter
 li::before{content:counter(step);font-weight:650;color:var(--quiet);font-variant-numeric:tabular-nums}
 li>*{grid-column:2}
 li>:first-child{grid-row:1}
-pre{margin:0;padding:1rem 1.15rem;border:1px solid var(--line);border-radius:.5rem;overflow-x:auto}
+pre{margin:0;padding:1rem 1.15rem;border:1px solid var(--line);border-radius:.5rem;white-space:pre-wrap;overflow-wrap:anywhere;text-wrap:balance}
+@media(max-width:26rem){li>pre{grid-column:1/-1}}
 code{font:clamp(.8125rem,.7rem + .7vw,.9375rem)/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 p code{overflow-wrap:anywhere}
 a{color:inherit;font-weight:600;text-underline-offset:.25em}
