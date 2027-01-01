@@ -376,11 +376,14 @@ pub struct Runtime {
     ring: RawFd,
 }
 
+/// So many results the kernel can lay down at once. The rest waits in a list of its own until the next call. In the tests it soon comes to that.
+const RESULTS: u32 = if cfg!(test) { 256 } else { 2048 };
+
 /// A ring as the workers need it.
 pub fn ring() -> io::Result<IoUring> {
     let mut builder = IoUring::builder();
     // With the flag a worker also hears what has come while some of its tasks go on and on. Otherwise only a call that waits does.
-    builder.setup_single_issuer().setup_defer_taskrun().setup_taskrun_flag().setup_submit_all().setup_cqsize(2048);
+    builder.setup_single_issuer().setup_defer_taskrun().setup_taskrun_flag().setup_submit_all().setup_cqsize(RESULTS);
     builder.build(256)
 }
 
@@ -477,10 +480,14 @@ pub fn run(listen: Listen, start: impl FnOnce() -> io::Result<()>) -> io::Result
         runtime.resume();
         runtime.look_at_clocks();
         while let Some(event) = completions.next() {
-            runtime.has_more.set(!completions.is_empty());
+            // What had no place comes with the next call, and nobody has seen it yet.
+            runtime.has_more.set(!completions.is_empty() || submissions.cq_overflow());
             runtime.complete(event.user_data(), event.result(), event.flags());
         }
-        runtime.rest();
+        // The buffers of such results are full, and nobody has counted them.
+        if !submissions.cq_overflow() {
+            runtime.rest();
+        }
     }
 }
 
@@ -1470,6 +1477,35 @@ pub mod tests {
             here().buffers.borrow().made(Kind::Short) == before
         }
         assert_eq!(in_both(answer_all), [true; 2]);
+    }
+
+    /// More results at once than the kernel can lay down. The last ones wait with it and must neither be missed by those who ask for all that it
+    /// has told, nor lose their bytes when the worker rests in the same round.
+    #[test]
+    fn results_that_found_no_place_come_whole() {
+        async fn answers() -> usize {
+            let (mut other, own) = UnixStream::pair().unwrap();
+            // One for each place. They take no buffer.
+            let first: Vec<_> = (0..RESULTS).map(|_| own.try_clone().unwrap()).collect();
+            let to_read = |own: &UnixStream| Ask::Ready { descriptor: own.as_raw_fd(), events: libc::POLLIN };
+            let asked: Vec<_> = first.iter().map(|own| here().ask(to_read(own), Keep::Nothing)).collect();
+            let mut last: Vec<_> = (0..8).map(|_| pair()).collect();
+            last.iter().for_each(|(_, own)| own.receive_later());
+            // The kernel takes only so many requests with one call, and has to know of all before the first byte comes.
+            while !here().queue.borrow().is_empty() {
+                give_way().await;
+            }
+            other.write_all(b"All").unwrap();
+            last.iter_mut().for_each(|(other, _)| other.write_all(b"What?").unwrap());
+            here().rest_soon();
+            for asked in asked {
+                asked.once().await.unwrap();
+            }
+            all_heard().await;
+            let has_come = |own: &Socket| matches!(own.poll_receive(), Poll::Ready(Ok(part)) if part[..] == b"What?"[..]);
+            poll_fn(|_| Poll::Ready(last.iter().filter(|(_, own)| has_come(own)).count())).await
+        }
+        assert_eq!(in_both(answers), [8; 2]);
     }
 
     #[test]

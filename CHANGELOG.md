@@ -100,6 +100,9 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   valid one, and the site had no certificate after a restart. An authority could also keep an order going without end, so that no other
   certificate was renewed. jetgate now checks the certificate before it stores it, accepts proofs only for names that it has ordered,
   and ends an order after 15 minutes. The [current certificate](docs/certificates.md#automatic-renewal) stays in use.
+- **Sudden load:** if more than 2,048 results of the kernel reached a worker at once while it returned unused memory, requests and parts of
+  responses could arrive as zero bytes. The worker now returns memory only when no result is waiting. It also takes waiting results into
+  account before it uses a [connection to an application](docs/applications.md#directive-reference) again. Servers that use epoll were not affected.
 - **Client certificates:** a client that resumed an earlier TLS session kept its access after its certificate had expired. The session now
   [ends with the certificate](docs/certificates.md#client-certificates), and a connection that is open at this time is closed after the
   next response.
