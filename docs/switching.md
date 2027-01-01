@@ -309,9 +309,9 @@ if the folder can be empty. Keep a path that contains spaces in quotes, as in `I
 - **Servers in front:** `RemoteIPHeader`, the lists of internal and trusted proxies and `RemoteIPProxyProtocol` become
   [`trust` and `listen ... proxy`](behind.md). Without a list, Apache accepts the address from every client. jetgate accepts it from nobody
   and uses the address of the connection. If the configuration also has a rule by address, such as `Require ip`, `Require local` or a
-  `RewriteCond` with `%{REMOTE_ADDR}`, jetgate does not start until `RemoteIPInternalProxy` names the servers. Apache ignores private
-  addresses from a `RemoteIPTrustedProxy`, and jetgate has no such distinction. Next to a rule that can match private addresses, jetgate
-  therefore asks for `RemoteIPInternalProxy` and explains what to check first.
+  `RewriteCond` with `%{REMOTE_ADDR}`, jetgate does not start until `RemoteIPInternalProxy` names the servers. A
+  `RemoteIPTrustedProxy` becomes [`trust ... public`](behind.md#header-in-each-request): as in Apache, private addresses count only from a
+  `RemoteIPInternalProxy`.
 - **Files that can be changed:** `Dav On` opens the folder as a [Shared Drive](drive.md#migrating-from-apache).
 
 Balancers (`balancer://`) are translated if the site has `ProxyPreserveHost On`. Rewrite rules (`RewriteRule`, `RewriteCond`) become steps

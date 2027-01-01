@@ -2901,7 +2901,7 @@ fn servers_in_front_say_who_the_visitor_is() {
     let own =
         "RemoteIPHeader CF-Connecting-IP\nRemoteIPTrustedProxy 173.245.48.0/20 10.1 2400:cb00::/32\nRemoteIPInternalProxy localhost\n";
     let (lines, notes) = inside_one("fronts", own);
-    assert_eq!(lines, "trust 173.245.48.0/20 10.1.0.0/16 2400:cb00::/32 127.0.0.1 ::1 from CF-Connecting-IP\n");
+    assert_eq!(lines, "trust 173.245.48.0/20 10.1.0.0/16 2400:cb00::/32 from CF-Connecting-IP public except 127.0.0.1 ::1\n");
     assert_eq!(notes, [""; 0]);
 
     // A site takes from above what it does not say itself.
@@ -2937,24 +2937,23 @@ fn rules_by_address_need_to_know_the_servers_in_front() {
     let header = "RemoteIPHeader X-Forwarded-For\n";
     let within = |rule: &str| format!("DocumentRoot /var/www\n<Directory /var/www/admin>\n{rule}</Directory>\n");
     let rewrite = |condition: &str| format!("RewriteEngine on\nRewriteCond {condition}\nRewriteRule ^/admin - [F]\n");
-    // Each rule, and whether it can be about a private address.
     let rules = [
-        (within("Require local\n"), true),
-        (within("Require ip 10.0.0.0/8\n"), true),
-        (within("Require ip 203.0.113.0/24 2001:db8::/32\n"), false),
-        (within("Require ip 172.0.0.0/8\n"), true),
-        (within("Require ip fd00::/8\n"), true),
-        (within("<RequireAll>\nRequire all granted\nRequire not ip 192.0.2.9\n</RequireAll>\n"), false),
-        (within("Order deny,allow\nDeny from all\nAllow from 192.168\n"), true),
-        (within("Order deny,allow\nDeny from all\nAllow from 203.0.113\n"), false),
-        (rewrite("%{REMOTE_ADDR} !^10\\."), true),
-        (rewrite("%{REMOTE_ADDR} !^1"), true),
-        (rewrite("%{REMOTE_ADDR} !^(203\\.0\\.113\\.7|10\\.)"), true),
-        (rewrite("%{REMOTE_ADDR} !^203\\.0\\.113\\.7$"), false),
-        (rewrite("%{REMOTE_ADDR} !=203.0.113.7"), false),
-        (format!("SetEnvIf Remote_Addr ^127\\. near\n{}", within("Require env near\n")), true),
+        within("Require local\n"),
+        within("Require ip 10.0.0.0/8\n"),
+        within("Require ip 203.0.113.0/24 2001:db8::/32\n"),
+        within("Require ip 172.0.0.0/8\n"),
+        within("Require ip fd00::/8\n"),
+        within("<RequireAll>\nRequire all granted\nRequire not ip 192.0.2.9\n</RequireAll>\n"),
+        within("Order deny,allow\nDeny from all\nAllow from 192.168\n"),
+        within("Order deny,allow\nDeny from all\nAllow from 203.0.113\n"),
+        rewrite("%{REMOTE_ADDR} !^10\\."),
+        rewrite("%{REMOTE_ADDR} !^1"),
+        rewrite("%{REMOTE_ADDR} !^(203\\.0\\.113\\.7|10\\.)"),
+        rewrite("%{REMOTE_ADDR} !^203\\.0\\.113\\.7$"),
+        rewrite("%{REMOTE_ADDR} !=203.0.113.7"),
+        format!("SetEnvIf Remote_Addr ^127\\. near\n{}", within("Require env near\n")),
     ];
-    for (number, (rule, is_private)) in rules.iter().enumerate() {
+    for (number, rule) in rules.iter().enumerate() {
         let report = refusal(&format!("fronts-rule-{number}"), &one_site(&format!("{header}{rule}")));
         assert!(report.contains("RemoteIPInternalProxy 10.0.0.5"), "{rule}: {report}");
         // The header above the sites, and the rule in one of them.
@@ -2962,9 +2961,8 @@ fn rules_by_address_need_to_know_the_servers_in_front() {
         assert!(report.contains("RemoteIPInternalProxy 10.0.0.5"), "{rule}: {report}");
 
         // Apache takes a private address from an internal proxy only.
-        let report = refusal(&format!("fronts-trusted-{number}"), &one_site(&format!("{header}RemoteIPTrustedProxy 10.0.0.5\n{rule}")));
-        assert_eq!(report.contains("RemoteIPInternalProxy 10.0.0.5"), *is_private, "{rule}: {report}");
-        assert_eq!(report.is_empty(), !is_private, "{rule}: {report}");
+        let (text, _) = said(&format!("fronts-trusted-{number}"), &one_site(&format!("{header}RemoteIPTrustedProxy 10.0.0.5\n{rule}")));
+        assert!(text.contains("trust 10.0.0.5 from X-Forwarded-For public\n"), "{text}");
 
         // What the message offers loads.
         let (text, _) = said(&format!("fronts-internal-{number}"), &one_site(&format!("{header}RemoteIPInternalProxy 10.0.0.5\n{rule}")));
@@ -2972,7 +2970,7 @@ fn rules_by_address_need_to_know_the_servers_in_front() {
     }
 
     // A site with servers of its own does not need those above the sites. One without them does.
-    let own = one_site(&format!("RemoteIPInternalProxy 10.0.0.5\n{}", rules[0].0));
+    let own = one_site(&format!("RemoteIPInternalProxy 10.0.0.5\n{}", rules[0]));
     assert_eq!(refusal("fronts-own", &format!("{header}{own}")), "");
     assert_eq!(refusal("fronts-own-trusted", &format!("{header}RemoteIPTrustedProxy 10.0.0.6\n{own}")), "");
     // Nothing goes by the address here.
@@ -2983,6 +2981,47 @@ fn rules_by_address_need_to_know_the_servers_in_front() {
     ] {
         let (_, notes) = inside_one(&format!("fronts-no-rule-{name}"), &format!("{header}{lines}"));
         assert!(notes.iter().any(|note| note.contains("believes none of them")), "{name}: {notes:?}");
+    }
+}
+
+#[test]
+fn private_addresses_count_only_from_internal_servers_in_front() {
+    let header = "RemoteIPHeader X-Forwarded-For\n";
+    for (name, servers, expected) in [
+        ("trusted", "RemoteIPTrustedProxy 203.0.113.0/24\n", "203.0.113.0/24 from X-Forwarded-For public"),
+        ("internal", "RemoteIPInternalProxy 10.0.0.5\n", "10.0.0.5 from X-Forwarded-For"),
+        (
+            "both",
+            "RemoteIPInternalProxy 10.0.0.5\nRemoteIPTrustedProxy 203.0.113.0/24\n",
+            "203.0.113.0/24 from X-Forwarded-For public except 10.0.0.5",
+        ),
+        // In Apache the first line that holds a server decides about it.
+        ("covered", "RemoteIPTrustedProxy 10.0.0.0/8\nRemoteIPInternalProxy 10.0.0.5\n", "10.0.0.0/8 from X-Forwarded-For public"),
+        ("covered-internal", "RemoteIPInternalProxy 10.0.0.0/8\nRemoteIPTrustedProxy 10.0.0.5\n", "10.0.0.0/8 from X-Forwarded-For"),
+        (
+            "smaller",
+            "RemoteIPTrustedProxy 10.0.0.5\nRemoteIPInternalProxy 10.0.0.0/8\n",
+            "10.0.0.5 from X-Forwarded-For public except 10.0.0.0/8",
+        ),
+    ] {
+        let (lines, notes) = inside_one(&format!("fronts-order-{name}"), &format!("{header}{servers}"));
+        assert_eq!((&*lines, &*notes), (&*format!("trust {expected}\n"), &[][..]), "{name}");
+    }
+
+    // The files that Debian installs: conf-enabled/remoteip.conf and mods-enabled/status.conf.
+    let status = "<IfModule mod_status.c>\n<Location /server-status>\nSetHandler server-status\nRequire local\n</Location>\n\
+        ExtendedStatus On\n<IfModule mod_proxy.c>\nProxyStatus On\n</IfModule>\n</IfModule>\n";
+    for (name, servers, line) in [
+        ("trusted", "RemoteIPTrustedProxy 203.0.113.0/24\n", "trust 203.0.113.0/24 from X-Forwarded-For public\n"),
+        (
+            "both",
+            "RemoteIPTrustedProxy 203.0.113.0/24\nRemoteIPInternalProxy 10.0.0.5\n",
+            "trust 203.0.113.0/24 from X-Forwarded-For public except 10.0.0.5\n",
+        ),
+    ] {
+        let text = format!("{status}{header}{servers}{}", one_site("DocumentRoot /var/www\n"));
+        let (lines, _) = said(&format!("fronts-debian-{name}"), &text);
+        assert!(lines.contains(line) && lines.contains("/server-status"), "{lines}");
     }
 }
 

@@ -1561,6 +1561,8 @@ struct Trusted {
     header: Option<String>,
     /// Only the last address of the header counts.
     only_last: bool,
+    /// See `Settings::trust_private`.
+    private: Option<Vec<Net>>,
 }
 
 struct Host {
@@ -2079,7 +2081,7 @@ impl Loader<'_> {
         let before = self.problems.len();
         let is_nobody = matches!(&line.words[1..], [none, rest @ ..] if matches!(&*none.text, "none" | "off") && rest.first().is_none_or(|word| word.text == "from"));
         let (mut rest, mut nets, mut header) = (line.words.iter().skip(1 + usize::from(is_nobody)), Vec::new(), None);
-        let mut only_last = false;
+        let (mut only_last, mut private, mut is_except) = (false, None, false);
         while let Some(word) = rest.next() {
             if word.text == "from" {
                 let Some(name) = rest.next() else { return self.needs(line, Some(word), "the name of a header") };
@@ -2091,8 +2093,33 @@ impl Loader<'_> {
                     return None;
                 }
                 only_last = true;
+            } else if word.text == "public" && header.is_some() {
+                if header.as_deref() == Some("proxy") {
+                    let words = line.words.iter().take_while(|other| other.at != word.at).map(|word| &*word.text).collect::<Vec<_>>();
+                    let text = "\"public\" is about the addresses in a header, and the PROXY protocol has none";
+                    self.wrong(word.at, text, Fix::Line(words.join(" ")));
+                    return None;
+                }
+                private = Some(Vec::new());
+            } else if word.text == "except" && header.is_some() {
+                if private.is_none() {
+                    let words = line.words.iter().flat_map(|other| {
+                        let public = (other.at == word.at).then_some("public");
+                        public.into_iter().chain([&*other.text])
+                    });
+                    let text = "\"except\" names the servers for which \"public\" does not hold, and this line has no \"public\"";
+                    self.wrong(word.at, text, Fix::Line(words.collect::<Vec<_>>().join(" ")));
+                    return None;
+                }
+                if rest.len() == 0 {
+                    return self.needs(line, Some(word), "the servers that may name private addresses, such as 10.0.0.5");
+                }
+                is_except = true;
             } else {
-                self.nets(line, word, &mut |net| nets.push(net));
+                self.nets(line, word, &mut |net| {
+                    nets.push(net);
+                    private.iter_mut().filter(|_| is_except).for_each(|private| private.extend(net));
+                });
             }
         }
         if nets.is_empty() && !is_nobody && self.problems.len() == before {
@@ -2102,10 +2129,11 @@ impl Loader<'_> {
             let text = "everybody could say here that they are somebody else, because this line believes every address";
             let from = header.as_ref().map_or_else(String::new, |name| format!(" from {name}"));
             let last = if only_last { " last" } else { "" };
-            let fix = Fix::Line(format!("trust 10.0.0.0/8{from}{last}"));
+            let public = if private.is_some() { " public" } else { "" };
+            let fix = Fix::Line(format!("trust 10.0.0.0/8{from}{last}{public}"));
             self.careless(line.at(), text, fix);
         }
-        Some(Trusted { nets: nets.into_iter().flatten().collect(), header, only_last })
+        Some(Trusted { nets: nets.into_iter().flatten().collect(), header, only_last, private })
     }
 
     /// Whoever reaches a port for the PROXY protocol can say to be anybody, unless a line names the servers in front.
@@ -3590,12 +3618,13 @@ impl Loader<'_> {
             // One line for a header and one for the PROXY protocol hold beside each other: two servers may stand in front.
             "trust" => match self.trusted(line) {
                 Some(Trusted { nets, header: Some(header), .. }) if header == "proxy" => settings.trust_front = Some(nets),
-                Some(Trusted { nets, header, only_last }) => {
+                Some(Trusted { nets, header, only_last, private }) => {
                     // Without a header, "none" is about both.
                     if nets.is_empty() && header.is_none() {
                         settings.trust_front = Some(Vec::new());
                     }
                     (settings.trust, settings.trust_header, settings.trust_last) = (nets, header, only_last);
+                    settings.trust_private = private;
                 }
                 None => {}
             },

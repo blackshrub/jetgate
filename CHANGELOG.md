@@ -658,8 +658,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   recursively and report an unmatched pattern unless the line is `IncludeOptional`.
 - An Apache configuration with `RemoteIPHeader` and a rule by address has to
   [name the servers in front](docs/switching.md#apache) with `RemoteIPInternalProxy`. Without this line, the rule would look at the address of
-  the server in front instead of the visitor. Next to `RemoteIPTrustedProxy`, a rule for private addresses is reported too, because Apache does not
-  accept such addresses from these servers.
+  the server in front instead of the visitor.
+- [`trust ... from X-Forwarded-For public`](docs/behind.md#header-in-each-request) ignores private addresses that a CDN or another server on
+  the internet names as the client. `except` lists your own servers that may still name them. An Apache configuration with
+  `RemoteIPTrustedProxy` now means the same in jetgate as in Apache, and also works next to `Require local`.
 - `<Proxy>` in an [Apache configuration](docs/switching.md#apache) with `Order allow,deny` and no `Allow` line now refuses every request, as in
   Apache. Before, jetgate ignored this in the `<Proxy>` of a balancer.
 - [Configuration checks](docs/running.md#fail-safe-configuration) keep a file named `check` when `-t` or `-T` follows the command.

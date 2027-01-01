@@ -238,9 +238,10 @@ lines! {
     (
         "trust",
         Anywhere,
-        "trust 10.0.0.0/8 from X-Forwarded-For\ntrust 10.0.0.0/8 from X-Forwarded-For last\ntrust 10.0.0.0/8 from proxy\ntrust none from proxy",
+        "trust 10.0.0.0/8 from X-Forwarded-For\ntrust 10.0.0.0/8 from X-Forwarded-For last\ntrust 192.0.2.0/24 from X-Forwarded-For public\ntrust 10.0.0.0/8 from proxy\ntrust none from proxy",
         "Believes these addresses when they say who the visitor is, in a header or with the PROXY protocol. With last, only the last address \
-         of the header counts. With none, nobody is believed.",
+         of the header counts. With public, a private address in it does not count, except from the servers behind except. With none, nobody \
+         is believed.",
     ),
     // The application.
     (

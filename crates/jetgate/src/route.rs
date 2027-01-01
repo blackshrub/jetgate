@@ -220,7 +220,7 @@ fn believe(known: &mut Known, area: &Area) {
     let Some(name) = settings.trust_header.as_deref().filter(|_| !settings.trust.is_empty()) else { return };
     let is_trusted = |address: IpAddr| settings.trust.iter().any(|net| net.holds(address));
     let lines: Vec<&[u8]> = known.header(name.as_bytes()).collect();
-    let mut client = known.client;
+    let (mut client, mut private_counts) = (known.client, true);
     // `set_real_ip_from` is only about the address: with nginx, `$scheme` is that of the connection.
     let front_tls = if !settings.like_nginx && is_trusted(client.ip()) { front_tls(known) } else { None };
     for item in lines.iter().rev().flat_map(|line| line.rsplit(|&c| c == b',')) {
@@ -230,12 +230,26 @@ fn believe(known: &mut Known, area: &Area) {
         let item = std::str::from_utf8(item.trim_ascii()).unwrap_or_default();
         let address = item.parse().or_else(|_| item.trim_matches(['[', ']']).parse().map(|ip| SocketAddr::new(ip, 0)));
         let Ok(address) = address else { break };
+        // Who was named by a server that may name only public addresses may be invented, so it may not name private ones either.
+        private_counts = private_counts && settings.may_name_private(client.ip());
+        if !private_counts && !is_public(address.ip()) {
+            break;
+        }
         client = address;
         if settings.trust_last {
             break;
         }
     }
     (known.client, known.front_tls) = (client, front_tls);
+}
+
+/// Whether somebody on the internet can have this address, as Apache sees it for `RemoteIPTrustedProxy`.
+fn is_public(address: IpAddr) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(four) => !(four.is_private() || four.is_loopback() || four.is_link_local()),
+        // Only 2000::/3 is given out.
+        IpAddr::V6(six) => six.segments()[0] >> 13 == 1,
+    }
 }
 
 /// Whether the visitor has TLS, as the server in front says. The first word is that of the outermost one, and nothing else is a protocol.

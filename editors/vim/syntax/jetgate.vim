@@ -31,9 +31,10 @@ syn keyword jetgateRequest nextgroup=jetgateLine skipwhite allow app app-certifi
 syn keyword jetgateControl nextgroup=jetgateCondition,jetgateBlock skipwhite break else if
 
 " Words behind a directive.
-syn keyword jetgateOption contained after as at audience backup burst by check client down every failures fails flags for from in issuer keep key of ok over param parents pass passes password pause per pick port queue renew root scope secret share slow-start split sticky tries until weight with within without
-" Also a directive. As a match it gives way to the keyword at the start of a line.
+syn keyword jetgateOption contained after as at audience backup burst by check client down every fails failures flags for from in issuer keep key last of ok over param parents pass passes password pause per pick port public queue renew root scope secret share slow-start split sticky tries until weight with within without
+" Also directives. As a match they give way to the keyword at the start of a line.
 syn match jetgateOption contained /\S\@1<!limit\S\@!/
+syn match jetgateOption contained /\S\@1<!except\S\@!/
 syn keyword jetgateSwitch contained all always any default never none off on private unlimited
 syn keyword jetgateTest contained and exists file folder is not or program
 syn match jetgateQuantity contained /\S\@1<!-\?\d\+\%(\.\d\+\)\?\%(\%(ms\|[smhdwMy]\)\%(\d\+\%(ms\|[smhdwMy]\)\)*\|[kKmMgGtT][bB]\?\|%\|r\?\/[smhd]\)\?\ze[,;}]\?\S\@!/

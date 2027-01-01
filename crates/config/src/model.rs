@@ -1187,6 +1187,8 @@ pub struct Settings {
     pub trust_header: Option<String>,
     /// Only the last address of this header counts, even if it is that of somebody who is believed too.
     pub trust_last: bool,
+    /// Who of them may say that a visitor has a private address. Nothing: everybody of them. See `Settings::may_name_private`.
+    pub trust_private: Option<Vec<Net>>,
     /// Who is believed when the PROXY protocol says it. Without a line about that, it is everybody who reaches such a port.
     pub trust_front: Option<Vec<Net>>,
 
@@ -1821,6 +1823,14 @@ impl Default for Cache {
 }
 
 impl Settings {
+    /// Whether a trusted server may say that a visitor has a private address. Behind `public`, only the servers behind `except` may. Where two
+    /// networks hold the same server, the smaller one decides.
+    pub fn may_name_private(&self, server: IpAddr) -> bool {
+        let Some(private) = &self.trust_private else { return true };
+        let smallest = |nets: &[Net]| nets.iter().filter(|net| net.holds(server)).map(|net| net.bits).max();
+        smallest(private) >= smallest(&self.trust)
+    }
+
     /// Whether a header of the application counts here. The name is in small letters.
     pub fn listens_to(&self, name: &str) -> bool {
         !self.cache.ignore.iter().any(|ignored| ignored == name)
@@ -1913,6 +1923,7 @@ impl Default for Settings {
             trust: Vec::new(),
             trust_header: None,
             trust_last: false,
+            trust_private: None,
             trust_front: None,
             app_headers: usual_app_headers(),
             app_certificate: None,
