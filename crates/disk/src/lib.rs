@@ -108,7 +108,7 @@ impl Disk {
             list: RwLock::default(),
             writer: Mutex::default(),
         };
-        let number = disk.room(&mut disk.writer())?;
+        let number = disk.room(&mut disk.writer(), false)?;
         // Only to learn now whether the folder can be written. A segment is made for the first record.
         let (name, _) = disk.create(number)?;
         disk.delete(name)?;
@@ -288,7 +288,7 @@ impl Disk {
     }
 
     fn begin(&self, writer: &mut Writer) -> io::Result<Growing> {
-        let number = self.room(writer)?;
+        let number = self.room(writer, true)?;
         let (name, file) = self.create(number)?;
         let (id, file) = (writer.id(), Arc::new(file));
         writer.named = false;
@@ -309,8 +309,8 @@ impl Disk {
         }
     }
 
-    /// Deletes the oldest until there is room for one more segment, and tells the number for it.
-    fn room(&self, writer: &mut Writer) -> io::Result<u64> {
+    /// Enforces both limits and returns the next segment number. Only a write needs room for a new segment.
+    fn room(&self, writer: &mut Writer, writing: bool) -> io::Result<u64> {
         let made = DirBuilder::new().recursive(true).mode(0o700).create(&self.folder);
         made.map_err(|error| cannot("make the folder", &self.folder, &error))?;
         let there = self.there().map_err(|error| cannot("read the folder", &self.folder, &error))?;
@@ -324,8 +324,9 @@ impl Disk {
             }
         }
         let (mut old, mut left) = (0, list.iter().map(|segment| segment.size).sum::<u64>());
-        let (full, most) = (self.full(), self.most());
-        while old < list.len() && (left + full > most || list.len() - old >= FILES) {
+        let most = self.most();
+        let (reserve, files) = if writing { (self.full(), FILES - 1) } else { (0, FILES) };
+        while old < list.len() && (left + reserve > most || list.len() - old > files) {
             left -= list[old].size;
             old += 1;
         }

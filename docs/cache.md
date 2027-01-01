@@ -166,14 +166,14 @@ example.com {
 ```
 
 jetgate serves pages from memory while they fit. When a page leaves memory, jetgate reads it from disk on the next request without
-contacting the application. After a crash, power failure or restart, all pages in the folder are available again.
+contacting the application. After a crash, power failure or restart, jetgate recovers the pages that fit within the disk limit.
 
 - **Removed pages stay removed.** jetgate confirms a purge only after recording it on disk. The page stays out of the cache even if
   the server crashes immediately
   afterward.
 - **Damaged files:** each page has a checksum. If the checksum fails when jetgate reads the page from disk, it fetches the page again.
 - **A full disk or a missing folder** does not stop the site. The pages remain in memory, jetgate reports the reason and tries again.
-- When the size is reached, the pages that were written first are deleted.
+- jetgate removes the oldest files first when a new write needs space or the cache exceeds the disk limit at startup.
 - Pages with a remaining time to live of less than ten seconds are kept in memory only.
 - Each page on the disk uses about 250 bytes of memory, more if its address is long. This memory is part of the first size in the line.
 - Use a separate folder for each `cache-store` on each server. jetgate creates the folder for the account that runs its workers.

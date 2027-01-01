@@ -170,6 +170,27 @@ fn a_record_stays_until_the_place_is_used_up() {
 }
 
 #[test]
+fn reopening_keeps_the_page_when_only_one_segment_fits() {
+    let folder = Folder::new("reopen");
+    let most = 1 << 20;
+    let disk = Disk::open(&folder.0, most, &mut |_| ()).unwrap();
+    let place = disk.write(b"page", &[b"body"]).unwrap().unwrap();
+    assert_eq!(disk.read(place).unwrap().unwrap(), b"body");
+    drop(disk);
+    for _ in 0..2 {
+        let mut records = Vec::new();
+        let mut seen = |entry: Seen<'_>| {
+            if let Seen::Record { place, .. } = entry {
+                records.push(place);
+            }
+        };
+        let disk = Disk::open(&folder.0, most, &mut seen).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(disk.read(records[0]).unwrap().unwrap(), b"body");
+    }
+}
+
+#[test]
 fn what_is_old_goes_within_a_quarter() {
     let most = 4 << 20;
     let mut dice = Dice(2);
@@ -484,6 +505,7 @@ fn many_starts_leave_no_heap_of_files() {
         fs::write(folder.0.join(format!("{number:016x}-00000001-0000000000000001.records")), "").unwrap();
     }
     let (disk, _) = open(&folder, 1 << 20);
+    assert_eq!(folder.files().len(), 256);
     put(&disk, &mut Dice(7), 100);
     assert_eq!(folder.files().len(), 256);
 }

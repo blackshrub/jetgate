@@ -489,6 +489,8 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   there after the log had reported it.
 - Each worker now allocates space for the headers and references to [compressed versions of a cached page](docs/cache.md#default-functions)
   only when it needs them.
+- Restarting jetgate keeps [cached pages on disk](docs/cache.md#cache-on-disk) that fit within the size limit.
+  Previously, a restart could empty a 1 MiB cache even if it held just one small page.
 - [`HEAD` on a cached page](docs/cache.md#default-functions) reports the encoding of the stored version that `GET` would
   send. It could name a different encoding when the client accepted several.
 - The [compression exception for event streams](docs/compression.md#content-types) now matches the full media type.
