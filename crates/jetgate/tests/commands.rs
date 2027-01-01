@@ -426,6 +426,40 @@ fn called_as_nginx_it_goes_to_the_background() {
 }
 
 #[test]
+fn a_background_server_can_gain_and_lose_an_error_log() {
+    let nginx = format!("pid server.pid;\n{NGINX}");
+    let folder = Folder::with(&[("nginx.conf", &nginx), ("more/site.conf", MORE), ("logs/access.log", "")]);
+    let [program, number, log, errors] = ["nginx", "server.pid", "logs/error.log", "stderr"].map(|name| folder.0.join(name));
+    symlink(env!("CARGO_BIN_EXE_jetgate"), &program).unwrap();
+    let end = Command::new(&program)
+        .args(["-c", "nginx.conf"])
+        .current_dir(&folder.0)
+        .env_remove("NOTIFY_SOCKET")
+        .stderr(File::create(&errors).unwrap())
+        .status()
+        .unwrap();
+    assert!(end.success(), "{:?}", fs::read_to_string(&errors));
+    let running = || Background(fs::read_to_string(&number).unwrap().trim().parse().unwrap());
+    let _first = running();
+    let run = |word| {
+        let (end, out, errors) = folder.run(&[word, "nginx.conf"]);
+        assert_eq!(end, 0, "{word}: {out}{errors}");
+        out
+    };
+    let changes = |path: &Path| fs::read_to_string(path).unwrap().matches("is in use as it is now").count();
+    fs::write(folder.0.join("nginx.conf"), format!("error_log logs/error.log notice;\n{nginx}")).unwrap();
+    run("reload");
+    assert_eq!((changes(&log), changes(&errors)), (1, 0));
+    has(&run("reopen"), &["2 logs were opened again"]);
+    run("restart");
+    let _second = running();
+    fs::write(folder.0.join("nginx.conf"), nginx).unwrap();
+    run("reload");
+    assert_eq!((changes(&log), changes(&errors)), (1, 1));
+    has(&run("reopen"), &["1 log was opened again"]);
+}
+
+#[test]
 fn in_the_background_its_messages_go_where_nginx_writes_them() {
     let nginx = format!("error_log logs/error.log notice;\npid server.pid;\n{NGINX}");
     let folder = Folder::with(&[("nginx.conf", &nginx), ("more/site.conf", MORE), ("logs/access.log", "")]);
@@ -452,10 +486,21 @@ fn in_the_background_its_messages_go_where_nginx_writes_them() {
     has(&run(&["reopen", "nginx.conf"]), &["2 logs were opened again"]);
     run(&["reload", "nginx.conf"]);
     has(&fs::read_to_string(&log).unwrap(), &["is in use as it is now"]);
+    // A script took the original output through a pipe. The file in use still needs rotation after a restart.
+    fs::write(folder.0.join("nginx.conf"), format!("pid server.pid;\n{NGINX}")).unwrap();
+    has(&run(&["reload", "nginx.conf"]), &["Messages stay in the current log", "Set error_log"]);
+    run(&["restart", "nginx.conf"]);
+    servers.push(Background(process()));
+    fs::rename(&log, folder.0.join("logs/error.2")).unwrap();
+    has(&run(&["reopen", "nginx.conf"]), &["2 logs were opened again"]);
+    run(&["reload", "nginx.conf"]);
+    has(&fs::read_to_string(&log).unwrap(), &["is in use as it is now"]);
     // Messages and requests can go to the same file. Both handles must move, but only one file was opened.
     fs::write(folder.0.join("nginx.conf"), nginx.replace("logs/error.log", "logs/access.log")).unwrap();
     run(&["reload", "nginx.conf"]);
     has(&run(&["reopen", "nginx.conf"]), &["1 log was opened again"]);
+    fs::write(folder.0.join("nginx.conf"), format!("pid server.pid;\n{NGINX}")).unwrap();
+    has(&run(&["reload", "nginx.conf"]), &["Messages stay in the current log", "Set error_log"]);
 }
 
 #[test]

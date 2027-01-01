@@ -20,8 +20,12 @@ use std::{
     io::{self, Read, Seek},
     mem,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-        unix::{fs::MetadataExt, process::CommandExt},
+        fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::{
+            ffi::OsStringExt,
+            fs::{FileTypeExt, MetadataExt},
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -227,6 +231,10 @@ pub struct Gift {
     pub older: Vec<Older>,
     /// Where messages go.
     pub errors: OwnedFd,
+    /// The original file or terminal of a background server, for a later reload without error_log.
+    pub original_errors: Option<File>,
+    /// Where to open the current log again if the script that started us has left.
+    pub kept_log: Option<PathBuf>,
 }
 
 /// A server from before. It still has visitors, and hears what it should do.
@@ -264,7 +272,15 @@ fn from_hex(text: &str) -> Option<[u8; 32]> {
 
 impl Gift {
     /// Gives it away. The ports for UDP services come with it if the next server knows about them.
-    pub fn send(line: &Line, own: &Shared, doors: &mut Doors, older: &[Older], knows_udp: bool) -> io::Result<()> {
+    pub fn send(
+        line: &Line,
+        own: &Shared,
+        doors: &mut Doors,
+        older: &[Older],
+        knows_udp: bool,
+        original_errors: Option<&File>,
+        kept_log: Option<&Path>,
+    ) -> io::Result<()> {
         let seed = tls::ticket_seed().ok_or(io::ErrorKind::Unsupported)?;
         let (number, generation, time) = (std::process::id(), own.generation, seed.time);
         line.say(&format!("server {number} {generation} {} {time} {}", hex(&own.secret), hex(&seed.secret)))?;
@@ -275,14 +291,24 @@ impl Gift {
         for Older { number, generation, line: other, .. } in older {
             line.give(&format!("older {number} {generation}"), &[other.number()])?;
         }
-        line.give("end", &[libc::STDERR_FILENO])
+        // Earlier versions take the last descriptor for the current messages.
+        match original_errors {
+            Some(original) => line.give("end", &[original.as_raw_fd(), libc::STDERR_FILENO]),
+            None => {
+                let end = kept_log.map_or_else(|| "end".to_owned(), |path| format!("end {}", hex(path.as_os_str().as_encoded_bytes())));
+                line.give(&end, &[libc::STDERR_FILENO])
+            }
+        }
     }
 
     /// Says that this server is ready for it, and waits until all of it is here.
     pub fn receive(line: &Line) -> Result<Self, String> {
         let gone = "the server that was here before is gone";
         // A server that knows nothing about them does not listen to this word.
-        line.say("udp").and_then(|()| line.say(&format!("hello {LANGUAGE} {}", env!("CARGO_PKG_VERSION")))).map_err(|_| gone)?;
+        line.say("udp")
+            .and_then(|()| line.say("log"))
+            .and_then(|()| line.say(&format!("hello {LANGUAGE} {}", env!("CARGO_PKG_VERSION"))))
+            .map_err(|_| gone)?;
         let hear = || line.hear().map_err(|e| format!("the server that is here has not said what it has: {e}"))?.ok_or(gone.to_owned());
         let first = hear()?;
         let unknown =
@@ -299,9 +325,33 @@ impl Gift {
         loop {
             let mut message = hear()?;
             let text = message.text.clone();
-            if text == "end" {
+            let log = text.strip_prefix("end ");
+            if text == "end" || log.is_some() {
+                // The directory of a configuration need not be UTF-8.
+                let kept_log = log
+                    .map(|path| {
+                        let (pairs, rest) = path.as_bytes().as_chunks::<2>();
+                        if !rest.is_empty() {
+                            return Err(unknown(&text));
+                        }
+                        let path =
+                            pairs.iter().map(|pair| u8::from_str_radix(str::from_utf8(pair).ok()?, 16).ok()).collect::<Option<Vec<_>>>();
+                        path.map(|bytes| PathBuf::from(OsString::from_vec(bytes))).ok_or_else(|| unknown(&text))
+                    })
+                    .transpose()?;
                 let errors = message.sockets.pop().ok_or_else(|| unknown(&text))?;
-                return Ok(Self { from, generation: before.wrapping_add(1), secret, seed, doors, older, errors });
+                let original_errors = message.sockets.pop().map(File::from);
+                return Ok(Self {
+                    from,
+                    generation: before.wrapping_add(1),
+                    secret,
+                    seed,
+                    doors,
+                    older,
+                    errors,
+                    original_errors,
+                    kept_log,
+                });
             }
             let known = if let Some((number, generation)) = text.strip_prefix("older ").and_then(|rest| rest.split_once(' ')) {
                 let line = message.sockets.pop().map(Line::given);
@@ -409,6 +459,13 @@ impl Said {
         let _ = self.0.rewind().and_then(|()| self.0.by_ref().take(TEXT as u64).read_to_end(&mut text));
         String::from_utf8_lossy(&text).into_owned()
     }
+}
+
+/// Keep a file or terminal for later. Keeping a pipe open would make a script wait until the server stops.
+pub fn original_errors() -> Option<File> {
+    let file = File::from(io::stderr().as_fd().try_clone_to_owned().ok()?);
+    let kind = file.metadata().ok()?.file_type();
+    (kind.is_file() || kind.is_char_device()).then_some(file)
 }
 
 /// From now on, this process writes its messages where the server before it did.

@@ -168,6 +168,8 @@ struct Keeper {
     pid_file: Option<PathBuf>,
     /// Where the messages of a server in the background go.
     messages: Option<PathBuf>,
+    is_daemon: bool,
+    original_errors: Option<File>,
     ending: Option<Ending>,
     /// The servers before this one that still have visitors.
     older: Vec<Older>,
@@ -201,7 +203,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     crate::rights::give_up_the_rest();
     crate::rights::close_new_files();
     faults::serve();
-    let Start { place, files: read, own, base, mut live, shown, program, messages, caller, .. } = start;
+    let Start { place, files: read, own, base, mut live, shown, program, messages, is_daemon, caller, .. } = start;
     say::as_json(live.config.messages_json);
     memory::allow(live.config.memory);
     let signals = Signals::catch().unwrap_or_else(|e| fail(format_args!("the system does not hand over signals: {e}")));
@@ -294,13 +296,14 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         handover::write_errors_to(&gift.errors);
         doors.grow(&live, workers);
     }
-    // After a server that writes them into this file, or as one that begins to.
-    let messages = messages.filter(|path| caller.is_some() || handover::writes_errors_to(path));
+    let original_errors =
+        if caller.is_some() { handover::original_errors() } else { gift.as_mut().and_then(|gift| gift.original_errors.take()) };
     shared.listen(doors.ears(workers));
     let control = Control::open().map_err(|e| {
         say::warning!("Commands like \"jetgate reload\" will not find this server: {e}. Signals do: kill -HUP {}", process::id());
     });
     let now = Instant::now();
+    let messages = messages.or_else(|| gift.as_mut().and_then(|gift| gift.kept_log.take()));
     let is_main = gift.is_none();
     // Only the first server has somebody who waits for it. If that is systemd, it can be told to look at another one, but the first process
     // of a container cannot leave, whoever watches over it.
@@ -335,6 +338,8 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         control: control.ok(),
         pid_file: None,
         messages,
+        is_daemon,
+        original_errors,
         ending: None,
         older,
         trial,
@@ -376,11 +381,13 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     if shown.is_none() {
         why::open(apps::file(why::STORE, &keeper.place.path));
     }
+    if keeper.is_daemon
+        && (caller.is_some() || !keeper.messages.as_deref().is_some_and(handover::writes_errors_to))
+        && let Err(why) = keeper.write_messages()
+    {
+        say::warning!("{why}. They go on here");
+    }
     if let Some(caller) = caller {
-        // A script that reads what the call writes would wait for the end of a server that keeps this place.
-        if let Err(why) = keeper.write_messages() {
-            say::warning!("{why}. They go on here");
-        }
         // Whoever has waited for less than this has nothing to miss.
         let _ = caller.say("ready");
     }
@@ -682,10 +689,18 @@ impl Keeper {
         let files = Files::of(&found, &live.config.secrets);
         let mut said = String::new();
         let (old, is_heard) = self.take_over(live, found.base, &mut said)?;
-        if let (Some(_), Some(path)) = (&self.messages, found.checked.messages.take()) {
-            self.messages = Some(self.base.join(path));
-            if let Err(why) = self.write_messages() {
-                let _ = writeln!(said, "{why}. The messages go on where they were");
+        if self.is_daemon {
+            let next = found.checked.messages.take().map(|path| self.base.join(path));
+            if next.is_none() && self.messages.is_some() && self.original_errors.is_none() {
+                let _ = writeln!(
+                    said,
+                    "The original error output is no longer available. Messages stay in the current log. Set error_log to a file to move them."
+                );
+            } else {
+                self.messages = next;
+                if let Err(why) = self.write_messages() {
+                    let _ = writeln!(said, "{why}. The messages go on where they were");
+                }
             }
         }
         self.read = Instant::now();
@@ -856,10 +871,15 @@ impl Keeper {
         }
     }
 
-    /// The messages go on in the file with this name, as it is now.
+    /// Write to the configured file, or return to the original file or terminal.
     fn write_messages(&self) -> Result<(), String> {
-        let Some(path) = &self.messages else { return Ok(()) };
-        log::open(path, log::USUAL).map(|file| handover::write_errors_to(&file)).map_err(|e| log::trouble(path, &e))
+        if let Some(path) = &self.messages {
+            let file = log::open(path, log::USUAL).map_err(|e| log::trouble(path, &e))?;
+            handover::write_errors_to(&file);
+        } else if let Some(file) = &self.original_errors {
+            handover::write_errors_to(file);
+        }
+        Ok(())
     }
 
     /// Goes on in new files, after somebody has moved the logs away.
@@ -886,7 +906,16 @@ impl Keeper {
         }
         paths.extend(self.messages.as_deref());
         let many = paths.len();
-        Ok(format!("{} opened again.\n", if many == 1 { "1 log was".to_owned() } else { format!("{many} logs were") }))
+        let mut note = format!("{} opened again.\n", if many == 1 { "1 log was".to_owned() } else { format!("{many} logs were") });
+        // Older servers passed the open file alone. It may also be a redirection by the shell.
+        if self.is_daemon
+            && self.messages.is_none()
+            && self.original_errors.is_none()
+            && fs::metadata("/proc/self/fd/2").is_ok_and(|f| f.is_file())
+        {
+            note.push_str("Messages still go to the open file passed on at restart. To reopen it, set error_log to its path and run jetgate reload.\n");
+        }
+        Ok(note)
     }
 
     fn about(&self) -> String {

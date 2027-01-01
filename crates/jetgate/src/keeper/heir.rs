@@ -52,6 +52,8 @@ pub(super) struct Heir {
     news: String,
     /// It takes over the ports for UDP services.
     knows_udp: bool,
+    /// It can keep the name of a log file when a pipe has closed.
+    knows_log: bool,
     /// The logs were moved away while it started, and it may have opened the old ones.
     pub has_to_reopen: bool,
     /// How many visitors it knows to be left here.
@@ -122,6 +124,7 @@ impl Keeper {
                     calls: call.into_iter().collect(),
                     news: String::new(),
                     knows_udp: false,
+                    knows_log: false,
                     has_to_reopen: false,
                     told: 0,
                     told_busy: BTreeMap::new(),
@@ -175,6 +178,7 @@ impl Keeper {
         let (word, rest) = message.text.split_once(' ').unwrap_or((&message.text, ""));
         match (word, heir.stage) {
             ("udp", Stage::Starting) => heir.knows_udp = true,
+            ("log", Stage::Starting) => heir.knows_log = true,
             ("hello", Stage::Starting) => {
                 let (language, version) = rest.split_once(' ').unwrap_or_default();
                 heir.version = version.to_owned();
@@ -183,7 +187,15 @@ impl Keeper {
                     let cure = "End this one with \"jetgate stop\", and start the new one.";
                     return self.lose_heir(Some(format!("jetgate {version} cannot take over from jetgate {own}. {cure}\n")));
                 }
-                if let Err(e) = Gift::send(&heir.line, self.shared, &mut self.doors, &self.older, heir.knows_udp) {
+                if let Err(e) = Gift::send(
+                    &heir.line,
+                    self.shared,
+                    &mut self.doors,
+                    &self.older,
+                    heir.knows_udp,
+                    self.original_errors.as_ref(),
+                    self.messages.as_deref().filter(|_| heir.knows_log),
+                ) {
                     self.lose_heir(Some(format!("The open ports cannot be handed over: {e}.\n")));
                 }
             }

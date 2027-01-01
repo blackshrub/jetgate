@@ -589,4 +589,11 @@ These lines are valid above the sites.
   moves to the background as soon as it is ready, as the start scripts in such an image expect. It remains in the foreground with
   `daemon off;` in the configuration or after `-g`, as the first process of a container, and in a systemd service with `Type=notify`.
 - **Messages:** in the background, jetgate writes its messages to the first file that `error_log` names, and `jetgate reopen` opens this
-  file again too. Without this line, they go to the standard error of the command that started the server.
+  file again too. Without this line, they go to the standard error of the command that started the server. You can add the file with
+  `jetgate reload`. Remove it and reload to return to the original file or terminal. If a script captured the output through a pipe
+  that has since closed, messages stay in the current log. Even after a restart, `jetgate reopen` opens that file again
+  after rotation. Name another file in `error_log` to move them.
+
+  When upgrading from a version that passes on only the open file, keep `error_log` in place for the first `jetgate restart`.
+  The new server needs the name to reopen the file after rotation. If you removed the line during the upgrade, put it back
+  and run `jetgate reload`.

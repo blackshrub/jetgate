@@ -640,6 +640,7 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - [Service notifications](docs/running.md#operation-with-systemd) now reach a socket whose name contains bytes outside UTF-8.
   Previously, a supervisor could wait for a ready server until it timed out.
 - The [alerts library](docs/metrics.md#recommended-alerts) counts the commands at the end of a message towards the Telegram limit.
+- A [background server](docs/running.md#migrating-from-nginx) now follows `error_log` when you add or remove the line and reload.
 - A busy worker using `epoll` keeps its list of ready connections after a [reload](docs/running.md#fail-safe-configuration).
   Freeing the old configuration could erase the list while the worker was still using it.
 - An [index page](docs/configuration.md#index-pages) such as `index /welcome.html` now works when the folder and the page share
