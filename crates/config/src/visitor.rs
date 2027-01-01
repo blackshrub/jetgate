@@ -175,7 +175,7 @@ fn new_paths(step: &Step, out: &mut Vec<Text>) {
     branches(step).iter().flat_map(|branch| &branch.steps).for_each(|step| new_paths(step, out));
 }
 
-fn new_values(step: &Step, out: &mut HashMap<usize, Vec<Text>>) {
+pub(crate) fn new_values(step: &Step, out: &mut HashMap<usize, Vec<Text>>) {
     if let Step::Set(slot, text) = step.inner() {
         out.entry(*slot).or_default().push(text.clone());
     }

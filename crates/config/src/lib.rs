@@ -13,6 +13,7 @@ pub mod encodings;
 pub mod glob;
 pub mod haproxy;
 mod late;
+pub mod led;
 pub mod load;
 mod methods;
 pub mod model;

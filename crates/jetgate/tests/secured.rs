@@ -225,22 +225,20 @@ fn a_certificate_is_checked_as_the_line_says() {
         block("/plain", &no_tls(), "any"),
         // Nobody has to ask for the check.
         format!("/unsaid/* app https://{}/\n", made()),
-        // An address that comes with the request is checked in the same way.
-        "/asked/* { set {to} {query.at}; app https://{to}/ }\n".to_owned(),
-        "/asked/any/* { set {to} {query.at}; app https://{to}/; app-certificate any }\n".to_owned(),
+        // An address that is filled in is checked in the same way.
+        format!("/asked/* {{ set {{to}} {}; app https://{{to}}/ }}\n", made()),
+        format!("/asked/any/* {{ set {{to}} {}; app https://{{to}}/; app-certificate any }}\n", made()),
     ];
     let server = Server::answering(&lines.concat(), None);
     let mut visitor = visitor(&server);
     assert_eq!(ask(&mut visitor, "/any/").0, 200);
     assert_eq!(ask(&mut visitor, "/file/"), (200, "connection 0 for site.test, new, http/1.1".to_owned()));
-    let asked = made();
-    assert_eq!(ask(&mut visitor, &format!("/asked/any/?at={asked}")).0, 200);
-    let asked = format!("/asked/?at={asked}");
+    assert_eq!(ask(&mut visitor, "/asked/any/").0, 200);
     let mut unsaid = Vec::new();
     for (target, why) in [
         ("/made/", "it has a self-signed certificate"),
         ("/unsaid/", "it has a self-signed certificate"),
-        (&*asked, "it has a self-signed certificate"),
+        ("/asked/", "it has a self-signed certificate"),
         ("/unknown/", "its certificate comes from an authority that is not known here"),
         ("/wrong/", "its certificate is not for other.test"),
         ("/address/", "its certificate is not for 127.0.0.1"),

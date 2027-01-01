@@ -127,10 +127,54 @@ struct Slot {
     is_of_path: bool,
     /// All of it stands in the configuration.
     is_ours: bool,
+    /// As an address, it leads somewhere else than the configuration says.
+    leads_away: bool,
     /// A service has said it on a way that the request went before.
     is_told: bool,
     /// It comes from a step that asks who the visitor is.
     is_late: bool,
+}
+
+/// The address of an application while it is filled in.
+#[derive(Default)]
+struct Lead {
+    address: Vec<u8>,
+    /// What comes now belongs to the path.
+    has_path: bool,
+    /// All of it so far comes from the request, with a path of its own.
+    is_ended: bool,
+    is_away: bool,
+}
+
+impl Lead {
+    /// Looks at what has come behind `from`. `is_ours`: the configuration says it.
+    fn goes_on(&mut self, from: usize, is_ours: bool) {
+        let (before, new) = self.address.split_at(from);
+        let Some(&first) = new.first().filter(|_| !self.has_path) else { return };
+        let ends = |c: &u8| matches!(c, b'/' | b'?');
+        let is_socket = self.address.starts_with(b"unix:");
+        let before = if is_socket { before } else { without_scheme(before) };
+        if is_ours {
+            self.is_away |= self.is_ended && !ends(&first);
+            self.has_path = !is_socket && (self.is_ended || without_scheme(&self.address).iter().any(ends));
+        } else if str::from_utf8(before).is_ok_and(config::led::is_whole) {
+            self.is_away |= !ends(&first);
+            self.has_path = true;
+        } else if is_socket {
+            self.is_away |= new.iter().any(|c| matches!(c, b'/' | 0));
+        } else if before.is_empty() {
+            self.is_ended = without_scheme(new).iter().any(ends);
+        } else if ends(&first) {
+            self.has_path = true;
+        } else {
+            self.is_away |= !self.is_ended && new.iter().any(ends);
+        }
+    }
+}
+
+/// An address without its scheme.
+fn without_scheme(address: &[u8]) -> &[u8] {
+    [&b"http://"[..], b"https://"].iter().find_map(|&scheme| address.strip_prefix(scheme)).unwrap_or(address)
 }
 
 /// How an application has answered.
@@ -977,8 +1021,8 @@ impl<'s> Known<'s> {
 
     /// The same with a text of the configuration.
     pub fn set_to(&mut self, slot: usize, text: &Text) {
-        let (is_of_path, is_ours) = (self.is_path(text), self.is_ours(text));
-        self.put(slot, Slot { text: self.filled(text), is_of_path, is_ours, ..Slot::default() });
+        let (is_of_path, is_ours, led) = (self.is_path(text), self.is_ours(text), self.lead(text));
+        self.put(slot, Slot { text: led.address, is_of_path, is_ours, leads_away: led.is_away, ..Slot::default() });
     }
 
     fn put(&mut self, slot: usize, new: Slot) {
@@ -1015,7 +1059,7 @@ impl<'s> Known<'s> {
             Value::Slot(number) => self.slots.get(*number).and_then(Option::as_ref).is_some_and(|slot| slot.is_ours),
             Value::Map(number) => {
                 let is_ours = Cell::new(false);
-                self.map(*number, &mut Vec::new(), |known, text, _| is_ours.set(known.is_ours(text)));
+                self.map(*number, &mut (), |known, text, ()| is_ours.set(known.is_ours(text)));
                 is_ours.get()
             }
             _ => false,
@@ -1072,6 +1116,38 @@ impl<'s> Known<'s> {
         let mut out = Vec::new();
         self.fill(text, &mut out);
         out
+    }
+
+    /// The address of an application that values are filled into. Nothing if a value of the request ends its host or its folder, or goes on
+    /// with its port: then the client would choose the machine.
+    pub fn led(&self, text: &Text) -> Option<Vec<u8>> {
+        let led = self.lead(text);
+        (!led.is_away).then_some(led.address)
+    }
+
+    fn lead(&self, text: &Text) -> Lead {
+        let mut lead = Lead::default();
+        self.lead_on(text, &mut lead);
+        lead
+    }
+
+    fn lead_on(&self, text: &Text, lead: &mut Lead) {
+        for piece in &text.0 {
+            let from = lead.address.len();
+            match piece {
+                Piece::Fixed(text) => {
+                    lead.address.extend_from_slice(text.as_bytes());
+                    lead.goes_on(from, true);
+                }
+                Piece::Value(Value::Map(number)) => self.map(*number, lead, Self::lead_on),
+                Piece::Value(value) => {
+                    self.value(value, &mut lead.address);
+                    let slot = if let Value::Slot(number) = value { self.slots.get(*number).and_then(Option::as_ref) } else { None };
+                    lead.is_away |= slot.is_some_and(|slot| slot.leads_away);
+                    lead.goes_on(from, slot.is_some_and(|slot| slot.is_ours));
+                }
+            }
+        }
     }
 
     /// The address of a machine that this text says, if it says one.
@@ -1384,7 +1460,7 @@ impl<'s> Known<'s> {
     }
 
     /// Writes what a table says, with `fill` for its text.
-    fn map(&self, number: usize, out: &mut Vec<u8>, fill: impl Fn(&Self, &Text, &mut Vec<u8>)) {
+    fn map<T>(&self, number: usize, out: &mut T, fill: impl Fn(&Self, &Text, &mut T)) {
         // Maps that lead to each other in a circle say nothing.
         let Some(map) = self.setup.config().maps.get(number).filter(|_| self.depth.get() <= 8) else { return };
         self.depth.set(self.depth.get() + 1);

@@ -5,7 +5,7 @@ use crate::{
     model::{Answer, App, Area, Config, Dialect, Messages, Site, Speaks, Step, To},
     nginx, secret,
     tree::{self, At, Fix, Line, Problem, Sources},
-    value::{self, NAMED_VALUES},
+    value::{self, NAMED_VALUES, Piece, Text, Value},
 };
 use std::{
     collections::BTreeMap,
@@ -623,8 +623,18 @@ fn goes_on(config: &Config, stream: &crate::model::Stream) -> String {
 pub fn target(config: &Config, to: &To) -> String {
     match to {
         To::Group(number) => config.groups.get(*number).map_or(String::new(), |group| group.name.clone()),
-        To::Text(text) => text.to_string(),
+        To::Text(text) => text.0.iter().map(|piece| named(config, piece)).collect(),
     }
+}
+
+/// A piece of a text as it was written, also where it has a name that the configuration has made.
+fn named(config: &Config, piece: &Piece) -> String {
+    let name = match piece {
+        Piece::Value(Value::Slot(number)) => config.slots.get(*number),
+        Piece::Value(Value::Map(number)) => config.maps.get(*number).map(|map| &map.name),
+        _ => None,
+    };
+    name.map_or_else(|| Text(vec![piece.clone()]).to_string(), |name| format!("{{{}}}", name.trim_matches(['{', '}'])))
 }
 
 /// Who answers in a block, in a few words.

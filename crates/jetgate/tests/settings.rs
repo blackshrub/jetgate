@@ -6,7 +6,10 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    os::unix::net::UnixStream,
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -677,6 +680,81 @@ fn an_application_leads_inside_only_where_it_may() {
         assert_eq!([0, 3].map(|n| get(format!("/own/{n}"))), ["its own"; 2].map(found));
         assert!(start.elapsed() < Duration::from_secs(2));
     }
+}
+
+/// What a request fills into an address does not say which machine or which socket it leads to.
+#[test]
+fn a_value_of_the_request_leads_only_where_the_address_says() {
+    let application = Origin::new(|head, _, stream| reply(stream, 200, "", target(head).as_bytes()));
+    let (at, port) = (application.address, application.address.port());
+    let folder = std::env::temp_dir().join(format!("jetgate-led-{}", std::process::id()));
+    fs::create_dir_all(folder.join("apps")).unwrap();
+    for name in ["apps/one.sock", "other.sock"] {
+        let socket = UnixListener::bind(folder.join(name)).unwrap();
+        // The server gives up its rights, so everybody has to be let in.
+        fs::set_permissions(folder.join(name), PermissionsExt::from_mode(0o666)).unwrap();
+        thread::spawn(move || {
+            for stream in socket.incoming() {
+                let mut stream = stream.unwrap();
+                _ = stream.read(&mut [0; 4096]);
+                let text = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{name}", name.len());
+                _ = stream.write_all(text.as_bytes());
+            }
+        });
+    }
+    let sockets = folder.display();
+    let ours = format!(
+        "map {{chosen}} from {{query.x}} {{\n~^(.+)$ {{1}}.internal:{port}\nelse {at}\n}}
+        example.org {{\nlisten 127.0.0.1:0\nrules off
+        /end/* app {{query.x}}.internal:{port}
+        /set/* {{ set {{to}} {{query.x}}.internal:{port}; app {{to}} }}
+        /map/* app {{chosen}}
+        /middle/* app 127.0.0.1-{{query.x}}.internal:{port}
+        ~ ^/found/(?<name>[^/]+)$ app {{name}}.internal:{port}
+        ~ ^/rest(.*)$ app {at}{{1}}{{?query}}
+        ~ ^/bare(.*)$ app 127.0.0.1{{1}}
+        /socket/* app unix:{sockets}/apps/{{query.x}}.sock\n}}"
+    );
+    let nginx = format!(
+        "events {{}}\nhttp {{ server {{ listen 127.0.0.1:0;
+        location /end/ {{ proxy_pass http://$arg_x.internal:{port}; }}
+        location /set/ {{ set $to $arg_x.internal:{port}; proxy_pass http://$to; }}
+        location /whole/ {{ proxy_pass http://$arg_x; }}
+        location ~ ^/found/(?<name>[^/]+)$ {{ proxy_pass http://$name.internal:{port}; }}
+        location ~ ^/rest(.*)$ {{ proxy_pass http://{at}$1$is_args$args; }}
+        location ~ ^/bare(.*)$ {{ proxy_pass http://127.0.0.1$1; }}
+        location /socket/ {{ proxy_pass http://unix:{sockets}/apps/$arg_x.sock; }} }} }}"
+    );
+    for (config, is_ours) in [(ours, true), (nginx, false)] {
+        let server = Server::with(&config, &[]);
+        let get = |target: &str| {
+            let (status, body) = server.get(target);
+            (status, if status == 200 { String::from_utf8(body).unwrap() } else { String::new() })
+        };
+        let found = |text: &str| (200, text.to_owned());
+        assert_eq!(get("/rest/a%20b?c=1"), found("/a%20b?c=1"));
+        assert_eq!(get(&format!("/bare:{port}/a")), (502, String::new()));
+        assert_eq!(get("/socket/?x=one"), found("apps/one.sock"));
+        if !is_ours {
+            // Such a line has a note, and is used as nginx uses it.
+            assert_eq!(get(&format!("/whole/?x={at}/a")), found("/a"));
+        }
+        for target in ["/rest.evil/a", "/rest0", "/socket/?x=../other", "/socket/?x=one.sock%00"] {
+            assert_eq!(get(target).0, 502, "{target}, ours: {is_ours}");
+        }
+        for start in
+            ["/end/?x=", "/set/?x=", "/map/?x=", "/middle/?x="].iter().filter(|start| is_ours || matches!(start.as_bytes()[1], b'e' | b's'))
+        {
+            for end in ["/", "?", "/?"] {
+                assert_eq!(get(&format!("{start}{at}{end}")).0, 502, "{start}{at}{end}, ours: {is_ours}");
+            }
+        }
+        for end in ["%3F", "%3Fa"] {
+            assert_eq!(get(&format!("/found/{at}{end}")).0, 502, "/found/{at}{end}, ours: {is_ours}");
+        }
+        assert!(server.logged("would change which machine or socket this leads to"));
+    }
+    fs::remove_dir_all(folder).unwrap();
 }
 
 /// Who shares fonts writes these two lines, into the site or into a section for the files.
