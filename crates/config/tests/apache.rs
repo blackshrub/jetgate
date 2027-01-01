@@ -136,6 +136,21 @@ fn a_backslash_at_the_end_of_a_jetgate_comment_does_not_hide_the_site_below() {
 }
 
 #[test]
+fn a_site_missing_its_end_is_still_a_site() {
+    for main in ["httpd.conf", "apache2.conf"] {
+        let child = "sites/news.conf";
+        let files = |news| [(main, "include sites/*.conf\n"), (child, news)];
+        let (path, checked) = folder(&format!("unfinished-{main}"), &files("news.example.org { files news\n"));
+        assert_eq!(checked.kind, Kind::Own);
+        let report = checked.report(&path, true);
+        assert!(report.contains("sites/news.conf:1:1: this block has no end"), "{report}");
+        let (_, checked) = folder(&format!("quoted-{main}"), &files("Include \"Extra sites { archive/*.conf\"\n"));
+        assert_eq!(checked.kind, Kind::Apache);
+        assert!(checked.problems.iter().any(|p| p.text.contains("Extra sites")), "{:?}", checked.problems);
+    }
+}
+
+#[test]
 fn the_included_site_can_tell_the_two_languages_apart() {
     for (case, main, sites) in [
         ("one", "include sites/news.conf\n", 1),

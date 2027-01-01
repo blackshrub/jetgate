@@ -138,7 +138,8 @@ fn is_apache(path: &Path, text: &str) -> bool {
 fn is_nginx(text: &str) -> bool {
     let (mut depth, mut semicolons, mut others) = (0, 0, 0);
     let (mut quote, mut position, mut own) = (None, 0, false);
-    let (mut condition, mut other_block) = (false, false);
+    let (mut condition, mut other_block, mut awaiting_brace) = (false, false, false);
+    let is_condition = |head: &str| head.trim_start().strip_prefix("if").is_some_and(|rest| rest.trim_start().starts_with('('));
     for raw in text.split_inclusive('\n') {
         let rest = &text[position..];
         position += raw.len();
@@ -179,7 +180,7 @@ fn is_nginx(text: &str) -> bool {
                 '{' => {
                     if depth == 0 && value::braced_name(&line[at + 1..]).is_none() {
                         let head = line[start..at].trim_start();
-                        if head.strip_prefix("if").is_some_and(|rest| rest.trim_start().starts_with('(')) {
+                        if is_condition(head) || awaiting_brace && start == 0 && (head.is_empty() || head.trim_end().ends_with(')')) {
                             condition = true;
                         } else {
                             other_block = true;
@@ -190,6 +191,9 @@ fn is_nginx(text: &str) -> bool {
                 _ => {}
             }
         }
+        // A comparison can span several lines. Remember it until the opening brace or the end of a setting.
+        awaiting_brace =
+            outside && depth == 0 && !line.ends_with([';', '}']) && (is_condition(&line[start..]) || awaiting_brace && start == 0);
         if outside {
             semicolons += i32::from(line.ends_with(';'));
             others += i32::from(!line.ends_with([';', '{', '}']));
@@ -198,7 +202,16 @@ fn is_nginx(text: &str) -> bool {
     // A condition in nginx syntax can also be a mistake above a jetgate site.
     // In that case let the jetgate reader show how to move it into the site.
     if condition && !other_block {
-        return !own;
+        if own {
+            return false;
+        }
+        // A shorthand site, such as "shop.example.org files shop", has no braces.
+        let mut sources = Sources::default();
+        let file = sources.add(Path::new(""), text.to_owned());
+        return !tree::parse(&sources, file).is_ok_and(|mut lines| {
+            lines.retain(|line| line.block.is_none());
+            !load::names_of_sites(&lines).is_empty()
+        });
     }
     // Both languages allow a semicolon after a setting. A site in our own words can follow it.
     !own && semicolons > others && !(text.contains('{') && tree::has_block(text))
@@ -356,7 +369,12 @@ fn includes_our_sites(checked: &Checked) -> bool {
         if is_apache(path, sources.text(file)) {
             return false;
         }
-        found = found || tree::parse(sources, file).is_ok_and(|lines| !load::names_of_sites(&lines).is_empty());
+        found = found
+            || match tree::parse(sources, file) {
+                Ok(lines) => !load::names_of_sites(&lines).is_empty(),
+                // Let the native reader point out the missing end of a site in an included file.
+                Err(problem) => matches!(problem.fix, Fix::Add(_, ref token) if token == "}"),
+            };
     }
     found
 }

@@ -80,6 +80,10 @@ fn a_file_can_begin_with_a_table_or_a_group_and_have_no_site() {
         "pid app.pid; map $host $name\n{ default shop; }",
         "oidc_provider accounts {\n issuer https://id.example.org/;\n}\n",
         "if ($request_method = POST) {\n return 204;\n}\nadd_header X-Shop yes;\n",
+        "if ($request_method = POST)\n{\n return 204;\n}\nadd_header X-Shop yes;\n",
+        "if ($request_method\n    = POST)\n{\n return 204;\n}\nadd_header X-Shop yes;\n",
+        "if ($request_method\n    =\n    POST) {\n return 204;\n}\nadd_header X-Shop yes;\n",
+        "if ($request_method = POST) # before a block\n# another line\n{\n return 204;\n}\nadd_header X-Shop yes;\n",
         "proxy_set_header Host $host;\nlimit_except GET POST PUT {\n deny all;\n}\n",
         "user nobody;",
         "expires 1d;",
@@ -97,6 +101,10 @@ fn a_file_can_begin_with_a_table_or_a_group_and_have_no_site() {
         "metrics { respond 204 }",
         "mgmt { # our site\n respond 204; }",
         "otel_exporter { / { respond 204 } }",
+        "mgmt { = /health { respond 204 } }",
+        "mgmt {\n ^~ /health {\n respond 204\n }\n}",
+        "otel_exporter { ~ ^/health { respond 204 } }",
+        "otel_exporter { @health { respond 204 } }",
         "header X-Example 'one; two'; # shared header\na.test { respond 204 }",
         "expires 1d; header X-Shop yes;\na.test { respond 204 }",
         "expires 1d;\na.test { respond 204 }",
@@ -106,6 +114,25 @@ fn a_file_can_begin_with_a_table_or_a_group_and_have_no_site() {
         let checked = check(&path);
         assert_eq!(checked.kind, Kind::Own, "{text}");
         assert!(checked.config.is_some(), "{text}: {}", checked.report(&path, true));
+    }
+}
+
+#[test]
+fn a_condition_outside_a_one_line_site_belongs_inside_it() {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("one-line-site.conf");
+    for text in [
+        "if ($request_method = POST) { return 405; }\nexample.com files /var/www",
+        "example.com files /var/www\nif ($request_method = POST)\n{ return 405; }",
+    ] {
+        fs::write(&path, text).unwrap();
+        let checked = check(&path);
+        assert_eq!(checked.kind, Kind::Own, "{text}");
+        let [problem] = &checked.problems[..] else { panic!("{}", checked.report(&path, true)) };
+        assert_eq!(problem.text, "nobody knows which site this is for");
+        let (_, right) = checked.sources.advice(problem);
+        assert!(right.contains("if {method} is POST") && right.contains("files /var/www"), "{right}");
+        fs::write(&path, right).unwrap();
+        assert!(check(&path).is_fine());
     }
 }
 

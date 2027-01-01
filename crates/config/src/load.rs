@@ -331,6 +331,11 @@ pub fn load_translated(lines: &[Line], base: &Path) -> Result<(Config, Vec<Probl
     Loader { base: base.to_owned(), is_translated: true, ..Loader::default() }.load(lines)
 }
 
+/// A path, a pattern or a named block at the start of a line in a site.
+pub(crate) fn starts_path(first: &str) -> bool {
+    first.starts_with(['/', '~', '@', '*']) || matches!(first, "^~" | "=")
+}
+
 /// The names in the heads of all sites.
 pub(crate) fn names_of_sites(lines: &[Line]) -> Vec<Word> {
     let loader = Loader::default();
@@ -2611,7 +2616,7 @@ impl Loader<'_> {
     /// Splits a line that begins with paths into these and what they get.
     fn heads(&mut self, line: &Line) -> Option<(Vec<Head>, Vec<Line>)> {
         let first = line.name();
-        if !first.starts_with(['/', '~', '@', '*']) && !matches!(first, "^~" | "=") {
+        if !starts_path(first) {
             return None;
         }
         let (mut heads, mut at) = (Vec::new(), 0);

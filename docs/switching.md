@@ -267,7 +267,10 @@ A group needs at least one server, for example `server 127.0.0.1:3000;` if the a
 When a folder has no main file, jetgate looks at the first `.conf` file with a setting. Empty files and comments
 before it do not decide the language. An nginx block such as `otel_exporter`, `acme_issuer` or `match` can come before
 the file with the first `server`. A jetgate setting such as `header X-Shop yes;` still uses jetgate syntax
-when you end the line with a semicolon.
+when you end the line with a semicolon. A site named `mgmt` or `otel_exporter` can start with a path such as
+`= /health { respond 204 }`. In an nginx `if` block, the comparison can span several lines. The opening
+brace can go on the next line. A condition in jetgate belongs inside a site. If your site fits on one line,
+open a block for it before adding the condition.
 
 | Subject | Directives | Details |
 | --- | --- | --- |
@@ -302,6 +305,7 @@ An `httpd.conf` or `apache2.conf` with only `Listen` and `Include` can point to 
 If you keep the file name when you switch to jetgate syntax, a site such as `shop.example.org { files shop }`
 or `shop.example.org files shop` identifies the new format even when it fits on one line. A file with just
 `include sites/*.conf` can also point to jetgate sites in those files.
+If a site is missing its closing brace, `jetgate check` points to the start of that block in the included file.
 
 `Include sites` reads all files in that folder and its subfolders in name order. To read only files ending in `.conf` in that
 folder, use `Include sites/*.conf`. If the pattern matches nothing, the check stops at that line. Use `IncludeOptional sites/*.conf`

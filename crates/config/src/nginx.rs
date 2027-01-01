@@ -194,7 +194,7 @@ pub(super) fn opens_block(text: &str, after_line: bool) -> bool {
             // A site can be called mgmt. Let its first setting tell the two apart.
             if matches!(name, "mgmt" | "otel_exporter") {
                 let first = after_comments(body).split(separators).next().unwrap_or("");
-                if first.is_empty() || first.starts_with('/') || first != "include" && crate::words::place(first).is_some() {
+                if first.is_empty() || load::starts_path(first) || first != "include" && crate::words::place(first).is_some() {
                     return false;
                 }
             }
