@@ -183,19 +183,51 @@ mod tests {
         result.stdout
     }
 
+    fn field(kind: u8, parts: &[&[u8]]) -> Vec<u8> {
+        let content = parts.concat();
+        [&[kind, u8::try_from(content.len()).unwrap()], &*content].concat()
+    }
+
+    /// A locked key. `length` is the field that some files have after the rounds.
+    fn locked(mixer: &[u8], rounds: &[u8], length: &[u8], cipher: &[u8], data: &[u8]) -> Vec<u8> {
+        let mix = field(SEQUENCE, &[&field(OCTETS, &[b"saltsalt"]), &field(INTEGER, &[rounds]), length]);
+        let mixer = field(SEQUENCE, &[&field(NAME, &[mixer]), &mix]);
+        let cipher = field(SEQUENCE, &[&field(NAME, &[cipher]), &field(OCTETS, &[&[0; 16]])]);
+        let how = field(SEQUENCE, &[&field(NAME, &[PBES2]), &field(SEQUENCE, &[&mixer, &cipher])]);
+        field(SEQUENCE, &[&how, &field(OCTETS, &[data])])
+    }
+
+    #[test]
+    fn only_a_complete_lock_is_tried() {
+        let read = |rounds: &[u8], length: &[u8], data: &[u8]| {
+            Lock::read(&locked(PBKDF2, rounds, length, AES_256_CBC, data)).map(|lock| lock.rounds.get())
+        };
+        // The most rounds are still read, one more is not.
+        assert_eq!(read(&[0, 0x98, 0x96, 0x80], &[], &[0; 16]), Ok(10_000_000));
+        assert_eq!(read(&[0, 0x98, 0x96, 0x81], &[], &[0; 16]), Err(Refusal::Method("with more than 10,000,000 rounds")));
+        // The length of the key may be there, and then it has to fit the cipher.
+        assert_eq!(read(&[8, 0], &[INTEGER, 1, 32], &[0; 16]), Ok(2048));
+        assert_eq!(read(&[8, 0], &[INTEGER, 1, 16], &[0; 16]), Err(Refusal::Damaged));
+        // The cipher works in blocks of 16 bytes.
+        assert_eq!(read(&[8, 0], &[], &[0; 32]), Ok(2048));
+        assert_eq!(read(&[8, 0], &[], &[]), Err(Refusal::Damaged));
+        assert_eq!(read(&[8, 0], &[], &[0; 17]), Err(Refusal::Damaged));
+    }
+
+    #[test]
+    fn what_a_wrong_password_opens_is_no_key() {
+        let (version, kind, secret) = (field(INTEGER, &[&[0]]), field(SEQUENCE, &[]), field(OCTETS, &[b"secret"]));
+        let key = field(SEQUENCE, &[&version, &kind, &secret]);
+        assert!(is_key(&key));
+        assert!(!is_key(&[&*key, &[0]].concat()), "something follows the key");
+        assert!(!is_key(&field(SEQUENCE, &[&version, &kind])), "the key itself is missing");
+        assert!(!is_key(b""));
+    }
+
     #[test]
     fn methods_that_are_not_read_are_named() {
-        let part = |kind: u8, parts: &[&[u8]]| {
-            let content = parts.concat();
-            [&[kind, u8::try_from(content.len()).unwrap()], &*content].concat()
-        };
-        let found = |mixer: &[u8], rounds: &[u8], cipher: &[u8]| {
-            let mix = part(SEQUENCE, &[&part(OCTETS, &[b"saltsalt"]), &part(INTEGER, &[rounds])]);
-            let mixer = part(SEQUENCE, &[&part(NAME, &[mixer]), &mix]);
-            let cipher = part(SEQUENCE, &[&part(NAME, &[cipher]), &part(OCTETS, &[&[0; 16]])]);
-            let how = part(SEQUENCE, &[&part(NAME, &[PBES2]), &part(SEQUENCE, &[&mixer, &cipher])]);
-            from_der(&part(SEQUENCE, &[&how, &part(OCTETS, &[&[0; 16]])]), b"right").unwrap_err()
-        };
+        let found =
+            |mixer: &[u8], rounds: &[u8], cipher: &[u8]| from_der(&locked(mixer, rounds, &[], cipher, &[0; 16]), b"right").unwrap_err();
         assert_eq!(found(PBKDF2, &[8, 0], AES_256_CBC), Refusal::Password);
         assert_eq!(found(PBKDF2, &[8, 0], TRIPLE_DES), Refusal::Method("with Triple DES"));
         assert_eq!(found(PBKDF2, &[8, 0], &[1, 2, 3]), Refusal::Method("with an unknown method"));

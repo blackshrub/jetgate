@@ -277,6 +277,45 @@ fn messages_may_arrive_in_any_pieces() {
 }
 
 #[test]
+fn a_greeting_may_fill_a_whole_record() {
+    let tls = server(vec![site(&[], certificate("P-256"), Rules::default())]);
+    let greeting = |names: &[usize]| {
+        let mut config = client(&[], None, &[]);
+        config.alpn_protocols = names.iter().map(|length| vec![b'a'; *length]).chain([b"h2".to_vec()]).collect();
+        let (config, mut wire) = (Arc::new(config), Vec::new());
+        ClientConnection::new(config.clone(), "example.com".try_into().unwrap()).unwrap().write_tls(&mut wire).unwrap();
+        (Link::new(&config, "example.com", &tls), wire.len() - 5)
+    };
+    let mut names = vec![250; 50];
+    while 16_384 - greeting(&names).1 > 256 {
+        names.push(250);
+    }
+    names.push(16_384 - greeting(&names).1 - 1);
+    let (mut link, length) = greeting(&names);
+    assert_eq!(length, 16_384);
+    link.run().unwrap();
+    assert!(link.server.ready() && link.server.alpn() == Some(b"h2"));
+}
+
+#[test]
+fn an_answer_goes_on_after_the_visitor_has_changed_the_keys() {
+    let tls = server(vec![site(&[], certificate("P-256"), Rules::default())]);
+    let mut link = Link::new(&Arc::new(client(&[], None, &[])), "example.com", &tls);
+    link.run().unwrap();
+    for text in [&b"x"[..], &[b'y'; 1_390], &[b'z'; 40_000]] {
+        // The other side has to answer with new keys of its own, in front of its text.
+        link.client.refresh_traffic_keys().unwrap();
+        link.run().unwrap();
+        let mut output = Vec::new();
+        link.server.send(&[text], &mut output).unwrap();
+        // A message of five bytes, one for its kind and sixteen that protect it.
+        assert_eq!(output[..5], [23, 3, 3, 0, 22]);
+        link.deliver(&output);
+        assert!(link.fault.is_none() && std::mem::take(&mut link.answer) == text);
+    }
+}
+
+#[test]
 fn what_is_no_record_is_refused_at_once() {
     let tls = server(vec![site(&[], certificate("P-256"), Rules::default())]);
     // The first has a version that does not exist, the second is longer than any record, the third is HTTP.
@@ -806,6 +845,24 @@ fn faults_in_the_settings_are_explained() {
     assert!(faulty(Rules { ciphers: vec!["TLS_RSA_WITH_RC4_128_SHA".into()], ..Rules::default() }).contains("unknown or no longer safe"));
     assert!(faulty(Rules { oldest: Version::Tls13, newest: Version::Tls12, ..Rules::default() }).contains("above the newest"));
     assert!(sites(Vec::new()).is_err());
+}
+
+#[test]
+fn a_file_without_authorities_is_explained() {
+    let folder = folder();
+    let (good, large) = (folder.join("good"), folder.join("large"));
+    let (own, _) = made("P-256");
+    fs::write(&good, &own).unwrap();
+    fs::File::create(&large).unwrap().set_len(4 * 1024 * 1024 + 1).unwrap();
+    assert_eq!(authorities(&good).unwrap(), [CertificateDer::from(der(&own))]);
+    for (path, cure) in [
+        (&folder, "Put the file itself there, and no folder, pipe or device"),
+        (&large, "Check that it is the right file"),
+        (&folder.join("missing"), "Correct the path or put the file there"),
+    ] {
+        assert_eq!(authorities(path).unwrap_err().cure, cure);
+    }
+    fs::remove_dir_all(folder).unwrap();
 }
 
 #[test]

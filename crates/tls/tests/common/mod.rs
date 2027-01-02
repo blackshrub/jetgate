@@ -1,4 +1,6 @@
 //! The client of this crate and an application talk in memory. The certificates are made for each run.
+#![allow(dead_code)] // No file of tests uses all of it.
+
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair, SerialNumber};
 use rustls::pki_types::PrivateKeyDer;
 use tls::*;
