@@ -361,8 +361,11 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 
 ### Building from source
 
-- [`jetgate -V`](docs/install.md#build-from-source) now names the commit that a release build was made of, so a security advisory can be
-  compared with the program in use. A build with changes that are not committed says so.
+- [`jetgate -V`](docs/install.md#build-from-source) now names the commit of a release build so you can compare it with
+  the commit in a security advisory. In a Git checkout it adds `with changes` for edits to tracked files.
+  A source archive keeps its original commit.
+- Editing a tracked file such as the README and restoring it now updates the label on each rebuild.
+  A parent directory named `release` no longer makes test builds track the commit.
 - The [package repository script](docs/install.md#check-a-package) now stops before copying any packages if one would
   replace a published file with different contents. It used to report the conflict after overwriting the local copy.
 - The [profile training client](docs/install.md#build-from-source) builds with `--locked` again. Its lockfile now includes

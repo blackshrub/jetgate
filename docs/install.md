@@ -229,12 +229,19 @@ program in Cargo's default output directory.
 
 ```sh
 cargo build --locked --release -p jetgate
-./target/release/jetgate --version
+./target/release/jetgate -V
 ```
 
-`jetgate -V` names the commit that a release build was made of, and adds `with changes` if you had changed files that are not committed.
-Compare this commit with a security advisory to see whether your program contains the correction. An archive of the source that Git or
-GitHub has created names its commit as well.
+The `Source` line of `jetgate -V` names the commit of a release build. Compare it with the commit in a security advisory.
+In a Git checkout, `with changes` means that Git reported changes to tracked files at build time. For example, if you edit
+the README, build, restore it and build again, the second build drops `with changes`. Untracked files do not count.
+
+Cargo uses modification times to decide what to rebuild. If you only changed an execute bit, run
+`touch crates/jetgate/COMMIT` before building to refresh the label. If you restored source files with their old timestamps,
+build in an empty target directory to compile those files again.
+
+A source archive made by Git or GitHub names its original commit even if you edit the extracted files. Extract each
+version into its own empty directory. If you set `CARGO_TARGET_DIR`, choose a fresh directory for each version too.
 
 The archive created by [`packaging/source.sh`](../packaging/source.sh) includes the locked dependencies for jetgate and the client used for
 [profile-guided optimization](numbers.md#test-method). From the extracted folder, use `cargo build --frozen --release -p jetgate`
