@@ -1060,6 +1060,8 @@ Version 1.0.0 contains the problems listed here, [version 1.0.1](#101) corrects 
   If it leaves one out, the command undoes its changes and shows how to include the file.
 - [`jetgate setup` and `jetgate switch`](docs/install.md) now reach an application on `127.0.0.2` or one listening on all IPv6
   addresses without trying `127.0.0.1` instead.
+- In a short terminal, the [site list](docs/switching.md#change-over) stays in place when you press Space.
+  The keys that fit stay in view. Use the arrows to see full names, the server each site belongs to and why a site cannot move.
 - [`jetgate setup`](docs/install.md) shows the port first on narrow screens, accepts HTTP/2 over TLS and gRPC addresses,
   and keeps the final slash in an application path. The menu shows the address when a port is shared or when
   typing the port alone would reach another address. Long addresses keep the full port number. Typing `10` now

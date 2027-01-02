@@ -371,8 +371,6 @@ impl Screen {
         let raw = self.keys.as_ref().filter(|_| self.is_able).and_then(|keys| Some((Raw::new(keys).ok()?, keys)));
         match raw {
             Some((raw, keys)) => {
-                let help = "Arrows: move. Space: tick. A: all or none. Enter: go on.";
-                println!("    {}", self.quiet(help));
                 print!("\x1b[?25l");
                 let is_done = self.pick_many(keys, rows, twins);
                 print!("\x1b[?25h");
@@ -380,7 +378,6 @@ impl Screen {
                 if !is_done {
                     self.leave();
                 }
-                self.forget(self.rows(help, 4));
             }
             None => self.numbers(rows, twins),
         }
@@ -390,50 +387,133 @@ impl Screen {
     fn pick_many(&self, mut keys: &File, rows: &mut [Row], twins: impl Fn(usize) -> Vec<usize>) -> bool {
         let longest = rows.iter().filter(|row| row.tick != Tick::Title).map(|row| row.what.width()).max().unwrap_or(0).min(44);
         let can = |row: &Row| matches!(row.tick, Tick::On | Tick::Off);
-        let (mut at, mut top) = (rows.iter().position(can).unwrap_or(0), 0);
+        let (mut at, mut top, mut page) = (rows.iter().position(can).unwrap_or(0), 0, 0);
         loop {
             // A list that is longer than the terminal moves with the cursor.
             let (columns, lines) = self.size();
             let width = longest.min(columns / 2).min(columns.saturating_sub(11));
-            let height = lines.saturating_sub(7).clamp(3, rows.len().max(3));
-            top = if at < top + 2 { at.saturating_sub(2) } else { top.max((at + 2).saturating_sub(height)) }
-                .min(rows.len().saturating_sub(height));
+            let space = |row: &Row| columns.saturating_sub(if row.tick == Tick::Title { 6 } else { 11 });
+            let name_width = |row: &Row| if row.tick == Tick::Title { space(row).min(row.what.width()) } else { width };
+            let room = |row: &Row| space(row).saturating_sub(name_width(row));
+            let short = |row: &Row| row.what.width() > name_width(row) || row.more.width() > room(row);
+            let compact = lines == 1 || lines == 2 && columns < 40;
+            let detail = rows.get(at).filter(|row| lines == 1 || short(row));
+            // Leave one row for the selection and one for the keys.
+            let per_page = lines.saturating_sub(2).max(1);
+            let wrapped = match detail {
+                // The name and the reason share one line with the tick, or take turns on the line above it.
+                Some(row) if lines == 1 => detail_rows(row, columns.saturating_sub(5).max(2), 1, 0, 0),
+                Some(row) if compact => detail_rows(row, columns, 1, 0, 0),
+                Some(row) => detail_rows(row, columns, per_page, name_width(row), space(row)),
+                None => vec![""],
+            };
+            let pages = wrapped.len().div_ceil(per_page);
+            page = page.min(pages - 1);
+            let shown = if lines == 1 || detail.is_none() && lines == 2 {
+                &[][..]
+            } else {
+                &wrapped[page * per_page..((page + 1) * per_page).min(wrapped.len())]
+            };
+            let used = shown.len();
+            let print_detail = || {
+                for line in shown {
+                    println!("{}", self.quiet(line));
+                }
+            };
+            let available = lines.saturating_sub(used + 1);
+            let height = lines.saturating_sub(7).clamp(3, rows.len().max(3)).min(available.max(1));
+            top = first_row(top, at, rows.len(), height);
+            let mut reveal = rows.len() > height;
+            // With room for just one site the title above it may never appear.
+            let visit_title = |row: &Row| short(row) || rows.len() > height;
+            // When even one site and the reason fill the terminal, keep the marker below the text.
+            if available == 0 {
+                print_detail();
+            }
             for (number, row) in rows.iter().enumerate().skip(top).take(height) {
-                let (what, room) = if row.tick == Tick::Title {
-                    let title = clipped(&row.what, columns.saturating_sub(6), "…");
-                    let room = columns.saturating_sub(6 + title.width());
-                    (title, room)
+                reveal |= short(row);
+                let more = if number == at && detail.is_some() {
+                    page_number(page, pages, space(row))
                 } else {
-                    (column(&row.what, width, "…"), columns.saturating_sub(11 + width))
+                    clipped(&row.more, room(row), "…")
                 };
-                let more = clipped(&row.more, room, "");
+                if compact && available == 0 {
+                    let label = if lines == 1 { wrapped[page] } else { &more };
+                    let tick = match row.tick {
+                        Tick::On => "[x]",
+                        Tick::Off => "[ ]",
+                        Tick::Never => " - ",
+                        Tick::Title => "   ",
+                    };
+                    let item = clipped(&format!("{}{tick} {label}", self.signs.here), columns, "…");
+                    print!("{}", self.strong(&item));
+                    let keys = selection_keys(columns.saturating_sub(item.width() + 1));
+                    if !keys.is_empty() {
+                        print!(" {}", self.quiet(keys));
+                    }
+                    continue;
+                }
+                let left = space(row).saturating_sub(more.width());
+                let span = name_width(row).min(left);
+                let what = if row.tick == Tick::Title { clipped(&row.what, span, "…") } else { column(&row.what, span, "…") };
                 let sign = if number == at { self.strong(self.signs.here) } else { " ".to_owned() };
                 match row.tick {
-                    Tick::Title => println!("    {}  {}", self.bold(&what), self.quiet(more)),
+                    Tick::Title => print!("  {sign} {}  {}", self.bold(&what), self.quiet(more)),
                     Tick::On if number == at => {
-                        println!("  {sign} {} {}   {}", self.strong("[x]"), self.strong(what), self.quiet(more))
+                        print!("  {sign} {} {}   {}", self.strong("[x]"), self.strong(what), self.quiet(more))
                     }
-                    Tick::On => println!("  {sign} {} {what}   {}", self.strong("[x]"), self.quiet(more)),
-                    Tick::Off if number == at => println!("  {sign} [ ] {}   {}", self.strong(what), self.quiet(more)),
-                    Tick::Off => println!("  {sign} [ ] {what}   {}", self.quiet(more)),
-                    Tick::Never => println!("     -  {}   {}", self.quiet(what), self.quiet(more)),
+                    Tick::On => print!("  {sign} {} {what}   {}", self.strong("[x]"), self.quiet(more)),
+                    Tick::Off if number == at => print!("  {sign} [ ] {}   {}", self.strong(what), self.quiet(more)),
+                    Tick::Off => print!("  {sign} [ ] {what}   {}", self.quiet(more)),
+                    Tick::Never => print!("  {sign}  -  {}   {}", self.quiet(what), self.quiet(more)),
+                }
+                // A newline after the last available row would scroll the first line of the reason away.
+                if available > 0 {
+                    println!();
+                } else {
+                    // In a two-line window the explanation needs the other line.
+                    let keys = selection_keys(left.saturating_sub(span + 2));
+                    if !keys.is_empty() {
+                        print!("  {}", self.quiet(keys));
+                    }
                 }
             }
             let (on, all) = (rows.iter().filter(|row| row.tick == Tick::On).count(), rows.iter().filter(|row| can(row)).count());
             let below = rows.len().saturating_sub(top + height);
             let hidden = if below > 0 { format!(", {below} more below") } else { String::new() };
             let summary = format!("    {on} of {all} ticked{hidden}");
-            println!("\n{summary}");
-            let printed = rows.len().min(height) + 1 + summary.width().div_ceil(columns);
-            let _ = io::stdout().flush();
-            let step = |from: usize, is_down: bool| {
-                let count = rows.len();
-                let next = |n: usize| if is_down { (n + 1) % count } else { (n + count - 1) % count };
-                std::iter::successors(Some(next(from)), |&n| Some(next(n))).take(count).find(|&n| can(&rows[n])).unwrap_or(from)
+            if available > 0 {
+                print_detail();
+            }
+            let mut printed = used + if available > 0 { rows.len().min(height) } else { 0 };
+            let summary_rows = summary.width().div_ceil(columns);
+            if printed + summary_rows < lines {
+                println!("{summary}");
+                printed += summary_rows;
+            }
+            if available > 0 {
+                print!("{}", self.quiet(selection_keys(columns)));
+            }
+            let clear = || {
+                if printed == 0 && self.is_able {
+                    print!("\r\x1b[J");
+                } else {
+                    self.forget(printed);
+                }
             };
+            let _ = io::stdout().flush();
             match key(&mut keys) {
-                Key::Up => at = step(at, false),
-                Key::Down => at = step(at, true),
+                Key::Up if page > 0 => page -= 1,
+                Key::Down if page + 1 < pages => page += 1,
+                Key::Up => {
+                    // Read the preceding row from its last page when moving backwards.
+                    page = usize::MAX;
+                    at = step(rows, reveal, at, false, visit_title);
+                }
+                Key::Down => {
+                    page = 0;
+                    at = step(rows, reveal, at, true, visit_title);
+                }
                 Key::Space => turn(rows, at, &twins),
                 Key::All => {
                     // Names shared by two servers cannot both be ticked. Keep the chosen one.
@@ -451,13 +531,16 @@ impl Screen {
                     }
                 }
                 Key::Enter => {
-                    self.forget(printed);
+                    clear();
                     return true;
                 }
-                Key::End => return false,
+                Key::End => {
+                    println!();
+                    return false;
+                }
                 Key::Number(_) | Key::Other => {}
             }
-            self.forget(printed);
+            clear();
         }
     }
 
@@ -646,6 +729,81 @@ impl Screen {
     }
 }
 
+fn selection_keys(columns: usize) -> &'static str {
+    [
+        "    Arrows move. Space ticks. A selects all or none. Enter continues.",
+        "Up/Dn  Space tick  A all/none  Enter",
+        "Up/Dn Space A Enter",
+        "Space Enter",
+        "Enter",
+    ]
+    .into_iter()
+    .find(|text| text.len() <= columns)
+    .unwrap_or("")
+}
+
+fn page_number(page: usize, pages: usize, space: usize) -> String {
+    if pages > 1 {
+        let counter = format!("{}/{pages}", page + 1);
+        if counter.len() <= space {
+            return counter;
+        }
+    }
+    String::new()
+}
+
+/// A page number can shorten a name that would fit on its own. Show that name in full with the message.
+fn detail_rows(row: &Row, columns: usize, per_page: usize, width: usize, space: usize) -> Vec<&str> {
+    let more = wrapped_rows(&row.more, columns);
+    let pages = more.len().div_ceil(per_page);
+    let counter = if pages > 1 { 2 * pages.to_string().len() + 1 } else { 0 };
+    if row.what.width() <= width.min(space.saturating_sub(counter)) {
+        return more;
+    }
+    let mut lines = wrapped_rows(&row.what, columns);
+    if !row.more.is_empty() {
+        lines.extend(more);
+    }
+    lines
+}
+
+/// A double-width letter with only one cell left starts the next line.
+fn wrapped_rows(text: &str, width: usize) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let (mut start, mut used) = (0, 0);
+    for (at, c) in text.char_indices() {
+        let cells = c.width().unwrap_or(0);
+        if c == '\n' || (used > 0 && used + cells > width) {
+            lines.push(&text[start..at]);
+            start = at + usize::from(c == '\n');
+            used = 0;
+        }
+        used += cells;
+    }
+    lines.push(&text[start..]);
+    lines
+}
+
+/// Leave room above and below the cursor when the terminal has enough lines.
+fn first_row(top: usize, at: usize, count: usize, height: usize) -> usize {
+    top.min(at.saturating_sub(2)).max((at + 2.min(height)).saturating_sub(height)).min(count.saturating_sub(height))
+}
+
+fn step(rows: &[Row], reveal: bool, from: usize, is_down: bool, visit_title: impl Fn(&Row) -> bool) -> usize {
+    let count = rows.len();
+    let next = |n: usize| if is_down { (n + 1) % count } else { (n + count - 1) % count };
+    // On a small screen, let the reader reach the reason a site cannot move.
+    std::iter::successors(Some(next(from)), |&n| Some(next(n)))
+        .take(count)
+        .find(|&n| match rows[n].tick {
+            // Two servers can have the same name. The clipped part says which container or file this is.
+            Tick::Title => visit_title(&rows[n]) || (reveal && rows.get(n + 1).is_none_or(|row| row.tick == Tick::Title)),
+            Tick::Never => reveal,
+            _ => true,
+        })
+        .unwrap_or(from)
+}
+
 fn turn(rows: &mut [Row], at: usize, twins: &impl Fn(usize) -> Vec<usize>) {
     match rows[at].tick {
         Tick::Title | Tick::Never => return,
@@ -753,6 +911,67 @@ mod tests {
             assert!(Prefix::default().quit(keys));
         }
         assert!(!Prefix::default().quit(b"\x1bOq"));
+    }
+
+    #[test]
+    fn a_reason_can_take_all_but_one_row() {
+        assert_eq!(
+            wrapped_rows("Cannot read the file /x漢/sites/example.conf:123", 24),
+            ["Cannot read the file /x", "漢/sites/example.conf:12", "3"]
+        );
+        assert_eq!(wrapped_rows("1234\none", 4), ["1234", "one"]);
+        assert_eq!(wrapped_rows("ab漢", 4), ["ab漢"]);
+        let text = "Cannot read the configuration for this site. See /etc/jetgate/sites/shop.example.org/shop.conf:17";
+        let mut site = row("shop.example", Tick::On);
+        site.more = text.into();
+        assert_eq!(detail_rows(&site, 24, 3, 12, 13)[0], "shop.example");
+        assert_eq!(detail_rows(&site, 24, 5, 12, 13).concat(), text);
+        assert_eq!(detail_rows(&site, 32, 3, 12, 21).concat(), text);
+        let lines = wrapped_rows(text, 24);
+        assert_eq!(lines.chunks(3).count(), 2);
+        assert_eq!(lines.concat(), text);
+        assert_eq!(first_row(0, 2, 4, 1), 2);
+        assert_eq!(first_row(2, 0, 4, 1), 0);
+    }
+
+    #[test]
+    fn the_keys_fit_on_the_last_line() {
+        assert_eq!(page_number(0, 2, 2), "");
+        assert_eq!(page_number(0, 2, 3), "1/2");
+        assert_eq!(page_number(9, 10, 4), "");
+        assert!(selection_keys(40).contains("all/none"));
+        for columns in 1..=120 {
+            let keys = selection_keys(columns);
+            assert!(keys.len() <= columns);
+            if columns >= 20 {
+                assert!(keys.contains("Space") && keys.contains("Enter"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_screen_keeps_the_cursor_still_and_shows_why_a_site_cannot_move() {
+        let top = first_row(0, 2, 5, 3);
+        assert_eq!(first_row(top, 2, 5, 3), top);
+        let mut rows = [row("Server", Tick::Title), row("shop", Tick::Off), row("docs", Tick::Never), row("news", Tick::Never)];
+        assert_eq!(step(&rows, false, 1, true, |_| false), 1);
+        assert_eq!(step(&rows, true, 1, true, |_| false), 2);
+        let at = step(&rows, true, 1, false, |_| false);
+        assert_eq!(at, 3);
+        assert_eq!(first_row(0, at, rows.len(), 3), 1);
+        turn(&mut rows, at, &|_| Vec::new());
+        assert!(rows[at].tick == Tick::Never);
+        assert_eq!(step(&rows, true, at, true, |_| false), 1);
+
+        let mut rows = [row("Unreadable", Tick::Title), row("Server", Tick::Title), row("shop", Tick::On), row("docs", Tick::On)];
+        assert_eq!(step(&rows, true, 2, false, |_| false), 0);
+        rows[1].more = "container storefront-production-west".into();
+        assert_eq!(step(&rows, true, 2, false, |row| row.more.width() > 24), 1);
+        assert_eq!(first_row(1, 0, rows.len(), 3), 0);
+        assert_eq!(step(&rows, true, 0, true, |_| false), 2);
+        assert_eq!(step(&rows, false, 2, false, |_| false), 3);
+        turn(&mut rows, 0, &|_| Vec::new());
+        assert!(rows[0].tick == Tick::Title && rows[2].tick == Tick::On);
     }
 
     #[test]

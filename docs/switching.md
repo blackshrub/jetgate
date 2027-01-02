@@ -113,7 +113,6 @@ The dotted line shows which requests still go to nginx. With reduced motion on, 
 $ sudo jetgate switch
 
   ? Which sites should jetgate take over?
-    Arrows: move. Space: tick. A: all or none. Enter: go on.
     nginx  /etc/nginx/nginx.conf
   › [x] shop.example.com, www.shop.example.com   app on port 3000
     [x] blog.example.com                         files /var/www/blog
@@ -122,7 +121,15 @@ $ sudo jetgate switch
     [x] docs.example.com                         files /var/www/docs
 
     3 of 4 ticked
+    Arrows move. Space ticks. A selects all or none. Enter continues.
 ```
+
+Use the arrow keys to read why a site or a whole server cannot move when the list extends beyond the screen.
+When the list is long, the arrows also take you to each server name. The bottom line shows the keys that fit.
+Space ticks or unticks a site. A selects all available sites or clears the selection. Enter continues.
+Move to a shortened site, file or container name to see it in full. When a message takes more than one screen,
+the down arrow shows the next part and the up arrow goes back.
+A dash marks a site you cannot tick. Pressing Space there leaves your choices alone.
 
 Before making any changes, the command identifies which servers will stop and which will keep running, then asks for your approval.
 It requests each site's first page before and after the move. For sites that returned a 2xx, 3xx or 4xx status, it compares the final status class over
