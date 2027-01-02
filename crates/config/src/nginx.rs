@@ -812,6 +812,7 @@ enum Reach {
 
 #[derive(Default)]
 struct Translator<'a> {
+    has_daemon: bool,
     problems: Vec<Problem>,
     notes: Vec<Problem>,
     groups: HashSet<String>,
@@ -898,6 +899,120 @@ pub fn messages_to(lines: &[Line]) -> Option<PathBuf> {
     let named = lines.iter().filter(|line| line.name() == "error_log").filter_map(|line| line.words.get(1));
     let is_file = |text: &&str| *text != "stderr" && !["syslog:", "memory:"].iter().any(|other| text.starts_with(other));
     named.map(|word| &*word.text).find(is_file).map(PathBuf::from)
+}
+
+/// Point to the value, keeping other directives and comments on the line.
+fn main_value(line: &Line, value: &str) -> (At, Fix) {
+    let Some(first) = line.words.get(1) else {
+        return (line.at(), Fix::Here(format!("{} {value}", line.name())));
+    };
+    let mut mark = first.at;
+    if let [_, _, .., last] = line.words.as_slice() {
+        let last = last.at;
+        if mark.line != last.line {
+            return (mark, Fix::Do(format!("Replace all values up to the semicolon with {value}. Keep the semicolon.")));
+        }
+        mark.length = last.column + last.length - mark.column;
+    }
+    (mark, Fix::Here(value.to_owned()))
+}
+
+const LOG_DESTINATION: &str =
+    "\"error_log\" needs a destination. To keep messages on standard error, use stderr and leave out any other log files";
+
+/// nginx accepts a single level or a list of debug categories. Other options can follow the level in nginx and Angie.
+fn log_level(line: &Line) -> Option<Problem> {
+    const LEVELS: [&str; 8] = ["emerg", "alert", "crit", "error", "warn", "notice", "info", "debug"];
+    const CATEGORIES: [&str; 7] = ["debug_core", "debug_alloc", "debug_mutex", "debug_event", "debug_http", "debug_mail", "debug_stream"];
+    let check = |options: &[Word]| {
+        let mut previous = None;
+        let mut bad = Vec::new();
+        for (at, option) in options.iter().enumerate() {
+            let name = option.text.as_str();
+            if name == "json"
+                || name.split_once('=').is_some_and(|(key, value)| matches!(key, "filter" | "rate" | "format") && !value.is_empty())
+            {
+                continue;
+            }
+            let category = CATEGORIES.contains(&name);
+            if (!category && !LEVELS.contains(&name)) || previous.is_some_and(|was_category| !(was_category && category)) {
+                bad.push(at);
+            } else {
+                previous = Some(category);
+            }
+        }
+        bad
+    };
+    let options = &line.words[2..];
+    let destination = &line.words[1];
+    let bad = check(options);
+    if destination.text.is_empty() && bad.is_empty() {
+        return Some(Problem::new(destination.at, LOG_DESTINATION, Fix::Here("stderr".to_owned())));
+    }
+    let at = *bad.first()?;
+    let option = &options[at];
+    let name = option.text.as_str();
+    let text = if LEVELS.contains(&name) || CATEGORIES.contains(&name) {
+        "\"error_log\" takes one level or several debug categories. Only the destination applies in jetgate".to_owned()
+    } else {
+        format!("unknown level or option \"{name}\" in \"error_log\". Only the destination applies in jetgate")
+    };
+    // A likely spelling can conflict with another level. Try it with every other option still in place.
+    let mut edits = Vec::new();
+    let missing = destination.text.is_empty();
+    if missing {
+        edits.push((1, "stderr"));
+    }
+    let spelling = nearest(name, LEVELS.into_iter().chain(CATEGORIES)).filter(|replacement| {
+        let mut right = options.to_vec();
+        right[at] = word(option, *replacement);
+        check(&right).is_empty()
+    });
+    for index in bad {
+        edits.push((index + 2, spelling.unwrap_or("")));
+    }
+    let text = if missing { format!("the destination is empty, and {text}") } else { text };
+    let (mark, fix) = log_changes(line, &edits)?;
+    Some(Problem::new(mark, text, fix))
+}
+
+/// Keep the rest of the line, including any options between two corrections.
+fn log_changes(line: &Line, changes: &[(usize, &str)]) -> Option<(At, Fix)> {
+    let &(first, _) = changes.first()?;
+    let &(end, _) = changes.last()?;
+    let mut mark = line.words[first].at;
+    let last = line.words[end].at;
+    if mark.line != last.line {
+        let actions = changes
+            .iter()
+            .map(|&(index, text)| {
+                let at = line.words[index].at;
+                let place = format!("at line {} column {}", at.line, at.column + 1);
+                if text.is_empty() { format!("Remove the option {place}.") } else { format!("Write {text} {place}.") }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Some((mark, Fix::Do(format!("{actions} Keep the semicolon."))));
+    }
+    mark.length = last.column + last.length - mark.column;
+    let mut replacement = String::new();
+    let mut next = first;
+    for &(index, text) in changes {
+        for word in &line.words[next..index] {
+            if !replacement.is_empty() {
+                replacement.push(' ');
+            }
+            crate::tree::write_word(word, false, &mut replacement);
+        }
+        if !text.is_empty() {
+            if !replacement.is_empty() {
+                replacement.push(' ');
+            }
+            replacement.push_str(text);
+        }
+        next = index + 1;
+    }
+    Some((mark, Fix::Here(replacement)))
 }
 
 /// What "api" gives in Angie, and what is there in its place.
@@ -1180,6 +1295,21 @@ impl<'a> Translator<'a> {
     // The server.
 
     fn main(&mut self, line: &Line, out: &mut Vec<Line>) {
+        if matches!(line.name(), "daemon" | "error_log") && line.block.is_some() {
+            let text = format!("\"{}\" takes a line. The settings inside the block cannot be read here", line.name());
+            let fix = "End the line with a semicolon and put the other settings outside the braces.";
+            self.wrong(line.at(), text, Fix::Do(fix.to_owned()));
+            return;
+        }
+        if line.name() == "daemon" {
+            if self.has_daemon {
+                let text = "a second \"daemon\" prevents the configuration from loading";
+                let fix = "Remove this second \"daemon\" through its semicolon. For a foreground process keep \"daemon off;\".";
+                self.wrong(line.at(), text, Fix::Do(fix.to_owned()));
+                return;
+            }
+            self.has_daemon = true;
+        }
         match (line.name(), line.words.get(1)) {
             ("user", Some(_)) => out.push(make(line, "user", line.words[1..].to_vec())),
             ("worker_processes", Some(number)) if number.text != "auto" => out.push(make(line, "workers", vec![number.clone()])),
@@ -1190,18 +1320,23 @@ impl<'a> Translator<'a> {
             ("daemon", Some(word)) if line.words.len() == 2 && word.text.eq_ignore_ascii_case("off") => {}
             ("daemon", _) => {
                 let text = "\"daemon\" takes one value, on or off. With off the server stays in the foreground";
-                self.wrong(line.at(), text, Fix::Line("daemon off;".to_owned()));
+                let (at, fix) = main_value(line, "off");
+                self.wrong(at, text, fix);
             }
-            ("error_log", Some(target)) if !target.text.is_empty() => {
+            ("error_log", Some(_)) => {
+                if let Some(problem) = log_level(line) {
+                    self.problems.push(problem);
+                    return;
+                }
                 let text = "in the background, jetgate writes messages to the first file named by \"error_log\" outside any block. \
+                            Only the destination applies here. jetgate decides which messages to write and how to format them. \
                             A path given with -g at startup takes precedence. To change it, start the server with the new path. \
                             For a path set in the configuration, edit the line and reload";
                 self.note(line.at(), text);
             }
             ("error_log", _) => {
-                let text =
-                    "\"error_log\" needs a destination. To keep messages on standard error, use stderr and leave out any other log files";
-                self.wrong(line.at(), text, Fix::Line("error_log stderr;".to_owned()));
+                let (at, fix) = main_value(line, "stderr");
+                self.wrong(at, LOG_DESTINATION, fix);
             }
             _ => self.other(line),
         }

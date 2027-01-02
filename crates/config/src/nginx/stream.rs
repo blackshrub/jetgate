@@ -633,13 +633,26 @@ impl Translator<'_> {
                 self.note(line.at(), "logs go to files here, not to syslog");
                 continue;
             }
+            let variable = file.text.contains('$');
+            let mut changes = Vec::new();
+            if variable {
+                changes.push((1, "/var/log/nginx/stream.log"));
+            }
+            for (index, word) in line.words.iter().enumerate().skip(2) {
+                if word.text.starts_with("if=") {
+                    changes.push((index, ""));
+                }
+            }
             let is_about_disk = |word: &Word| ["buffer=", "flush=", "gzip"].iter().any(|start| word.text.starts_with(start));
-            if file.text.contains('$') {
-                let text = "the name of a log cannot change from one connection to the next";
-                self.wrong(file.at, text, Fix::Here("/var/log/nginx/stream.log".to_owned()));
-            } else if let Some(only) = line.words.iter().find(|word| word.text.starts_with("if=")) {
-                let text = "jetgate writes down every connection of a site, and cannot leave some of them out yet";
-                self.wrong(only.at, text, Fix::Line(format!("access_log {};", file.text)));
+            if let Some((at, fix)) = super::log_changes(line, &changes) {
+                let text = if !variable {
+                    "jetgate writes down every connection of a site, and cannot leave some of them out yet"
+                } else if changes.len() == 1 {
+                    "the name of a log cannot change from one connection to the next"
+                } else {
+                    "jetgate logs every connection to the same file. Use a fixed name and remove the condition"
+                };
+                self.wrong(at, text, fix);
             } else {
                 if let Some(format) = line.words.iter().skip(2).find(|word| !is_about_disk(word)) {
                     self.note(format.at, format!("the lines in this log look like jetgate's own, and not like \"{}\"", format.text));

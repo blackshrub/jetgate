@@ -690,6 +690,9 @@ These lines are valid above the sites.
   moves to the background as soon as it is ready, as the start scripts in such an image expect. It remains in the foreground with
   `daemon off;` in the configuration or after `-g`, as the first process of a container, and in a systemd service with `Type=notify`.
 - **Messages:** in the background, jetgate writes its messages to the first file that `error_log` names outside any block.
+  Write `daemon` at most once in the file and end both settings with a semicolon. Neither takes a block.
+  `jetgate check` points out a misspelled level in `error_log`. For example, change `notcie` to `notice`.
+  jetgate uses the destination and keeps its own choice of messages and format even when the line names a level or format.
   It skips `stderr`, `syslog:` and `memory:` when looking for a file. A path given with `-g` at startup comes first.
   Both `jetgate reload` and `jetgate restart` keep those arguments. To change that path, use `jetgate quit`, then run
   the original start command with the new path.

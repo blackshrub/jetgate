@@ -304,11 +304,14 @@ impl Sources {
                 let (Some(before), Some(after)) = (line.get(..start), line.get(end..)) else {
                     return ("Write this instead:".to_owned(), text);
                 };
-                if line.len() > 160 {
+                if line.len() > 160 && !text.is_empty() {
                     return ("Write this instead of the marked text:".to_owned(), text);
                 }
                 // The space before a word goes with it.
                 let before = if text.is_empty() { before.trim_end() } else { before };
+                if text.is_empty() && before.is_empty() && after.trim().is_empty() {
+                    return ("Remove the marked text.".to_owned(), String::new());
+                }
                 ("Write this instead:".to_owned(), format!("{before}{text}{after}").trim().to_owned())
             }
         }
@@ -676,7 +679,7 @@ pub(crate) fn is_told_apart(word: &Word) -> bool {
     word.quoted && (words.contains(&&*word.text) || word.text.starts_with(['~', '=']))
 }
 
-fn write_word(word: &Word, is_first: bool, out: &mut String) {
+pub(crate) fn write_word(word: &Word, is_first: bool, out: &mut String) {
     let text = &word.text;
     if is_told_apart(word) {
         return write_quoted(text, out);

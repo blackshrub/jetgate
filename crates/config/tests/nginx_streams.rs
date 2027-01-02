@@ -12,6 +12,26 @@ fn read(name: &str, text: &str) -> Checked {
 }
 
 #[test]
+fn removing_a_condition_keeps_the_file_name_and_the_other_log_options() {
+    let prefix = r#"stream { server { listen 25; access_log "/tmp/site one.log" "#;
+    let last = "; proxy_pass 10.0.0.5:25; } }";
+    for options in ["basic if=$x buffer=16k", "basic buffer=16k if=$x", "if=$a basic if=$b buffer=16k"] {
+        let checked = read("conditional", &format!("{prefix}{options}{last}"));
+        let [issue] = &checked.problems[..] else { panic!("{:?}", checked.problems) };
+        let (_, advised) = checked.sources.advice(issue);
+        assert_eq!(advised, format!("{prefix}basic buffer=16k{last}"));
+        assert!(read("corrected", &advised).is_fine());
+    }
+
+    let input = r#"stream { server { listen 25; access_log "/tmp/$site.log" basic if=$ok buffer=16k"#;
+    let checked = read("variable", &format!("{input}{last}"));
+    let [issue] = &checked.problems[..] else { panic!("{:?}", checked.problems) };
+    let (_, advised) = checked.sources.advice(issue);
+    assert_eq!(advised, format!("stream {{ server {{ listen 25; access_log /var/log/nginx/stream.log basic buffer=16k{last}"));
+    assert!(read("fixed", &advised).is_fine());
+}
+
+#[test]
 fn a_whole_file_with_a_website_and_a_database() {
     let checked = read(
         "whole",

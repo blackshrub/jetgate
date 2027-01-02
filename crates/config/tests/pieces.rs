@@ -187,15 +187,98 @@ fn the_background_settings_of_nginx_count_outside_the_site() {
         fs::write(&path, format!("{line}\n{whole}")).unwrap();
         config::report::check(&path)
     };
-    for (bad, good) in
-        [("daemon;", "daemon off;"), ("daemon of;", "daemon off;"), ("daemon on off;", "daemon off;"), ("error_log;", "error_log stderr;")]
+    for options in [
+        "emerg",
+        "alert",
+        "crit",
+        "error",
+        "warn",
+        "notice",
+        "info",
+        "debug",
+        "debug_core debug_alloc debug_mutex debug_event debug_http debug_mail debug_stream debug_core",
+        "warn json",
+        "error filter=action:reading rate=5k format=json",
+    ] {
+        let checked = read(&format!("error_log first.log {options};"));
+        assert!(checked.is_fine(), "{}", checked.report(&path, true));
+        assert_eq!(checked.messages.as_deref(), Some(std::path::Path::new("first.log")));
+    }
+    for (line, action) in
+        [("daemon on;", "through its semicolon"), ("daemon off {}", "semicolon"), ("error_log stderr { daemon on; }", "semicolon")]
     {
+        let checked = read(&format!("daemon off;\n{line}"));
+        let [problem] = &checked.problems[..] else { panic!("{line}: {:?}", checked.problems) };
+        assert_eq!(checked.sources.place(problem.at), format!("{}:2", path.display()));
+        assert!(checked.sources.advice(problem).0.contains(action));
+    }
+    for (bad, good) in [
+        ("daemon;", "daemon off;"),
+        ("daemon of;", "daemon off;"),
+        ("daemon on off;", "daemon off;"),
+        ("error_log one.log; daemon onn; error_log two.log;", "error_log one.log; daemon off; error_log two.log;"),
+        ("daemon off; error_log; # keep", "daemon off; error_log stderr; # keep"),
+        ("error_log \"\" info; daemon off;", "error_log stderr info; daemon off;"),
+        ("error_log \"\" notcie json; daemon off;", "error_log stderr notice json; daemon off;"),
+        ("error_log \"\" json badlevel rate=5k; daemon on;", "error_log stderr json rate=5k; daemon on;"),
+        ("error_log;", "error_log stderr;"),
+        ("error_log one.log notcie;", "error_log one.log notice;"),
+        ("error_log stderr info warn;", "error_log stderr info;"),
+        ("error_log stderr debug_http error;", "error_log stderr debug_http;"),
+        ("error_log stderr info notcie;", "error_log stderr info;"),
+        ("error_log stderr notcie warn;", "error_log stderr warn;"),
+        ("error_log \"my folder/log\" debug_http notcie;", "error_log \"my folder/log\" debug_http;"),
+        ("error_log stderr debug_http debug_even;", "error_log stderr debug_http debug_event;"),
+        ("error_log stderr notcie json;", "error_log stderr notice json;"),
+        ("error_log stderr notcie badvalue;", "error_log stderr;"),
+        ("error_log stderr notcie badvalue json; daemon off; # keep", "error_log stderr json; daemon off; # keep"),
+        ("error_log stderr notcie format=local unknown json;", "error_log stderr format=local json;"),
+        ("error_log stderr notcie badvalue debug_http debug_core;", "error_log stderr debug_http debug_core;"),
+        ("error_log stderr info warn json debug_core;", "error_log stderr info json;"),
+        ("error_log stderr badvalue 'filter=site one' badoption;", "error_log stderr \"filter=site one\";"),
+        ("error_log stderr notcie; daemon off;", "error_log stderr notice; daemon off;"),
+        ("daemon off; error_log stderr info warn;", "daemon off; error_log stderr info;"),
+        ("error_log stderr notcie badvalue; daemon off;", "error_log stderr; daemon off;"),
+        (&format!("error_log stderr info warn; # {}", "x".repeat(160)), &format!("error_log stderr info; # {}", "x".repeat(160))),
+    ] {
         let checked = read(bad);
         let [problem] = &checked.problems[..] else { panic!("{bad}: {:?}", checked.problems) };
         let (_, right) = checked.sources.advice(problem);
         assert_eq!(right, good);
         assert!(read(&right).is_fine());
     }
+    for (bad, action, good) in [
+        (
+            "error_log first.log; daemon off\n    on; error_log second.log;",
+            "Keep the semicolon",
+            "error_log first.log; daemon off; error_log second.log;",
+        ),
+        ("error_log \"\"\n    notcie json; daemon off;", "Write notice", "error_log stderr\n    notice json; daemon off;"),
+        ("daemon off;\nerror_log first.log; daemon\n    on;", "through its semicolon", "daemon off;\nerror_log first.log;"),
+        (
+            "error_log stderr info\n    warn\n    json; daemon off;",
+            "Remove the marked text",
+            "error_log stderr info\n    json; daemon off;",
+        ),
+    ] {
+        let checked = read(bad);
+        let [problem] = &checked.problems[..] else { panic!("{bad}: {:?}", checked.problems) };
+        assert!(checked.sources.advice(problem).0.contains(action));
+        assert!(read(good).is_fine());
+    }
+    let checked = read("daemon\n   of; error_log first.log;");
+    let [problem] = &checked.problems[..] else { panic!("{:?}", checked.problems) };
+    let (_, right) = checked.sources.advice(problem);
+    assert_eq!(right, "off; error_log first.log;");
+    assert!(read(&format!("daemon\n{right}")).is_fine());
+    let checked = read("error_log first.log\n    notcie; daemon off;");
+    let [problem] = &checked.problems[..] else { panic!("{:?}", checked.problems) };
+    let (_, right) = checked.sources.advice(problem);
+    assert_eq!(right, "notice; daemon off;");
+    assert!(read(&format!("error_log first.log\n{right}")).is_fine());
+    let checked = read("error_log stderr notcie\n    badvalue; daemon off;");
+    let [problem] = &checked.problems[..] else { panic!("{:?}", checked.problems) };
+    assert!(checked.sources.advice(problem).0.contains("Keep the semicolon"));
     fs::remove_dir_all(folder).unwrap();
 }
 

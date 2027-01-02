@@ -428,7 +428,7 @@ Version 1.0.0 contains the problems listed here, [version 1.0.1](#101) corrects 
   archive of a rule update. Six more read HTTP/1.1, WebSocket frames, the PROXY protocol, certificates and keys, pages with includes, and
   configuration files of jetgate, nginx, Apache and HAProxy.
 
-### Documentation
+### Configuration reference
 
 - The [gRPC guide](docs/applications.md#grpc) now explains why an idle connection to the application closes after 5 seconds with
   `app-proxy` and after 60 seconds without it.
@@ -441,7 +441,9 @@ Version 1.0.0 contains the problems listed here, [version 1.0.1](#101) corrects 
   jetgate no longer describes either setting as unused.
 - When you [run jetgate under the name nginx](docs/running.md#migrating-from-nginx), `jetgate check` recognises
   `daemon off` and explains which `error_log` receives messages in the background. It points out a missing destination
-  or a mistake in the value of `daemon`.
+  or an unknown log level, a repeated `daemon`, a mistake in its value or braces where either line needs a semicolon.
+- In a [`stream` block](docs/tcp.md#migrating-from-nginx), the suggested correction for a conditional `access_log`
+  keeps the quoted file name, the other options and the rest of the line.
 - [The language of rule files](docs/rules.md) lists everything that a rule file of your own can contain: variables, operators, transformations,
   actions, directives with their defaults, and the functions for Lua scripts.
 - The other pages now also describe what works without a line in the configuration: how [files are delivered](docs/configuration.md#how-files-are-delivered),

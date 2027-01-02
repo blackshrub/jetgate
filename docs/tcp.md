@@ -203,7 +203,12 @@ change applies to connections that are opened afterwards. After an upgrade, the 
 
 ## Migrating from nginx
 
-The `stream` block of nginx and Angie is read without changes:
+In a `stream` block, jetgate writes a [log entry](#the-log) for every connection. If your `access_log` has an `if=` condition,
+`jetgate check` points out the condition. Removing it means the log will also include connections that nginx left out.
+The suggested line keeps a fixed file name, including any quotes around it. If the name contains a variable,
+choose a single file for all connections. For example, use `/var/log/nginx/stream.log`. jetgate uses its own log format.
+
+You can keep a block like this when you move from nginx or Angie.
 
 ```nginx
 stream {
