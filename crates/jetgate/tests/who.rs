@@ -325,6 +325,30 @@ fn a_part_of_a_page_is_as_closed_as_alone() {
     check(&server, "parts.test", "/part/a.txt", (200, "for alice"), (403, ""));
 }
 
+/// Whoever has signed in for a page is the same visitor in all of its parts, and somebody else in the next request.
+#[test]
+fn a_part_of_a_page_knows_who_has_signed_in() {
+    let house = House::new("parts");
+    let login = house.lines(&house.address(), &house.with_key("")).split_once("\napp ").unwrap().0.to_owned();
+    let lines = format!(
+        "listen 127.0.0.1:0\nrules off\nfiles www\nincludes on\n/in/* {{\n{login}\n\
+         /in/part/* {{\nif {{login.email}} is ben@example.com {{ deny all }}\nrespond 200 \"in {{login.email}}\"\n}}\n}}\n\
+         /out/* {{\nlogin off\nrespond 200 \"out {{login.email}}\"\n}}"
+    );
+    let page = "(<!--#include virtual=\"/in/part/a\" -->)(<!--#include virtual=\"/out/a\" -->)";
+    let server = Server::with(&format!("workers 1\n{HOST} {{\n{lines}\n}}\n"), &[("www/in/a.shtml", page), ("www/open.shtml", page)]);
+    let anna = anna(now() + 600);
+    let ben = signin::Session { sub: "18".to_owned(), email: Some("ben@example.com".to_owned()), ..anna.clone() };
+    let [anna, ben] = [anna, ben].map(|session| house.cookie(&session));
+    // The second round finds the memory that the first one has used.
+    for _ in 0..2 {
+        let all = [("/in/a.shtml", &anna), ("/in/a.shtml", &ben), ("/open.shtml", &anna), ("/open.shtml", &String::new())];
+        let wanted = ["(in anna@example.com)(out anna@example.com)", "()(out ben@example.com)", "(in anna@example.com)(out )", "()(out )"];
+        assert_eq!(all.map(|(page, cookie)| said(&server, HOST, page, cookie)), wanted.map(|text| (200, text.to_owned())));
+        assert_eq!(said(&server, HOST, "/in/a.shtml", "").0, 401);
+    }
+}
+
 /// nginx looks at the name that a request brings before it checks the password.
 #[test]
 fn files_of_nginx_have_the_name_that_a_request_brings() {
