@@ -376,8 +376,14 @@ mod tests {
             listener
         };
         let listener = thread::scope(|scope| scope.spawn(listen).join().unwrap());
-        let wait = || is_full.then(|| net::connect_by_name(str::from_utf8(name).unwrap()).ok()).flatten();
-        (listener, std::iter::from_fn(wait).collect())
+        let mut waiting = Vec::new();
+        if is_full {
+            let mut knock = || net::connect_by_name(str::from_utf8(name).unwrap()).map(|stream| waiting.push(stream));
+            // A command of another test can have taken a place. What counts is that there is none left.
+            let why = std::iter::repeat_with(&mut knock).find_map(Result::err).unwrap();
+            assert_eq!(why.kind(), io::ErrorKind::WouldBlock);
+        }
+        (listener, waiting)
     }
 
     #[test]
@@ -403,7 +409,6 @@ mod tests {
         let fine = || Ok("/etc/jetgate/jetgate.conf".to_owned());
         // The name of this process is taken before it begins, others look like it, and one is no text.
         let all = [stranger(&name(""), true), stranger(&name(".silent"), false), stranger(b"\xff\xfe", false)];
-        assert!(!all[0].1.is_empty());
         let control = Control::open().unwrap();
         let begin = Instant::now();
         assert_eq!(answered(&control, || here(false, 60_000)), [fine()]);
