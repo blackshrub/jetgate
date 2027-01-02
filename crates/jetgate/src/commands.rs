@@ -556,7 +556,8 @@ impl Asked {
         let word = self.free.first()?.to_string_lossy().into_owned();
         let is_there = Path::new(&self.free[0]).exists();
         if let Some(command) = known(&word) {
-            if is_there {
+            let only_result = word == "check" && (self.is_quiet || self.json);
+            if is_there && !only_result {
                 eprintln!("There is also a file or folder named {word} here. If you mean that one: jetgate ./{word}");
             }
             self.free.remove(0);

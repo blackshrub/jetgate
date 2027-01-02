@@ -191,6 +191,24 @@ fn a_good_configuration_is_fine() {
 }
 
 #[test]
+fn a_file_named_check_does_not_speak_up_during_a_quiet_or_json_check() {
+    let folder = Folder::with(&[("check", GOOD), ("bad.conf", "bad-setting\n")]);
+    let (end, _, warning) = folder.run(&["check", "check"]);
+    assert_eq!(end, 0);
+    has(&warning, &["There is also a file or folder named check"]);
+    assert_eq!(folder.run(&["check", "check", "-q"]), (0, String::new(), String::new()));
+    for path in ["check", "bad.conf"] {
+        let by_option = folder.run(&["-t", "--json", "-c", path]);
+        assert_eq!(by_option.2, "");
+        assert_eq!(folder.run(&["check", "--json", path]), by_option);
+        assert_eq!(folder.run(&["check", "-q", "--json", path]), by_option);
+    }
+    let (end, report, errors) = folder.run(&["check", "-q", "bad.conf"]);
+    assert_eq!((end, &*errors), (1, ""));
+    has(&report, &["bad.conf:1:1", "bad-setting"]);
+}
+
+#[test]
 fn an_option_keeps_a_file_or_topic_named_like_the_command() {
     let folder = Folder::with(&[("conf/nginx.conf", GOOD), ("check", "bad-setting\n")]);
     for flag in ["-t", "-T"] {

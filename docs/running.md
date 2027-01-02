@@ -55,6 +55,7 @@ the file and line and explains how to fix the error. The server keeps its curren
 `-Tq` prints the files without the success message. With `--json` you get only the result in JSON, even with `-q` or `-T`.
 
 For a file named `check`, use `jetgate check check` or `jetgate -t -c check`. Adding `-t` or `-T` to `jetgate check` keeps the file you named.
+A plain `jetgate check` warns when a file or folder called `check` exists. The warning stays out of `-q` and `--json`.
 To start the server with such a file, write `jetgate ./check`.
 
 Changes to the lines `workers` and `user` take effect with the next `jetgate restart`. If you change either line and run `jetgate reload`, the command tells you to restart.

@@ -1042,6 +1042,8 @@ Version 1.0.0 contains the problems listed here, [version 1.0.1](#101) corrects 
   could make `switch` say that two servers had the same site.
 - [`jetgate check -q`](docs/running.md#fail-safe-configuration) now stays quiet on success, just like `jetgate -tq`. Bash, Zsh and Fish
   also offer `-q` after `jetgate check`.
+- [Quiet and JSON checks](docs/running.md#fail-safe-configuration) no longer print an extra warning when the current folder
+  contains a file or folder named `check`.
 - [`jetgate switch`](docs/switching.md#change-over) keeps regular expressions for site names in their original order,
   including patterns from Apache `ServerAlias`. File names could otherwise decide which site answered.
   A long host name also fits in a folder that allows 255 bytes per file name.
