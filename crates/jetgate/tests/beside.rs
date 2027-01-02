@@ -456,17 +456,30 @@ fn unfinished_uploads_count_for_the_limit_of_all_copies() {
             stream
         })
         .collect();
-    // All six are 120 MB. The copies of a worker may take 64 MB, so only the first ones get one.
+    // All six are 120 MB. The copies of a worker may take 64 MB, so some are left out. Three always have room, but which ones depends on
+    // the order in which the server reads the parts.
     assert!(server.logged("a copy for it was left out: too many others are still on their way"));
     let held = server.memory().saturating_sub(before);
     assert!(held < 90 << 10, "{held} KB for uploads that are not complete");
-    for (number, mut stream) in uploads.into_iter().enumerate().take(2) {
+    for mut stream in uploads {
         stream.write_all(b"x").unwrap();
         let mut answer = String::new();
         stream.read_to_string(&mut answer).unwrap();
         has(&answer, &["HTTP/1.1 200 "]);
-        let copy = came(&second, &format!("/{number}"), 1);
-        assert_eq!(copy[0].split("\r\n\r\n").nth(1).unwrap().len(), size);
+    }
+    let start = Instant::now();
+    loop {
+        let seen = second.seen.lock().unwrap();
+        let copies: Vec<_> = seen.iter().filter(|request| request.starts_with("POST /")).collect();
+        assert!(copies.iter().all(|copy| copy.split("\r\n\r\n").nth(1).unwrap().len() == size));
+        assert!(copies.len() < 6, "the limit has left none out");
+        if copies.len() >= 3 {
+            break;
+        }
+        assert!(start.elapsed() < PATIENCE, "{} copies", copies.len());
+        drop(copies);
+        drop(seen);
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
