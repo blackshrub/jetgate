@@ -112,10 +112,22 @@ Read the [custom rule limits](firewall.md#custom-rule-limits) before moving an e
 | [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) 0.22.3 with [`deny.toml`](../deny.toml) | A library with a license that is not on the list, two versions of one library, and every source other than crates.io |
 | [Opengrep](https://github.com/opengrep/opengrep) 2.3.0 with [three rules for jetgate](../checks/rules.yaml) | A header line written without the check of its value, memory for a number that a client has sent, and a file opened for a request past the check of its folder |
 | [Loom](https://github.com/tokio-rs/loom) 0.7 with [three models](../models/tests/threads.rs) | A mistake between threads that share something without a lock: the smaller forms of a page, the pages that come in during an update, and the proof for a new certificate. Loom tries the orders in which the steps of the threads can happen. |
+| [CodeQL](https://github.com/github/codeql) with its rules for Rust | Data from a client that reaches a file name, a log or an allocation unchecked. It reads the whole `main` branch. |
+| [cargo-audit](https://github.com/rustsec/rustsec) 0.23.0 | A library with a known vulnerability, by the list of [RustSec](https://rustsec.org) |
+| [Miri](https://github.com/rust-lang/miri) | Undefined behavior, in the tests that it can run |
+| [Fuzzing](#fuzzing) with AddressSanitizer | Inputs that make the server read or write outside its memory, stop it or give a wrong result |
 | Assertions | The tests run with overflow checks and debug assertions. A header value that could begin a line of its own ends the test. Rust's standard library then also checks the calls of its `unsafe` functions, as far as it can. |
 
 On 1 January 2027, the three rules found seven places in the source code. All seven are right as they are, and
 [`checks/read.txt`](../checks/read.txt) gives the reason for each. Every other place that a rule finds has to be read first.
+
+On 2 January 2027, cargo-audit compared the 180 packages in `Cargo.lock` and those of the fuzz targets with 1,729 entries of that list and found
+none of them.
+
+Miri ran 123 tests of eight crates on 1 January 2027. 41 of them passed without undefined behavior, and none showed any. 58 call libraries
+written in C, which Miri cannot run, 22 took longer than 45 minutes, and two measure time, which fails inside an interpreter. These crates have no
+`unsafe` code of their own. `crates/jetgate` and `crates/lookaround` have, but Miri cannot run their calls to the kernel and to C. It has not
+checked these two.
 
 We have also broken the code behind the models in five ways, for example by leaving out the signal to a thread that waits. The models reported
 all five.
@@ -123,6 +135,8 @@ all five.
 ```sh
 cargo clippy --workspace --all-targets
 cargo deny check bans licenses sources
+cargo audit
+cargo +nightly miri test -p http
 python3 checks/run.py opengrep
 (cd models && cargo test)
 ```
