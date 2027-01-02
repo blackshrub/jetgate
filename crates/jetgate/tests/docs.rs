@@ -307,3 +307,41 @@ fn every_link_leads_somewhere() {
     assert!(lost.is_empty(), "these links lead nowhere:\n{}", lost.join("\n"));
     assert!(count > 100, "{count} links");
 }
+
+/// The page for auditors: a standard is called ready only if each function that it asks for is there.
+#[test]
+fn no_standard_promises_a_function_that_is_missing() {
+    let text = include_str!("../../../docs/compliance.md");
+    let cells = |line: &str| -> Vec<String> { line.split('|').map(|cell| cell.trim().to_owned()).skip(1).collect() };
+    let mut functions = Vec::new();
+    let (mut head, mut standards) = (String::new(), 0);
+    for (number, line) in (1..).zip(text.lines()) {
+        if !line.starts_with("| ") {
+            head.clear();
+            continue;
+        }
+        let row = cells(line);
+        if head.is_empty() {
+            head.clone_from(&row[0]);
+            continue;
+        }
+        let place = format!("compliance.md:{number}: {}", row[0]);
+        let state = |name: &str| {
+            let known = functions.iter().find(|(known, _): &&(String, String)| known.eq_ignore_ascii_case(name));
+            known.unwrap_or_else(|| panic!("{place}: no function {name}")).1.as_str()
+        };
+        match &*head {
+            "Function" if row[2] != "---" => functions.push((row[0].clone(), row[2].clone())),
+            "Standard" if !row[0].starts_with("---") => {
+                let [.., verdict, there, open, _] = &row[..] else { panic!("{place}: {row:?}") };
+                assert!(there.split(", ").all(|name| name.is_empty() || state(name) != "Open"), "{place}: {there}");
+                assert!(open.split(", ").all(|name| name.is_empty() || state(name) == "Open"), "{place}: {open}");
+                assert_eq!(verdict, if open.is_empty() { "Audit-ready" } else { "Partly" }, "{place}");
+                standards += 1;
+            }
+            "Requirement" | "Control" if row[2] == "Met" => assert_eq!(state(&row[1]), "There", "{place}"),
+            _ => {}
+        }
+    }
+    assert!(standards > 5 && functions.len() > 10, "{standards} standards, {} functions", functions.len());
+}

@@ -111,3 +111,5 @@ the application, a file or the cache. Our goal is to make this the fastest way t
 - 2026-12-27: website, README and documentation use formal words, in the terms that the industry uses, for somebody who has to decide.
   They convince by showing: every section has a picture of a real measurement or a real recording, and little text around it. Charts
   carry their unit, conditions and source, and what is missing is named. There is no slogan.
+- 2027-01-02: a public table shows for each standard and each country what jetgate does and what is still open. The name that people know
+  comes first, the article is the evidence. It says "audit-ready" or "partly", and "certified" only with the number of a certificate.

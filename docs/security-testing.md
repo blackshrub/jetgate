@@ -112,7 +112,7 @@ Read the [custom rule limits](firewall.md#custom-rule-limits) before moving an e
 | [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) 0.22.3 with [`deny.toml`](../deny.toml) | A library with a license that is not on the list, two versions of one library, and every source other than crates.io |
 | [Opengrep](https://github.com/opengrep/opengrep) 2.3.0 with [three rules for jetgate](../checks/rules.yaml) | A header line written without the check of its value, memory for a number that a client has sent, and a file opened for a request past the check of its folder |
 | [Loom](https://github.com/tokio-rs/loom) 0.7 with [three models](../models/tests/threads.rs) | A mistake between threads that share something without a lock: the smaller forms of a page, the pages that come in during an update, and the proof for a new certificate. Loom tries the orders in which the steps of the threads can happen. |
-| [CodeQL](https://github.com/github/codeql) with its rules for Rust | Data from a client that reaches a file name, a log or an allocation unchecked. It reads the whole `main` branch. |
+| [CodeQL](https://github.com/github/codeql) with its rules for Rust | Data from a client that reaches a file name, a log or an allocation unchecked. It reads the whole `main` branch. On 2 January 2027, each of its 71 findings had been examined, and no alert was open. |
 | [cargo-audit](https://github.com/rustsec/rustsec) 0.23.0 | A library with a known vulnerability, by the list of [RustSec](https://rustsec.org) |
 | [Miri](https://github.com/rust-lang/miri) | Undefined behavior, in the tests that it can run |
 | [Fuzzing](#fuzzing) with AddressSanitizer | Inputs that make the server read or write outside its memory, stop it or give a wrong result |

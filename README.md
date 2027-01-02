@@ -366,11 +366,13 @@ and nothing on the server changes.
 | --- | --- |
 | Version | [1.0.1](https://github.com/blackshrub/jetgate/releases/tag/v1.0.1), with all changes in its [changelog](https://github.com/blackshrub/jetgate/blob/v1.0.1/CHANGELOG.md#101) |
 | Security fixes | Version 1.0.1 contains the [corrections for version 1.0.0](CHANGELOG.md#security) |
-| New since 1.0.0 | [Everything in the source code that comes with version 2.0.0](CHANGELOG.md#changes-since-100): moving single sites with `jetgate switch`, profiles for 35 applications such as n8n, Grafana and Immich, certificates through the DNS, sites from Docker labels, `jetgate top`, and reasons for each refusal with `jetgate why` |
+| New in 1.0.1 | Moving single sites with [`jetgate switch`](docs/switching.md), profiles for [35 applications](docs/firewall.md#application-profiles) such as n8n, Grafana and Immich, [certificates through the DNS](docs/certificates.md#certificates-through-dns), [sites from Docker labels](docs/running.md#sites-from-labels), all sites at a glance with `jetgate top`, and the reason for each refusal with `jetgate why` |
+| Coming with 2.0.0 | [Already in the source code](CHANGELOG.md#changes-since-100): a [firewall engine of its own](docs/firewall.md#how-the-engine-decides), an [HTTP/3 implementation of its own](docs/numbers.md#http3-in-version-20) that needs 67% less processor time for a new connection, and limits for [attempts on one account from many addresses](docs/access.md#attempts-on-one-account-from-many-addresses) |
 | Internal tests | The official suites of the OWASP Core Rule Set and of ModSecurity, all 147 HTTP/2 checks of [h2spec](https://github.com/summerwind/h2spec), and more than 1,500 tests of its own |
 | Security testing | [Test methods and results](docs/security-testing.md) |
 | Threat model | [Who communicates with jetgate, which attacks the design expects, and what remains](docs/architecture.md) |
 | Responsibility | [Who decides, who has access, and how secrets are kept](GOVERNANCE.md) |
+| Standards | [PCI DSS, ISO 27001, HIPAA, GDPR and the standards of your country](docs/compliance.md): which functions are there, and which are still open |
 | Independent audit | No independent audit to date |
 | Compatibility | [What stays the same within a major version](docs/compatibility.md), how to update from version 1, and which versions receive fixes |
 | Known limits | [What jetgate does not do](docs/limits.md), and what to use instead |

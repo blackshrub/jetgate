@@ -1061,6 +1061,8 @@ Version 1.0.0 contains the problems listed here, [version 1.0.1](#101) corrects 
 
 ### Documentation
 
+- [Standards and audits](docs/compliance.md) shows which requirements of PCI DSS, ISO 27001, HIPAA, GDPR and the standards of each country
+  jetgate meets, with the setting for each, and which are still open.
 - A [threat model](docs/architecture.md) shows who communicates with jetgate, which attacks the design expects, and what remains.
 - [Governance](GOVERNANCE.md) says who decides, who has access, how others can get it, and how secrets are kept.
 - The [security policy](SECURITY.md) names deadlines for the first answer, for a fix and for the findings of our own checks. Version 1 receives
