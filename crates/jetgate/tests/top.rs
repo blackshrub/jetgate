@@ -8,7 +8,7 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::process::ExitStatusExt,
+        unix::process::{CommandExt, ExitStatusExt},
     },
     process::Command,
     ptr,
@@ -169,6 +169,14 @@ fn a_signal_leaves_the_terminal_as_it_was() {
     for signal in [libc::SIGTERM, libc::SIGHUP] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_jetgate"));
         command.arg("top").arg(&server.folder).env("TERM", "xterm");
+        // Under "nohup", a program does not end with SIGHUP, and everything that the tests start would inherit that.
+        // SAFETY: the call is allowed between fork and exec, and touches nothing else.
+        unsafe {
+            command.pre_exec(move || {
+                libc::signal(signal, libc::SIG_DFL);
+                Ok(())
+            })
+        };
         let mut top = command.stdin(theirs.try_clone().unwrap()).stdout(theirs.try_clone().unwrap()).spawn().unwrap();
         let (mut said, mut bytes) = (String::new(), [0; 4096]);
         let mut read_until = |sign: &str| {
