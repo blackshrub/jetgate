@@ -87,6 +87,7 @@ target/quick/jetgate example.conf
 | `crates/tokens`, `crates/passwords`, `crates/signin` | JSON Web Tokens, password files and OpenID Connect |
 | `crates/rules` | Updates of the OWASP Core Rule Set |
 | `crates/history` | Saved configurations and backups for `jetgate changes` and `jetgate back` |
+| `crates/plain` | Reading regular files such as certificates and saved configurations with a size limit |
 | `crates/events` | Records of rejected requests, errors and changes, indexed by event number |
 | `crates/alerts` | Notifications when a problem starts or ends |
 | `docs` | The documentation, which [jetgate.io](https://jetgate.io/docs/) shows as well |

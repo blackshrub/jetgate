@@ -408,8 +408,8 @@ Version 1.0.0 contains the problems listed here, [version 1.0.1](#101) corrects 
   replace a published file with different contents. It used to report the conflict after overwriting the local copy.
 - The [profile training client](docs/install.md#build-from-source) builds with `--locked` again. Its lockfile now includes
   the local HTTP/3 and handshake dependencies, so Cargo can also prepare the source archive.
-- The [lockfile in `fuzz`](docs/install.md#build-from-source) now includes the shared `lookaround` crate.
-  Cargo can read all four workspaces with `--locked` again. The [source directory guide](CONTRIBUTING.md#where-things-are)
+- The [lockfile in `fuzz`](docs/install.md#build-from-source) now includes the shared `lookaround` and `plain` crates.
+  Cargo can read all five workspaces with `--locked` again. The [source directory guide](CONTRIBUTING.md#where-things-are)
   covers the server workspace. The alerts library now enforces the documented ban on `unsafe` code.
 - The [comparison client](docs/numbers.md#test-method) counts a repeated page once and keeps the full times in
   `times.tsv`. Two different times could previously look like a tie in that file. A query can follow the host directly,

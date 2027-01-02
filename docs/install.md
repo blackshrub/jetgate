@@ -256,9 +256,21 @@ cargo metadata --frozen --manifest-path bench/compare/Cargo.toml --format-versio
 ```
 
 The [source directory guide](../CONTRIBUTING.md#where-things-are) lists the crates that make up the server.
-In a Git checkout, `fuzz` also has its own lockfile. After changing the dependencies of a shared crate, run
-`cargo metadata --locked --manifest-path fuzz/Cargo.toml --format-version 1 >/dev/null` from the repository root to check that
-the lockfile still matches. If Cargo reports a mismatch, run the command without `--locked` and review the changes to `fuzz/Cargo.lock`.
+When you change the dependencies of a shared crate such as `tls`, another workspace can need a lockfile update too.
+From the root of a Git checkout, check all five workspaces without compiling them.
+
+```sh
+(
+    set -e
+    for manifest in Cargo.toml bench/compare/Cargo.toml bench/pingora/Cargo.toml fuzz/Cargo.toml models/Cargo.toml
+    do
+        cargo metadata --locked --manifest-path "$manifest" --format-version 1 >/dev/null
+    done
+)
+```
+
+If Cargo reports that `fuzz/Cargo.lock` needs an update, for example, run
+`cargo metadata --manifest-path fuzz/Cargo.toml --format-version 1 >/dev/null` and review the changes to that lockfile.
 
 ### Check a package
 
