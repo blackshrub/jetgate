@@ -478,6 +478,10 @@ pub fn advice(error: &io::Error, port: u16) -> String {
         ErrorKind::AddrInUse if port > 0 => {
             format!("Another program has this port. See which one with: ss -ltnp 'sport = :{port}'\nStop it, or write another port in the configuration.")
         }
+        // What the file of the program may do does not count then.
+        ErrorKind::PermissionDenied if port > 0 && port < 1024 && crate::rights::gets_no_new() => {
+            "Ports below 1024 need the permission CAP_NET_BIND_SERVICE, and whoever starts jetgate has to give it. In a service of systemd, add:\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nFor a container: --sysctl net.ipv4.ip_unprivileged_port_start=0".to_owned()
+        }
         ErrorKind::PermissionDenied if port > 0 && port < 1024 => {
             "Ports below 1024 need more rights. Start jetgate as root, or allow it once with:\nsudo setcap cap_net_bind_service=+ep \"$(command -v jetgate)\"".to_owned()
         }

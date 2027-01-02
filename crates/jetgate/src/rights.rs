@@ -63,6 +63,23 @@ const NEEDED: [u32; 8] = [
 /// clock. Neither this process nor one that it starts gets it back. To be called before there are other threads, which each have rights of
 /// their own.
 pub fn give_up_the_rest() {
+    // SAFETY: this call only reads.
+    if unsafe { libc::geteuid() } == 0 {
+        give_up_most_of_root();
+    }
+    // Somebody else gets this only if the service allows no new rights. To demand that here would take the port below 1024 from the next
+    // version, which has the right to it from its file.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    crate::calls::refuse();
+}
+
+/// Whether nothing that this process starts gets more rights than it has, as `NoNewPrivileges=yes` of systemd says.
+pub fn gets_no_new() -> bool {
+    // SAFETY: this call only reads.
+    unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1 }
+}
+
+fn give_up_most_of_root() {
     /// As the kernel wants it, in version 3 with room for 64 of them.
     #[repr(C)]
     struct Head(u32, libc::c_int);
@@ -72,10 +89,6 @@ pub fn give_up_the_rest() {
         effective: u32,
         permitted: u32,
         inheritable: u32,
-    }
-    // SAFETY: this call only reads.
-    if unsafe { libc::geteuid() } != 0 {
-        return;
     }
     let needed = NEEDED.iter().fold(0, |all, one| all | 1 << one);
     let (mut head, mut halves) = (Head(0x2008_0522, 0), [Half::default(); 2]);

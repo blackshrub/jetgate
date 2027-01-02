@@ -481,8 +481,22 @@ If root starts jetgate, it gives up the permissions of root that a web server ne
 nor a program that it starts can get them back. It keeps eight of 41: ports below 1024, the change to another user, and access to files of
 other users. This also applies without systemd and in a container.
 
-The threads that open ports and log files and renew certificates keep these eight. None of them communicates with clients. All other threads
-have none of them and change to the user `jetgate` if it exists, otherwise to `www-data`, or to the user that you name:
+On x86_64 and ARM64, the kernel then also refuses calls that a web server never needs: namespaces, mounts, another root folder, tracing of
+other programs, kernel modules, BPF, kernel keys, sockets other than those for the network and for programs on this machine, and changes to
+the clock, the host name or swap space. You do not have to switch anything on. Where the kernel or a container does not allow such a filter,
+the server starts without it.
+
+- **Programs that the server starts**, such as a [file inspector](firewall.md#custom-rule-limits), are under the same filter. A 32-bit
+  program and one that creates containers or namespaces of its own do not work there.
+- **If another user than root starts jetgate,** the filter needs a service that allows no new permissions: `NoNewPrivileges=yes` of systemd,
+  or `--security-opt no-new-privileges` for a container. The permission of `setcap` then no longer counts. For ports below 1024, add
+  `AmbientCapabilities=CAP_NET_BIND_SERVICE` to the service.
+- **What it does not do:** it makes an attack harder, but it does not separate the threads from each other, because they share their memory.
+  It covers calls only. A thread with the permissions of root can still change the host name through a file in `/proc`, and `io_uring` can
+  still open other kinds of sockets. A user of its own for jetgate remains necessary to keep the server away from other programs.
+
+The threads that open ports and log files and renew certificates keep these eight permissions. None of them communicates with clients. All
+other threads have none of them and change to the user `jetgate` if it exists, otherwise to `www-data`, or to the user that you name:
 
 ```jetgate
 user jetgate
