@@ -70,9 +70,15 @@ machine reaches, and requests the same addresses from both:
 
 At most 24 addresses are compared for each site, and up to 4 differences are shown. An address may take 10 seconds, and a site 20 seconds.
 
-It compares the status, the headers and the content. Values that change with every response, such as `date` or a session cookie, do not
-count. If the answers differ, jetgate asks the current server again. It skips a header that comes and goes between those two
-requests. A header that the current server sends both times and jetgate omits still counts as a difference.
+It compares the status, the headers and the content. If the answers differ, jetgate asks the current server again.
+It skips a header that comes and goes between those two visits. Some headers are always left out of the comparison,
+including `Date`, `Server`, `Age`, `ETag`, `Content-Length` and `Vary`. From status 300 on, it also skips `Content-Type` and
+`Last-Modified`. For headers such as `Set-Cookie` and `X-Request-Id`, only their presence counts.
+
+If the current server sends `Cache-Control` on both visits and jetgate omits it, the comparison reports a difference.
+If the current server sends the same two `Link` lines on both visits, jetgate reports a missing second link even when the first
+agrees. It compares the lines in order. If their order or number changes between visits, jetgate checks which values occur
+both times and whether the new count falls outside the two counts it saw.
 For pages that change, jetgate compares the parts that stay the same.
 
 All requests are `GET` requests without cookies. Addresses with a query, and those with words such as `logout`, `delete` or `confirm`, are

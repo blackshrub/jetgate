@@ -557,6 +557,7 @@ Version 1.0.0 contains the problems listed here, [version 1.0.1](#101) corrects 
   A missing or empty configuration now gives exit status 1, and `--json` shows which file could not be compared.
   The comparison skips headers that the current server sends only sometimes. It also treats a tab and a space before
   `charset` in `Content-Type` alike.
+  If the current server sends the same two `Link` headers on both visits, a missing or changed second link now shows up too.
 - [`jetgate switch`](docs/switching.md#change-over) lists the sites it finds on this machine. Choose which ones to move.
   The rest continue to run on nginx, Angie or Caddy behind jetgate. jetgate compares responses before and after the move
   and rolls back if the comparison fails. To return to the previous servers, run `jetgate switch back`.

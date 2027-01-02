@@ -15,7 +15,7 @@ use config::{
     tree::{self, Line},
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write as _},
@@ -490,6 +490,59 @@ fn kind(value: &str) -> String {
     value.replace("application/javascript", "text/javascript")
 }
 
+/// A line may move or be repeated even if there are just as many lines on all three visits.
+fn shifted(before: &[&str], repeated: &[&str], after: &[&str]) -> bool {
+    if before.len() != repeated.len() || before.len() != after.len() {
+        return true;
+    }
+    if before.len() < 2 || before == repeated {
+        return false;
+    }
+    // Either visit may be the one that shares a value with the answer from jetgate.
+    let moved = |one: &[&str], two: &[&str]| {
+        let values = one.iter().copied().collect::<BTreeSet<_>>();
+        one.iter()
+            .zip(two)
+            .zip(after)
+            .any(|((&value, &other), &now)| value != other && (values.contains(other) || (now != value && values.contains(now))))
+    };
+    moved(before, repeated) || moved(repeated, before)
+}
+
+/// Positions no longer tell us which values were sent both times.
+fn variable_count(name: &str, before: &[&str], repeated: &[&str], after: &[&str], all: &mut Vec<String>) {
+    if before.is_empty() != repeated.is_empty() {
+        return;
+    }
+    let mut counts = BTreeMap::new();
+    for (visit, values) in [before, repeated, after].into_iter().enumerate() {
+        for &value in values {
+            counts.entry(value).or_insert([0usize; 3])[visit] += 1;
+        }
+    }
+    let start = all.len();
+    for (value, [a, b, now]) in counts {
+        if now < a.min(b) {
+            all.push(format!("the header {name} is missing: {value}"));
+        } else if now > a.max(b) {
+            all.push(format!("the header {name} is new: {value}"));
+        }
+    }
+    if all.len() == start {
+        let (min, max, now) = (before.len().min(repeated.len()), before.len().max(repeated.len()), after.len());
+        if now == 0
+            && let Some(value) = before.first()
+        {
+            // The first response still gives the reader an example of the missing header.
+            all.push(format!("the header {name} is missing: {value}"));
+        } else if now < min || now > max {
+            let times = if now == 1 { "time" } else { "times" };
+            let visits = if min == max { format!("{min} on both visits") } else { format!("{} and {}", before.len(), repeated.len()) };
+            all.push(format!("the header {name} appears {now} {times}, compared with {visits}"));
+        }
+    }
+}
+
 /// What a visitor would notice, or an application that asks. `again` is the old page a second time: what is different there too does
 /// not come from the server.
 fn differences(old: &Page, again: Option<&Page>, new: &Page, server: &str) -> Vec<String> {
@@ -501,18 +554,26 @@ fn differences(old: &Page, again: Option<&Page>, new: &Page, server: &str) -> Ve
     let counts = |name: &str| !OF_THE_SERVER.contains(&name) && (old.status < 300 || !matches!(name, "content-type" | "last-modified"));
     let even = |name: &str, value: &str| if name == "content-type" { kind(value) } else { value.to_owned() };
     for name in old.headers.iter().chain(&new.headers).map(|(name, _)| &**name).filter(|name| counts(name)).collect::<BTreeSet<_>>() {
-        match (old.header(name), new.header(name)) {
-            (before, _) if again.is_some_and(|page| page.header(name).is_some() != before.is_some()) => {}
-            (Some(value), None) => all.push(format!("the header {name} is missing: {value}")),
-            (None, Some(value)) => all.push(format!("the header {name} is new: {value}")),
-            (Some(before), Some(now)) if name == "content-type" && format!("{};charset=utf-8", kind(before)) == kind(now) => {}
-            (Some(before), Some(now)) if even(name, before) != even(name, now) => {
-                let is_steady = again.is_none_or(|page| page.header(name).is_some_and(|value| even(name, value) == even(name, before)));
-                if is_steady && !NEW_EACH_TIME.iter().any(|part| name.contains(part)) {
-                    all.push(format!("the header {name} is \"{now}\", {server} says \"{before}\""));
-                }
+        let changing = NEW_EACH_TIME.iter().any(|part| name.contains(part));
+        // For a value such as a session cookie, only the presence of the header counts.
+        let limit = if changing { 1 } else { usize::MAX };
+        let (before, after) = (old.values(name, limit), new.values(name, limit));
+        let retry = again.map(|page| page.values(name, limit));
+        let repeated = retry.as_deref().unwrap_or(&before);
+        if shifted(&before, repeated, &after) {
+            variable_count(name, &before, repeated, &after, &mut all);
+            continue;
+        }
+        if changing {
+            continue;
+        }
+        for ((before, other), now) in before.iter().zip(repeated).zip(&after) {
+            if name == "content-type" && format!("{};charset=utf-8", kind(before)) == kind(now) {
+                continue;
             }
-            _ => {}
+            if even(name, before) != even(name, now) && even(name, other) == even(name, before) {
+                all.push(format!("the header {name} is \"{now}\", {server} says \"{before}\""));
+            }
         }
     }
     // A redirect and an error have a page that the server makes itself.
@@ -675,6 +736,61 @@ mod tests {
     fn page(status: u16, headers: &[(&str, &str)], body: &str) -> Page {
         let headers = headers.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
         Page { status, headers, body: body.into() }
+    }
+
+    #[test]
+    fn the_second_link_counts_too() {
+        let one = page(200, &[("link", "</a>")], "");
+        let both = page(200, &[("link", "</a>"), ("link", "</b>")], "");
+        let changed = page(200, &[("link", "</a>"), ("link", "</c>")], "");
+        let last = page(200, &[("link", "</b>")], "");
+        let three = page(200, &[("link", "</a>"), ("link", "</b>"), ("link", "</c>")], "");
+        let missing = ["the header link is missing: </b>"];
+        assert_eq!(differences(&both, Some(&both), &last, "nginx"), ["the header link is missing: </a>"]);
+        assert_eq!(differences(&last, Some(&last), &both, "nginx"), ["the header link is new: </a>"]);
+        assert_eq!(differences(&both, Some(&last), &one, "nginx"), missing);
+        assert_eq!(differences(&three, Some(&three), &changed, "nginx"), missing);
+        assert_eq!(differences(&both, None, &one, "nginx"), missing);
+        assert_eq!(differences(&both, Some(&both), &one, "nginx"), missing);
+        assert_eq!(differences(&one, Some(&one), &both, "nginx"), ["the header link is new: </b>"]);
+        assert_eq!(differences(&both, Some(&both), &changed, "nginx"), [r#"the header link is "</c>", nginx says "</b>""#]);
+        assert!(differences(&both, Some(&one), &one, "nginx").is_empty());
+        assert!(differences(&one, Some(&both), &both, "nginx").is_empty());
+        assert!(differences(&both, Some(&changed), &changed, "nginx").is_empty());
+
+        let extra = page(200, &[("link", "</b>"), ("link", "</c>")], "");
+        assert_eq!(differences(&both, Some(&last), &extra, "nginx"), ["the header link is new: </c>"]);
+        let swapped = page(200, &[("link", "</b>"), ("link", "</a>")], "");
+        assert_eq!(differences(&three, Some(&three), &swapped, "nginx"), ["the header link is missing: </c>"]);
+        assert_eq!(differences(&swapped, Some(&swapped), &three, "nginx"), ["the header link is new: </c>"]);
+        let duplicate = page(200, &[("link", "</a>"), ("link", "</a>")], "");
+        assert_eq!(differences(&both, Some(&changed), &duplicate, "nginx"), ["the header link is new: </a>"]);
+        let different = page(200, &[("link", "</c>"), ("link", "</d>")], "");
+        for (first, second) in [(&different, &both), (&both, &different)] {
+            assert_eq!(differences(first, Some(second), &duplicate, "nginx"), ["the header link is new: </a>"]);
+        }
+        assert!(differences(&both, Some(&swapped), &swapped, "nginx").is_empty());
+        assert!(differences(&both, Some(&swapped), &changed, "nginx").iter().any(|line| line == missing[0]));
+        let more = page(200, &[("link", "</a>"), ("link", "</c>"), ("link", "</d>")], "");
+        assert_eq!(differences(&both, Some(&more), &one, "nginx"), ["the header link appears 1 time, compared with 2 and 3"]);
+        assert_eq!(differences(&one, Some(&extra), &three, "nginx"), ["the header link appears 3 times, compared with 1 and 2"]);
+        assert_eq!(
+            differences(&both, Some(&changed), &three, "nginx"),
+            ["the header link appears 3 times, compared with 2 on both visits"]
+        );
+        let inserted = page(200, &[("link", "</a>"), ("link", "</d>"), ("link", "</c>")], "");
+        assert_eq!(differences(&both, Some(&changed), &inserted, "nginx"), ["the header link is new: </d>"]);
+        assert_eq!(differences(&both, Some(&changed), &more, "nginx"), ["the header link is new: </d>"]);
+        let other = page(200, &[("link", "</x>"), ("link", "</a>"), ("link", "</c>")], "");
+        let changed = differences(&both, Some(&last), &other, "nginx");
+        assert!(changed.iter().any(|line| line == missing[0]), "{changed:?}");
+        assert!(differences(&both, Some(&last), &last, "nginx").is_empty());
+        assert!(differences(&both, Some(&page(200, &[], "")), &extra, "nginx").is_empty());
+
+        let cookies = page(200, &[("set-cookie", "theme=dark"), ("set-cookie", "lang=en")], "");
+        let one = page(200, &[("set-cookie", "lang=en")], "");
+        assert!(differences(&cookies, Some(&cookies), &one, "nginx").is_empty());
+        assert!(differences(&one, Some(&one), &cookies, "nginx").is_empty());
     }
 
     #[test]

@@ -128,8 +128,8 @@ impl Page {
         Some(Self { status, headers, body })
     }
 
-    pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(known, _)| known == name).map(|(_, value)| &**value)
+    pub fn values(&self, name: &str, limit: usize) -> Vec<&str> {
+        self.headers.iter().filter(|(known, _)| known == name).take(limit).map(|(_, value)| value.as_str()).collect()
     }
 }
 
@@ -144,7 +144,7 @@ mod tests {
             assert_eq!(Page::read(&mut whole[..end].to_vec(), false), None, "{end}");
         }
         let page = Page::read(&mut whole.to_vec(), false).unwrap();
-        assert_eq!((page.status, page.header("x-own"), &*page.body), (200, Some("a b"), &b"page"[..]));
+        assert_eq!((page.status, page.values("x-own", 1).first().copied(), &*page.body), (200, Some("a b"), &b"page"[..]));
         let mut chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n".to_vec();
         assert_eq!(Page::read(&mut chunked, false).unwrap().body, b"abcde");
         let mut open = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc".to_vec();
