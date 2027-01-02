@@ -691,8 +691,9 @@ mod tests {
         thread::spawn(move || {
             for connection in listener.incoming() {
                 // Some machines have a program that asks every new port with plain HTTP. Only a greeting of TLS is ours.
-                let mut first = [0];
-                if connection.is_ok_and(|mut connection| connection.read_exact(&mut first).is_ok()) && first == [0x16] {
+                let (Ok(mut connection), mut first) = (connection, [0]) else { continue };
+                // It hangs up when this round ends. Who notices that looks at the number at once.
+                if connection.read_exact(&mut first).is_ok() && first == [0x16] {
                     count.fetch_add(1, Ordering::SeqCst);
                 }
             }

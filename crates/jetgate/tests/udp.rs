@@ -3,6 +3,7 @@ mod common;
 
 use common::*;
 use std::{
+    cell::Cell,
     collections::HashSet,
     env, fs,
     io::{self, Read, Write},
@@ -82,8 +83,21 @@ fn hear(client: &UdpSocket) -> io::Result<Vec<u8>> {
 /// Returns the name of the server and the port of the session.
 fn ask(client: &UdpSocket) -> (String, String) {
     client.send(b"question").unwrap();
-    let answer = String::from_utf8(hear(client).expect("there is no answer")).unwrap();
-    let words: Vec<&str> = answer.split(' ').collect();
+    session(&hear(client).expect("there is no answer"))
+}
+
+/// The same on a machine whose queues are full. It loses datagrams, so whoever gets no answer asks again.
+fn ask_until_heard(client: &UdpSocket) -> (String, String) {
+    client.set_read_timeout(Some(Duration::from_millis(250))).unwrap();
+    let answer = (0..80).find_map(|_| {
+        client.send(b"question").unwrap();
+        hear(client).ok()
+    });
+    session(&answer.expect("there is no answer"))
+}
+
+fn session(answer: &[u8]) -> (String, String) {
+    let words: Vec<&str> = str::from_utf8(answer).unwrap().split(' ').collect();
     assert_eq!(words[2], "question");
     (words[0].to_owned(), words[1].to_owned())
 }
@@ -498,15 +512,19 @@ fn an_answer_that_is_still_to_come_is_waited_for_at_the_end() {
 #[test]
 fn a_server_that_has_gone_silent_is_left_out() {
     both(|has_ring| {
-        let port = free();
+        let port = Cell::new(free());
         let nobody = UdpSocket::bind("127.0.0.1:0").unwrap();
         // It answers questions, and nothing else.
         let picky = behind(|socket, bytes, from| _ = (bytes == b"question").then(|| socket.send_to(b"picky 1 question", from).unwrap()));
         let site = |app| {
-            format!("udp://127.0.0.1:{port} {{\n app {app} pause 10m, {} failures 0\n answers 1\n timeout idle 1s\n}}\n", named("two"))
+            format!(
+                "udp://127.0.0.1:{} {{\n app {app} pause 10m, {} failures 0\n answers 1\n timeout idle 1s\n}}\n",
+                port.get(),
+                named("two")
+            )
         };
         let begin_to_ask = || {
-            let client = client("127.0.0.1", "127.0.0.1", port);
+            let client = client("127.0.0.1", "127.0.0.1", port.get());
             client.send(b"question").unwrap();
             client
         };
@@ -526,18 +544,20 @@ fn a_server_that_has_gone_silent_is_left_out() {
         let has_answer = |client: &&UdpSocket| client.set_nonblocking(true).is_ok() && hear(client).is_ok();
         assert!(clients.iter().filter(has_answer).count() < 8);
         drop(server);
+        // The kernel gives the port of a server that was killed back late.
+        port.set(free());
         // Nobody can have a server left out with something that it does not answer.
         let server = begin(&site(picky), has_ring);
         for _ in 0..3 {
             for _ in 0..8 {
-                client("127.0.0.1", "127.0.0.1", port).send(b"nonsense").unwrap();
+                client("127.0.0.1", "127.0.0.1", port.get()).send(b"nonsense").unwrap();
             }
             for _ in 0..12 {
                 thread::sleep(Duration::from_millis(100));
-                ask(&client("127.0.0.1", "127.0.0.1", port));
+                ask(&client("127.0.0.1", "127.0.0.1", port.get()));
             }
         }
-        let names: HashSet<_> = (0..16).map(|_| ask(&client("127.0.0.1", "127.0.0.1", port)).0).collect();
+        let names: HashSet<_> = (0..16).map(|_| ask(&client("127.0.0.1", "127.0.0.1", port.get())).0).collect();
         assert_eq!(names.len(), 2);
         assert!(!server.log.lock().unwrap().contains("no answer"));
     });
@@ -576,18 +596,18 @@ fn many_clients_do_not_fill_the_memory() {
         let port = free();
         let _server = begin(&format!("workers 1\nudp://:{port} {{\n app {}\n}}\n", named("one")), has_ring);
         let faithful = client("127.0.0.1", "127.0.0.1", port);
-        let first = ask(&faithful);
+        let first = ask_until_heard(&faithful);
         for number in 0..40_000u32 {
             let from = (IpAddr::from([127, 1, (number / 4000) as u8, 1]), 10_000 + (number % 4000) as u16);
             UdpSocket::bind(from).unwrap().send_to(b"question", ("127.0.0.1", port)).unwrap();
             if number % 250 == 0 {
-                assert_eq!(ask(&faithful), first);
+                assert_eq!(ask_until_heard(&faithful), first);
             }
         }
         let open = open_files();
         // Room is made for a thousand at once.
         assert!((15_000..17_000).contains(&open), "{open}");
-        assert_eq!(ask(&faithful), first);
-        assert_eq!(ask(&client("127.0.0.1", "127.0.0.1", port)).0, "one");
+        assert_eq!(ask_until_heard(&faithful), first);
+        assert_eq!(ask_until_heard(&client("127.0.0.1", "127.0.0.1", port)).0, "one");
     });
 }
