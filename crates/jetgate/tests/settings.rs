@@ -892,7 +892,11 @@ fn a_redirect_leaves_the_site_only_if_the_configuration_says_so() {
 #[test]
 fn headers_stay_when_an_application_leads_to_another_answer() {
     let inner = Origin::new(|head, _, stream| {
-        let own = if target(head) == "/own" { "Cache-Control: max-age=5\r\nSet-Cookie: inner=1\r\n" } else { "" };
+        let own = match target(head) {
+            "/own" => "Cache-Control: public, max-age=5\r\nSet-Cookie: inner=1\r\n",
+            "/next" => "Cache-Control: max-age=7\r\nX-Accel-Redirect: /inner/own\r\n",
+            _ => "",
+        };
         reply(stream, if target(head) == "/none" { 404 } else { 200 }, own, b"inside")
     });
     let outer = Origin::new(|head, _, stream| {
@@ -919,9 +923,11 @@ fn headers_stay_when_an_application_leads_to_another_answer() {
     for target in ["/to/inner/a", "/to/files/a.txt"] {
         assert_eq!(lines(target), [&["cache-control: no-store", "content-disposition: attachment"][..], &cookies].concat(), "{target}");
     }
-    // What the second one says itself counts, and a cookie of it comes beside the others.
-    let own = ["cache-control: max-age=5", "content-disposition: attachment", cookies[0], cookies[1], "set-cookie: inner=1"];
+    // What the second one says comes beside it, also a cookie. No cache may keep what the first has given to one visitor.
+    let own = ["cache-control: no-store", "cache-control: public, max-age=5", "content-disposition: attachment"];
+    let own = [&own[..], &cookies, &["set-cookie: inner=1"]].concat();
     assert_eq!(lines("/to/inner/own"), own);
+    assert_eq!(lines("/to/inner/next")[..2], own[..2]);
     // An error is no download.
     assert_eq!(lines("/to/inner/none"), cookies);
 }

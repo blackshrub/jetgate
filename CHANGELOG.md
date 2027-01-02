@@ -178,6 +178,10 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Files behind One-Line Sign-On:** if an application answered with `X-Accel-Redirect` and no `Cache-Control`, jetgate sent the file without
   `Cache-Control: private`. A CDN or another cache in front of jetgate could store it and give it to visitors who had not signed in. The
   [line](docs/access.md#one-line-sign-on) is now there, as it is for every other response behind this login.
+- **`X-Accel-Redirect` to another application:** if the first application said `Cache-Control: private` and the second one said `public`,
+  only the word of the second one reached the client. A CDN in front of jetgate could store the response to one user and give it to others.
+  A `private`, `no-store` or `no-cache` of the first application [now stays](docs/configuration.md#named-blocks-and-internal-paths), unless
+  the second one answers with an error.
 - **Sign-out of One-Line Sign-On:** a copy of a session cookie was accepted again after a restart of jetgate, and the other servers of a
   cluster never heard of the sign-out. A [sign-out](docs/access.md#signing-out) now outlives restarts and crashes, and applies to all
   servers of the cluster.
@@ -282,6 +286,19 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
 - **Cache and error pages:** with a `cache-key` of its own, or with a named block for the same application, a page behind a login could be
   delivered as the page for status 401, and so could a page that an application had released with `X-Accel-Redirect`. A purge with `PURGE`
   removes all responses of an address.
+- **Memory of the cache:** a page that a slow client was still receiving no longer counted once newer pages had taken its place. A hundred
+  clients that each requested another page of 30 MB and did not read it made a server with a cache of 256 MB use 2.9 GB. Such a page now
+  counts until its last client has received it. While there is no room, clients receive
+  [responses that are not stored](docs/cache.md#responses-that-are-not-stored).
+- **Copies of uploads:** with [`copy`](docs/copy.md) and `rules off`, each upload of up to 64 MB was held in memory until it was complete,
+  and no limit counted it. Ten clients that stopped shortly before the end of a 30 MB upload took 300 MB. Now the first application reads an
+  upload as it arrives. With [`buffer requests`](docs/applications.md#slow-clients), large uploads wait on disk until they are complete. All
+  copies of a worker together take at most 64 MB. The second application still receives only complete uploads.
+- **Responses that stay out of the cache:** `cache-leave-out` had no effect with a header of the response, such as `{answer.x-private}`, with
+  `{status}` and with a `map` over them, and neither had `proxy_no_cache` with `$sent_http_x_private` in files of nginx. `jetgate check` said
+  nothing about it. A page that such a line should keep out of the cache was stored, and other visitors could receive it. These lines now
+  [take effect](docs/cache.md#directive-reference), also when the application confirms a stored page with status 304. In
+  that case `{app.header.x-private}` had no effect either.
 - **Cache and upgrade:** the cache begins empty once after the upgrade, so that no page remains that version 1.0.0 has stored for others.
 - **Cache and logins that jetgate sends:** with `app-header Authorization "Bearer {cookie.token}"`, the page of one user was stored for
   everybody. It is now only stored if the application marks it as `public`, as if the user had sent the login.
@@ -353,6 +370,28 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   `GET //evil.example`, jetgate turned `http://10.0.0.5:3000//evil.example/` into `//evil.example/`, which is another host to a browser.
   Redirects of the configuration with a part of the request behind a slash, such as `return 302 /$1`, did the same. Now
   [only an address that the configuration itself begins with `//`](docs/applications.md#redirects-and-cookies) leads to another host.
+- **Logs, passwords and certificates in the folder of a site:** this concerns servers on which another user can change the folder of a log, of
+  a file with passwords or of a certificate, as on a server that several customers share. With a named pipe or a folder in place of the file,
+  that user could stop all sites: requests with a password waited without end, `jetgate reload` did not finish, and after a restart no site
+  answered. A file with more than a million short lines in place of the passwords took several hundred megabytes of memory. A symbolic link in
+  place of a folder above a log could have a server that runs as `root` create the log in a folder of `root`. Now a start goes on without such a
+  file and names it, and the other sites answer: for [logs](docs/running.md#if-a-log-cannot-be-opened),
+  [passwords](docs/access.md#names-and-passwords) and [certificates](docs/certificates.md#if-a-file-is-missing-or-damaged). A file with
+  passwords can have up to 4 MB and 50,000 lines. `jetgate reload` still refuses a certificate or a key that cannot be used.
+- **Files with passwords of Apache:** with a configuration of Apache, a missing file in `AuthUserFile` kept all sites from starting. Now nobody
+  gets in [where a section of the configuration requires this file](docs/switching.md#apache), and everything else is served.
+- **Permissions of the configuration:** `jetgate setup` takes the start page of the package out of `jetgate.conf` when you add a site without a
+  domain. Every user of the machine could open the new file for a moment, even if the one before was open to `root` only, and the file lost
+  its owner and its group. Now it keeps both, and no other user can open it in the meantime.
+- **Lists in files of HAProxy:** jetgate took a list such as `acl closed path_beg "${CLOSED[*]}"` for a single path. With `/admin /private`
+  in the variable, `http-request deny if closed` refused nobody, visitors could open both paths, and `jetgate check` did not report it. Now
+  [each path of the list counts](docs/switching.md#haproxy), as in HAProxy.
+- **Folders in `Include` of Apache:** with `Include conf.d/*`, jetgate read the files in this folder and left out those in its subfolders. If a
+  file there closed a path, for example with `Require all denied`, visitors could open it, and `jetgate check` did not report the file. Now
+  [all subfolders are read](docs/switching.md#apache), as in Apache, also with `Include conf.d`.
+- **Switches in capital letters in files of nginx:** nginx reads `ON` like `on`, jetgate did not. With `proxy_ssl_verify ON` it accepted any
+  certificate of the application, so somebody on the way there could read and change the traffic. With `modsecurity ON` the firewall only
+  watched and did not refuse attacks. Now [`ON` and `OFF` count as in nginx](docs/switching.md#directives-of-nginx).
 - **`<Directory>` in files of Apache:** jetgate left out a section with `*`, `?` or `[...]` below the folder of the site, such as
   `<Directory "/var/www/*/private">`, and one whose path contains `//`, `/./` or `/../`. Visitors could open what the section closes, and
   `jetgate check` only showed a note. These sections now [count as in Apache](docs/switching.md#apache), also for `AllowOverride`. A section

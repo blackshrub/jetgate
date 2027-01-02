@@ -1616,7 +1616,8 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
         if !plan.known.copies.is_empty() && !is_grpc {
             let copies = mem::take(&mut plan.known.copies);
             plan.known.is_copied = true;
-            let most = if let Next::Forward(app) = next { plan.hold_for(app).1 } else { MOST_HELD };
+            // What is larger is copied while the first application receives it, and only there it counts for the limit of all copies.
+            let most = if let Next::Forward(app) = next { plan.hold_for(app).1.min(1 << 20) } else { MOST_HELD };
             if let Some(instead) = Reused::beside(|| beside::copy(client, plan, copies, most)).await? {
                 next = instead;
             }
@@ -1890,11 +1891,11 @@ pub(crate) fn site_lines(known: &Known, good: bool, is_own: bool, sending: bool,
     if let Some(led_with) = known.led_with.as_ref().filter(|_| good) {
         let dropped = if is_own { &ready.dropped_for_own } else { &ready.dropped };
         for name in WITH_A_FILE {
-            if http::values(head, name).next().is_none() {
-                // A line for all files does not open one that the application has given to a single visitor.
-                let stays = |value: &&[u8]| !dropped.takes(name, value, true) || name == b"cache-control" && is_for_one(value);
-                http::values(led_with, name).filter(stays).for_each(|value| write_field(name, value, head));
-            }
+            let is_free = http::values(head, name).next().is_none();
+            // Neither a line for all files nor the other application opens what this one has given to a single visitor.
+            let is_kept = |value: &[u8]| name == b"cache-control" && is_for_one(value);
+            let stays = |value: &&[u8]| is_kept(value) || is_free && !dropped.takes(name, value, true);
+            http::values(led_with, name).filter(stays).for_each(|value| write_field(name, value, head));
         }
     }
     if is_own {
@@ -2668,6 +2669,11 @@ fn go_on_with<'s>(
         }
         plan.known.extra.clear();
         let mut lines = Vec::new();
+        // Where one leads to the next, what the first has given to a single visitor stays so.
+        let before = plan.known.led_with.take().unwrap_or_default();
+        http::values(&before, b"cache-control")
+            .filter(|how| is_for_one(how))
+            .for_each(|how| write_field(b"cache-control", how, &mut lines));
         for (name, value) in r.headers.iter() {
             if name.eq_ignore_ascii_case(b"set-cookie") {
                 write_field(name, value, &mut plan.known.cookies);

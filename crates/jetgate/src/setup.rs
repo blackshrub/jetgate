@@ -851,13 +851,15 @@ impl Live {
         });
         let depots = places.collect();
         let machine = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_owned();
-        let mut ports = Ports::new(&config, base, place)?;
+        // Another server still has the certificates when this one takes over from it.
+        let is_strict = is_check || before.is_none() && crate::handover::takes_over();
+        let mut ports = Ports::new(&config, base, place, before.map(|before| &before.ports), is_strict)?;
         let atlas = Atlas::new(&config, base, before.map(|before| &before.atlas))?;
         ports.read.extend(atlas.read());
         let lookup = before.map(|before| before.lookup.clone()).unwrap_or_default();
         let found = lookup.add(&config);
         // The last step, because it cannot be taken back.
-        let logs_before = before.map_or(&[][..], |before| &before.logs);
+        let logs_before = before.map(|before| &before.logs[..]);
         let mut logs = Vec::new();
         for log in &config.logs {
             let path = base.join(&log.path);
@@ -877,16 +879,19 @@ impl Live {
             }
             stream_logs.push(own);
         }
-        let mut open = |path, mode| records::place(path, mode, &mut logs, logs_before);
-        let rule_logs: Result<_, _> = config.rule_logs.iter().map(|path| open(base.join(path), records::MODE)).collect();
+        let rule_logs = config.rule_logs.iter().map(|path| records::place(base.join(path), records::MODE, &mut logs, logs_before));
+        let rule_logs: Result<_, _> = rule_logs.collect();
         let rule_logs = rule_logs?;
         let (mut rule_notes, mut noted) = (Vec::new(), HashSet::new());
         let records = firewalls.iter().enumerate().map(|(number, judge)| {
             let program = &judge.firewall.program;
-            let (target, trouble) = Target::named(program, base, |path, mode| match is_check {
+            let (mut target, mut trouble) = Target::named(program, base, |path, mode| match is_check {
                 true => log::can_write(&path).map(|()| None).map_err(|e| log::trouble(&path, &e)),
-                false => open(path, mode).map(Some),
+                false => records::place(path, mode, &mut logs, logs_before).map(Some),
             });
+            if let Some(closed) = target.log.map(|log| &logs[log]).filter(|log| log.is_closed()) {
+                (target.log, trouble) = (None, closed.note.clone());
+            }
             // Those behind them are the same sets with the rules before.
             for note in
                 program.notes.iter().chain(&trouble).chain(kept.get(number).into_iter().flatten()).filter(|_| number < config.rules.len())
@@ -902,6 +907,9 @@ impl Live {
             target
         });
         let records = records.collect();
+        // Several formats may share a file, and the rules have named theirs.
+        let closed = logs.iter().filter_map(|log| log.note.clone()).filter(|note| noted.insert(note.clone()));
+        rule_notes.extend(closed.map(|note| (At::default(), note)));
         if !is_check {
             // A check refuses them. A server starts all the same: its other sites need no token, and the file is read again for each order.
             let closed = crate::certificates::complain(&config, base).into_iter();
@@ -1262,7 +1270,8 @@ impl Setup {
             // The files were read before this configuration was taken.
             (how, shown) => {
                 let known = self.live.ports.clients.get(shown).and_then(|known| known.get(how)?.clone());
-                known.unwrap_or_else(tls::Client::known)
+                // Without the files, nobody knows whom to trust.
+                known.unwrap_or_else(tls::Client::nobody)
             }
         }
     }

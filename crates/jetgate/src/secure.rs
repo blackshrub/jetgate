@@ -54,6 +54,10 @@ pub struct Ports {
     pub read: Vec<(PathBuf, Option<Stamp>)>,
     /// The lists of revoked certificates in these files.
     pub lists: Vec<List>,
+    /// The files that this server goes on without, those that only work together in one place.
+    missing: RwLock<HashSet<Vec<PathBuf>>>,
+    /// The sites that let nobody in, because the files that say who may come are no good.
+    closed: HashSet<usize>,
 }
 
 /// Lists of revoked certificates in a file, by the one that ends first.
@@ -105,17 +109,32 @@ pub struct Secure {
 }
 
 impl Ports {
-    /// Reads all certificates. The problems come with the lines that name the files.
-    pub fn new(config: &Config, base: &Path, place: &dyn Fn(At) -> String) -> Result<Self, String> {
-        let mut reader =
-            Reader { base, files: HashMap::new(), read: Vec::new(), lists: Vec::new(), problems: String::new(), notes: Vec::new() };
+    /// Reads all certificates. The problems come with the lines that name the files. Files that are no good stop a running server from
+    /// taking this over, and a strict start. Any other start goes on without them, as long as a site is left, and so does the server
+    /// that has started like that: `before` is what it has until now.
+    pub fn new(config: &Config, base: &Path, place: &dyn Fn(At) -> String, before: Option<&Self>, is_strict: bool) -> Result<Self, String> {
+        let known = before.map(|before| before.missing.read().unwrap_or_else(PoisonError::into_inner).clone());
+        let mut reader = Reader {
+            base,
+            files: HashMap::new(),
+            read: Vec::new(),
+            lists: Vec::new(),
+            problems: String::new(),
+            notes: Vec::new(),
+            known,
+            is_strict,
+            missing: HashSet::new(),
+            lacking: Vec::new(),
+        };
+        let mut closed = HashSet::new();
         let mut found: HashMap<usize, Site> = HashMap::new();
         let mut kinds: Vec<Arc<Rules>> = Vec::new();
         let mut rules = HashMap::new();
         for number in config.listeners.iter().flat_map(|listener| ending_at(config, listener)) {
             let Some(tls) = config.tls(number) else { continue };
             found.entry(number).or_insert_with(|| {
-                let mut site = reader.site(tls, place);
+                let (mut site, is_closed) = reader.site(tls, place);
+                closed.extend(is_closed.then_some(number));
                 // What is sent on has a protocol of its own, which jetgate does not know.
                 if number >= config.sites.len() {
                     site.rules.protocols.clear();
@@ -143,12 +162,13 @@ impl Ports {
                 model::Checked::ByFile(roots, lists) => {
                     let read = reader.authorities(roots, lists.as_ref(), &|| place(area.at));
                     let client = read.and_then(|(roots, lists)| tls::Client::trusting(roots, lists));
-                    client.map_err(|problem| reader.say(place(area.at), &problem)).ok()
+                    let files = [Some(roots), lists.as_ref()];
+                    client.map_err(|problem| reader.lack(files, &|| place(area.at), &problem, NO_CONNECTION)).ok()
                 }
             };
             if let Some(pair) = shown {
                 [Some(&pair.chain), Some(&pair.key), pair.password.as_ref()].into_iter().flatten().for_each(|path| _ = reader.path(path));
-                let own = reader.certificate(pair, &|| place(area.at));
+                let own = reader.certificate(pair, &|| place(area.at), NO_CONNECTION);
                 client = client.zip(own).map(|(client, own)| client.showing(&own));
             }
             clients.entry(shown.clone()).or_default().insert(how.clone(), client);
@@ -209,13 +229,24 @@ impl Ports {
         }
         let is_waiting =
             |tls: &model::Tls| matches!(tls.certificate, model::Certificate::Automatic { .. } | model::Certificate::Local { .. });
-        let all = (0..config.sites.len() + config.streams.len()).map(|number| config.tls(number));
-        let lacks = all.map(|tls| RwLock::new((!tls.is_some_and(is_waiting)).then(Vec::new))).collect();
+        let all = (0..config.sites.len() + config.streams.len()).map(|number| (number, config.tls(number)));
+        // Visitors of a closed site hear that with https:// too, and do not get it without.
+        let lacks = all.map(|(number, tls)| RwLock::new((closed.contains(&number) || !tls.is_some_and(is_waiting)).then(Vec::new)));
+        let lacks = lacks.collect();
+        // Somebody who starts a server for these sites alone should not look for the reason later.
+        let is_shut = |(number, site): (&usize, &Site)| {
+            closed.contains(number) || site.certificates.is_empty() && !config.tls(*number).is_some_and(is_waiting)
+        };
+        if before.is_none() && found.len() == config.sites.len() + config.streams.len() && found.iter().all(is_shut) {
+            reader.problems.extend(reader.lacking.iter().map(|(problem, _)| format!("{problem}\n")));
+        }
         if !reader.problems.is_empty() {
             return Err(reader.problems);
         }
-        let Reader { read, lists, notes, .. } = reader;
-        Ok(Self { clients, ports, rules, lacks, answers, troubles: Troubles::default(), notes, read, lists })
+        let Reader { read, lists, mut notes, missing, lacking, .. } = reader;
+        notes.extend(lacking.into_iter().map(|(problem, then)| format!("{problem} {then}")));
+        let (troubles, missing) = (Troubles::default(), RwLock::new(missing));
+        Ok(Self { clients, ports, rules, lacks, answers, troubles, notes, read, lists, missing, closed })
     }
 
     /// What a listener needs, if it speaks TLS.
@@ -225,6 +256,9 @@ impl Ports {
 
     /// New visitors of a site get these certificates from now on, however they come. They lack these names.
     pub fn renew(&self, site: usize, certificates: &[Certificate], lacks: Vec<String>) {
+        if self.closed.contains(&site) {
+            return;
+        }
         for port in self.ports.iter().flatten() {
             if let Some(place) = port.sites.iter().position(|&own| own == site) {
                 port.tls.renew(place, certificates.to_vec());
@@ -235,6 +269,21 @@ impl Ports {
 
     fn serving(&self, site: usize) -> Option<(&Tls, usize)> {
         self.ports.iter().flatten().find_map(|port| Some((&port.tls, port.sites.iter().position(|&own| own == site)?)))
+    }
+
+    /// Whether somebody looks after the certificates of this site in its files. Nobody does without a port for TLS, or for a closed site.
+    pub fn is_open(&self, site: usize) -> bool {
+        !self.closed.contains(&site) && self.serving(site).is_some()
+    }
+
+    /// These files are good now.
+    pub fn found(&self, pair: &model::Pair) {
+        self.missing.write().unwrap_or_else(PoisonError::into_inner).remove(&together(pair));
+    }
+
+    /// Whether the server goes on without this file.
+    pub fn lacks_file(&self, path: &Path) -> bool {
+        self.missing.read().unwrap_or_else(PoisonError::into_inner).iter().flatten().any(|missing| missing == path)
     }
 
     /// Whether visitors already receive these complete chains.
@@ -262,7 +311,8 @@ impl Ports {
 
     /// Whether somebody who was let in may also ask for this site. Its rules could be stricter, or could have become so.
     pub fn fits(&self, secure: &Secure, site: usize) -> bool {
-        self.rules.get(&site).is_some_and(|rules| Arc::ptr_eq(rules, &secure.rules) || **rules == *secure.rules)
+        !self.closed.contains(&site)
+            && self.rules.get(&site).is_some_and(|rules| Arc::ptr_eq(rules, &secure.rules) || **rules == *secure.rules)
     }
 }
 
@@ -298,6 +348,15 @@ fn finder(listener: Listener, websites: usize, places: HashMap<usize, usize>) ->
     }
 }
 
+/// What follows from files that are no good, for the certificate of a site, for all of a site, and for an application.
+const NOT_SHOWN: &str = "Until that is right, visitors do not get this certificate, and a site without another one lets nobody in.";
+const NOBODY_COMES: &str = "Until that is right, nobody gets in here.";
+const NO_CONNECTION: &str = "Until that is right, there is no connection to this application.";
+
+fn together(pair: &model::Pair) -> Vec<PathBuf> {
+    [Some(&pair.chain), Some(&pair.key), pair.password.as_ref()].into_iter().flatten().cloned().collect()
+}
+
 /// Reads files. Each is read once, however many sites use it.
 struct Reader<'a> {
     base: &'a Path,
@@ -306,6 +365,12 @@ struct Reader<'a> {
     lists: Vec<List>,
     problems: String,
     notes: Vec<String>,
+    /// What a running server goes on without until now.
+    known: Option<HashSet<Vec<PathBuf>>>,
+    is_strict: bool,
+    missing: HashSet<Vec<PathBuf>>,
+    /// Why, and what follows from that.
+    lacking: Vec<(String, &'static str)>,
 }
 
 type Authorities = (Vec<CertificateDer<'static>>, Vec<CertificateRevocationListDer<'static>>);
@@ -313,6 +378,22 @@ type Authorities = (Vec<CertificateDer<'static>>, Vec<CertificateRevocationListD
 impl<'a> Reader<'a> {
     fn say(&mut self, place: String, problem: &tls::Problem) {
         let _ = writeln!(self.problems, "{place}: {problem}");
+    }
+
+    /// Says that files are no good, and whether that is the end or something is missing from now on. `then` is what follows from that.
+    fn lack<'f>(
+        &mut self,
+        files: impl IntoIterator<Item = Option<&'f PathBuf>>,
+        place: &dyn Fn() -> String,
+        problem: &tls::Problem,
+        then: &'static str,
+    ) {
+        let files: Vec<_> = files.into_iter().flatten().map(|path| self.base.join(path)).collect();
+        if self.is_strict || self.known.as_ref().is_some_and(|known| !known.contains(&files)) {
+            return self.say(place(), problem);
+        }
+        self.lacking.push((format!("{}: {problem}", place()), then));
+        self.missing.insert(files);
     }
 
     /// The path of a file that is read next. When it is another one later, somebody notices.
@@ -337,13 +418,14 @@ impl<'a> Reader<'a> {
         Ok((roots, lists))
     }
 
-    fn certificate(&mut self, pair: &'a model::Pair, place: &dyn Fn() -> String) -> Option<Certificate> {
+    fn certificate(&mut self, pair: &'a model::Pair, place: &dyn Fn() -> String, then: &'static str) -> Option<Certificate> {
         if let Some(known) = self.files.get(pair) {
             return known.clone();
         }
         let files = pair.below(self.base);
         let read = Certificate::from_files(&files.chain, &files.key, files.password.as_deref());
-        let read = read.map_err(|problem| self.say(place(), &problem)).ok();
+        let read =
+            read.map_err(|problem| self.lack([Some(&pair.chain), Some(&pair.key), pair.password.as_ref()], place, &problem, then)).ok();
         if let Some(warning) = read.as_ref().and_then(|read| read.warning(SystemTime::now())) {
             self.notes.push(format!("{}: {warning}", place()));
         }
@@ -351,31 +433,40 @@ impl<'a> Reader<'a> {
         read
     }
 
-    fn site(&mut self, tls: &'a model::Tls, place: &dyn Fn(At) -> String) -> Site {
+    /// What a site needs, and whether it stays closed, because nobody can say who may come.
+    fn site(&mut self, tls: &'a model::Tls, place: &dyn Fn(At) -> String) -> (Site, bool) {
         let mut certificates = Vec::new();
         if let model::Certificate::Files(files) = &tls.certificate {
             for pair in files {
-                certificates.extend(self.certificate(pair, &|| place(tls.at)));
+                certificates.extend(self.certificate(pair, &|| place(tls.at), NOT_SHOWN));
             }
         }
-        let mut revoked = Vec::new();
+        let (mut revoked, mut is_closed) = (Vec::new(), false);
         let clients = match &tls.clients {
             None => Clients::NotAsked,
-            Some((path, is_needed)) => match self.authorities(path, tls.revoked.as_ref(), &|| place(tls.at)) {
-                Ok((roots, lists)) => {
-                    revoked = lists;
-                    if *is_needed { Clients::Required(roots) } else { Clients::Optional(roots) }
-                }
-                Err(problem) => {
-                    self.say(place(tls.at), &problem);
-                    Clients::NotAsked
-                }
-            },
+            Some((path, is_needed)) => {
+                let read = self.authorities(path, tls.revoked.as_ref(), &|| place(tls.at)).and_then(|(roots, lists)| {
+                    let clients = if *is_needed { Clients::Required(roots) } else { Clients::Optional(roots) };
+                    clients.check(&lists).map(|()| (clients, lists))
+                });
+                read.map_or_else(
+                    |problem| {
+                        self.lack([Some(path), tls.revoked.as_ref()], &|| place(tls.at), &problem, NOBODY_COMES);
+                        (certificates, is_closed) = (Vec::new(), true);
+                        Clients::NotAsked
+                    },
+                    |(clients, lists)| {
+                        revoked = lists;
+                        clients
+                    },
+                )
+            }
         };
         let version = |version| if version == model::Version::V12 { Version::Tls12 } else { Version::Tls13 };
         let (oldest, newest, ciphers) = (version(tls.oldest), version(tls.newest), tls.ciphers.clone());
         let protocols = ["h3", "h2", "http/1.1"].into_iter().filter(|&protocol| tls.http3 || protocol != "h3").map(str::to_owned).collect();
-        Site { certificates, rules: Rules { oldest, newest, ciphers, quantum_safe: tls.quantum_safe, clients, revoked, protocols } }
+        let rules = Rules { oldest, newest, ciphers, quantum_safe: tls.quantum_safe, clients, revoked, protocols };
+        (Site { certificates, rules }, is_closed)
     }
 }
 

@@ -178,10 +178,6 @@ pub fn parse(sources: &Sources, file: u32) -> Result<Vec<Line>, Problem> {
             return Err(Problem::new(at, "this line belongs to no part of the file", Fix::Do(what.to_owned())));
         };
         if let ("global", [word, name, value]) = (part.name(), &line.words[..]) {
-            if matches!(&*word.text, "setenv" | "presetenv") && value.text.is_empty() {
-                let text = format!("{} needs a value for {}", word.text, name.text);
-                return Err(Problem::new(value.at, text, Fix::Do(format!("Give {} a nonempty value or remove this line.", name.text))));
-            }
             let has_value = values.contains_key(&name.text) || env::var_os(&name.text).is_some();
             if word.text == "setenv" || word.text == "presetenv" && !has_value {
                 values.insert(name.text.clone(), value.text.clone());

@@ -17,10 +17,10 @@ use config::{
 use std::{
     collections::BTreeSet,
     env,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write as _},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -635,7 +635,13 @@ fn visited(site: &One, server: &str) -> Vec<String> {
 
 /// The end of a log.
 fn tail(path: &Path) -> Option<String> {
-    let mut file = File::open(path).ok()?;
+    // The folder can belong to the owner of a site, whose link would show the addresses of another one.
+    let is_foreign = |part: &Path| part.symlink_metadata().is_ok_and(|about| about.is_symlink() && about.uid() != 0);
+    if path.ancestors().any(is_foreign) {
+        return None;
+    }
+    // A pipe with a name in the place of a log would hold this up.
+    let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
@@ -664,6 +670,7 @@ fn most<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{lchown, symlink};
 
     fn page(status: u16, headers: &[(&str, &str)], body: &str) -> Page {
         let headers = headers.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
@@ -731,6 +738,27 @@ mod tests {
         }
         let body = br##"<link href="/s.css?v=1"><a href='https://shop.test/a#top'>a</a><a href="//other.test/x"><a href="b/c"><a href="mailto:a@b"><a href="/logout"><a href="/s.css?v=1">"##;
         assert_eq!(links(body, "shop.test"), ["/s.css?v=1", "/a", "/b/c"]);
+    }
+
+    /// The owner of a site can put something else in the place of its log.
+    #[test]
+    fn only_a_log_of_the_site_itself_is_read() {
+        let folder = env::temp_dir().join(format!("jetgate-try-logs-{}", std::process::id()));
+        fs::create_dir_all(folder.join("other")).unwrap();
+        fs::write(folder.join("other/access.log"), "a line").unwrap();
+        symlink("other", folder.join("link")).unwrap();
+        symlink("other/access.log", folder.join("linked.log")).unwrap();
+        let pipe = std::ffi::CString::new(folder.join("pipe.log").to_str().unwrap()).unwrap();
+        // SAFETY: the path is a string with an end.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let read = ["other/access.log", "pipe.log", "link/access.log", "linked.log"].map(|name| tail(&folder.join(name)).is_some());
+        let own = fs::metadata(&folder).unwrap().uid();
+        // Only root can give a link away.
+        let given = ["link", "linked.log"].map(|name| lchown(folder.join(name), Some(65534), None).is_ok());
+        let foreign = ["link/access.log", "linked.log"].map(|name| tail(&folder.join(name)).is_some());
+        fs::remove_dir_all(folder).unwrap();
+        assert_eq!(read, [true, false, own == 0, own == 0]);
+        assert!(given != [true; 2] || foreign == [false; 2], "{foreign:?}");
     }
 
     #[test]

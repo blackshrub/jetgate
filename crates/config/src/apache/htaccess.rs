@@ -373,6 +373,7 @@ impl Reader<'_> {
             Some(file) => file as u32,
             None => self.sources.read(&path).map_err(|why| crate::load::cannot_read(At::default(), &path, why))?,
         };
+        self.sources.access.insert(file);
         let sifted = allowed.sift(parse(self.sources, file)?);
         let mut lines = Vec::new();
         self.take(sifted, 0, &mut lines)?;

@@ -3,7 +3,7 @@
 use crate::{glob, secret};
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt::{self, Write},
     fs, iter,
     path::{Path, PathBuf},
@@ -101,6 +101,10 @@ pub struct Sources {
     left_out: RefCell<Vec<Problem>>,
     /// Where files were looked for. One that comes there later is read the next time.
     sought: RefCell<BTreeSet<PathBuf>>,
+    /// The files `.htaccess` among these files.
+    pub(crate) access: HashSet<u32>,
+    /// What nobody gets because a file about it cannot be used.
+    closed: RefCell<Vec<String>>,
 }
 
 /// Something that is wrong, or only worth knowing.
@@ -198,6 +202,20 @@ impl Sources {
 
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
         self.files.iter().map(|(path, _)| &**path)
+    }
+
+    /// Says what nobody gets, and why. A start tells it, because nobody has asked for a check then.
+    pub(crate) fn close(&self, at: At, text: &str) {
+        let text = format!("{}: {}", self.place(at), self.hide(at, text));
+        let mut closed = self.closed.borrow_mut();
+        if !closed.contains(&text) {
+            closed.push(text);
+        }
+    }
+
+    /// What is closed, so that the other sites can answer.
+    pub fn closed(&self) -> Vec<String> {
+        self.closed.borrow().iter().map(|text| format!("{text}. Then run: jetgate reload")).collect()
     }
 
     /// Somebody does without this line of another server.

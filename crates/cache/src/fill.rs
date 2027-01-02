@@ -37,7 +37,7 @@ pub struct Draft {
     pieces: Vec<Arc<[u8]>>,
     // Used only if unusually small pieces exhaust the space for their bookkeeping.
     pending: Vec<u8>,
-    body: Room,
+    body: Arc<Room>,
     length: u64,
     /// What the application said.
     expected: Option<u64>,
@@ -131,6 +131,11 @@ impl Fill {
         kept
     }
 
+    /// For the visitor who gets the pieces while they come in. The limit counts them until this is gone.
+    pub fn room(&self) -> Option<Arc<Room>> {
+        Some(self.job.as_ref()?.draft.as_ref()?.body.clone())
+    }
+
     /// The answer is complete. None: it is not in the store, for example because it was shorter than announced.
     pub fn commit(mut self, now: u64) -> Option<Arc<Stored>> {
         let job = self.job.as_mut()?;
@@ -139,7 +144,7 @@ impl Fill {
         if draft.expected.is_some_and(|length| length != draft.length) {
             return None;
         }
-        let Draft { mut front, form, room, pieces, mut body, length, growing, .. } = job.draft.take()?;
+        let Draft { mut front, form, room, pieces, body, length, growing, .. } = job.draft.take()?;
         body.shrink(length + PIECE * pieces.len() as u64);
         front.finish(length);
         let job = self.job.take()?;
@@ -254,8 +259,8 @@ impl Job {
         if bytes.checked_add(all)? > store.page_limit() {
             return None;
         }
-        let (room, body) = (store.make_room(bytes, now)?, store.make_room(all, now)?);
-        let growing = expected.map(|length| Growing::new(front.clone(), form.clone(), length));
+        let (room, body) = (store.make_room(bytes, now)?, Arc::new(store.make_room(all, now)?));
+        let growing = expected.map(|length| Growing::new(front.clone(), form.clone(), length, body.clone()));
         Some(Draft { front, form, room, pieces: Vec::new(), pending: Vec::new(), body, length: 0, expected, growing })
     }
 

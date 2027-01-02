@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// What a page costs besides its own bytes: the tables that lead to it, and what the allocator adds to each part.
-pub const PAGE: u64 = 640;
+pub const PAGE: u64 = 688;
 /// The same for a piece of a body.
 pub const PIECE: u64 = 64;
 
@@ -19,7 +19,7 @@ pub struct Budget {
 #[derive(Debug)]
 pub struct Room {
     budget: Arc<Budget>,
-    bytes: u64,
+    bytes: AtomicU64,
 }
 
 impl Budget {
@@ -49,30 +49,28 @@ impl Budget {
         let limit = self.limit();
         let more = |used: u64| used.checked_add(bytes).filter(|sum| *sum <= limit);
         self.used.fetch_update(Relaxed, Relaxed, more).ok()?;
-        Some(Room { budget: self.clone(), bytes })
+        Some(Room { budget: self.clone(), bytes: AtomicU64::new(bytes) })
     }
 }
 
 impl Room {
     pub fn bytes(&self) -> u64 {
-        self.bytes
+        self.bytes.load(Relaxed)
     }
 
-    pub fn join(&mut self, mut other: Room) {
-        self.bytes += std::mem::take(&mut other.bytes);
+    pub fn join(&self, mut other: Room) {
+        self.bytes.fetch_add(std::mem::take(other.bytes.get_mut()), Relaxed);
     }
 
     /// Gives back all but this much.
-    pub fn shrink(&mut self, bytes: u64) {
-        if bytes < self.bytes {
-            self.budget.used.fetch_sub(self.bytes - bytes, Relaxed);
-            self.bytes = bytes;
-        }
+    pub fn shrink(&self, bytes: u64) {
+        let before = self.bytes.fetch_min(bytes, Relaxed);
+        self.budget.used.fetch_sub(before.saturating_sub(bytes), Relaxed);
     }
 }
 
 impl Drop for Room {
     fn drop(&mut self) {
-        self.budget.used.fetch_sub(self.bytes, Relaxed);
+        self.budget.used.fetch_sub(self.bytes(), Relaxed);
     }
 }

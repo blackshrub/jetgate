@@ -332,6 +332,20 @@ contains, the current certificate stays in use. The log and `jetgate certificate
 The same applies to a new certificate that is not valid yet. If you have removed a name on purpose, `jetgate reload` accepts the file as it
 is.
 
+### If a file is missing or damaged
+
+One site does not prevent the others from starting. This applies to the files in `certificate`, `client-certificates`, `app-certificate` and
+`app-client-certificate`. Each of them must be a regular file of at most 4 MB. A list of revoked certificates can have up to 256 MB.
+
+- **At the start:** jetgate starts without this file, names it and states the reason. A site without a certificate then accepts no connection
+  over HTTPS, and neither does a site whose file for `client-certificates` cannot be read. An application whose certificate cannot be
+  checked is not contacted, and its clients receive status 502. If every site is affected, jetgate does not start.
+- **After the repair:** the site opens within one minute, without a reload.
+- **With `jetgate reload` and `jetgate restart`:** the command reports the mistake, and the running server continues with the certificate
+  that it has. Nothing of the change is taken over then, also not for other sites.
+
+`jetgate check` reports such a file as an error.
+
 ## Client certificates
 
 You can restrict access to employees by issuing client certificates and requiring one for each connection. If someone loses a device,

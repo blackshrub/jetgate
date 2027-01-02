@@ -241,7 +241,7 @@ impl Arrived {
         // Without room for it, only this visitor gets it.
         let (room, body_room) = (store.make_room(head, now), store.make_room(body, now));
         let is_kept = room.is_some() && body_room.is_some();
-        let body = Body { pieces, length, room: body_room.filter(|_| is_kept), forms: OnceLock::new() };
+        let body = Body { pieces, length, room: body_room.filter(|_| is_kept).map(Arc::new), forms: OnceLock::new() };
         Some((Stored::new(front, Arc::new(body), room.filter(|_| is_kept), now), form))
     }
 }
@@ -281,7 +281,7 @@ impl Store {
         let head = PAGE + front.bytes() + (key.len() + form.text.len()) as u64;
         let body = length + PIECE * pieces.len() as u64;
         let (Some(room), Some(body_room)) = (inner.budget.take(head), inner.budget.take(body)) else { return false };
-        let body = Body { pieces, length, room: Some(body_room), forms: OnceLock::new() };
+        let body = Body { pieces, length, room: Some(Arc::new(body_room)), forms: OnceLock::new() };
         let stored = Stored::new(front, Arc::new(body), Some(room), used.min(now));
         for (which, bytes) in forms {
             if let Some(room) = inner.budget.take(bytes.len() as u64 + crate::FORMS) {

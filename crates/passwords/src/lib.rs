@@ -14,6 +14,8 @@ use std::{
 
 /// The usual crypt libraries take no longer passwords either. The work for some hashes grows with the square of the length.
 const LONGEST: usize = 511;
+/// So many bytes of a name are in the message about a line.
+const LONGEST_NAME: usize = 100;
 
 /// A salt with fewer letters could be guessed.
 const SECRET: usize = 8;
@@ -68,7 +70,9 @@ impl Passwords {
                 // The first line with a name counts.
                 (Ok(_), Entry::Occupied(_)) => {}
                 (Err(why), _) => {
-                    mistakes.push(Mistake { line: number + 1, name: String::from_utf8_lossy(name).into_owned(), why });
+                    // It goes into the log, and a line without a ":" can be as long as the file.
+                    let name = String::from_utf8_lossy(&name[..name.len().min(LONGEST_NAME)]).into_owned();
+                    mistakes.push(Mistake { line: number + 1, name, why });
                 }
             }
         }

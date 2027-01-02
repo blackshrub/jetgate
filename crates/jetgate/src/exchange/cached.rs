@@ -15,7 +15,7 @@ use crate::{
     smaller::{LONGEST, Smaller, Whole, form_of_page, smallest},
 };
 use aws_lc_rs::digest::{SHA256, digest};
-use cache::{Ask, Coming, Fill, Found, Head as Lead, KINDS, Look, More, Settings, Stale, Store, Stored, Told, Which};
+use cache::{Ask, Coming, Fill, Found, Head as Lead, KINDS, Look, More, Room, Settings, Stale, Store, Stored, Told, Which};
 use compress::{Coding, Codings, Then};
 use config::{
     model::{App, To},
@@ -38,6 +38,18 @@ const VAIN: u32 = 2;
 
 /// A piece of a page. The page counts as used until all of it has left.
 struct Piece(Arc<Stored>, usize, Own);
+
+/// A piece of a page that is still coming in. A slow visitor can hold all of them, and they count until then.
+struct Counted {
+    bytes: Arc<[u8]>,
+    _room: Arc<Room>,
+}
+
+impl Shared for Counted {
+    fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
 
 impl Shared for Piece {
     fn bytes(&self) -> &[u8] {
@@ -708,7 +720,11 @@ pub fn piece(fill: &mut Option<Fill>, bytes: &[u8]) -> Option<Part> {
         *fill = None;
         return None;
     }
-    Some(Part::shared(Rc::new(piece), 0, bytes.len()))
+    let shared: Rc<dyn Shared> = match page.room() {
+        Some(room) => Rc::new(Counted { bytes: piece, _room: room }),
+        None => Rc::new(piece),
+    };
+    Some(Part::shared(shared, 0, bytes.len()))
 }
 
 /// Fetches a page again while visitors still get the old one, or one part of it.

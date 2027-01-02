@@ -4852,11 +4852,14 @@ mod tests {
             "autoindex on",
             "ssi on",
             "gzip off",
+            "gzip_static always",
             "brotli_static always",
             "mirror_request_body on; mirror /part",
             "proxy_request_buffering off; proxy_pass http://127.0.0.1:8888",
             "proxy_buffering off; proxy_pass http://127.0.0.1:8888",
             "proxy_cache_lock on; proxy_pass http://127.0.0.1:8888",
+            "proxy_ssl_verify on; proxy_ssl_trusted_certificate /etc/shop.pem; proxy_pass https://127.0.0.1:8888",
+            "modsecurity on; modsecurity_rules_file /etc/shop-rules.conf",
         ] {
             let text = format!("server {{ root /srv; location / {{ {line}; }} }}");
             let mixed = text.replace(" on;", " ON;").replace(" off;", " OfF;").replace(" always;", " ALWAYS;");
@@ -4870,6 +4873,10 @@ mod tests {
         behind::nginx_flags(&mut lines);
         assert_eq!(lines[1].block.as_ref().unwrap()[0].words[1].text, "ON");
         assert_eq!(say("daemon on; http {}"), say("daemon ON; http {}"));
+        let rules = "http { modsecurity on; server { listen 80; root /srv; } }";
+        assert_eq!(say(rules), say(&rules.replace(" on;", " ON;")));
+        let stream = "stream { server { listen 9000; proxy_pass 10.0.0.5:9000; proxy_ssl on; proxy_ssl_verify on; } }";
+        assert_eq!(say(stream), say(&stream.replace(" on;", " ON;")));
     }
 
     #[test]
@@ -5127,6 +5134,8 @@ server {
         assert_eq!(says("", "modsecurity off;"), "rules watch, rules off");
         assert_eq!(says("modsecurity on;", "modsecurity off;"), "rules on, rules off");
         assert_eq!(says("modsecurity on;", ""), "rules on");
+        assert_eq!(says("modsecurity ON;", ""), "rules on");
+        assert_eq!(says("modsecurity On;", "modsecurity OFF;"), "rules on, rules off");
         assert_eq!(says("", "modsecurity on;"), "rules watch, rules on");
         // Files alone switch nothing on or off.
         assert_eq!(says("modsecurity_rules_file /etc/own.conf;", ""), "rules watch");

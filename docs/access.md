@@ -254,6 +254,8 @@ htpasswd -B /etc/jetgate/users bob
   The same applies to a hash whose check would take more than ten seconds: bcrypt with a cost above 17, and `$6$` or `$5$` with more than
   10,000,000 rounds. `jetgate check` warns of bcrypt with a cost below 8. A password may have up to 511 bytes.
 - **Changes:** a new, changed or removed password takes effect within a second, without a reload.
+- **File:** it must be a regular file with at most 4 MB and 50,000 lines. A named pipe or a device is not read. With more names, ask the
+  application for the login with [`ask`](#authentication-by-your-own-application).
 - **Responses:** a missing or wrong password is answered with status 401. If the file cannot be read, the status is 403 and the log states
   the reason. An unknown name is rejected after the same time as a wrong password, so the time does not reveal which names exist. If the
   hashes of a file differ in cost, each unknown name takes the time of one of them. This time stays the same after a restart and on every

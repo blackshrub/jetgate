@@ -416,6 +416,7 @@ pub fn run() -> Start {
     let mut found = place.read();
     found.checked.config.iter_mut().for_each(guide::attempt::settle);
     if let Some(live) = found.prepare(false, None) {
+        found.checked.sources.closed().iter().for_each(|text| eprintln!("{text}"));
         let files = Files::of(&found, &live.config.secrets);
         // systemd wants to hear from the process that it has started, and a container ends with its first one.
         let is_watched = systemd::is_there() || process::id() == 1;

@@ -21,10 +21,10 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
-        Arc, LazyLock, PoisonError, RwLock,
+        Arc, LazyLock, Mutex, PoisonError, RwLock,
         atomic::{
-            AtomicBool,
-            Ordering::{Acquire, Release},
+            AtomicBool, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
         },
     },
     time::{Duration, SystemTime},
@@ -38,8 +38,14 @@ const REMEMBERED: u64 = 300;
 const PATIENCE: Duration = Duration::from_secs(30);
 /// So many lines of a file are named that let nobody in.
 const NAMED: usize = 10;
+/// A file with passwords has no more of them, and no more lines. It may lie in the folder of a site, and its owner shall not take the
+/// memory of all others.
+const MEGABYTES: u64 = 4;
+const LINES: usize = 50_000;
 
 static CHECKS: Later = Later::wide("passwords", 5);
+/// Reads the files. One with many lines takes its time, and a worker has other visitors.
+static FILES: Later = Later::new("password files", 5);
 /// So many passwords wait for their check, and so many of them from one network. The others wait until one of those is done.
 static PLACES: Shares = Shares::new(256, 8);
 static RIGHT: LazyLock<Right> = LazyLock::new(|| Right {
@@ -64,15 +70,19 @@ struct Right {
 /// A file with passwords.
 pub struct Book {
     path: Option<PathBuf>,
+    /// The second of the last look at the file, or 0.
+    second: AtomicU64,
+    /// Nobody has it while the file is read.
     seen: RwLock<Seen>,
+    /// For whoever reads the file.
+    turn: Mutex<()>,
 }
 
 /// What a file was like at the last look.
 #[derive(Default)]
 struct Seen {
-    second: Option<u64>,
     /// When it was changed, its size and its number.
-    state: Option<(SystemTime, u64, u64)>,
+    state: Option<State>,
     passwords: Option<Arc<Passwords>>,
     /// What the log says about it already.
     said: String,
@@ -98,7 +108,8 @@ pub fn books<'a>(logins: impl Iterator<Item = &'a Login>, base: &Path, before: O
         let known = before.and_then(|before| before.get(users)).filter(|book| book.path == path);
         known.cloned().unwrap_or_else(|| {
             let passwords = passwords.map(|text| Arc::new(Passwords::read(text.as_bytes()).0));
-            Arc::new(Book { path, seen: RwLock::new(Seen { passwords, ..Seen::default() }) })
+            let seen = RwLock::new(Seen { passwords, ..Seen::default() });
+            Arc::new(Book { path, second: AtomicU64::new(0), seen, turn: Mutex::default() })
         })
     };
     logins.map(|login| (login.users.clone(), book(&login.users))).collect()
@@ -112,8 +123,8 @@ pub fn notes(live: &Live, base: &Path) -> Vec<(At, String)> {
         let texts = match &login.users {
             Users::File(file) => {
                 let path = base.join(file);
-                match fs::read(&path) {
-                    Ok(text) => [complain(&path, &Passwords::read(&text).1), Vec::from_iter(careless::weak(&path, &text))].concat(),
+                match read(&path) {
+                    Ok((_, text)) => [complain(&path, &Passwords::read(&text).1), Vec::from_iter(careless::weak(&path, &text))].concat(),
                     Err(e) => vec![trouble(&path, &e)],
                 }
             }
@@ -132,6 +143,7 @@ fn trouble(path: &Path, e: &io::Error) -> String {
     let cure = match e.kind() {
         ErrorKind::NotFound => format!("Make it with: htpasswd -B -c {file} NAME"),
         ErrorKind::PermissionDenied => "Let the user that runs jetgate read it".to_owned(),
+        ErrorKind::FileTooLarge => format!("Keep at most {MEGABYTES} MB and {LINES} lines in it, or ask the application for the login"),
         _ => "Write the path of a file with a line NAME:HASH for everybody".to_owned(),
     };
     format!("{file}: nobody gets in with a password of this file, because it cannot be read: {e}. {cure}")
@@ -153,7 +165,12 @@ pub fn known(known: &Known, login: &Login) -> Option<Outcome> {
     if let Some((_, outcome)) = known.login.as_ref().filter(|(own, _)| *own == login) {
         return Some(outcome.clone());
     }
-    match Question::of(known, login) {
+    let passwords = match book(known, login) {
+        // Who has sent no password needs no file. One that has changed is read first, and not here.
+        Some(book) if sent(known).is_ok() => book.passwords()?,
+        _ => None,
+    };
+    match Question::of(known, login, passwords) {
         Ok(question) => question.sum.is_some_and(|sum| RIGHT.has(&sum)).then_some(Ok(question.name)),
         Err(status) => Some(Err(status)),
     }
@@ -169,7 +186,7 @@ pub fn wrong(known: &Known, login: &Login, status: u16) -> Option<String> {
     }
     let Some((name, _)) = credentials(header) else { return Some("No name and password were sent, but something else.".to_owned()) };
     let is_listed = login.names.is_empty() || login.names.iter().any(|own| own.as_bytes() == name);
-    let passwords = known.setup.live.books.get(&login.users).and_then(|book| book.passwords());
+    let passwords = book(known, login).and_then(|book| book.seen.read().unwrap_or_else(PoisonError::into_inner).passwords.clone());
     let is_there = passwords.is_some_and(|passwords| passwords.line(&name).is_some());
     let name: String = String::from_utf8_lossy(&name).chars().take(LONGEST_NAME).collect();
     Some(match (is_listed, is_there) {
@@ -179,9 +196,34 @@ pub fn wrong(known: &Known, login: &Login, status: u16) -> Option<String> {
     })
 }
 
+fn book<'s>(known: &Known<'s>, login: &Login) -> Option<&'s Arc<Book>> {
+    known.setup.live.books.get(&login.users)
+}
+
+/// The name and the password that a visitor has sent.
+fn sent(known: &Known) -> Result<(Vec<u8>, Vec<u8>), u16> {
+    let mut headers = known.header(b"authorization");
+    let header = headers.next();
+    // The application could read the other one.
+    if headers.next().is_some() {
+        return Err(400);
+    }
+    header.and_then(credentials).ok_or(401)
+}
+
 /// Has the password checked. Nobody waits for that but this visitor.
 pub async fn check<'s>(known: &mut Known<'s>, login: &'s Login) {
-    let outcome = match Question::of(known, login) {
+    let passwords = match book(known, login) {
+        Some(book) => match book.passwords() {
+            Some(passwords) => Ok(passwords),
+            None => {
+                let book = book.clone();
+                FILES.run(Some(PATIENCE), move || book.read()).await.map_err(|_| 503)
+            }
+        },
+        None => Ok(None),
+    };
+    let outcome = match passwords.and_then(|passwords| Question::of(known, login, passwords)) {
         Ok(question) => question.ask(known.client.ip()).await,
         Err(status) => Err(status),
     };
@@ -190,20 +232,15 @@ pub async fn check<'s>(known: &mut Known<'s>, login: &'s Login) {
 
 /// The same for a request that is only tried, where nobody else waits.
 pub fn check_here<'s>(known: &mut Known<'s>, login: &'s Login) {
-    let outcome = Question::of(known, login).and_then(|question| if question.is_right() { Ok(question.name) } else { Err(401) });
+    let passwords = book(known, login).and_then(|book| book.read());
+    let outcome = Question::of(known, login, passwords).and_then(|question| if question.is_right() { Ok(question.name) } else { Err(401) });
     known.login = Some((login, outcome));
 }
 
 impl Question {
-    fn of(known: &Known, login: &Login) -> Result<Self, u16> {
-        let mut headers = known.header(b"authorization");
-        let header = headers.next();
-        // The application could read the other one.
-        if headers.next().is_some() {
-            return Err(400);
-        }
-        let (name, password) = header.and_then(credentials).ok_or(401u16)?;
-        let passwords = known.setup.live.books.get(&login.users).and_then(|book| book.passwords()).ok_or(403u16)?;
+    fn of(known: &Known, login: &Login, passwords: Option<Arc<Passwords>>) -> Result<Self, u16> {
+        let (name, password) = sent(known)?;
+        let passwords = passwords.ok_or(403u16)?;
         let is_listed = login.names.is_empty() || login.names.iter().any(|own| own.as_bytes() == name);
         let sum = passwords.line(&name).filter(|_| is_listed).map(|line| RIGHT.sum(line, &password));
         Ok(Self { passwords, name, password, is_listed, sum })
@@ -281,44 +318,72 @@ impl Right {
 }
 
 impl Book {
-    /// The passwords as they are now. A change counts within a second. If the file cannot be read, there are none.
-    fn passwords(&self) -> Option<Arc<Passwords>> {
-        let now = Some(clock::now() / 1000);
+    /// The passwords as they are now, or none if the file cannot be read. No answer if it has to be read first. A change counts within
+    /// a second.
+    fn passwords(&self) -> Option<Option<Arc<Passwords>>> {
+        let now = clock::now() / 1000;
         let seen = self.seen.read().unwrap_or_else(PoisonError::into_inner);
-        let Some(path) = &self.path else { return seen.passwords.clone() };
-        if seen.second == now {
-            return seen.passwords.clone();
+        let Some(path) = &self.path else { return Some(seen.passwords.clone()) };
+        if self.second.load(Relaxed) != now {
+            if seen.state.is_none() || seen.state != fs::metadata(path).and_then(|about| state_of(&about)).ok() {
+                return None;
+            }
+            self.second.store(now, Relaxed);
         }
-        drop(seen);
-        let mut seen = self.seen.write().unwrap_or_else(PoisonError::into_inner);
-        if seen.second != now {
-            seen.second = now;
-            seen.look(path);
+        Some(seen.passwords.clone())
+    }
+
+    /// The same, and reads the file if that has to be.
+    fn read(&self) -> Option<Arc<Passwords>> {
+        // Many can come at once after a change, and the first of them reads for all.
+        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(passwords) = self.passwords() {
+            return passwords;
         }
-        seen.passwords.clone()
+        let path = self.path.as_ref()?;
+        // What was read before goes first, so that the memory never holds both.
+        self.second.store(0, Relaxed);
+        let before = std::mem::take(&mut *self.seen.write().unwrap_or_else(PoisonError::into_inner));
+        drop(before.passwords);
+        let new = Seen::of(path, &before.said);
+        let passwords = new.passwords.clone();
+        *self.seen.write().unwrap_or_else(PoisonError::into_inner) = new;
+        self.second.store(clock::now() / 1000, Relaxed);
+        passwords
     }
 }
 
+/// What changes with a file: its time, its size and its number.
+type State = (SystemTime, u64, u64);
+
+fn state_of(about: &fs::Metadata) -> io::Result<State> {
+    Ok((about.modified()?, about.len(), about.ino()))
+}
+
+/// Reads a file with passwords, if it is one. What is known about it counts for the file that is read: somebody may put another one there
+/// at any time.
+fn read(path: &Path) -> io::Result<(State, Vec<u8>)> {
+    let file = plain::open(path)?;
+    let (state, text) = (state_of(&file.metadata()?)?, plain::read_from(&file, MEGABYTES)?);
+    if text.iter().filter(|&&sign| sign == b'\n').count() > LINES {
+        return Err(io::Error::new(ErrorKind::FileTooLarge, format!("it has more than {LINES} lines")));
+    }
+    Ok((state, text))
+}
+
 impl Seen {
-    fn look(&mut self, path: &Path) {
-        let state = fs::metadata(path).and_then(|data| Ok((data.modified()?, data.len(), data.ino())));
-        if self.state.is_some() && self.state == state.as_ref().ok().copied() {
-            return;
-        }
-        let text = match state.and_then(|state| Ok((state, fs::read(path)?))) {
+    /// Reads the file. `said` is what the log says about it already.
+    fn of(path: &Path, said: &str) -> Self {
+        let (state, passwords, text) = match read(path) {
             Ok((state, text)) => {
                 let (passwords, mistakes) = Passwords::read(&text);
-                (self.state, self.passwords) = (Some(state), Some(Arc::new(passwords)));
-                complain(path, &mistakes).join("\n")
+                (Some(state), Some(Arc::new(passwords)), complain(path, &mistakes).join("\n"))
             }
-            Err(e) => {
-                (self.state, self.passwords) = (None, None);
-                trouble(path, &e)
-            }
+            Err(e) => (None, None, trouble(path, &e)),
         };
-        if !text.is_empty() && text != self.said {
+        if !text.is_empty() && text != said {
             say::error!("{text}");
         }
-        self.said = text;
+        Self { state, passwords, said: text }
     }
 }

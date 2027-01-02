@@ -1,5 +1,6 @@
 //! A page on its way. Others can send it while it comes in.
 use crate::heads;
+use crate::room::Room;
 use crate::stored::Front;
 use crate::vary::Form;
 use std::collections::BTreeMap;
@@ -44,6 +45,8 @@ pub struct Growing {
     front: Front,
     form: Form,
     length: u64,
+    /// Its pieces stay in memory for as long as somebody sends it.
+    _room: Arc<Room>,
     state: Mutex<State>,
 }
 
@@ -56,9 +59,9 @@ struct State {
 }
 
 impl Growing {
-    pub fn new(mut front: Front, form: Form, length: u64) -> Arc<Self> {
+    pub fn new(mut front: Front, form: Form, length: u64, room: Arc<Room>) -> Arc<Self> {
         front.finish(length);
-        Arc::new(Self { front, form, length, state: Mutex::default() })
+        Arc::new(Self { front, form, length, _room: room, state: Mutex::default() })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {

@@ -10,7 +10,7 @@ use config::{
 };
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -2049,12 +2049,6 @@ fn a_login_that_cannot_be_checked_says_what_to_write() {
             "Write it beside AuthType, such as: AuthUserFile /etc/apache2/users",
         ),
         (
-            "AuthType Basic\nAuthUserFile staff\nRequire valid-user",
-            "AuthUserFile staff",
-            "there is no file /etc/apache2/staff",
-            "Make it with: htpasswd -c /etc/apache2/staff alice",
-        ),
-        (
             "AuthType Basic\nAuthUserFile users\nRequire group admins",
             "Require group admins",
             "no line AuthGroupFile names the file that says who is in the group admins",
@@ -2141,6 +2135,69 @@ fn in_www(name: &str, lines: &str) -> String {
         "Listen 80\n<Directory {root}>\nRequire all granted\n{lines}\n</Directory>\n\
          <VirtualHost *:80>\nServerName example.com\nDocumentRoot {root}\n</VirtualHost>\n"
     )
+}
+
+fn put(folder: &Path, files: &[(&str, &[u8])]) {
+    for (path, text) in files {
+        let path = folder.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+}
+
+/// The file with the passwords may lie in the folder of a site. Without it every login stays as it was, and nobody passes it.
+#[test]
+fn a_missing_file_with_passwords_changes_no_rule() {
+    let name = "no-passwords";
+    let folder = place(name);
+    let (root, users) = (folder.join("www").display().to_string(), folder.join("users").display().to_string());
+    let login = format!("AuthType Basic\nAuthName a\nAuthUserFile {users}\nAuthGroupFile {users}-groups\n");
+    let rules = [
+        "Require valid-user",
+        "Require group cooks",
+        "Require user alice\nRequire group cooks",
+        "<RequireAll>\nRequire ip 127.0.0.1\nRequire group cooks\n</RequireAll>",
+        "<RequireAny>\nRequire ip 10.0.0.0/8\nRequire valid-user\n</RequireAny>",
+        "<Limit GET>\nRequire valid-user\n</Limit>",
+    ];
+    for rule in rules {
+        let places = [
+            format!("<Directory {root}/a>\n{login}{rule}\n</Directory>\n"),
+            format!("<Location /a>\n{login}{rule}\n</Location>\n"),
+            format!("<Files x>\n{login}{rule}\n</Files>\n"),
+            format!("<Directory {root}/a>\nRequire all denied\n</Directory>\n<Directory {root}/a/b>\n{login}{rule}\n</Directory>\n"),
+        ];
+        for lines in places {
+            let main = in_www(name, "") + &lines;
+            put(
+                &folder,
+                &[("httpd.conf", main.as_bytes()), ("www/a/b/x", b"a"), ("users", b"alice:{PLAIN}a\n"), ("users-groups", b"cooks: bob")],
+            );
+            let whole = check(&folder);
+            assert!(whole.is_fine() && whole.sources.closed().is_empty(), "{}", whole.report(&folder, true));
+            fs::remove_file(&users).unwrap();
+            let without = check(&folder);
+            assert!(without.is_fine(), "{}", without.report(&folder, true));
+            let (text, closed) = (write(&without.lines), without.sources.closed());
+            assert!(text.contains("login "), "{text}");
+            assert_eq!(text, write(&whole.lines), "{lines}");
+            assert!(closed.len() == 1 && closed[0].contains(&format!("there is no file {users}, so nobody can log in here")), "{closed:?}");
+            fs::remove_dir_all(&folder).unwrap();
+        }
+    }
+}
+
+/// Lines of a file `.htaccess` go by the rules for such files.
+#[test]
+fn a_missing_file_with_passwords_is_named_for_a_file_htaccess() {
+    let name = "no-passwords-htaccess";
+    let folder = place(name);
+    let lines = format!("AuthType Basic\nAuthName a\nAuthUserFile {}\nRequire valid-user\n", folder.join("none").display());
+    put(&folder, &[("httpd.conf", in_www(name, "AllowOverride All").as_bytes()), ("www/a/.htaccess", lines.as_bytes())]);
+    let checked = check(&folder);
+    let report = checked.report(&folder, true);
+    assert!(!checked.is_fine() && checked.sources.closed().is_empty() && report.contains("there is no file "), "{report}");
+    fs::remove_dir_all(&folder).unwrap();
 }
 
 #[test]

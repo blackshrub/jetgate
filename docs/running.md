@@ -382,6 +382,25 @@ source, create the file `/etc/logrotate.d/jetgate`:
 
 When `jetgate reopen` has finished, nothing is written to the old file any more, so `delaycompress` is not necessary.
 
+### If a log cannot be opened
+
+This happens, for example, when a folder has the name of the log, or when its own folder is missing. The sites continue to answer.
+
+- **At the start:** jetgate starts without this log and states the reason. The number of lost lines is in the
+  [metric](metrics.md) `jetgate_log_lines_lost_total`.
+- **With `jetgate reload` and `jetgate reopen`:** a log that is already in use goes on in the old file. `jetgate reopen` then ends with an
+  error. A reload that adds a log which cannot be opened is refused, like every other mistake.
+- **After the repair:** type `jetgate reload`.
+
+`jetgate check` reports such a log as an error.
+
+If the server runs as `root`, the owner of a folder must not be able to lead a log to another place. jetgate follows a symbolic link in the
+place of the log only if `root` or the user of the server has created it. A link to one of the folders above the log counts if it leads to
+something that belongs to the user who created the link.
+
+A log can be a named pipe. Start the program that reads it before jetgate. If it does not read fast enough, lines are lost, and requests do
+not wait.
+
 ## Access log
 
 A `log` line writes one line for each request to a file. It is valid above the sites, in a site and in a path. Without a format, the lines

@@ -216,3 +216,36 @@ fn whoever_takes_nothing_makes_room_for_others_who_want_less() {
     assert!(!gets_smaller(&ask()));
     until(|| gets_smaller(&ask()));
 }
+
+/// Each of these visitors asks for another page, and none of them reads it. The store keeps what it can, and then the application waits for them.
+#[test]
+fn whoever_takes_nothing_of_a_kept_page_cannot_fill_the_memory() {
+    const PAGE: usize = 6 << 20;
+    let origin = Origin::new(|head, _, stream| {
+        let size = if target(head) == "/little" { 1000 } else { PAGE };
+        reply(stream, 200, "Content-Type: text/plain\r\n", &vec![b'x'; size]);
+    });
+    let lines = format!("timeout send 10m\ncache in pages\ncache 1m\napp http://{}", origin.address);
+    let site = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}");
+    let server = Server::with(&format!("workers 1\ncache-store pages 64MB\n{site}"), &[]);
+    leave_little_room(&server);
+    let taken = || {
+        let text = std::fs::read_to_string(format!("/proc/{}/smaps_rollup", server.number)).unwrap();
+        let line = text.lines().find_map(|line| line.strip_prefix("Anonymous:")).unwrap();
+        line.split_whitespace().next().unwrap().parse::<u64>().unwrap() >> 10
+    };
+    let before = taken();
+    let mut all = Vec::new();
+    for number in 0..60 {
+        all.push(visitor(&server, &format!("/long?{number}"), ""));
+        // Nobody else waits for them or gets an error, whether there is room for a page or not.
+        assert!(has_answer(&server));
+        // Time for the page to arrive, so that the next one can push it out.
+        thread::sleep(Duration::from_millis(30));
+    }
+    until(|| (0..60).all(|number| origin.count(&format!("/long?{number}")) == 1));
+    thread::sleep(Duration::from_secs(1));
+    let after = taken();
+    println!("{before} MB before, {after} MB after");
+    assert!(after < before + 64 + 48, "{before} MB before, {after} MB after");
+}

@@ -85,10 +85,9 @@ fn a_file_is_known_by_its_first_part() {
 
 #[test]
 fn a_list_of_paths_in_a_variable_keeps_each_prefix() {
-    let empty = file("empty-env", "global\nsetenv SHOP_PATHS \"\"\n");
-    assert!(empty.problems.iter().any(|p| p.contains("needs a value for SHOP_PATHS")));
     let text = r#"global
     setenv SHOP_PATHS "/api /v2"
+    setenv SHOP_NOTE ""
 defaults#common
     mode http
 frontend web

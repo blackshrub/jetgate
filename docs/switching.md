@@ -302,6 +302,8 @@ on the same line. The comment sign inside the quotation marks is part of the nam
 jetgate reads virtual hosts, folders, access rules, logins, redirects, headers, expiry times, error pages and `.htaccess` files. The
 `.htaccess` files are read together with the configuration, so a change to one of them takes effect with `jetgate reload`.
 
+If the file in `AuthUserFile` is missing, nobody gets in where a section of the configuration requires it, and everything else is served.
+
 A virtual host can turn [Early Hints](order.md#predictive-loading) back on with `H2EarlyHints On` even when the main file says
 `H2EarlyHints Off`. A host without that line keeps the choice from the main file.
 

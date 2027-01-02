@@ -38,8 +38,8 @@ pub(crate) struct Front {
 pub(crate) struct Body {
     pub pieces: Box<[Arc<[u8]>]>,
     pub length: u64,
-    /// Its own, because a renewed page shares the body of the old one.
-    pub room: Option<Room>,
+    /// Its own, because a renewed page shares the body of the old one. Whoever holds pieces of the body holds it too.
+    pub room: Option<Arc<Room>>,
     pub forms: OnceLock<Box<Forms>>,
 }
 
@@ -130,7 +130,7 @@ impl Stored {
 
     /// What it takes in the store.
     pub(crate) fn bytes(&self) -> u64 {
-        [&self.room, &self.body.room].into_iter().flatten().map(Room::bytes).sum()
+        self.room.as_ref().map_or(0, Room::bytes) + self.body.room.as_ref().map_or(0, |room| room.bytes())
     }
 
     pub(crate) fn good_enough(&self, why: Stale, settings: &Settings, now: u64) -> bool {

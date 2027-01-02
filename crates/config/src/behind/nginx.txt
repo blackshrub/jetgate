@@ -203,6 +203,7 @@ metric_complex_zone 3 0 discard_key= expire= off on
 min_delete_depth 1
 mirror 1
 mirror_request_body 1 0 off on
+modsecurity 1 0 off on
 modern_browser 2
 modern_browser_value 1
 mqtt_preread 1 0 off on

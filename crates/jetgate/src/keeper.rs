@@ -692,6 +692,7 @@ impl Keeper {
         let files = Files::of(&found, &live.config.secrets);
         let mut said = String::new();
         let (old, is_heard) = self.take_over(live, found.base, &mut said)?;
+        found.checked.sources.closed().iter().for_each(|text| _ = writeln!(said, "{text}"));
         if self.is_daemon {
             let next = found.checked.messages.take().map(|path| self.base.join(path));
             if next.is_none() && self.messages.is_some() && self.original_errors.is_none() {
@@ -781,7 +782,15 @@ impl Keeper {
     /// Has visitors and applications get what is new in the files with certificates.
     fn look_at_files(&mut self) {
         let Some(new) = self.files.look(&self.live) else { return };
-        match self.take_again() {
+        let named = |files: &[PathBuf]| files.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(" and ");
+        let result = self.take_again();
+        let (bad, new): (Vec<_>, Vec<_>) = new.into_iter().partition(|path| self.live.ports.lacks_file(path));
+        if !bad.is_empty() && matches!(result, Some(Ok(_))) {
+            say::error!("What is new in {} cannot be used either. The reason is shown by: jetgate check", named(&bad));
+        }
+        let new = named(&new);
+        match result {
+            _ if new.is_empty() => {}
             Some(Ok(true)) => say::info!("What is new in {new} is in use."),
             Some(Ok(false)) => say::warning!("Some workers have not confirmed the change to {new}. Check the server with: jetgate status"),
             Some(Err(why)) => self.files.failed(&new, why),
@@ -898,11 +907,10 @@ impl Keeper {
             if !handles.insert(log.file().as_raw_fd()) {
                 return None;
             }
-            log.reopen().err().map(|e| log::trouble(log.path(), &e))
+            log.reopen().err()
         });
-        let wrong = wrong
-            .chain(self.write_messages().err())
-            .fold(String::new(), |all, one| format!("{all}{one}. Until then, it goes on in the old file.\n"));
+        let messages = self.write_messages().err().map(|why| format!("{why}. Until then, it goes on in the old file"));
+        let wrong = wrong.chain(messages).fold(String::new(), |all, one| format!("{all}{one}.\n"));
         if !wrong.is_empty() {
             say::error!("{wrong}");
             return Err(wrong);
@@ -1105,7 +1113,7 @@ const NEWER: &str = "The program was changed since then. Have the new one take o
 
 /// Writes the number of this process into a file. Whatever else has this name stays as it is.
 fn write_number(path: &Path) -> io::Result<()> {
-    let mut file = links::open_to_write(path, File::options().write(true).create(true).mode(0o644), libc::O_NONBLOCK)?;
+    let mut file = links::open_to_write(path, libc::O_WRONLY | libc::O_CREAT, 0o644)?;
     let about = file.metadata()?;
     if !about.is_file() || about.nlink() > 1 {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "it is not a file of its own"));

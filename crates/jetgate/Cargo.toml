@@ -26,6 +26,7 @@ messages = { path = "../messages" }
 io-uring = "0.7.17"
 libc = "0.2"
 passwords = { path = "../passwords" }
+plain = { path = "../plain" }
 protocols = { path = "../http", package = "http" }
 rules = { path = "../rules" }
 tls = { path = "../tls" }

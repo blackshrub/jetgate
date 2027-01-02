@@ -1,7 +1,7 @@
 //! The side that opens a connection: this server towards an application.
 use crate::{Certificate, Connection, Error, Problem, time_of};
 use rustls::{
-    ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+    CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
     client::{
         ResolvesClientCert, Resumption, UnbufferedClientConnection, VerifierBuilderError, WebPkiServerVerifier,
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -25,11 +25,12 @@ pub struct Client {
     until: Option<SystemTime>,
 }
 
-static ANY: LazyLock<Client> = LazyLock::new(|| Client::new(None));
+static ANY: LazyLock<Client> = LazyLock::new(|| Client::new(Err(true)));
+static NOBODY: LazyLock<Client> = LazyLock::new(|| Client::new(Err(false)));
 static KNOWN: LazyLock<Client> = LazyLock::new(|| {
     let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::new(default_provider())).build();
-    Client::new(Some(verifier.expect("there are authorities")))
+    Client::new(Ok(verifier.expect("there are authorities")))
 });
 type Lists = Vec<CertificateRevocationListDer<'static>>;
 type Own = (Vec<CertificateDer<'static>>, Lists, Weak<[Arc<ClientConfig>; 2]>);
@@ -44,6 +45,11 @@ impl Client {
     /// to show that the key is its own.
     pub fn any() -> Self {
         ANY.clone()
+    }
+
+    /// Takes no certificate at all, for when nobody can say which ones are good. No connection comes about with it.
+    pub fn nobody() -> Self {
+        NOBODY.clone()
     }
 
     /// Trusts the authorities that browsers trust.
@@ -74,7 +80,7 @@ impl Client {
                 VerifierBuilderError::InvalidCrl(why) => unusable(&why),
                 _ => Problem::new("There is no authority for the certificate of an application", "Give the file with its certificate"),
             })?;
-        let client = Self { until, ..Self::new(Some(verifier)) };
+        let client = Self { until, ..Self::new(Ok(verifier)) };
         own.push((roots, revoked, Arc::downgrade(&client.ways)));
         Ok(client)
     }
@@ -99,16 +105,17 @@ impl Client {
         Self { ways, ..self.clone() }
     }
 
-    /// Without somebody who checks, everything is good.
-    fn new(verifier: Option<Arc<WebPkiServerVerifier>>) -> Self {
+    /// Without somebody who checks, every certificate is taken, or none.
+    fn new(verifier: Result<Arc<WebPkiServerVerifier>, bool>) -> Self {
         let provider = default_provider();
         let algorithms = provider.signature_verification_algorithms;
         let builder = ClientConfig::builder_with_provider(Arc::new(provider)).with_safe_default_protocol_versions();
         let builder = builder.expect("the ciphers of the provider fit both versions");
         let mut config = match verifier {
-            Some(verifier) => builder.with_webpki_verifier(verifier).with_no_client_auth(),
-            None => builder.dangerous().with_custom_certificate_verifier(Arc::new(Any(algorithms))).with_no_client_auth(),
-        };
+            Ok(verifier) => builder.with_webpki_verifier(verifier),
+            Err(takes_all) => builder.dangerous().with_custom_certificate_verifier(Arc::new(Unchecked { algorithms, takes_all })),
+        }
+        .with_no_client_auth();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let mut other = config.clone();
         other.alpn_protocols = vec![b"h2".to_vec()];
@@ -155,12 +162,15 @@ impl fmt::Debug for Client {
     }
 }
 
-/// Takes whoever answers. So a signature that fits the certificate says nothing either, and is not looked at: certificates of an old form,
+/// Takes whoever answers, or nobody. So a signature that fits the certificate says nothing either, and is not looked at: certificates of an old form,
 /// which many applications have made for themselves, could not even be read for that.
 #[derive(Debug)]
-struct Any(WebPkiSupportedAlgorithms);
+struct Unchecked {
+    algorithms: WebPkiSupportedAlgorithms,
+    takes_all: bool,
+}
 
-impl ServerCertVerifier for Any {
+impl ServerCertVerifier for Unchecked {
     fn verify_server_cert(
         &self,
         _: &CertificateDer<'_>,
@@ -169,7 +179,7 @@ impl ServerCertVerifier for Any {
         _: &[u8],
         _: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
+        if self.takes_all { Ok(ServerCertVerified::assertion()) } else { Err(CertificateError::UnknownIssuer.into()) }
     }
 
     fn verify_tls12_signature(
@@ -191,6 +201,6 @@ impl ServerCertVerifier for Any {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.supported_schemes()
+        self.algorithms.supported_schemes()
     }
 }

@@ -358,6 +358,50 @@ fn a_changed_file_counts_without_a_reload() {
     wait("alice:two", 401);
 }
 
+/// The file may lie in the folder of a site. Its owner shall take neither the memory nor the workers of all others.
+#[test]
+fn a_file_with_very_many_lines_lets_nobody_in_and_no_worker_reads_it() {
+    let server = site(USERS);
+    let users = server.folder.join("users");
+    assert_eq!(get(&server, "/", "bob:bobs").0, 200);
+    let threads = fs::read_dir(format!("/proc/{}/task", server.first())).unwrap();
+    let names = threads.filter_map(|thread| fs::read_to_string(thread.unwrap().path().join("comm")).ok()).collect::<String>();
+    assert!(names.lines().any(|name| name == "password files"), "{names}");
+
+    let wait = |status: u16| {
+        let start = Instant::now();
+        while get(&server, "/", "bob:bobs").0 != status {
+            assert!(start.elapsed() < PATIENCE, "bob does not get {status}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let put = |more: &str| {
+        let other = server.folder.join("other");
+        fs::write(&other, format!("{USERS}{more}")).unwrap();
+        fs::rename(&other, &users).unwrap();
+    };
+    for (more, said) in [
+        ("x\n".repeat(50_000), "it has more than 50000 lines. Keep at most 4 MB and 50000 lines in it"),
+        (format!("#{}\n", "x".repeat(4 << 20)), "it has more than 4 MB. Keep at most 4 MB and 50000 lines in it"),
+    ] {
+        put(&more);
+        wait(403);
+        assert!(server.logged(said), "{}", server.log.lock().unwrap());
+        assert_eq!(get(&server, "/", "").0, 401);
+        assert_eq!(get(&server, "/open/a", "").0, 200);
+        put("");
+        wait(200);
+    }
+    // The log names a line, and not all that is in it.
+    put(&"y".repeat(3 << 20));
+    let start = Instant::now();
+    while !(get(&server, "/", "bob:bobs").0 == 200 && server.log.lock().unwrap().contains("users:5: nobody gets in with this line")) {
+        assert!(start.elapsed() < PATIENCE, "the log does not name the line");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(server.log.lock().unwrap().len() < 10_000);
+}
+
 #[test]
 fn a_site_like_nginx_asks_with_the_same_line() {
     let (house, users) = (house(), file("staff"));

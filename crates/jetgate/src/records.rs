@@ -81,7 +81,7 @@ pub fn check(folder: &Path) -> Option<String> {
 }
 
 /// The place of the log with this path. If it is not there yet, it is opened.
-pub fn place(path: PathBuf, mode: u32, logs: &mut Vec<Log>, before: &[Log]) -> Result<usize, String> {
+pub fn place(path: PathBuf, mode: u32, logs: &mut Vec<Log>, before: Option<&[Log]>) -> Result<usize, String> {
     if let Some(place) = logs.iter().position(|log| log.path() == path) {
         return Ok(place);
     }

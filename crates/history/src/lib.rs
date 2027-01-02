@@ -13,7 +13,7 @@ mod record;
 #[cfg(test)]
 mod tests;
 
-use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::digest::{Digest, SHA256, digest};
 use place::{Moves, look, state, unstage};
 use record::{Entry, Record};
 use rustix::{
@@ -630,7 +630,11 @@ impl History {
 }
 
 fn hash(contents: &[u8]) -> String {
-    digest(&SHA256, contents).as_ref().iter().fold(String::new(), |mut all, byte| {
+    text_of(digest(&SHA256, contents))
+}
+
+fn text_of(hash: Digest) -> String {
+    hash.as_ref().iter().fold(String::new(), |mut all, byte| {
         _ = write!(all, "{byte:02x}");
         all
     })

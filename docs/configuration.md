@@ -206,7 +206,8 @@ example.com {
   name from a request can therefore not lead out of the folder. The application must still check which files a client may have.
 - **Headers of the application:** each `Set-Cookie` reaches the client, whatever the path returns. `Content-Type`, `Content-Disposition`,
   `Cache-Control` and `Expires` apply to the file. If the path leads to another application, the values that it sends itself come first.
-  An error page does not receive these headers.
+  Only a `Cache-Control` with `private`, `no-store` or `no-cache` from the first application stays beside them. If the path returns an
+  error such as 404, the response does not receive these four headers.
 - **Your own `header` lines** for the path replace or remove those four headers too. With `header Content-Type text/csv` the file leaves
   with this type, whatever the application has said. Only a `Cache-Control` with `private`, `no-store` or `no-cache` stays beside your
   line, so that a cache never gives the file of one client to another.

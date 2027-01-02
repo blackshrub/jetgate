@@ -59,6 +59,11 @@ pub enum Task {
     StandIn,
 }
 
+/// Whether this process has been started to take the place of another one.
+pub fn takes_over() -> bool {
+    env::var(TASK).is_ok_and(|task| task == TAKE_OVER)
+}
+
 /// What this process is there for, if it is no usual start.
 pub fn task() -> Option<Task> {
     match env::var(TASK).ok()?.as_str() {

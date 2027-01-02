@@ -18,7 +18,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write as _},
     net::{IpAddr, TcpStream, ToSocketAddrs},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, fchown},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -502,10 +502,18 @@ impl Changes {
 
 fn replace(path: &Path, text: &str) -> Result<(), String> {
     let new = path.with_extension("conf.new");
-    let mode = fs::metadata(path).map(|about| about.permissions());
-    let done =
-        fs::write(&new, text).and_then(|()| mode.and_then(|mode| fs::set_permissions(&new, mode))).and_then(|()| fs::rename(&new, path));
-    done.map_err(|e| format!("{} cannot be written: {e}", path.display()))
+    let write = || {
+        let about = fs::metadata(path)?;
+        // One that was interrupted has left it.
+        let _ = fs::remove_file(&new);
+        // Nobody else may read a password in it before it has the rights of the old file.
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
+        file.write_all(text.as_bytes())?;
+        fchown(&file, Some(about.uid()), Some(about.gid()))?;
+        file.set_permissions(about.permissions())?;
+        fs::rename(&new, path)
+    };
+    write().map_err(|e| format!("{} cannot be written: {e}", path.display()))
 }
 
 /// The configuration without the page that a package shows at first, if it still has that.
@@ -654,6 +662,7 @@ fn state(said: &str, name: &str) -> Option<State> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn a_domain_is_taken_as_people_write_it() {
@@ -802,6 +811,25 @@ mod tests {
         check().unwrap();
         changes.undo();
         assert!(!folder.exists());
+    }
+
+    #[test]
+    fn a_file_keeps_its_rights_and_nobody_else_gets_its_text() {
+        let folder = std::env::temp_dir().join(format!("jetgate-replace-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let (file, new, other) = (folder.join("shop.conf"), folder.join("shop.conf.new"), folder.join("other"));
+        fs::write(&file, "old").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        // Left by one that was interrupted, or put there by somebody else.
+        fs::write(&other, "other").unwrap();
+        std::os::unix::fs::symlink(&other, &new).unwrap();
+        replace(&file, "password").unwrap();
+        let about = fs::symlink_metadata(&file).unwrap();
+        let said = (fs::read_to_string(&file).unwrap(), fs::read_to_string(&other).unwrap(), about.is_file(), about.mode() & 0o777);
+        let is_left = new.symlink_metadata().is_ok();
+        fs::remove_dir_all(folder).unwrap();
+        assert_eq!(said, ("password".to_owned(), "other".to_owned(), true, 0o640));
+        assert!(!is_left);
     }
 
     #[test]

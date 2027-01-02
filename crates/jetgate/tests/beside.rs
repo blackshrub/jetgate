@@ -436,6 +436,40 @@ fn a_second_application_that_hangs_takes_no_memory() {
     assert_eq!((second.count("/2"), second.count("/larger")), (0, 0));
 }
 
+#[test]
+fn unfinished_uploads_count_for_the_limit_of_all_copies() {
+    let (second, house) = (house(), house());
+    let site = format!(
+        "workers 1\ntemporary-files nowhere\nexample.org {{\nlisten 127.0.0.1:0\nrules off\nupload 100M\nbuffer requests 100M\ncopy {}\napp {}\n}}\n",
+        second.address, house.address
+    );
+    let server = Server::with(&site, &[]);
+    has(&ask(&server, "/warm", ""), &["HTTP/1.1 200 "]);
+    let (before, size) = (server.memory(), 20 << 20);
+    let most = vec![b'x'; size - 1];
+    let uploads: Vec<_> = (0..6)
+        .map(|number| {
+            let mut stream = server.connect();
+            let head = format!("POST /{number} HTTP/1.1\r\nHost: example.org\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n");
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(&most).unwrap();
+            stream
+        })
+        .collect();
+    // All six are 120 MB. The copies of a worker may take 64 MB, so only the first ones get one.
+    assert!(server.logged("a copy for it was left out: too many others are still on their way"));
+    let held = server.memory().saturating_sub(before);
+    assert!(held < 90 << 10, "{held} KB for uploads that are not complete");
+    for (number, mut stream) in uploads.into_iter().enumerate().take(2) {
+        stream.write_all(b"x").unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        has(&answer, &["HTTP/1.1 200 "]);
+        let copy = came(&second, &format!("/{number}"), 1);
+        assert_eq!(copy[0].split("\r\n\r\n").nth(1).unwrap().len(), size);
+    }
+}
+
 /// Answers with the name of whoever asks, and says that everybody may have the page.
 fn personal() -> Origin {
     Origin::new(|head, _, stream| {

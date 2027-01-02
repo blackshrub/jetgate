@@ -78,6 +78,8 @@ jetgate must validate an expired response with the application server before usi
   come from a [password](access.md#names-and-passwords), an [external authentication service](access.md#external-authentication), or a
   [client certificate](certificates.md#client-certificates). `jetgate check` reports each block to which this applies.
 - Responses to methods other than `GET` and `HEAD`, partial responses, and responses that were interrupted.
+- Responses for which the store has no room, because clients are still receiving the pages in it. Each client then receives its own response
+  from the application server.
 
 ## Which requests share a response
 
