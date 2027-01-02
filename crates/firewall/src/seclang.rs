@@ -1,5 +1,6 @@
 //! Reads rule files in the ModSecurity language into plain directives. Meaning is given to them in `program`.
 use crate::source;
+use plain::named;
 use std::{
     fmt, io,
     path::{Path, PathBuf},
@@ -89,7 +90,7 @@ fn parse_at_depth(text: &str, file: &Arc<Path>, root: &Path, depth: u32, out: &m
                         continue;
                     }
                     match args.first().map(|p| {
-                        if depth > 0 && !p.contains('*') && !resolve(file, p).exists() && resolve(root, p).is_file() {
+                        if depth > 0 && !p.contains('*') && !named::exists(&resolve(file, p)) && named::is_file(&resolve(root, p)) {
                             expand(root, p)
                         } else {
                             expand(file, p)

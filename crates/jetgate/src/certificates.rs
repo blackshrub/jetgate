@@ -14,10 +14,11 @@ use config::{
     tree::At,
 };
 use local::Local;
+use plain::named;
 use std::{
     collections::HashMap,
     env,
-    fs::{self, DirBuilder, File},
+    fs::{self, DirBuilder},
     io,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{self, Path},
@@ -267,7 +268,7 @@ fn issuer_from(issuer: &model::Issuer, base: &Path) -> Issuer {
 
 /// Says why a file with a secret is of no use as it is: nobody can read it, or everybody can.
 fn closed(what: &str, path: &Path, advice: &str) -> Option<String> {
-    let mode = File::open(path).and_then(|file| Ok(file.metadata()?.permissions().mode()));
+    let mode = named::open(path).and_then(|file| Ok(file.metadata()?.permissions().mode()));
     let path = path.display();
     match mode {
         Err(e) => Some(format!("the {what} {path} cannot be read: {e}. {advice}")),
@@ -281,7 +282,7 @@ pub fn complain(config: &Config, base: &Path) -> Vec<(At, String)> {
     let complain = |issuer: &model::Issuer| {
         let why = match issuer.dns.as_ref()? {
             model::Dns::Run(program) => {
-                let (about, path) = (fs::metadata(base.join(program)), base.join(program));
+                let (about, path) = (named::metadata(&base.join(program)), base.join(program));
                 let path = path.display();
                 match about {
                     Err(e) => format!("the program {path} cannot be found: {e}. Write the path of the program that changes the DNS."),

@@ -8,6 +8,7 @@ use crate::{
     types,
     value::{self, Value},
 };
+use plain::named;
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
@@ -282,10 +283,10 @@ pub const IN_PREFIX: &str = "conf/nginx.conf";
 /// Reads a file, or the main file of a folder, with everything that it includes.
 pub fn read(sources: &mut Sources, path: &Path) -> Result<Vec<Line>, Problem> {
     let mains = ["nginx.conf", "angie.conf", IN_PREFIX];
-    let main = mains.iter().map(|name| path.join(name)).find(|path| path.is_file());
+    let main = mains.iter().map(|name| path.join(name)).find(|path| named::is_file(path));
     let files = match main {
         Some(main) => vec![main],
-        None if path.is_dir() => sources.find(path, "*.conf"),
+        None if named::is_dir(path) => sources.find(path, "*.conf"),
         None => vec![path.to_owned()],
     };
     let mut all = Vec::new();
@@ -359,7 +360,7 @@ pub(crate) fn include(sources: &mut Sources, lines: Vec<Line>, base: &Path, dept
         let mut found = sources.find(base, &word.text);
         let mut rest = word.text.trim_start_matches('/');
         // A copy of the folder may lie somewhere else than its paths say. If the folder is there, it has no such files, and that is all.
-        let is_elsewhere = word.text.starts_with('/') && !folder.is_some_and(|folder| Path::new(folder).is_dir());
+        let is_elsewhere = word.text.starts_with('/') && !folder.is_some_and(|folder| named::is_dir(Path::new(folder)));
         while found.is_empty() && is_elsewhere {
             let Some((_, shorter)) = rest.split_once('/') else { break };
             // Without any folder, a pattern would find the file that it stands in.

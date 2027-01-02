@@ -22,6 +22,7 @@ use aws_lc_rs::{
 };
 use certificates::Client;
 use config::model::{Config, SignIn};
+use plain::named;
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -160,7 +161,7 @@ pub fn unlock(all: &SignIns) {
 /// The secret that the provider gave to this server.
 fn secret(file: &Path) -> Result<String, String> {
     let name = file.display();
-    let text = fs::read_to_string(file).map_err(|why| format!("The secret of \"login with\" cannot be read from {name}: {why}."))?;
+    let text = named::read_to_string(file).map_err(|why| format!("The secret of \"login with\" cannot be read from {name}: {why}."))?;
     match text.trim() {
         "" => Err(format!("{name} is empty. Write the secret into it that the provider gave you.")),
         text => Ok(text.to_owned()),
@@ -170,7 +171,7 @@ fn secret(file: &Path) -> Result<String, String> {
 /// The key in a file, whatever its form is: 32 bytes or a text that stands for them.
 fn key(file: &Path) -> Result<[u8; 32], String> {
     let name = file.display();
-    let text = fs::read(file).map_err(|why| format!("The key of the sessions cannot be read from {name}: {why}."))?;
+    let text = named::read(file).map_err(|why| format!("The key of the sessions cannot be read from {name}: {why}."))?;
     if text.len() < 32 {
         return Err(format!("{name} is too short for a key of the sessions. This makes a good one: openssl rand -hex 32 > {name}"));
     }

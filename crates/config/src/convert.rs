@@ -4,6 +4,7 @@ use crate::{
     secret,
     tree::{self, At, Fix, Line, Problem, Word},
 };
+use plain::named;
 use std::{
     collections::{BTreeSet, HashSet},
     path::{Path, PathBuf},
@@ -47,7 +48,7 @@ impl Checked {
 
     /// The new file does not read those of before, so it has to say itself that nobody gets them if they lie in the folder of a site.
     fn close(&self, lines: &mut [Line]) {
-        let files: Vec<PathBuf> = self.files().iter().filter_map(|(path, _)| path.canonicalize().ok()).collect();
+        let files: Vec<PathBuf> = self.files().iter().filter_map(|(path, _)| named::canonicalize(path).ok()).collect();
         // "internal" takes them out of lists too, and "respond" closes them for a path that the configuration itself has changed.
         for site in lines {
             let at = site.at();
@@ -77,7 +78,7 @@ impl Checked {
 fn paths_to(files: &[PathBuf], lines: &[Line], start: &str, paths: &mut BTreeSet<String>) {
     for line in lines {
         let folder = line.words.get(1).filter(|_| matches!(line.name(), "files" | "root"));
-        if let Some(folder) = folder.and_then(|word| Path::new(&word.text).canonicalize().ok()) {
+        if let Some(folder) = folder.and_then(|word| named::canonicalize(Path::new(&word.text)).ok()) {
             let inner = files.iter().filter_map(|file| file.strip_prefix(&folder).ok()?.to_str());
             inner.for_each(|name| paths.extend([format!("/{name}"), format!("{start}{name}")]));
         }

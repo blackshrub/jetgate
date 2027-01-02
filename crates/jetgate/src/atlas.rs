@@ -2,8 +2,8 @@
 use crate::certificates::{Stamp, stamp};
 use config::{model::Config, tree::At, value::Value};
 use countries::{Fact, Places};
+use plain::named;
 use std::{
-    fs,
     net::IpAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -34,7 +34,7 @@ impl Atlas {
                 return Ok(file.clone());
             }
             let wrong = |why: String| format!("{} in the line \"countries\" cannot be used: {why}\n", path.display());
-            let bytes = fs::read(&path).map_err(|e| wrong(e.to_string()))?;
+            let bytes = named::read(&path).map_err(|e| wrong(e.to_string()))?;
             let places = Arc::new(Places::read(bytes).map_err(wrong)?);
             Ok(File { path, stamp, places })
         };

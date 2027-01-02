@@ -1,8 +1,9 @@
 //! The DNS of domains at the companies that host it, each over its own API.
 
 use crate::{Control, client::Client};
+use plain::named;
 use std::{
-    fmt, fs,
+    fmt,
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -49,7 +50,8 @@ impl Account {
     /// Reads the token from its file each time, so that a new one counts at once.
     pub fn new(host: DnsHost, file: &Path, api: Option<&str>, control: Arc<Control>) -> Result<Self, String> {
         let path = file.display();
-        let token = fs::read_to_string(file).map_err(|error| format!("The token of {host} cannot be read from {path}: {error}."))?;
+        let token =
+            named::read_to_string(Path::new(file)).map_err(|error| format!("The token of {host} cannot be read from {path}: {error}."))?;
         let token = token.trim().to_string();
         if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
             return Err(format!("{path} has to hold the token of {host} and nothing else."));

@@ -1,6 +1,6 @@
 //! Gets the certificates of a server from an issuer such as Let's Encrypt and renews them, without any work for its owner.
 #![forbid(unsafe_code)]
-#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::unwrap_used))]
 mod acme;
 mod client;
 mod der;

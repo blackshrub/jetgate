@@ -3,8 +3,8 @@ use super::list::names;
 use crate::{clock, say, secure::List, setup::Live};
 use certificates::{Certificate, covers, day};
 use config::model;
+use plain::named;
 use std::{
-    fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -163,6 +163,6 @@ impl Group {
 }
 
 pub fn stamp(path: &Path) -> Option<Stamp> {
-    let about = fs::metadata(path).ok()?;
+    let about = named::metadata(path).ok()?;
     Some((about.dev(), about.ino(), about.size(), about.ctime(), about.ctime_nsec()))
 }

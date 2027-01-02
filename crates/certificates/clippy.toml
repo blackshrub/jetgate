@@ -1,0 +1,20 @@
+# A file that the configuration names is read through `plain::named`: the server that runs has no right to open all of them by itself.
+disallowed-methods = [
+    { path = "std::fs::read", reason = "use plain::named" },
+    { path = "std::fs::read_to_string", reason = "use plain::named" },
+    { path = "std::fs::read_dir", reason = "use plain::named" },
+    { path = "std::fs::metadata", reason = "use plain::named" },
+    { path = "std::fs::symlink_metadata", reason = "use plain::named" },
+    { path = "std::fs::canonicalize", reason = "use plain::named" },
+    { path = "std::fs::exists", reason = "use plain::named" },
+    { path = "std::fs::File::open", reason = "use plain::named" },
+    { path = "std::path::Path::canonicalize", reason = "use plain::named" },
+    { path = "std::path::Path::exists", reason = "use plain::named" },
+    { path = "std::path::Path::try_exists", reason = "use plain::named" },
+    { path = "std::path::Path::is_dir", reason = "use plain::named" },
+    { path = "std::path::Path::is_file", reason = "use plain::named" },
+    { path = "std::path::Path::is_symlink", reason = "use plain::named" },
+    { path = "std::path::Path::metadata", reason = "use plain::named" },
+    { path = "std::path::Path::symlink_metadata", reason = "use plain::named" },
+    { path = "std::path::Path::read_dir", reason = "use plain::named" },
+]

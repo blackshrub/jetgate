@@ -5,10 +5,8 @@ use crate::{
     nginx::{make, word},
     tree::{Line, Word},
 };
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use plain::named;
+use std::path::{Path, PathBuf};
 
 /// Words of a line "bind" that have no value behind them.
 const ALONE: &str = " accept-proxy allow-0rtt defer-accept force-sslv3 force-tlsv10 force-tlsv11 force-tlsv12 force-tlsv13 \
@@ -63,9 +61,9 @@ pub(super) struct Certificate {
 impl Certificate {
     /// The key is mostly in the same file, otherwise in one beside it.
     pub fn new(from: &Word, path: &Path) -> Self {
-        let text = fs::read_to_string(path).unwrap_or_default();
+        let text = named::read_to_string(path).unwrap_or_default();
         let beside = [PathBuf::from(format!("{}.key", path.display())), path.with_extension("key")];
-        let key = beside.iter().find(|key| !text.contains("PRIVATE KEY-----") && key.is_file()).map(|key| key.display().to_string());
+        let key = beside.iter().find(|key| !text.contains("PRIVATE KEY-----") && named::is_file(key)).map(|key| key.display().to_string());
         Self { file: word(from, path.display().to_string()), key, names: names_in(&text).unwrap_or_default() }
     }
 
@@ -165,12 +163,12 @@ impl<'a> Sites<'a> {
     /// One file, or every file of a folder.
     fn certificates(&mut self, file: &Word) -> Vec<Certificate> {
         let path = self.based("crt-base", &file.text);
-        let Ok(folder) = fs::read_dir(&path) else { return vec![Certificate::new(file, &path)] };
+        let Ok(mut paths) = named::list(&path) else { return vec![Certificate::new(file, &path)] };
         let is_other = |path: &Path| {
             let is_hidden = path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.'));
             is_hidden || path.extension().is_some_and(|end| ["issuer", "key", "ocsp", "sctl"].iter().any(|other| end == *other))
         };
-        let mut paths: Vec<PathBuf> = folder.flatten().map(|entry| entry.path()).filter(|path| path.is_file() && !is_other(path)).collect();
+        paths.retain(|path| named::is_file(path) && !is_other(path));
         paths.sort();
         if paths.is_empty() {
             self.wrong(file.at, format!("there is no certificate in {}", path.display()), "Write the path of a file or of another folder.");
@@ -180,7 +178,7 @@ impl<'a> Sites<'a> {
 
     /// A list has a certificate in each line, then perhaps words of a "bind" in brackets, and the names it is for.
     fn list(&mut self, file: &Word) -> Vec<Certificate> {
-        let text = match fs::read_to_string(&file.text) {
+        let text = match named::read_to_string(Path::new(&file.text)) {
             Ok(text) => text,
             Err(why) => {
                 self.problems.push(load::cannot_read(file.at, Path::new(&file.text), why.to_string()));

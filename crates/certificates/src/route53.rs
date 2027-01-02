@@ -5,8 +5,9 @@ use aws_lc_rs::{
     digest::{SHA256, digest},
     hmac,
 };
+use plain::named;
 use std::{
-    fs, iter,
+    iter,
     path::Path,
     sync::Arc,
     thread,
@@ -176,7 +177,8 @@ impl Key {
     fn read(file: &Path) -> Result<Self, String> {
         const NAMES: [&str; 3] = ["aws_access_key_id", "aws_secret_access_key", "aws_session_token"];
         let path = file.display();
-        let text = fs::read_to_string(file).map_err(|error| format!("The key of Amazon Route 53 cannot be read from {path}: {error}."))?;
+        let text = named::read_to_string(Path::new(file))
+            .map_err(|error| format!("The key of Amazon Route 53 cannot be read from {path}: {error}."))?;
         let (mut found, mut has_begun) = ([None, None, None], false);
         for (number, line) in (1..).zip(text.lines().map(str::trim)) {
             if line.is_empty() || line.starts_with('#') {
@@ -277,6 +279,7 @@ mod tests {
     use super::*;
     use crate::dns::{Dns, Records, Way};
     use std::{
+        fs,
         io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
     };

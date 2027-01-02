@@ -6,13 +6,14 @@ use crate::{
     text::{base64url, day, from_pem, to_pem},
 };
 use aws_lc_rs::digest::{SHA256, digest};
+use plain::named;
 use rustls::{
     crypto::aws_lc_rs::default_provider,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     sign::CertifiedKey,
 };
 use std::{
-    fs::{self, DirBuilder, File, OpenOptions, Permissions},
+    fs::{self, DirBuilder, OpenOptions, Permissions},
     io::{self, ErrorKind, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
@@ -76,7 +77,7 @@ pub fn write(folder: &Path, files: &[(&str, String)]) -> Result<(), String> {
         for (name, _) in files {
             fs::rename(new(&folder.join(name)), folder.join(name))?;
         }
-        File::open(folder)?.sync_all()
+        named::open(folder)?.sync_all()
     };
     write().map_err(|error: io::Error| format!("The folder {} cannot be written: {error}.", folder.display()))
 }
@@ -85,7 +86,7 @@ pub fn write(folder: &Path, files: &[(&str, String)]) -> Result<(), String> {
 pub fn account(folder: &Path, directory: &str) -> Result<Vec<u8>, String> {
     let name = format!("account-{}.key", plain(directory.trim_start_matches("https://")));
     let path = folder.join(&name);
-    match fs::read_to_string(&path) {
+    match named::read_to_string(&path) {
         Ok(text) => {
             let key = from_pem(KEY, &text).and_then(|mut keys| keys.pop());
             key.ok_or_else(|| format!("{} is broken. Delete it, then a new account is made.", path.display()))
@@ -109,7 +110,7 @@ pub fn save_tries(folder: &Path, entry: &str, tries: &Tries) -> Result<(), Strin
 
 /// `None` also if the file is damaged. The next try then comes too early at worst.
 pub fn load_tries(folder: &Path, entry: &str) -> Option<Tries> {
-    let kept = Value::read(&fs::read(folder.join(entry).join(TRIES)).ok()?)?;
+    let kept = Value::read(&named::read(&folder.join(entry).join(TRIES)).ok()?)?;
     let number = |name: &str| kept.get(name).number();
     let names = kept.get("names").list().iter().map(|name| name.text().map(str::to_string)).collect::<Option<_>>()?;
     let why = kept.get("why").text()?.to_string();
@@ -147,7 +148,7 @@ pub fn link(folder: &Path, entry: &str, names: &[String]) -> io::Result<()> {
 
 /// Reads a chain and its key, and makes sure that they belong together.
 fn read(chain: &Path, key: &Path, password: Option<&Path>) -> Result<(Certificate, Issued), String> {
-    let text = fs::read(chain).map_err(|error| format!("{} cannot be read: {error}.", chain.display()))?;
+    let text = named::read(chain).map_err(|error| format!("{} cannot be read: {error}.", chain.display()))?;
     let private = tls::private_key(key, password).map_err(|problem| problem.to_string())?;
     let read = || {
         let chain = CertificateDer::pem_slice_iter(&text).collect::<Result<Vec<_>, _>>().ok()?;
@@ -206,7 +207,7 @@ pub fn look_for_all(files: &[crate::Files], names: &[String], now: u64) -> Resul
 /// `None` if there is nothing yet.
 pub fn load(folder: &Path, entry: &str) -> Result<Option<(Certificate, Issued)>, String> {
     let folder = folder.join(entry);
-    if !folder.join("key.pem").exists() && !folder.join("chain.pem").exists() {
+    if !named::exists(&folder.join("key.pem")) && !named::exists(&folder.join("chain.pem")) {
         return Ok(None);
     }
     // If the machine stopped between the two files, the new key is in place and its chain is not yet.

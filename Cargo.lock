@@ -196,6 +196,7 @@ name = "certificates"
 version = "1.0.0"
 dependencies = [
  "aws-lc-rs",
+ "plain",
  "rustls",
  "tls",
  "tokens",
@@ -253,6 +254,7 @@ version = "1.0.0"
 dependencies = [
  "firewall",
  "lookaround",
+ "plain",
  "tokens",
 ]
 
@@ -395,6 +397,7 @@ dependencies = [
  "lookaround",
  "memchr",
  "mlua",
+ "plain",
  "regex",
  "regex-automata",
  "regex-syntax",

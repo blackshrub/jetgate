@@ -13,7 +13,8 @@ use crate::{
     pattern::{Pattern, token, without},
     tree::{At, Line, Word, as_value},
 };
-use std::{fs, iter, mem, path::Path};
+use plain::named;
+use std::{iter, mem, path::Path};
 
 /// Names that HAProxy knows without a line "acl", and what they ask.
 const KNOWN: &[(&str, &str)] = &[
@@ -677,7 +678,7 @@ impl Reader<'_, '_> {
 
     /// The values in a file, one in each line.
     pub fn lines_of(&mut self, file: &Word) -> Option<Vec<Word>> {
-        match fs::read_to_string(&file.text) {
+        match named::read_to_string(Path::new(&file.text)) {
             Ok(text) => {
                 let lines = text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#'));
                 Some(lines.map(|line| word(file, line)).collect())

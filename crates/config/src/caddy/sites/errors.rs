@@ -2,6 +2,7 @@
 
 use super::Sites;
 use crate::tree::{Line, Word};
+use plain::named::{is_dir, is_file};
 use std::path::Path;
 
 /// The errors that a server answers with by itself. A block without a status is for all of them.
@@ -175,7 +176,7 @@ impl Sites<'_> {
                     return None;
                 }
                 // Without the page the visitor would hear of the missing page, and not of the error.
-                if folder.as_ref().is_some_and(|folder| Path::new(folder).is_dir() && !Path::new(folder).join(&page[1..]).is_file()) {
+                if folder.as_ref().is_some_and(|folder| is_dir(Path::new(folder)) && !is_file(&Path::new(folder).join(&page[1..]))) {
                     lost.push(page);
                     continue;
                 }

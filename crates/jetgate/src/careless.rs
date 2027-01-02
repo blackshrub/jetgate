@@ -1,8 +1,8 @@
 //! What people leave behind in the folder of a site, and lines that open more than they meant. Such files stay closed, and `jetgate check`
 //! tells about the rest.
+use plain::named::{self, Kind};
 use std::{
     collections::{BTreeMap, HashSet},
-    fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -240,16 +240,16 @@ fn folder(site: &Site, area: &Area, base: &Path, seen: &mut HashSet<PathBuf>) ->
 }
 
 fn look(folder: &Path, deep: usize, count: &mut usize, each: &mut dyn FnMut(&Path)) {
-    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+    for (kind, name) in named::entries(folder).unwrap_or_default() {
         *count += 1;
         // Names with a dot in front are never sent.
-        if *count > MOST_NAMES || entry.file_name().as_encoded_bytes().starts_with(b".") {
+        if *count > MOST_NAMES || name.as_encoded_bytes().starts_with(b".") {
             continue;
         }
-        match entry.file_type() {
-            Ok(kind) if kind.is_dir() && deep > 1 => look(&entry.path(), deep - 1, count, each),
-            Ok(kind) if !kind.is_dir() => each(&entry.path()),
-            _ => {}
+        match kind {
+            Kind::Folder if deep > 1 => look(&folder.join(name), deep - 1, count, each),
+            Kind::Folder => {}
+            _ => each(&folder.join(name)),
         }
     }
 }
@@ -309,7 +309,7 @@ pub fn weak(path: &Path, text: &[u8]) -> Option<String> {
 
 /// The folder in which the server keeps what it needs after a restart, if somebody else can change what lies there.
 pub fn state(folder: &Path) -> Option<String> {
-    let about = fs::metadata(folder).ok()?;
+    let about = named::metadata(folder).ok()?;
     let (user, place) = (about.uid(), folder.display());
     let what = "the keys and certificates of this server";
     if user != 0 && !rights::is_own(user) {
@@ -334,11 +334,11 @@ fn files(config: &Config, base: &Path, sources: &[PathBuf]) -> Vec<String> {
         }
     }
     let judge = |(path, right): (&PathBuf, &&str)| {
-        let mode = fs::metadata(path).ok()?.permissions().mode();
+        let mode = named::metadata(path).ok()?.permissions().mode();
         let (what, path) = (if mode & 0o002 != 0 { "change" } else { "read" }, path.display());
         (mode & 0o006 != 0).then(|| format!("every user of this machine can {what} {path}. Close it with: chmod {right} {path}"))
     };
-    let is_open = |path: &&PathBuf| fs::metadata(path).is_ok_and(|about| about.permissions().mode() & 0o002 != 0);
+    let is_open = |path: &&PathBuf| named::metadata(path).is_ok_and(|about| about.permissions().mode() & 0o002 != 0);
     let change = |path: &PathBuf| {
         let path = path.display();
         format!("every user of this machine can change {path}, and with it what this server does. Close it with: chmod o-w {path}")

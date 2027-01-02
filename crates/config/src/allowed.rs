@@ -3,6 +3,7 @@ use crate::{
     model::Config,
     tree::{self, Fix, Line, Problem, Sources, Word},
 };
+use plain::named;
 use std::{fmt::Write, path::Path};
 
 /// How the file is called, whatever server the configuration beside it was written for.
@@ -57,7 +58,7 @@ pub struct Allowed {
 /// Reads the file in this folder, if it is there.
 pub(crate) fn read(sources: &mut Sources, folder: &Path) -> Result<Vec<Allowed>, Vec<Problem>> {
     let path = folder.join(FILE);
-    if !path.exists() {
+    if !named::exists(&path) {
         return Ok(Vec::new());
     }
     let number = sources.read(&path).map_err(|why| vec![crate::load::cannot_read(Default::default(), &path, why)])?;

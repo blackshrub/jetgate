@@ -9,7 +9,7 @@ use crate::{
 };
 use aws_lc_rs::digest::{SHA256, digest};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use std::{fs, io::ErrorKind, ops::Range, path::Path};
+use std::{io::ErrorKind, ops::Range, path::Path};
 
 const ROOT: &str = "root.pem";
 const ROOT_KEY: &str = "root.key";
@@ -53,7 +53,7 @@ pub struct Authority {
 
 /// Nothing if one of the files is missing.
 fn read(folder: &Path, files: [&str; 2]) -> Result<Option<[String; 2]>, String> {
-    let read = |name| match fs::read_to_string(folder.join(name)) {
+    let read = |name| match plain::named::read_to_string(&folder.join(name)) {
         Ok(text) => Ok(Some(text)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("{} cannot be read: {error}.", folder.join(name).display())),
@@ -214,7 +214,7 @@ impl Authority {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{env, os::unix::fs::PermissionsExt, path::PathBuf, process, process::Command};
+    use std::{env, fs, os::unix::fs::PermissionsExt, path::PathBuf, process, process::Command};
 
     const NOW: u64 = 1_798_295_400;
 

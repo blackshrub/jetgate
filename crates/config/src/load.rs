@@ -9,6 +9,7 @@ use crate::{
     value::{Piece, Text, Value},
     words::{self, ELSEWHERE, Place, examples, most},
 };
+use plain::named;
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
@@ -4733,7 +4734,7 @@ impl Loader<'_> {
         // Keys of tokens may be shared secrets.
         let file = self.secret(source);
         let path = self.base.join(file);
-        let keys = match std::fs::read(&path) {
+        let keys = match named::read(&path) {
             Ok(text) => tokens::Keys::read(&text).map_err(|why| {
                 let fix = "Save the key set (JWKS) that the issuer of the tokens publishes into this file.";
                 Problem::new(source.at, format!("the keys in {} cannot be used: {why}", path.display()), Fix::Do(fix.to_owned()))
@@ -5579,15 +5580,15 @@ pub(crate) fn no_file(base: &Path, word: &Word) -> Problem {
     let path = base.join(&word.text);
     let folder = path.parent().unwrap_or(base);
     let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    let files: Vec<String> =
-        std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+    let files = named::list(folder).unwrap_or_default();
+    let files: Vec<String> = files.iter().filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned())).collect();
     let near = nearest(&name, files.iter().map(|file| &**file)).map(|near| word.text.replacen(&name, near, 1));
     let otherwise = Fix::Do("Create it, or delete this line.".to_owned());
     Problem::new(word.at, format!("there is no file {}", path.display()), near_or(near.as_deref(), otherwise))
 }
 
 pub(crate) fn cannot_read(at: At, path: &Path, why: String) -> Problem {
-    let fix = if path.exists() {
+    let fix = if named::exists(path) {
         format!("Let the server read it: sudo chmod a+r {}", path.display())
     } else {
         "Write the path of a file that is there.".to_owned()

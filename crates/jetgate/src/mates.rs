@@ -1,8 +1,8 @@
 //! The servers of a cluster: what one of them counts for a limit or takes out of its cache, the others know about a tenth of a second later.
 
+use plain::named;
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
-    fs::File,
     io::{self, ErrorKind, Read},
     mem,
     net::{IpAddr, SocketAddr, UdpSocket},
@@ -238,7 +238,7 @@ impl Mates {
 
 /// The rights and the text of a key file.
 fn read(path: &Path) -> io::Result<(u32, Vec<u8>)> {
-    let (mut file, mut key) = (File::open(path)?, Vec::new());
+    let (mut file, mut key) = (named::open(path)?, Vec::new());
     file.read_to_end(&mut key)?;
     Ok((file.metadata()?.mode(), key.trim_ascii().to_vec()))
 }

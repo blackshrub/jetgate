@@ -42,12 +42,12 @@ use firewall::{
     program::{self, Program, Stray},
     source::Seen,
 };
+use plain::named;
 use rules::{Set, Version, state::State, update::Loaded};
 use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::{BTreeSet, HashMap, HashSet},
     fmt::Write,
-    fs::File,
     net::SocketAddr,
     ops::Deref,
     os::fd::OwnedFd,
@@ -569,7 +569,7 @@ impl Judge {
         }
         for file in &set.files {
             let path = base.join(file);
-            if let Err(e) = File::open(&path) {
+            if let Err(e) = named::open(&path) {
                 let (at, path, cure) = (place(set.at), path.display(), "Write this file, or the path of another one");
                 return Err(format!("{at}: the rules in {path} cannot be read: {e}. {cure}\n"));
             }

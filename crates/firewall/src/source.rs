@@ -1,7 +1,7 @@
 //! Where rule files come from: the disk, or this program itself, which has its own engine and the OWASP Core Rule Set in it.
+use plain::named;
 use std::{
     cell::RefCell,
-    fs,
     hash::{DefaultHasher, Hash, Hasher},
     io,
     path::{Path, PathBuf},
@@ -31,7 +31,7 @@ impl Seen {
 
     /// Whether everything is still the same.
     pub fn is_same(&self) -> bool {
-        let now = |path: &Path| if path.is_dir() { list(path).map(|files| sum(&files)) } else { read(path).map(|text| sum(&text)) };
+        let now = |path: &Path| if named::is_dir(path) { list(path).map(|files| sum(&files)) } else { read(path).map(|text| sum(&text)) };
         self.0.iter().all(|(path, then)| now(path).is_ok_and(|now| now == *then))
     }
 }
@@ -96,7 +96,7 @@ pub(crate) fn is_of_administrator(file: &Path) -> bool {
 /// A file as it was written. The rules that come with the program cannot be replaced by a folder of the same name.
 pub fn read(path: &Path) -> io::Result<Vec<u8>> {
     let Ok(name) = path.strip_prefix(FOLDER) else {
-        let text = fs::read(path)?;
+        let text = named::read(path)?;
         note(path, &text);
         return Ok(text);
     };
@@ -107,7 +107,7 @@ pub fn read(path: &Path) -> io::Result<Vec<u8>> {
 /// The files in a folder.
 pub fn list(folder: &Path) -> io::Result<Vec<PathBuf>> {
     let Ok(name) = folder.strip_prefix(FOLDER) else {
-        let mut files: Vec<_> = fs::read_dir(folder)?.filter_map(|entry| Some(entry.ok()?.path())).collect();
+        let mut files = named::list(folder)?;
         files.sort();
         note(folder, &files);
         return Ok(files);
@@ -119,6 +119,7 @@ pub fn list(folder: &Path) -> io::Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn remote_files_stay_in_the_reviewed_tree() {

@@ -4,6 +4,7 @@ use crate::{
     nginx::Translated,
     tree::{At, Ends, Fix, Line, Problem, Sources, Word},
 };
+use plain::named;
 use std::{collections::HashMap, env, ops::Range, path::Path};
 
 pub mod sites;
@@ -339,7 +340,7 @@ impl Reader<'_> {
         let folder = self.sources.path(import.file).parent().unwrap_or(Path::new("")).to_owned();
         if !name.text.contains(['*', '?', '[']) {
             let path = folder.join(&name.text);
-            if !path.is_file() {
+            if !named::is_file(&path) {
                 let text = format!("there is no file and no snippet named {}", name.text);
                 let fix = "Correct the name. A snippet has to stand above the first line that imports it";
                 return Err(Problem::new(name.at, text, Fix::Do(fix.to_owned())));

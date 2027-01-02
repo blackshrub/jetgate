@@ -6,7 +6,7 @@ use crate::{
 };
 use std::{
     collections::HashMap,
-    env, fs,
+    env,
     path::{Path, PathBuf},
 };
 
@@ -37,7 +37,7 @@ pub(crate) fn is_ours(path: &Path) -> bool {
 
 /// The sites as they were written down last. After a restart they are there at once, before Docker has answered.
 pub(crate) fn kept() -> String {
-    fs::read_to_string(file()).unwrap_or_default()
+    plain::named::read_to_string(&file()).unwrap_or_default()
 }
 
 /// Reads this text. A name that the `own` lines have as well is not taken from a container.

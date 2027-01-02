@@ -3,9 +3,9 @@ use super::sites::usual;
 use super::{Reader, parse, sites};
 use crate::pattern::Pattern;
 use crate::tree::{At, Line, Problem, Word};
+use plain::named::{self, Kind};
 use std::{
     collections::HashSet,
-    fs,
     io::ErrorKind::{NotADirectory, NotFound},
     path::{Path, PathBuf},
 };
@@ -263,7 +263,7 @@ impl Reader<'_> {
             for folder in above.into_iter().rev() {
                 self.access_file(folder, &names, &rules, &mut seen, &mut out)?;
             }
-            let Ok(real) = fs::canonicalize(on_disk(start)) else { continue };
+            let Ok(real) = named::canonicalize(on_disk(start)) else { continue };
             // Each folder comes with the links that led to it.
             let mut open = vec![(start.to_owned(), Vec::<PathBuf>::new())];
             let (mut count, mut rounds) = (0, Vec::new());
@@ -281,7 +281,7 @@ impl Reader<'_> {
                     out.push(left_out(at, text, fix));
                     break;
                 }
-                let entries = match fs::read_dir(on_disk(&folder)) {
+                let entries = match named::entries(on_disk(&folder)) {
                     Ok(entries) => entries,
                     Err(why) if matches!(why.kind(), NotFound | NotADirectory) => continue,
                     Err(why) => {
@@ -294,22 +294,22 @@ impl Reader<'_> {
                     }
                 };
                 let mut inner = Vec::new();
-                for entry in entries.flatten() {
-                    let path = format!("{folder}/{}", entry.file_name().to_string_lossy());
-                    let Ok(kind) = entry.file_type() else { continue };
-                    if !kind.is_dir() && !(kind.is_symlink() && entry.path().is_dir()) {
+                for (kind, name) in entries {
+                    let path = format!("{folder}/{}", name.to_string_lossy());
+                    let there = on_disk(&folder).join(&name);
+                    if kind != Kind::Folder && !(kind == Kind::Link && named::is_dir(&there)) {
                         continue;
                     }
-                    if entry.file_name().to_str().is_none() {
+                    if name.to_str().is_none() {
                         let text = format!("the name of {path} is not UTF-8, and rules in .htaccess files there would be missing");
                         let fix = "Rename the folder, or write \"AllowOverride None\" in a <Directory> section for the folder around it";
                         out.push(left_out(at, text, fix));
                         continue;
                     }
                     let mut links = links.clone();
-                    if kind.is_symlink() {
-                        let to = fs::canonicalize(entry.path()).unwrap_or_default();
-                        let is_around = || fs::canonicalize(on_disk(&folder)).is_ok_and(|here| here.starts_with(&to));
+                    if kind == Kind::Link {
+                        let to = named::canonicalize(&there).unwrap_or_default();
+                        let is_around = || named::canonicalize(on_disk(&folder)).is_ok_and(|here| here.starts_with(&to));
                         if links.contains(&to) || to.starts_with(&real) && is_around() {
                             rounds.push((path, to));
                             continue;
@@ -327,7 +327,7 @@ impl Reader<'_> {
                 continue;
             }
             let files = out.iter().filter(|line| line.name() == FILE).map(|line| on_disk(&line.words[1].text));
-            let files: Vec<_> = files.filter_map(|folder| Some((folder.to_owned(), fs::canonicalize(folder).ok()?))).collect();
+            let files: Vec<_> = files.filter_map(|folder| Some((folder.to_owned(), named::canonicalize(folder).ok()?))).collect();
             for (path, to) in rounds {
                 // The file of a folder around the link holds behind it anyway.
                 if files.iter().any(|(folder, real)| real.starts_with(&to) && !Path::new(&path).starts_with(folder)) {
@@ -366,7 +366,7 @@ impl Reader<'_> {
             return Ok(());
         }
         let mut paths = names.iter().map(|name| PathBuf::from(format!("{folder}/{name}")));
-        let Some(path) = paths.find(|path| path.is_file()) else { return Ok(()) };
+        let Some(path) = paths.find(|path| named::is_file(path)) else { return Ok(()) };
         // Two sites may share a folder, and one message is enough.
         let known = self.sources.paths().position(|known| known == path);
         let file = match known {

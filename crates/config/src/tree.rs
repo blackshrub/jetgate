@@ -1,11 +1,12 @@
 //! The form of a configuration before anybody knows what it means: lines of words, and blocks of lines. Files of other servers are
 //! turned into the same form, so there is one place where a line gets its meaning.
 use crate::{glob, secret};
+use plain::named;
 use std::{
     cell::RefCell,
     collections::{BTreeSet, HashMap, HashSet},
     fmt::{self, Write},
-    fs, iter,
+    iter,
     path::{Path, PathBuf},
 };
 
@@ -154,7 +155,7 @@ impl Problem {
 
 impl Sources {
     pub fn read(&mut self, path: &Path) -> Result<u32, String> {
-        let text = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let text = named::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         Ok(self.add(path, String::from_utf8_lossy(&text).into_owned()))
     }
 

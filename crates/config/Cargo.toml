@@ -6,6 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+plain = { path = "../plain" }
 firewall = { path = "../firewall" }
 lookaround = { path = "../lookaround" }
 tokens = { path = "../tokens" }
+
+[lints.clippy]
+# The library itself asks for it in lib.rs. Tests write and read files of their own.
+disallowed_methods = "allow"

@@ -1,5 +1,6 @@
 //! Who the visitor is when another server stands in front: `RemoteIPHeader` and the lines that go with it.
-use std::fs;
+use plain::named;
+use std::path::Path;
 
 use super::{Host, Line, Sites, Word, all, last, make, parts::is_anywhere, sections::net, word};
 use crate::{load, model::Net};
@@ -123,7 +124,7 @@ impl<'a> Sites<'a> {
     /// A file with addresses, several in a line and with remarks behind `#`.
     fn listed(&mut self, from: &Word, is_internal: bool, found: &mut Vec<Server>) {
         let path = self.path(from).text;
-        match fs::read_to_string(&path) {
+        match named::read_to_string(Path::new(&path)) {
             Ok(text) => {
                 for one in text.lines().flat_map(|line| line.split('#').next().unwrap_or_default().split_ascii_whitespace()) {
                     self.server_in_front(from, one, is_internal, found);

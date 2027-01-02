@@ -8,8 +8,8 @@ use crate::{
     text::from_base64,
 };
 use aws_lc_rs::{hmac, rand};
+use plain::named;
 use std::{
-    fs,
     io::{self, ErrorKind, Read, Write},
     net::IpAddr,
     ops::Range,
@@ -52,7 +52,8 @@ impl Key {
     /// name of the key.
     fn read(file: &Path) -> Result<Self, String> {
         let path = file.display().to_string();
-        let text = fs::read_to_string(file).map_err(|error| format!("The key for the DNS server cannot be read from {path}: {error}."))?;
+        let text = named::read_to_string(Path::new(file))
+            .map_err(|error| format!("The key for the DNS server cannot be read from {path}: {error}."))?;
         let form = r#"key "NAME" { algorithm hmac-sha256; secret "..."; };"#;
         let broken = || format!("{path} has to hold one key as tsig-keygen writes it: {form}");
         let words = words(&text).ok_or_else(broken)?;
@@ -408,7 +409,7 @@ fn exchange(mut stream: Timed, message: &[u8]) -> io::Result<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::{Dns, Way, dns::Records};
-    use std::{env, net::TcpListener, path::PathBuf, process, thread};
+    use std::{env, fs, net::TcpListener, path::PathBuf, process, thread};
 
     const NAME: &str = "_acme-challenge.www.example.com";
     const GOOD: &str = r#"key "jet.example" { algorithm hmac-sha256; secret "c2VjcmV0"; };"#;

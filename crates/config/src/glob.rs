@@ -1,6 +1,6 @@
 //! Finds files by names with stars in them.
+use plain::named;
 use std::{
-    fs,
     path::{Component, Path, PathBuf},
     str::Chars,
 };
@@ -8,7 +8,7 @@ use std::{
 /// All files whose names fit, in the order of their names. A star stands for any part of a name, a question mark for one letter.
 pub fn find(base: &Path, pattern: &str) -> Vec<PathBuf> {
     let mut found = paths(base, pattern);
-    found.retain(|path| path.is_file());
+    found.retain(|path| named::is_file(path));
     found
 }
 
@@ -27,10 +27,11 @@ pub(super) fn paths(base: &Path, pattern: &str) -> Vec<PathBuf> {
         }
         let mut next = Vec::new();
         for folder in found {
-            let names = fs::read_dir(&folder).into_iter().flatten().flatten().map(|entry| entry.file_name());
-            let mut names: Vec<_> = names.filter(|name| fits(&part, &name.to_string_lossy())).collect();
-            names.sort();
-            next.extend(names.into_iter().map(|name| folder.join(name)));
+            let is_wanted = |path: &PathBuf| path.file_name().is_some_and(|name| fits(&part, &name.to_string_lossy()));
+            let mut paths = named::list(&folder).unwrap_or_default();
+            paths.retain(is_wanted);
+            paths.sort_by(|one, other| one.file_name().cmp(&other.file_name()));
+            next.extend(paths);
         }
         found = next;
     }
@@ -46,8 +47,8 @@ pub fn would_find(pattern: &Path, path: &Path, source: Option<&Path>) -> bool {
     (1..parts.len()).any(|at| {
         let rest = &parts[at + 1..];
         fits(&parts[at].as_os_str().to_string_lossy(), &name)
-            && (rest.is_empty() || source.is_some_and(|source| find(source, rest).iter().any(|path| path.exists())))
-            && find(Path::new("/"), &parts[..at]).iter().any(|path| path.canonicalize().is_ok_and(|path| path == folder))
+            && (rest.is_empty() || source.is_some_and(|source| find(source, rest).iter().any(|path| named::exists(path))))
+            && find(Path::new("/"), &parts[..at]).iter().any(|path| named::canonicalize(path).is_ok_and(|path| path == folder))
     })
 }
 

@@ -5,6 +5,7 @@ use crate::{
     tree::At,
     value::plain,
 };
+use plain::named;
 use std::path::Path;
 
 /// Signs that mean something in a pattern.
@@ -196,7 +197,7 @@ impl<'a> Sites<'a> {
         let is_name = |end: &String| end.starts_with(|sign: char| sign.is_ascii_alphabetic());
         let is_like_file = ending(url).is_some_and(|end| is_name(&end) && ending(&to.text) == Some(end));
         let there = Path::new(&to.text);
-        if there.is_file() || is_like_file && !there.is_dir() {
+        if named::is_file(there) || is_like_file && !named::is_dir(there) {
             out.push(block(vec![word(from, url)], vec![Line { words: vec![word(from, "file"), to], ..Line::default() }]));
             return;
         }

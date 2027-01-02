@@ -4,6 +4,9 @@
 //! writes into it, a device like `/dev/zero` never ends, and a file with a hole in it can have any size.
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
+pub mod named;
+
+use named::Wish;
 use std::{
     fs::File,
     io::{Error, ErrorKind, Read, Result},
@@ -13,7 +16,10 @@ use std::{
 
 /// Opens a file to read it, if it is a plain one. It never waits.
 pub fn open(path: &Path) -> Result<File> {
-    let file = File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path)?;
+    plain(File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path)?)
+}
+
+fn plain(file: File) -> Result<File> {
     if file.metadata()?.is_file() { Ok(file) } else { Err(Error::new(ErrorKind::InvalidInput, "it is not a plain file")) }
 }
 
@@ -32,9 +38,9 @@ pub fn read_from(file: &File, megabytes: u64) -> Result<Vec<u8>> {
     Err(Error::new(ErrorKind::FileTooLarge, format!("it has more than {megabytes} MB")))
 }
 
-/// Opens a file and reads it.
+/// Opens a file that the configuration names, and reads it.
 pub fn read(path: &Path, megabytes: u64) -> Result<Vec<u8>> {
-    read_from(&open(path)?, megabytes)
+    read_from(&named::tried(path, Wish::Read, || open(path), plain)?, megabytes)
 }
 
 #[cfg(test)]

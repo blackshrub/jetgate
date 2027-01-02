@@ -7,6 +7,7 @@ use crate::{
 mod htaccess;
 mod sites;
 
+use plain::named;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -149,7 +150,7 @@ pub const RULES: &str = "rule file";
 
 /// What the last line `SecRuleEngine` of a file with rules says. Nothing if this is not such a file.
 fn rules_in(path: &Path) -> Option<String> {
-    let text = String::from_utf8_lossy(&std::fs::read(path).ok()?).to_lowercase();
+    let text = String::from_utf8_lossy(&named::read(path).ok()?).to_lowercase();
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).peekable();
     lines.peek()?.strip_prefix("sec")?.starts_with(|c: char| c.is_ascii_lowercase()).then_some(())?;
     let engine = lines.filter_map(|line| line.strip_prefix("secruleengine")).next_back();
@@ -167,12 +168,12 @@ struct Reader<'a> {
 
 /// Reads a file, or the main file of a folder, with everything that it includes.
 pub fn read(sources: &mut Sources, path: &Path) -> Result<Vec<Line>, Problem> {
-    let main = MAINS.iter().map(|name| path.join(name)).find(|path| path.is_file()).unwrap_or_else(|| path.to_owned());
+    let main = MAINS.iter().map(|name| path.join(name)).find(|path| named::is_file(path)).unwrap_or_else(|| path.to_owned());
     let folder = main.parent().unwrap_or(Path::new("/")).to_owned();
     let mut bases = vec![folder.clone()];
     bases.extend(folder.parent().map(Path::to_owned));
     let mut reader = Reader { known: HashMap::new(), bases, loaded: HashSet::new(), sources };
-    for line in std::fs::read_to_string(folder.join("envvars")).unwrap_or_default().lines() {
+    for line in named::read_to_string(&folder.join("envvars")).unwrap_or_default().lines() {
         let Some((name, value)) = line.trim().trim_start_matches("export ").split_once('=') else { continue };
         let mut parts = value.trim_matches(['"', '\'']).split('$');
         let mut value = parts.next().unwrap_or("").to_owned();
@@ -199,14 +200,13 @@ impl Reader<'_> {
             let fix = Fix::Do("Delete one of these \"Include\" lines.".to_owned());
             return Err(Problem::new(from.at, "these files include each other without end", fix));
         }
-        if path.is_dir() {
+        if named::is_dir(path) {
             ["*", ".*"].iter().for_each(|all| self.sources.seek(path, all));
-            let paths = std::fs::read_dir(path).and_then(|entries| entries.map(|entry| entry.map(|entry| entry.path())).collect());
-            let mut paths: Vec<PathBuf> =
-                paths.map_err(|why| crate::load::cannot_read(from.at, path, format!("{}: {why}", path.display())))?;
+            let mut paths =
+                named::list(path).map_err(|why| crate::load::cannot_read(from.at, path, format!("{}: {why}", path.display())))?;
             paths.sort();
             for entry in paths {
-                if entry.is_dir() || entry.is_file() {
+                if named::is_file(&entry) || named::is_dir(&entry) {
                     self.file(&entry, from, depth + 1, out)?;
                 }
             }
@@ -230,7 +230,7 @@ impl Reader<'_> {
         loop {
             let all = |base: &PathBuf| {
                 self.sources.seek(base, rest);
-                glob::paths(base, rest).into_iter().filter(|path| path.is_file() || path.is_dir()).collect::<Vec<_>>()
+                glob::paths(base, rest).into_iter().filter(|path| named::is_file(path) || named::is_dir(path)).collect::<Vec<_>>()
             };
             let found = self.bases.iter().map(all).find(|found| !found.is_empty()).unwrap_or_default();
             match rest.trim_start_matches('/').split_once('/') {

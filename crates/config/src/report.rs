@@ -7,6 +7,7 @@ use crate::{
     tree::{self, At, Fix, Line, Problem, Sources},
     value::{self, NAMED_VALUES, Piece, Text, Value},
 };
+use plain::named;
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
@@ -107,7 +108,7 @@ pub(crate) fn first_file(path: &Path) -> PathBuf {
         .chain(&apache::MAINS)
         .chain(&[haproxy::MAIN, caddy::MAIN])
         .map(|name| path.join(name))
-        .find(|file| file.is_file())
+        .find(|file| named::is_file(file))
         .unwrap_or_else(|| path.to_path_buf())
 }
 
@@ -218,11 +219,11 @@ fn is_nginx(text: &str) -> bool {
 }
 
 fn files_of(folder: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
-    files.retain(|file| file.is_file() && file.extension().is_some_and(|end| end == "conf"));
+    let mut files = named::list(folder).unwrap_or_default();
+    files.retain(|file| named::is_file(file) && file.extension().is_some_and(|end| end == "conf"));
     if files.is_empty() {
         let main = folder.join(nginx::IN_PREFIX);
-        if main.is_file() {
+        if named::is_file(&main) {
             files.push(main);
         }
     }
@@ -256,9 +257,9 @@ pub fn check_with(path: &Path, given: &str) -> Checked {
 /// The same, without the sites of nginx or Caddy that begin in these places.
 pub(crate) fn check_without(path: &Path, given: &str, without: &[At]) -> Checked {
     let mut new = Checked::nothing();
-    let start = if path.is_dir() { first_file(path) } else { path.to_path_buf() };
-    let files = if start.is_dir() { files_of(&start) } else { vec![start.clone()] };
-    if start.is_dir() {
+    let start = if named::is_dir(path) { first_file(path) } else { path.to_path_buf() };
+    let files = if named::is_dir(&start) { files_of(&start) } else { vec![start.clone()] };
+    if named::is_dir(&start) {
         new.sources.seek(&start, "*.conf");
     }
     if files.is_empty() {
@@ -270,7 +271,7 @@ pub(crate) fn check_without(path: &Path, given: &str, without: &[At]) -> Checked
     let (first, text) = files
         .iter()
         .find_map(|file| {
-            let Ok(bytes) = std::fs::read(file) else { return Some((file, String::new())) };
+            let Ok(bytes) = named::read(file) else { return Some((file, String::new())) };
             let text = String::from_utf8_lossy(&bytes).into_owned();
             let has_setting = || text.lines().map(str::trim).any(|line| !line.is_empty() && !line.starts_with('#'));
             (files.len() == 1 || has_setting()).then_some((file, text))
@@ -324,7 +325,7 @@ pub(crate) fn check_without(path: &Path, given: &str, without: &[At]) -> Checked
             }
         }
     }
-    let folder = if path.is_dir() { path } else { path.parent().unwrap_or(Path::new(".")) };
+    let folder = if named::is_dir(path) { path } else { path.parent().unwrap_or(Path::new(".")) };
     new.begin_with(given, folder);
     let allowed = allowed::read(&mut new.sources, folder);
     if new.kind == Kind::Own

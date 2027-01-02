@@ -8,7 +8,7 @@ use crate::{
     update::Server,
 };
 use std::{
-    fs, mem,
+    mem,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -200,7 +200,7 @@ fn run(program: &Path, what: &str, name: &str, value: &str, limit: Duration, con
 
 /// The servers that this machine asks for names.
 fn resolvers() -> Vec<SocketAddr> {
-    let known = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    let known = plain::named::read_to_string(Path::new("/etc/resolv.conf")).unwrap_or_default();
     let known = known.lines().filter_map(|line| line.trim().strip_prefix("nameserver")?.trim().parse::<IpAddr>().ok());
     known.map(|address| SocketAddr::new(address, 53)).collect()
 }
@@ -343,6 +343,7 @@ pub(crate) fn name_at(answer: &[u8], mut at: usize) -> Option<(String, usize)> {
 mod tests {
     use super::*;
     use std::{
+        fs,
         io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
     };

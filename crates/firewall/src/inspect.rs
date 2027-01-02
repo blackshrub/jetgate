@@ -1,4 +1,5 @@
 //! Only a local rule can select the inspection program. The whole value is a single argument.
+use plain::named;
 use std::{
     ffi::OsStr,
     io::Read,
@@ -28,8 +29,8 @@ pub(crate) struct Budget {
 
 impl Helper {
     pub fn new(path: &Path) -> Result<Self, String> {
-        let path = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
-        let meta = path.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+        let path = named::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let meta = named::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         if !meta.is_file() || meta.permissions().mode() & 0o022 != 0 {
             return Err("Use a local inspection program writable only by its owner".into());
         }
