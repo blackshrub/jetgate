@@ -14,7 +14,7 @@ use std::{
             process::CommandExt,
         },
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr,
     sync::{
@@ -47,6 +47,29 @@ fn visit(server: &Server) -> (TcpStream, BufReader<TcpStream>) {
 
 fn ask_on(stream: &mut TcpStream, target: &str) {
     stream.write_all(request(target, "").as_bytes()).unwrap();
+}
+
+/// A place in memory for what a server keeps. At its end it waits until the disk has all of that, which takes seconds if others keep the disk
+/// busy. The tests that use this measure how long it waits for visitors.
+struct InMemory(PathBuf);
+
+impl InMemory {
+    fn new(name: &str) -> Self {
+        let name = format!("jetgate-life-{}-{name}", std::process::id());
+        let mut places = ["/dev/shm", env!("CARGO_TARGET_TMPDIR")].into_iter().map(|root| Path::new(root).join(&name));
+        Self(places.find(|place| fs::create_dir(place).is_ok()).expect("a place for the state of the server"))
+    }
+
+    fn server(&self, config: &str, has_ring: bool) -> Server {
+        let variables = [("JETGATE_STATE", self.0.to_str().unwrap()), ("JETGATE_WITHOUT_IO_URING", "1")];
+        Server::launch(config, &[], &variables[..if has_ring { 1 } else { 2 }])
+    }
+}
+
+impl Drop for InMemory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Whether nobody listens at an address any more.
@@ -470,12 +493,12 @@ fn quitting_finishes_requests_already_read_together() {
 
 #[test]
 fn it_ends_when_everybody_has_an_answer() {
-    let application = Application::start();
+    let (application, state) = (Application::start(), InMemory::new("answer"));
     for (how, has_ring) in [("stop", true), ("quit", true), ("TERM", false), ("QUIT", false), ("INT", true)] {
         let address = free();
         let door = std::env::temp_dir().join(format!("jetgate-door-{}.sock", std::process::id()));
         let config = site("one", &application).replace("127.0.0.1:0", &format!("{address}\nlisten unix:{}", door.display()));
-        let mut server = Server::begin(&format!("pid-file number\n{config}"), &[], has_ring);
+        let mut server = state.server(&format!("pid-file number\n{config}"), has_ring);
         assert!(server.address == address && door.exists());
         let number = fs::read_to_string(server.folder.join("number")).unwrap();
         assert_eq!(number.trim(), server.number.to_string());
@@ -532,7 +555,8 @@ fn nobody_has_to_wait_for_the_end_for_long() {
     let (status, time) = server.ended();
     assert!(status == Some(0) && time > Duration::from_millis(200) && time < Duration::from_secs(20), "{time:?}");
     // Whoever says it twice means it.
-    let mut server = Server::with(&site("one", &application), &[]);
+    let state = InMemory::new("twice");
+    let mut server = state.server(&site("one", &application), true);
     let (mut slow, _answers) = visit(&server);
     ask_on(&mut slow, "/slow/60001");
     application.wait_for("/slow/60001");
