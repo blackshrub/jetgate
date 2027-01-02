@@ -486,6 +486,38 @@ fn an_application_may_answer_before_it_has_the_body() {
 }
 
 #[test]
+fn an_empty_line_may_stand_before_a_request() {
+    let origin = Origin::new(|_, _, stream| reply(stream, 200, "", b"ok"));
+    let server = Server::with(&format!("http:// {{\nlisten 127.0.0.1:0\nrules off\ntimeout head 2s\napp {}\n}}\n", origin.address), &[]);
+    let upload = "POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhi";
+    let next = "GET /b HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+    let count = |parts: &[&str]| {
+        let mut client = server.connect();
+        for part in parts {
+            client.write_all(part.as_bytes()).unwrap();
+            thread::sleep(Duration::from_millis(100));
+        }
+        let mut all = String::new();
+        client.read_to_string(&mut all).unwrap();
+        (all.matches("HTTP/1.1 200 ").count(), all.matches("HTTP/1.1 400 ").count())
+    };
+    // However the bytes arrive.
+    let whole = format!("{upload}\r\n{next}");
+    for parts in [&[upload, "\r\n", next][..], &[&whole], &[upload, "\r", "\n", next], &["\r\n", upload, "\r\nGE", &next[2..]]] {
+        assert_eq!(count(parts), (2, 0), "{parts:?}");
+    }
+    for wrong in ["\r\n\r\n", "\n", "\r", " \r\n"] {
+        assert_eq!(count(&[&format!("{wrong}{next}")]), (0, 1), "{wrong:?}");
+    }
+    // One after the other, they do not hold a connection longer than the start of a head does.
+    let (mut client, start) = (server.connect(), Instant::now());
+    while client.write_all(b"\r\n").is_ok() {
+        assert!(start.elapsed() < Duration::from_secs(8));
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
 fn answers_come_in_chunks() {
     let application = Application::start();
     let server = Server::start(&application, None);

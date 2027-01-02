@@ -172,6 +172,10 @@ impl Client {
     #[inline(never)]
     fn read_head<'s>(&mut self, setup: &'s Rc<Setup>, visitor: &'s Visitor) -> Option<Reused<Plan<'s>>> {
         visitor.requests.set(visitor.requests.get() + 1);
+        // Some clients send an empty line behind a body. It waits for the start of the next request, so that it gives nobody more time.
+        if self.held.len() > 2 && self.held.starts_with(b"\r\n") {
+            self.held.skip(2);
+        }
         let mut fields = http::Fields::new();
         let status = match http::request(&self.held, &mut fields) {
             Head::Ok(r) if r.used <= REQUEST_HEAD => {
