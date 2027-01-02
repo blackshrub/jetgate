@@ -333,13 +333,13 @@ fn no_standard_promises_a_function_that_is_missing() {
         match &*head {
             "Function" if row[2] != "---" => functions.push((row[0].clone(), row[2].clone())),
             "Standard" if !row[0].starts_with("---") => {
-                let [.., verdict, there, open, _] = &row[..] else { panic!("{place}: {row:?}") };
-                assert!(there.split(", ").all(|name| name.is_empty() || state(name) != "Open"), "{place}: {there}");
-                assert!(open.split(", ").all(|name| name.is_empty() || state(name) == "Open"), "{place}: {open}");
-                assert_eq!(verdict, if open.is_empty() { "Audit-ready" } else { "Partly" }, "{place}");
+                let [.., verdict, included, missing, _] = &row[..] else { panic!("{place}: {row:?}") };
+                assert!(included.split(", ").all(|name| name.is_empty() || state(name) != "Missing"), "{place}: {included}");
+                assert!(missing.split(", ").all(|name| name.is_empty() || state(name) == "Missing"), "{place}: {missing}");
+                assert_eq!(verdict, if missing.is_empty() { "Audit-ready" } else { "Partly" }, "{place}");
                 standards += 1;
             }
-            "Requirement" | "Control" if row[2] == "Met" => assert_eq!(state(&row[1]), "There", "{place}"),
+            "Requirement" | "Control" if row[2] == "Met" => assert_eq!(state(&row[1]), "Included", "{place}"),
             _ => {}
         }
     }

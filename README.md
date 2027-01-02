@@ -372,7 +372,7 @@ and nothing on the server changes.
 | Security testing | [Test methods and results](docs/security-testing.md) |
 | Threat model | [Who communicates with jetgate, which attacks the design expects, and what remains](docs/architecture.md) |
 | Responsibility | [Who decides, who has access, and how secrets are kept](GOVERNANCE.md) |
-| Standards | [PCI DSS, ISO 27001, HIPAA, GDPR and the standards of your country](docs/compliance.md): which functions are there, and which are still open |
+| Standards | [PCI DSS, ISO 27001, HIPAA, GDPR and the standards of your country](docs/compliance.md): which functions are included, and which are missing |
 | Independent audit | No independent audit to date |
 | Compatibility | [What stays the same within a major version](docs/compatibility.md), how to update from version 1, and which versions receive fixes |
 | Known limits | [What jetgate does not do](docs/limits.md), and what to use instead |
