@@ -33,6 +33,7 @@ use std::{
         mpsc,
     },
     task::Poll,
+    thread,
     time::Duration,
 };
 
@@ -94,12 +95,30 @@ thread_local! {
     static WORKER: RefCell<Option<Worker>> = const { RefCell::new(None) };
 }
 
-/// Serves clients until something fails that cannot be mended. Calls `ready` when it has all it needs, and lets nobody in until it is told.
-pub fn run(number: usize, live: Arc<Live>, shared: &'static Shared, rights: Option<&Rights>, ready: impl FnOnce()) -> io::Result<()> {
-    employ(number, live, shared);
+/// What a worker needs to begin. It says that it has begun by dropping `ready`.
+pub struct Job {
+    pub live: Arc<Live>,
+    pub shared: &'static Shared,
+    pub ready: mpsc::Sender<()>,
+}
+
+/// Serves clients until something fails that cannot be mended. First it becomes somebody else, drops `hired`, and waits for its job. It lets
+/// nobody in until it is told.
+pub fn run(number: usize, rights: Option<&Rights>, hired: mpsc::Sender<()>, job: &mpsc::Receiver<Job>) -> io::Result<()> {
     runtime::run(told, || {
-        begin(number, shared, rights)?;
-        ready();
+        // The memory that it shares with the kernel is there now, and from here on it can reach no more than what visitors may see.
+        rights.map(Rights::take).transpose()?;
+        drop(hired);
+        let Ok(Job { live, shared, ready }) = job.recv() else {
+            // The server ends before it has begun, and has said why.
+            loop {
+                thread::park();
+            }
+        };
+        here().look_at_clocks();
+        employ(number, live, shared);
+        begin(number, shared);
+        drop(ready);
         Ok(())
     })
 }
@@ -113,9 +132,7 @@ fn employ(number: usize, live: Arc<Live>, shared: &'static Shared) {
 }
 
 #[inline(never)]
-fn begin(number: usize, shared: &'static Shared, rights: Option<&Rights>) -> io::Result<()> {
-    // From here on, it can reach no more than what visitors may see.
-    rights.map(Rights::take).transpose()?;
+fn begin(number: usize, shared: &'static Shared) {
     let load = &shared.loads[number];
     load.ring.store(here().ring(), Relaxed);
     here().spawn(faults::ever(|| load.mail.read()));
@@ -123,7 +140,6 @@ fn begin(number: usize, shared: &'static Shared, rights: Option<&Rights>) -> io:
         here().spawn(faults::ever(tidy_stores));
     }
     look_after_applications();
-    Ok(())
 }
 
 /// Lets visitors in who come from now on.

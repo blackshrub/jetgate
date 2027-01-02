@@ -1,4 +1,5 @@
 //! Who the workers are. They open files for visitors, so they should be able to read no more than what visitors may see.
+use crate::crew;
 use config::model::Config;
 use std::{
     collections::BTreeSet,
@@ -11,7 +12,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Command,
-    ptr, thread,
+    ptr,
 };
 
 /// Who they become if nobody says it: the first of these that this machine has.
@@ -212,7 +213,7 @@ impl Rights {
 
     /// Does this as somebody with these rights.
     pub fn with<T: Send>(&self, what: impl FnOnce() -> T + Send) -> Option<T> {
-        thread::scope(|scope| scope.spawn(|| self.take().ok().map(|()| what())).join().ok().flatten())
+        crew::with(self, what)
     }
 
     /// Finds the folders that keep the workers from these, and says what they are called and how to change that.
@@ -310,7 +311,7 @@ pub fn other_end(socket: &impl std::os::fd::AsRawFd) -> io::Result<libc::ucred> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{fs, thread};
 
     #[test]
     fn strangers_cannot_change_what_is_made() {

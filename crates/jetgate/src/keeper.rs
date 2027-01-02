@@ -6,12 +6,12 @@ mod pages;
 
 use crate::{
     CONNECTIONS,
-    application::health,
+    application::{health, sticky},
     careless, certificates, clock,
     commands::{Found, Place, Start},
     containers,
     control::{self, Call, Control},
-    depot,
+    crew, depot,
     doors::{Door, Doors},
     drive, epoll,
     exchange::purge,
@@ -21,7 +21,7 @@ use crate::{
     rights::Rights,
     rules::{self, Wish},
     say,
-    server::{self, MOST_WORKERS, Shared},
+    server::{self, Job, MOST_WORKERS, Shared},
     setup::Live,
     spool, systemd, udp, why,
 };
@@ -207,18 +207,26 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     say::as_json(live.config.messages_json);
     memory::allow(live.config.memory);
     let signals = Signals::catch().unwrap_or_else(|e| fail(format_args!("the system does not hand over signals: {e}")));
-    let cores = net::cores();
     let workers = live.config.workers.unwrap_or_else(net::usual_workers).clamp(1, MOST_WORKERS);
     live.notes().for_each(|note| say::warning!("{note}"));
     careless::state(&certificates::state()).into_iter().for_each(|note| say::warning!("{note}"));
     mates::find(&live).unwrap_or_else(|why| fail(why));
+    // Each worker needs open files from its first moment on, and this is faster before there are other threads.
+    net::expect_connections((workers * CONNECTIONS).clamp(4 * CONNECTIONS, 64 * CONNECTIONS));
     // A folder that somebody only wants to see is often one that nobody else may read.
     let rights = if shown.is_some() { None } else { Rights::find(&live.config).unwrap_or_else(|why| fail(why)) };
-    if rights.is_some() {
+    if let Some(rights) = &rights {
         firewall::inspect::prepare_with(crate::rights::prepare);
+        crew::stay(rights).unwrap_or_else(|e| {
+            fail(format_args!(
+                "no thread can start as the user {}: {e}\nIf the service has a limit for threads, allow more, for example with \
+                 TasksMax=infinity",
+                rights.name
+            ))
+        });
     }
+    let staff = hire(workers, rights.as_ref());
     complain(rights.as_ref(), &live, &base).iter().for_each(|text| say::warning!("{text}"));
-    net::expect_connections((workers * CONNECTIONS).clamp(4 * CONNECTIONS, 64 * CONNECTIONS));
     let mut gift = line.as_ref().map(|line| Gift::receive(line).unwrap_or_else(|why| fail(why)));
     let until = Instant::now() + pages::PATIENCE;
     let left = || until.saturating_duration_since(Instant::now());
@@ -253,23 +261,11 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     let containers = containers::start(&live, None);
     let mates = mates::start(&live, None);
     let files = certificates::Files::new(&live, &base);
+    sticky::prepare(&live.config);
     let (is_ready, all_ready) = mpsc::channel::<()>();
-    for number in 0..workers {
-        // With a core for each worker, the scheduler could only put two of them on the same one.
-        let core = (cores.len() == workers).then(|| &cores[number..=number]);
-        let (live, rights, is_ready) = (live.clone(), rights.clone(), is_ready.clone());
-        let work = move || {
-            core.into_iter().for_each(net::stay_on);
-            match faults::only(|| server::run(number, live, shared, rights.as_ref(), || drop(is_ready))) {
-                Some(Ok(())) => {}
-                Some(Err(e)) => fail(format_args!("a worker cannot go on: {e}")),
-                None => fail("a worker cannot go on after this fault"),
-            }
-        };
-        let worker = thread::Builder::new().name(format!("worker {number}")).stack_size(net::STACK);
-        if let Err(e) = worker.spawn(work) {
-            fail(format_args!("the system has no room for {workers} workers: {e}\nSay how many it should be, for example: workers 2"));
-        }
+    for worker in staff {
+        // One that is not there any more has already said why.
+        let _ = worker.send(Job { live: live.clone(), shared, ready: is_ready.clone() });
     }
     drop(is_ready);
     // It ends with an error when all of them have what they need.
@@ -392,6 +388,39 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         let _ = caller.say("ready");
     }
     keeper.keep()
+}
+
+/// Starts the workers. Each has already become whoever it is to be when this is over, and waits for its job.
+fn hire(workers: usize, rights: Option<&Rights>) -> Vec<mpsc::Sender<Job>> {
+    let cores = net::cores();
+    let (is_there, all_there) = mpsc::channel::<()>();
+    let hire = |number| {
+        // With a core for each worker, the scheduler could only put two of them on the same one.
+        let core = (cores.len() == workers).then(|| &cores[number..=number]);
+        let (rights, is_there, (give, job)) = (rights.cloned(), is_there.clone(), mpsc::channel());
+        let work = move || {
+            core.into_iter().for_each(net::stay_on);
+            match faults::only(|| server::run(number, rights.as_ref(), is_there, &job)) {
+                Some(Ok(())) => {}
+                Some(Err(e)) if e.raw_os_error() == Some(libc::EMFILE) => fail(format_args!(
+                    "{workers} workers need more open files than this service may have: {e}\nAllow more, for example with \
+                     LimitNOFILE=1048576, or say how many workers it should be, for example: workers 2"
+                )),
+                Some(Err(e)) => fail(format_args!("a worker cannot go on: {e}")),
+                None => fail("a worker cannot go on after this fault"),
+            }
+        };
+        let worker = thread::Builder::new().name(format!("worker {number}")).stack_size(net::STACK);
+        if let Err(e) = worker.spawn(work) {
+            fail(format_args!("the system has no room for {workers} workers: {e}\nSay how many it should be, for example: workers 2"));
+        }
+        give
+    };
+    let staff = (0..workers).map(hire).collect();
+    drop(is_there);
+    // It ends with an error when all of them have become who they are.
+    let _ = all_there.recv();
+    staff
 }
 
 /// Stands where the first server stood, until the last one after it has ended.
@@ -847,6 +876,7 @@ impl Keeper {
         self.containers = containers::start(&live, self.containers.take());
         self.mates = mates::start(&live, self.mates.take());
         self.files = certificates::Files::new(&live, &base);
+        sticky::prepare(&live.config);
         let is_heard = self.shared.change(&live, ears);
         let old = mem::replace(&mut self.live, live);
         self.old.push(old.clone());

@@ -562,7 +562,7 @@ pub fn millis(which: libc::clockid_t) -> u64 {
 }
 
 impl Runtime {
-    fn look_at_clocks(&self) {
+    pub fn look_at_clocks(&self) {
         self.now.set(millis(libc::CLOCK_MONOTONIC_COARSE));
         self.time.set(millis(libc::CLOCK_REALTIME_COARSE));
     }

@@ -9,7 +9,7 @@ use std::{
     os::{
         linux::net::SocketAddrExt,
         unix::{
-            fs::{lchown, symlink},
+            fs::{PermissionsExt, lchown, symlink},
             net::{SocketAddr as Local, UnixDatagram},
             process::CommandExt,
         },
@@ -1167,4 +1167,34 @@ fn it_keeps_only_the_rights_that_it_needs() {
         assert!(workers > 0 && others > 0, "{workers} workers, {others} others");
         assert_eq!(server.get("/"), (200, b"one".to_vec()));
     }
+}
+
+/// Each worker needs open files from its first moment on, before there are any visitors. And what opens files for visitors has a limit for
+/// processes that root does not have: it must not keep the server from saying what is wrong.
+#[test]
+fn starts_with_small_limits() {
+    // SAFETY: the call takes nothing.
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("limits-{}", std::process::id()));
+    fs::create_dir_all(base.join("closed/www")).unwrap();
+    fs::set_permissions(base.join("closed"), fs::Permissions::from_mode(0o700)).unwrap();
+    let limits = if is_root { "--nofile=64:4096 --nproc=2" } else { "--nofile=64:4096" };
+    let text = format!(
+        "#!/bin/sh\nsed -i '1s/workers 2/workers 80/' \"$1/jetgate.conf\"\nexec prlimit {limits} {} \"$@\"\n",
+        env!("CARGO_BIN_EXE_jetgate")
+    );
+    fs::write(base.join("text"), text).unwrap();
+    // Made by somebody else: a program that another test starts could hold it open for writing, and then the system does not run it.
+    assert!(Command::new("install").args(["-m755".as_ref(), base.join("text").as_path(), &base.join("run")]).status().unwrap().success());
+    let config = format!("example.org {{\nlisten 127.0.0.1:0\nfiles {}\n}}\n", base.join("closed/www").display());
+    for variables in [&[][..], &[("JETGATE_WITHOUT_IO_URING", "1")]] {
+        let server = Server::of(&base.join("run"), &config, &[], variables);
+        let threads = fs::read_dir(format!("/proc/{}/task", server.first())).unwrap();
+        // One that has only looked at something may end right now.
+        let names = threads.filter_map(|thread| fs::read_to_string(thread.ok()?.path().join("comm")).ok());
+        assert_eq!(names.filter(|name| name.starts_with("worker ")).count(), 80);
+        assert_eq!(server.get("/").0, if is_root { 403 } else { 404 });
+        assert!(!is_root || server.logged("Nobody can get the files in"), "{}", server.log.lock().unwrap());
+    }
+    fs::remove_dir_all(base).unwrap();
 }

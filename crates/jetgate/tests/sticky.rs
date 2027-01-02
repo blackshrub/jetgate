@@ -193,6 +193,22 @@ fn all_workers_know_all_visitors() {
     }
 }
 
+/// The workers could not write the key then, so the next start had another one.
+#[test]
+fn a_change_that_brings_it_keeps_the_key() {
+    let [(_first, one), (_second, two)] = ["first", "second"].map(App::start);
+    let mut server = Server::with(&site(&format!("{one}\n{two}")), &[]);
+    assert!(!server.folder.join("state/sticky.key").exists(), "nobody needs it yet");
+    assert!(server.change(&site(&format!("{one}\n{two}\nsticky shop-server"))).0);
+    let visitors = ["first", "second"].map(|name| (name, cookie_of(&server, name)));
+    assert!(!server.log.lock().unwrap().contains("sticky.key"), "{}", server.log.lock().unwrap());
+    let (is_fine, said) = server.restart();
+    assert!(is_fine, "{said}");
+    for (name, cookie) in visitors {
+        assert_eq!(visit(&server, "/", &cookie), (name.to_owned(), None));
+    }
+}
+
 #[test]
 fn every_server_of_a_cluster_knows_the_visitors() {
     let [one, two] = ["first", "second"].map(|name| App::start(name).1);

@@ -4,7 +4,7 @@
 //! Each store with such a place has a thread that writes there. What was taken out of the cache is noted on the disk before anybody hears
 //! that it is gone, so it does not come back after a crash either.
 use crate::{
-    clock, faults,
+    clock, crew, faults,
     later::{self, Later},
     links,
     list::short,
@@ -36,7 +36,6 @@ use std::{
         },
         mpsc::{self, RecvTimeoutError},
     },
-    thread,
     time::{Duration, Instant},
 };
 
@@ -214,27 +213,25 @@ impl Depot {
         if let Some(rights) = rights {
             make_folder(&self.inner.folder, rights);
         }
-        let (inner, rights) = (self.inner.clone(), rights.cloned());
+        let inner = self.inner.clone();
         let work = move || {
             later::let_others_go_first(10);
-            let name = inner.name.clone();
-            if let Some(Err(e)) = rights.map(|rights| rights.take()) {
-                inner.is_gone.store(true, Release);
-                return say::warning!("the cache-store \"{name}\" keeps its pages in memory only, because its thread cannot start: {e}");
-            }
             if let Some(before) = before {
                 let _ = lock(&before).recv_timeout(BEFORE);
             }
             Writer::new(inner, orders).work();
         };
-        match thread::Builder::new().name("disk".to_owned()).spawn(work) {
-            Ok(_) => {
+        match crew::start(rights, "disk", work) {
+            Ok(()) => {
                 let own: Weak<Self> = Arc::downgrade(self);
                 self.inner.store.put_behind(own);
             }
             Err(e) => {
                 self.inner.is_gone.store(true, Release);
-                say::warning!("the cache-store \"{}\" keeps its pages in memory only, because a thread is missing: {e}", self.inner.name)
+                say::warning!(
+                    "the cache-store \"{}\" keeps its pages in memory only, because its thread cannot start: {e}",
+                    self.inner.name
+                )
             }
         }
     }
@@ -887,6 +884,7 @@ fn all_of(told: Vec<mpsc::Receiver<()>>) -> impl FnOnce(Duration) -> bool {
 mod tests {
     use super::*;
     use std::fs;
+    use std::thread;
 
     fn writing(name: &str) -> (Depot, Writer) {
         let folder = std::env::temp_dir().join(format!("jetgate-depot-{}-{name}", std::process::id()));

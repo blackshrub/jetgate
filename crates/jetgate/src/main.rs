@@ -20,6 +20,7 @@ mod containers;
 mod control;
 #[cfg(any(test, target_env = "musl"))]
 mod copies;
+mod crew;
 mod datagram;
 mod depot;
 mod doors;

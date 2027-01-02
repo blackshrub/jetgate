@@ -959,6 +959,9 @@ Version 1.0.0 contains the problems listed here, [version 1.0.1](#101) corrects 
   already waited too long no longer takes it.
 - Requests in the [queue](docs/applications.md#connection-limits-and-request-queue) keep their place when a reload changes
   connection limits or disables the queue. Each free slot goes to the first request that can use it.
+- A reload that adds the first [`sticky`](docs/applications.md#sticky-sessions) group now saves the key for the cookies. Before, a server
+  that does not run its workers as root could not write it, and clients could get another application server after the next start.
+- If the limit of open files is too small for the number of workers, the message at the start says which line to change.
 - An exact [Caddy](docs/switching.md#caddy) `handle_path` ending in a slash serves the folder without redirecting to a double slash.
   An exact folder handler tries the files in `try_files` before the index.
 - Imports from [HAProxy](docs/switching.md#haproxy) expand `[*]` into separate arguments and recognise a section immediately

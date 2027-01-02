@@ -740,7 +740,11 @@ fn many_requests_at_a_time_do_not_need_new_connections_again_and_again() {
             all_are_here.wait();
             reply(stream, 200, "", b"Yes");
         });
-        let server = Server::begin(&format!("workers 1\nrules off\n* {{\n /numbers metrics\n app {}\n}}\n", origin.address), &[], has_ring);
+        let server = Server::begin(
+            &format!("workers 1\nrules off\n* {{\n listen 127.0.0.1:0\n /numbers metrics\n app {}\n}}\n", origin.address),
+            &[],
+            has_ring,
+        );
         let mut visitors: Vec<_> = (0..VISITORS).map(|_| BufReader::new(server.connect())).collect();
         let mut ask = || {
             visitors.iter_mut().for_each(|visitor| visitor.get_mut().write_all(request("/", "").as_bytes()).unwrap());

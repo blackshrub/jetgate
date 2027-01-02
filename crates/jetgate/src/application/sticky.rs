@@ -8,7 +8,7 @@ use crate::{
     say, signin,
 };
 use aws_lc_rs::{hmac, rand};
-use config::model::App;
+use config::model::{App, Config};
 use std::{
     fmt::Write as _,
     fs::{self, OpenOptions},
@@ -47,6 +47,13 @@ fn own_key() -> &'static hmac::Key {
         });
         hmac::Key::new(hmac::HMAC_SHA256, &secret)
     })
+}
+
+/// Makes that key if a group needs it, as long as somebody may write the file. The workers may not.
+pub fn prepare(config: &Config) {
+    if config.cluster.is_none() && config.groups.iter().any(|group| group.sticky.is_some()) {
+        own_key();
+    }
 }
 
 fn random() -> Secret {
