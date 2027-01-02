@@ -186,7 +186,7 @@ fn a_ticket_is_good_for_its_time_and_site() {
     let is_resumed = |site: &Site, now| shake(site, &trust, now, 1 << 16).unwrap().found.is_resumed;
     assert!(!is_resumed(&site, 10_000));
     assert!(is_resumed(&site, 13_599));
-    assert!(!is_resumed(&site, 17_200));
+    assert!(!is_resumed(&site, 17_199));
     // A ticket for SHA-256 does not fit a suite with SHA-384.
     site.suites = vec![Suite::Aes256];
     assert!(!is_resumed(&site, 17_200));
