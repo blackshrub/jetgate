@@ -174,7 +174,7 @@ Restart=on-failure
 LimitNOFILE=1048576
 StateDirectory=jetgate
 LogsDirectory=jetgate
-CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SETGID CAP_SETUID CAP_NET_BIND_SERVICE CAP_IPC_LOCK
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SETGID CAP_SETUID CAP_NET_BIND_SERVICE CAP_IPC_LOCK CAP_SYS_RESOURCE
 NoNewPrivileges=yes
 ProtectSystem=full
 PrivateDevices=yes
@@ -502,6 +502,14 @@ other threads have none of them and change to the user `jetgate` if it exists, o
 ```jetgate
 user jetgate
 ```
+
+`ps` shows two processes of a server that root has started. The first one is known to systemd, to `jetgate status` and to the `pid-file`.
+It receives signals and commands, and starts the new version for `jetgate restart`. It has one thread and reads nothing that a client
+sends. The second process serves the clients, so look there for the memory and the processor time. If one of them ends, the other ends too,
+and systemd starts the service again. If another user than root starts jetgate, there is only one process.
+
+The first process also keeps the permission to go beyond limits (`CAP_SYS_RESOURCE`). Without it, another program of root that has many open
+files on their way to other programs could keep commands such as `jetgate reload` from the server. The command then says so.
 
 This user should have no other purpose on the machine. jetgate reports at the start if the user has no access to a folder of a site.
 

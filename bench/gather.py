@@ -10,6 +10,7 @@ to a server that has just started, and the system says which pages were used. Wi
 
 import bisect
 import collections
+import contextlib
 import ctypes
 import http.client
 import multiprocessing
@@ -152,8 +153,17 @@ def link_apart(kept, folder):
     return link(given, folder / "jetgate", f"-L{folder}/libraries", f"-Wl,-Map={folder}/map")
 
 
+def agree(questions):
+    """Answers what the server asks the process before it, until it has ended."""
+    with contextlib.suppress(OSError):
+        while questions.recv(1 << 16):
+            questions.send(b"yes\n")
+
+
 def start(command, folder, text, more, apart):
-    """Starts a server. With `apart` each page of the program is a mapping of its own, so nothing comes along with its neighbours."""
+    """Starts a server. With `apart` each page of the program is a mapping of its own, so nothing comes along with its neighbours.
+
+    Started by root, jetgate would serve the visitors in a second process. This script is the first one itself, to look at the right one."""
     folder.mkdir()
     (folder / "jetgate.conf").write_text(text)
     system = ctypes.CDLL(None, use_errno=True)
@@ -165,7 +175,15 @@ def start(command, folder, text, more, apart):
 
     said = (folder / "said.txt").open("w")
     environment = {**os.environ, "JETGATE_STATE": str(folder / "state"), **more}
-    running = subprocess.Popen([command, folder], stdout=said, stderr=said, env=environment, preexec_fn=wait_for_us if apart else None)
+    (questions, asks), (news, hears) = (socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET) for _ in range(2))
+    lines = asks.fileno(), hears.fileno()
+    environment["JETGATE_GUARD"] = f"{lines[0]} {lines[1]} jetgate"
+    first = wait_for_us if apart else None
+    running = subprocess.Popen([command, folder], stdout=said, stderr=said, env=environment, pass_fds=lines, preexec_fn=first)
+    asks.close()
+    hears.close()
+    running.news = news
+    threading.Thread(target=agree, args=(questions,), daemon=True).start()
     if not apart:
         return running
     pid = running.pid
@@ -189,6 +207,11 @@ def start(command, folder, text, more, apart):
     system.ptrace(SET_NUMBERS, pid, None, ctypes.byref(before))
     system.ptrace(LET_GO, pid, None, None)
     return running
+
+
+def end(running):
+    """Ends the server as a signal to the first process does."""
+    running.news.send(f"signal {signal.SIGTERM:d} {os.getpid()} 0 0".encode())
 
 
 def wait(running, port, folder):
@@ -407,7 +430,7 @@ def look(job):
     finally:
         done.set()
         running.send_signal(signal.SIGCONT)
-        running.send_signal(signal.SIGTERM)
+        end(running)
         running.wait(60)
         program.unlink()
 
@@ -530,7 +553,7 @@ def visit(folder, kept, compare, tool, before):
             seen = list(pool.map(look, [job for job in jobs if job[0] not in alone]))
             seen = [alone[job[0]] if job[0] in alone else seen.pop(0) for job in jobs]
     finally:
-        application.send_signal(signal.SIGTERM)
+        end(application)
         application.wait(60)
     data = (apart / "jetgate").read_bytes()
     first, size, number = struct.unpack_from("<Q", data, 0x20)[0], *struct.unpack_from("<HH", data, 0x36)

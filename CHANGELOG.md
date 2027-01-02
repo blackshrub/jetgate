@@ -815,6 +815,9 @@ Version 1.0.0 contains the problems listed here, [version 1.0.1](#101) corrects 
   hears of its exit first. A missing result could turn an approved request into a 403.
 - The kernel now [refuses calls that a web server never needs](docs/running.md#user-and-permissions), for example to create namespaces, mount
   a disk or load a kernel module. This also applies to programs that the server starts. Nothing has to be switched on if root starts jetgate.
+- If root starts jetgate, it now runs as [two processes](docs/running.md#user-and-permissions). The first one is known to systemd, receives
+  signals and commands, and reads nothing that a client sends. The second one serves the clients. Scripts that measure the memory of the
+  server by its process ID have to add the child process.
 
 - [Includes](docs/applications.md#includes) now fetch at most eight parts at once for the whole page. A replacement block or an
   application response that included more parts could take the total above eight.

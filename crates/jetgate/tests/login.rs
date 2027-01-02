@@ -364,7 +364,7 @@ fn a_file_with_very_many_lines_lets_nobody_in_and_no_worker_reads_it() {
     let server = site(USERS);
     let users = server.folder.join("users");
     assert_eq!(get(&server, "/", "bob:bobs").0, 200);
-    let threads = fs::read_dir(format!("/proc/{}/task", server.first())).unwrap();
+    let threads = fs::read_dir(format!("/proc/{}/task", serving(server.first()))).unwrap();
     let names = threads.filter_map(|thread| fs::read_to_string(thread.unwrap().path().join("comm")).ok()).collect::<String>();
     assert!(names.lines().any(|name| name == "password files"), "{names}");
 

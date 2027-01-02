@@ -208,10 +208,10 @@ fn a_purge_goes_to_all_servers() {
     // One of them ends, and another one stands still and has all its pages when it goes on.
     let before = keep("/late");
     drop(two);
-    three.signal(libc::SIGSTOP);
+    three.hold(true);
     purge(&one, "example.org/late");
     thread::sleep(Duration::from_secs(3));
-    three.signal(libc::SIGCONT);
+    three.hold(false);
     let two = start(2);
     thread::sleep(TOLD);
     for (server, before) in [&one, &two, &three].into_iter().zip(&before) {

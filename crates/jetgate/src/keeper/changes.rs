@@ -1,7 +1,11 @@
 //! Saves configurations and backups, shows what changed, and restores earlier configurations.
-use super::{Keeper, apps};
-use crate::{clock, commands::Found, numbers, rights, say};
-use history::{Error, History, Number, Source};
+use super::apps;
+use crate::{
+    clock,
+    commands::{Found, Place},
+    rights, say,
+};
+use history::{Error, History, Number, Restored, Source};
 use std::{
     fmt::Write,
     io::ErrorKind,
@@ -66,14 +70,52 @@ pub fn finish(path: &Path) {
     }
 }
 
-impl Keeper {
+/// The history of one configuration. It knows of the server only what it is told, so that a process without a server can use it too.
+pub struct Changes {
+    place: Place,
+    /// Writes down the configuration that went live last.
+    keeping: Option<JoinHandle<Option<Number>>>,
+    /// The configuration in use. A backup of edits on disk may have a later number.
+    active: Option<Number>,
+}
+
+/// Why a change could not be put back.
+pub struct Failed {
+    pub why: String,
+    /// The server has tried the files and refused them, and they are gone again. What was true of the files on disk before is true again.
+    pub is_undone: bool,
+}
+
+impl From<String> for Failed {
+    fn from(why: String) -> Self {
+        Self { why, is_undone: false }
+    }
+}
+
+impl Changes {
+    pub fn new(place: Place) -> Self {
+        Self { place, keeping: None, active: None }
+    }
+
+    /// The same once the last change stands in it, for `allow` and `back`: the reload in them writes down the next one here.
+    pub fn settled(&mut self) -> Self {
+        self.settle();
+        Self { place: self.place.clone(), keeping: None, active: self.active }
+    }
+
+    fn settle(&mut self) {
+        if let Some(keeping) = self.keeping.take() {
+            self.active = keeping.join().ok().flatten();
+        }
+    }
+
     /// A number on its own after "changes" can be the number of a change. Name the configuration instead.
     fn list_changes(&self) -> String {
         let path = self.place.path.to_string_lossy().replace('\'', "'\\''");
         format!("List the saved changes with\n  jetgate changes '{path}'\n")
     }
 
-    fn number_of(&self, text: &str) -> Result<Number, String> {
+    pub fn number_of(&self, text: &str) -> Result<Number, String> {
         text.parse().map_err(|_| format!("\"{text}\" is not the number of a change. {}", self.list_changes()))
     }
 
@@ -82,9 +124,9 @@ impl Keeper {
     }
 
     /// Writes down what is in use now. The disk may be slow, so nobody waits for it.
-    pub(super) fn remember(&mut self, files: Option<Files>, who: String) {
+    pub fn keep(&mut self, files: Option<Files>, who: String) {
         let Some(files) = files else { return };
-        self.active_change = None;
+        self.active = None;
         let (path, time, before) = (self.place.path.clone(), SystemTime::now(), self.keeping.take());
         let work = move || {
             before.map(JoinHandle::join);
@@ -109,9 +151,7 @@ impl Keeper {
 
     /// The history, once the last change stands in it.
     fn history(&mut self) -> Result<History, String> {
-        if let Some(keeping) = self.keeping.take() {
-            self.active_change = keeping.join().ok().flatten();
-        }
+        self.settle();
         if !apps::file(STORE, &self.place.path).is_dir() {
             return Err("No configuration has been kept yet.\n".to_owned());
         }
@@ -119,11 +159,12 @@ impl Keeper {
         open(&self.place.path).map_err(|why| format!("{why}\n"))
     }
 
-    /// The files as they are now. Something may be wrong with them, so the secrets of the configuration in use count too.
-    fn files_now(&self) -> Files {
+    /// The files as they are now. Something may be wrong with them, so the secrets of the configuration in use count too:
+    /// `also`, with paths that start at `base`.
+    fn files_now(&self, also: &[PathBuf], base: &Path) -> Files {
         let found = self.place.read();
         let mut files = Files::of(&found, found.checked.secrets()).unwrap_or_default();
-        files.also(&self.live.config.secrets, &self.base);
+        files.also(also, base);
         files
     }
 
@@ -133,7 +174,7 @@ impl Keeper {
         folder.and_then(|folder| path.strip_prefix(folder).ok()).unwrap_or(path).display()
     }
 
-    pub(super) fn changes(&mut self) -> Result<String, String> {
+    pub fn list(&mut self) -> Result<String, String> {
         let (changes, damaged) = self.history()?.list().map_err(|why| format!("{why}\n"))?;
         let wide = changes.iter().map(|change| change.who.chars().count()).max().unwrap_or(0).max(2);
         let mut said = format!("Change  Time (UTC)           {:wide$}  Files\n", "By");
@@ -152,7 +193,8 @@ impl Keeper {
         Ok(said)
     }
 
-    pub(super) fn change_of(&mut self, number: &str) -> Result<String, String> {
+    /// What a change has altered.
+    pub fn one(&mut self, number: &str) -> Result<String, String> {
         let (number, history) = (self.number_of(number)?, self.history()?);
         let (changes, _) = history.list().map_err(|why| format!("{why}\n"))?;
         let Some(at) = changes.iter().position(|change| change.number == number) else {
@@ -164,65 +206,77 @@ impl Keeper {
         history.difference(before.number, number).map_err(|why| self.change_error(why))
     }
 
-    pub(super) fn back_try(&mut self, number: &str) -> Result<String, String> {
+    /// What `back` would alter.
+    pub fn back_try(&mut self, number: &str, (also, base): (&[PathBuf], &Path)) -> Result<String, String> {
         let (number, history) = (self.number_of(number)?, self.history()?);
-        let text = history.preview(number, &self.files_now().sources()).map_err(|why| self.change_error(why))?;
+        let text = history.preview(number, &self.files_now(also, base).sources()).map_err(|why| self.change_error(why))?;
         Ok(if text.is_empty() { format!("Nothing would change: the files are as in change {number}.\n") } else { text })
     }
 
     /// Takes over the exception that somebody has just written, and says which change is the one before it.
-    pub(super) fn allow(&mut self, number: &str, who: &str) -> Result<String, String> {
-        let before = self.history().ok().and(self.active_change).map(|number| number.to_string());
-        self.reload(&format!("{who}, allow {number}"))?;
+    pub fn allow(&mut self, number: &str, who: &str, mut reload: impl FnMut(&str) -> Result<String, String>) -> Result<String, String> {
+        let before = self.history().ok().and(self.active).map(|number| number.to_string());
+        reload(&format!("{who}, allow {number}"))?;
         Ok(before.unwrap_or_default() + "\n")
     }
 
-    pub(super) fn back(&mut self, number: &str, who: &str) -> Result<String, String> {
-        let number = self.number_of(number)?;
-        self.is_open_to_change()?;
+    /// Puts the files of a change back and has the server take them over with `reload`, or puts everything as it was.
+    /// `server` is the number of the process that the next commands have to name.
+    pub fn back(
+        &mut self,
+        number: Number,
+        who: &str,
+        server: u32,
+        (also, base): (&[PathBuf], &Path),
+        mut reload: impl FnMut(&str) -> Result<String, String>,
+    ) -> Result<String, Failed> {
         let history = self.history()?;
-        let (files, before) = (self.files_now(), format!("{who}, before back {number}"));
+        let (files, before) = (self.files_now(also, base), format!("{who}, before back {number}"));
         let restored = history.restore(number, &files.sources(), SystemTime::now(), &before).map_err(|why| {
             let cure = closed_to_us(&why, number);
             format!("{}The server goes on as before.\n{cure}", self.change_error(why))
         })?;
-        let active = self.active_change.filter(|&previous| {
+        let active = self.active.filter(|&previous| {
             previous == restored.before || history.list().is_ok_and(|(changes, _)| changes.iter().any(|change| change.number == previous))
         });
-        let was_refused = self.is_refused;
-        let pid = std::process::id();
-        match self.reload(&format!("{who}, back {number}")) {
-            Ok(text) => {
-                let mut said = format!("The configuration from change {number} is now in use.\n");
-                if let Some(previous) = active.filter(|&previous| previous != number) {
-                    let _ = writeln!(said, "To restore the previous running configuration, run jetgate back {previous} {pid}");
+        match reload(&format!("{who}, back {number}")) {
+            Ok(text) => Ok(is_back(number, active, &restored, server) + &text),
+            Err(why) => Err(match history.undo(&restored) {
+                Ok(()) => Failed {
+                    why: format!(
+                        "{why}The configuration of change {number} does not work now. All files are as before, and the server goes on as before.\n"
+                    ),
+                    is_undone: true,
+                },
+                Err(trouble) => {
+                    let said = format!("{why}The server goes on as before, but the files are those of change {number}: {trouble}\n");
+                    (said + &way_out(active, &restored, server)).into()
                 }
-                if active != Some(restored.before) {
-                    let _ = writeln!(said, "To inspect the files saved before this change, run jetgate changes {} {pid}", restored.before);
-                }
-                for path in &restored.different {
-                    let _ = writeln!(said, "{} is not as it was then, and was left as it is.", path.display());
-                }
-                Ok(said + &text)
-            }
-            Err(why) => {
-                if let Err(trouble) = history.undo(&restored) {
-                    let mut said = format!("{why}The server goes on as before, but the files are those of change {number}: {trouble}\n");
-                    if let Some(previous) = active {
-                        let _ = writeln!(said, "To restore the running configuration on disk, run jetgate back {previous} {pid}");
-                    } else {
-                        let _ = writeln!(said, "To inspect the saved files, run jetgate changes {} {pid}", restored.before);
-                    }
-                    return Err(said);
-                }
-                self.is_refused = was_refused;
-                numbers::note_configuration(!was_refused);
-                self.notify(&format!("READY=1\nSTATUS={}", self.about()));
-                Err(format!(
-                    "{why}The configuration of change {number} does not work now. All files are as before, and the server goes on as before.\n"
-                ))
-            }
+            }),
         }
+    }
+}
+
+/// What to say when the configuration of a change is in use again.
+fn is_back(number: Number, active: Option<Number>, restored: &Restored, server: u32) -> String {
+    let mut said = format!("The configuration from change {number} is now in use.\n");
+    if let Some(previous) = active.filter(|&previous| previous != number) {
+        let _ = writeln!(said, "To restore the previous running configuration, run jetgate back {previous} {server}");
+    }
+    if active != Some(restored.before) {
+        let _ = writeln!(said, "To inspect the files saved before this change, run jetgate changes {} {server}", restored.before);
+    }
+    for path in &restored.different {
+        let _ = writeln!(said, "{} is not as it was then, and was left as it is.", path.display());
+    }
+    said
+}
+
+/// What to do when the files of a change neither work nor could be taken away again.
+fn way_out(active: Option<Number>, restored: &Restored, server: u32) -> String {
+    match active {
+        Some(previous) => format!("To restore the running configuration on disk, run jetgate back {previous} {server}\n"),
+        None => format!("To inspect the saved files, run jetgate changes {} {server}\n", restored.before),
     }
 }
 

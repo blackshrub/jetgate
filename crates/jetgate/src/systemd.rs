@@ -1,5 +1,5 @@
 //! Tells systemd how the server is, if it wants to know.
-use crate::clock;
+use crate::{clock, guard};
 use std::{
     env,
     ffi::OsStr,
@@ -24,6 +24,14 @@ pub fn is_there() -> bool {
 
 /// Says something to whoever has started the server, if that is somebody who listens.
 pub fn say(state: &str) {
+    if guard::is_there() && is_there() {
+        return guard::say(state);
+    }
+    say_here(state);
+}
+
+/// The same from this process itself. systemd may listen to one process only.
+pub fn say_here(state: &str) {
     let Some(place) = env::var_os("NOTIFY_SOCKET") else { return };
     // Whoever does not listen any more has nothing to miss.
     let _ = address(&place).and_then(|address| {
@@ -49,7 +57,7 @@ pub fn say_reloading() {
 /// How often systemd wants to hear that the server is well, if it does. Twice as often is safe.
 pub fn pulse() -> Option<Duration> {
     let time: u64 = env::var("WATCHDOG_USEC").ok()?.parse().ok()?;
-    let is_meant = env::var("WATCHDOG_PID").map_or(true, |number| number == std::process::id().to_string());
+    let is_meant = env::var("WATCHDOG_PID").map_or(true, |number| number == guard::number().to_string());
     (is_meant && time > 0).then(|| Duration::from_micros(time / 2))
 }
 

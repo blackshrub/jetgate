@@ -23,7 +23,7 @@ fn a_restart_adds_no_second_filter() {
     let mut server = Server::with("example.org {\nlisten 127.0.0.1:0\nrules off\nrespond 200 one\n}\n", &[]);
     for round in 0..3 {
         assert_eq!(server.get("/"), (200, b"one".to_vec()));
-        let found = filters(server.number);
+        let found = filters(server.serving());
         assert!(found.len() > 1 && found.iter().all(|count| *count == own + 1), "round {round}: {found:?}, and {own} here");
         let first = server.number;
         let (is_done, said) = server.restart();

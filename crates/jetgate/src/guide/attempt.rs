@@ -324,12 +324,19 @@ impl Drop for Beside {
     }
 }
 
+/// Whoever has started a server to try something may be killed, and it would stay.
+pub fn end_together() {
+    if env::var_os(TRY).is_some() {
+        // SAFETY: the call takes no pointer.
+        unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+    }
+}
+
 /// Makes of the server that is about to start one that only stands beside another, if that is what it is for. It opens no port that
 /// others reach, orders no certificate, and writes into no log or cache of the sites.
 pub fn settle(config: &mut Config) {
     let Some(file) = env::var_os(TRY) else { return };
-    // SAFETY: the call takes no pointer. Whoever has started it may be killed, and it would stay.
-    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+    end_together();
     (config.workers, config.pid_file, config.temporary) = (Some(1), None, None);
     config.docker.take().iter().for_each(containers::look_once);
     (config.cluster, config.keeps_rules) = (None, true);

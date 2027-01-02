@@ -319,7 +319,7 @@ fn rules_remember_a_visitor_after_an_upgrade_and_a_restart() {
 
 /// What a process holds in memory of its own, in MB.
 fn memory(process: u32) -> usize {
-    let about = fs::read_to_string(format!("/proc/{process}/status")).unwrap();
+    let about = fs::read_to_string(format!("/proc/{}/status", serving(process))).unwrap();
     let line = about.lines().find_map(|line| line.strip_prefix("RssAnon:")).unwrap();
     line.split_whitespace().next().unwrap().parse::<usize>().unwrap() / 1024
 }

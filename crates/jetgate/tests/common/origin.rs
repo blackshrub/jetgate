@@ -22,6 +22,7 @@ pub struct Origin {
 impl Origin {
     /// The test gets the head of a request and how many came before it for the same target.
     pub fn new(reply: impl Fn(&str, usize, &mut TcpStream) + Send + Sync + 'static) -> Self {
+        super::room_for_sockets();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = Self { address: listener.local_addr().unwrap(), seen: Arc::default() };
         let (all, reply) = (origin.seen.clone(), Arc::new(reply));

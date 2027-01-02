@@ -64,9 +64,17 @@ const NEEDED: [u32; 8] = [
 /// clock. Neither this process nor one that it starts gets it back. To be called before there are other threads, which each have rights of
 /// their own.
 pub fn give_up_the_rest() {
+    give_up_all_but(&[]);
+}
+
+/// The right to go beyond limits. With it, the kernel hands over open files however many others have under way.
+pub const RESOURCE: u32 = 24;
+
+/// The same for the process that looks after a server. It needs these as well.
+pub fn give_up_all_but(also: &[u32]) {
     // SAFETY: this call only reads.
     if unsafe { libc::geteuid() } == 0 {
-        give_up_most_of_root();
+        give_up_most_of_root(&[&NEEDED, also].concat());
     }
     // Somebody else gets this only if the service allows no new rights. To demand that here would take the port below 1024 from the next
     // version, which has the right to it from its file.
@@ -80,7 +88,7 @@ pub fn gets_no_new() -> bool {
     unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1 }
 }
 
-fn give_up_most_of_root() {
+fn give_up_most_of_root(kept: &[u32]) {
     /// As the kernel wants it, in version 3 with room for 64 of them.
     #[repr(C)]
     struct Head(u32, libc::c_int);
@@ -91,13 +99,13 @@ fn give_up_most_of_root() {
         permitted: u32,
         inheritable: u32,
     }
-    let needed = NEEDED.iter().fold(0, |all, one| all | 1 << one);
+    let needed = kept.iter().fold(0, |all, one| all | 1 << one);
     let (mut head, mut halves) = (Head(0x2008_0522, 0), [Half::default(); 2]);
     // SAFETY: the calls get numbers, and what the kernel reads and writes is ours and as long as version 3 says. If one fails, for example
     // because a container has left little to give up, everything stays as it was.
     unsafe {
         libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-        for one in (0..64).filter(|one| !NEEDED.contains(one)) {
+        for one in (0..64).filter(|one| !kept.contains(one)) {
             libc::prctl(libc::PR_CAPBSET_DROP, one, 0, 0, 0);
         }
         if libc::syscall(libc::SYS_capget, &raw mut head, halves.as_mut_ptr()) == 0 {

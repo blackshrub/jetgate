@@ -34,6 +34,7 @@ application comes in, and at the configuration, the certificates and the rule up
 ## The parts and their rights
 
 The [folders in the source code](../CONTRIBUTING.md#where-things-are) correspond to the parts of the server. They run in one process.
+If root starts the server, a second, small process starts this one, and passes signals and commands on to it.
 The threads that serve clients have no permissions of root. A few threads that open ports and log files and renew certificates keep eight of
 the 41 permissions, and none of them communicates with clients. [User and permissions](running.md#user-and-permissions) has the details, and
 shows how to run the whole server without root.

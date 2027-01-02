@@ -44,8 +44,16 @@ def check(port, revision):
         client.close()
 
 
+def serving(pid):
+    """The process that serves the visitors. If root has started jetgate, that is a child of the one that was started."""
+    for child in subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True).stdout.split():
+        if b"JETGATE_GUARD=" in Path(f"/proc/{child}/environ").read_bytes():
+            return int(child)
+    return pid
+
+
 def sample(pid):
-    proc = Path(f"/proc/{pid}")
+    proc = Path(f"/proc/{serving(pid)}")
     fields = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines())
     return int(fields["RssAnon"].split()[0]), int(fields["Threads"]), len(os.listdir(proc / "fd"))
 

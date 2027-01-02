@@ -764,7 +764,7 @@ fn repeating(name: &'static str) -> SocketAddr {
 
 /// How many threads a process has, if it is still there.
 fn threads(process: u32) -> Option<usize> {
-    std::fs::read_dir(format!("/proc/{process}/task")).ok().map(Iterator::count)
+    std::fs::read_dir(format!("/proc/{}/task", serving(process))).ok().map(Iterator::count)
 }
 
 #[track_caller]

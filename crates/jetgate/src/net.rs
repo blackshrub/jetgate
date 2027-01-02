@@ -488,10 +488,8 @@ pub fn far_copy(of: &impl AsRawFd, place: i32) -> i32 {
     copy
 }
 
-/// Allows as many open connections as the system lets this process ask for, and makes room for this many of them. Once there
-/// are several threads, all of them have to wait for up to a tenth of a second whenever the kernel makes more room, just when
-/// many visitors come at once.
-pub fn expect_connections(count: usize) {
+/// Allows as many open files as the system lets this process ask for, and says how many that are.
+pub fn allow_files() -> usize {
     let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: both calls get a valid struct. If they fail, the limit stays as it was.
     unsafe {
@@ -500,7 +498,14 @@ pub fn expect_connections(count: usize) {
             libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit);
         }
     }
-    let last = count.min(limit.rlim_cur as usize).saturating_sub(1) as libc::c_int;
+    limit.rlim_cur as usize
+}
+
+/// Allows as many open connections as the system lets this process ask for, and makes room for this many of them. Once there
+/// are several threads, all of them have to wait for up to a tenth of a second whenever the kernel makes more room, just when
+/// many visitors come at once.
+pub fn expect_connections(count: usize) {
+    let last = count.min(allow_files()).saturating_sub(1) as libc::c_int;
     if let Ok((any, _)) = io::pipe()
         // SAFETY: the call takes no pointer, and what it opens belongs to nobody else.
         && let copy @ 0.. = unsafe { libc::fcntl(any.as_raw_fd(), libc::F_DUPFD_CLOEXEC, last) }

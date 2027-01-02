@@ -434,7 +434,7 @@ fn a_log_goes_on_with_a_new_line_when_there_is_room_again() {
     let room = |bytes| {
         let limit = libc::rlimit { rlim_cur: bytes, rlim_max: libc::RLIM_INFINITY };
         // SAFETY: the limit lives until the call is over.
-        assert_eq!(unsafe { libc::prlimit(server.first() as i32, libc::RLIMIT_FSIZE, &limit, ptr::null_mut()) }, 0);
+        assert_eq!(unsafe { libc::prlimit(serving(server.first()) as i32, libc::RLIMIT_FSIZE, &limit, ptr::null_mut()) }, 0);
     };
     let ask = |target: &str| assert_eq!(server.get(target).0, 200);
     ask("/log/first");
@@ -635,11 +635,11 @@ fn many_changes_leave_nothing_behind() {
     let application = Application::start();
     let server = Server::with(&site("one", &application), &[]);
     let memory = || {
-        let status = fs::read_to_string(format!("/proc/{}/status", server.number)).unwrap();
+        let status = fs::read_to_string(format!("/proc/{}/status", server.serving())).unwrap();
         let line = status.lines().find_map(|line| line.strip_prefix("RssAnon:")).unwrap();
         line.trim().trim_end_matches(" kB").parse::<usize>().unwrap()
     };
-    let files = || fs::read_dir(format!("/proc/{}/fd", server.number)).unwrap().count();
+    let files = || fs::read_dir(format!("/proc/{}/fd", server.serving())).unwrap().count();
     let round = || {
         for number in 0..100 {
             assert!(server.change(&site(["one", "two"][number % 2], &application)).0);
@@ -661,7 +661,7 @@ fn many_changes_leave_nothing_behind() {
 
 /// How many threads a process has. None if it is gone.
 fn threads(number: u32) -> Option<usize> {
-    fs::read_dir(format!("/proc/{number}/task")).ok().map(Iterator::count)
+    fs::read_dir(format!("/proc/{}/task", serving(number))).ok().map(Iterator::count)
 }
 
 /// Waits for something that takes a moment.
@@ -814,7 +814,7 @@ fn many_servers_can_follow_each_other() {
     let mut server = Server::with(&config("one", None), &[]);
     assert!(server.change(&config("one", Some(&server))).0);
     let door = server.folder.join("door.sock");
-    let files = |number: u32| fs::read_dir(format!("/proc/{number}/fd")).unwrap().count();
+    let files = |number: u32| fs::read_dir(format!("/proc/{}/fd", serving(number))).unwrap().count();
     // One of them stays in the first server all the time.
     let (mut upload, mut upload_answers) = visit(&server);
     upload.write_all(b"POST /slow/1 HTTP/1.1\r\nHost: example.org\r\nContent-Length: 10\r\n\r\nhalf ").unwrap();
@@ -1139,7 +1139,7 @@ fn it_keeps_only_the_rights_that_it_needs() {
         // The version that takes over has no more than the one before.
         assert!(!is_new || server.restart().0);
         let (mut workers, mut others) = (0, 0);
-        for task in fs::read_dir(format!("/proc/{}/task", server.number)).unwrap() {
+        for task in fs::read_dir(format!("/proc/{}/task", server.serving())).unwrap() {
             let task = task.unwrap().path();
             let Ok(status) = fs::read_to_string(task.join("status")) else {
                 // A helper may have ended since its name was read.
@@ -1149,7 +1149,8 @@ fn it_keeps_only_the_rights_that_it_needs() {
             let value = |name: &str| status.lines().find_map(|line| line.strip_prefix(name)).unwrap().trim().to_owned();
             assert_eq!(value("NoNewPrivs:"), "1");
             // CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, FOWNER, SETGID, SETUID, NET_BIND_SERVICE and IPC_LOCK.
-            assert_eq!(u64::from_str_radix(&value("CapBnd:"), 16).unwrap() & !0x44cf, 0, "{status}");
+            // The first process has SYS_RESOURCE too. No program gets that back from this set, because NoNewPrivs is there.
+            assert_eq!(u64::from_str_radix(&value("CapBnd:"), 16).unwrap() & !(0x44cf | 1 << 24), 0, "{status}");
             let own = u64::from_str_radix(&value("CapPrm:"), 16).unwrap() | u64::from_str_radix(&value("CapEff:"), 16).unwrap();
             if value("Uid:").starts_with("0\t") {
                 assert_eq!(own & !0x44cf, 0, "{status}");
@@ -1189,7 +1190,7 @@ fn starts_with_small_limits() {
     let config = format!("example.org {{\nlisten 127.0.0.1:0\nfiles {}\n}}\n", base.join("closed/www").display());
     for variables in [&[][..], &[("JETGATE_WITHOUT_IO_URING", "1")]] {
         let server = Server::of(&base.join("run"), &config, &[], variables);
-        let threads = fs::read_dir(format!("/proc/{}/task", server.first())).unwrap();
+        let threads = fs::read_dir(format!("/proc/{}/task", serving(server.first()))).unwrap();
         // One that has only looked at something may end right now.
         let names = threads.filter_map(|thread| fs::read_to_string(thread.ok()?.path().join("comm")).ok());
         assert_eq!(names.filter(|name| name.starts_with("worker ")).count(), 80);

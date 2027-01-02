@@ -473,11 +473,11 @@ fn visitors_go_before_the_handshakes_of_others_over_http3() {
         came(&visitor.socket);
         others.iter().for_each(|other| _ = came(&other.socket));
         // They all come before the visitor asks, while the server cannot do anything.
-        server.signal(libc::SIGSTOP);
+        server.hold(true);
         others.iter_mut().for_each(Client::send);
         let stream = visitor.get("/");
         visitor.send();
-        server.signal(libc::SIGCONT);
+        server.hold(false);
         assert_eq!(visitor.answer(stream).body, b"here");
         let answered = came(&visitor.socket);
         assert!(!answered.is_zero());

@@ -9,7 +9,6 @@ use std::{
     io::{self, Read, Write},
     net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     os::fd::AsRawFd,
-    path::PathBuf,
     process::{self, Command, Stdio},
     sync::{
         Arc,
@@ -581,20 +580,12 @@ fn each_session_has_a_line_in_the_log() {
     });
 }
 
-/// How many files and sockets the servers of this test have open.
-fn open_files() -> usize {
-    let own = format!("PPid:\t{}", process::id());
-    let is_own = |path: &PathBuf| fs::read_to_string(path.join("status")).is_ok_and(|about| about.lines().any(|line| line == own));
-    let servers = fs::read_dir("/proc").unwrap().flatten().map(|entry| entry.path()).filter(is_own);
-    servers.map(|path| fs::read_dir(path.join("fd")).unwrap().count()).sum()
-}
-
 #[test]
 #[ignore = "takes half of the ports of a machine: unshare --net sh -c 'ip link set lo up; ulimit -n 100000; cargo test --test udp -- --ignored'"]
 fn many_clients_do_not_fill_the_memory() {
     both(|has_ring| {
         let port = free();
-        let _server = begin(&format!("workers 1\nudp://:{port} {{\n app {}\n}}\n", named("one")), has_ring);
+        let server = begin(&format!("workers 1\nudp://:{port} {{\n app {}\n}}\n", named("one")), has_ring);
         let faithful = client("127.0.0.1", "127.0.0.1", port);
         let first = ask_until_heard(&faithful);
         for number in 0..40_000u32 {
@@ -604,7 +595,7 @@ fn many_clients_do_not_fill_the_memory() {
                 assert_eq!(ask_until_heard(&faithful), first);
             }
         }
-        let open = open_files();
+        let open = fs::read_dir(format!("/proc/{}/fd", server.serving())).unwrap().count();
         // Room is made for a thousand at once.
         assert!((15_000..17_000).contains(&open), "{open}");
         assert_eq!(ask_until_heard(&faithful), first);

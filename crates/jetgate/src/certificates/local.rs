@@ -1,12 +1,12 @@
 //! Certificates that this machine gives itself, for names that are only known here or in its network. No other server is asked.
 use super::state;
-use crate::{clock, say, setup::Live};
+use crate::{clock, guard, say, setup::Live};
 use certificates::{Authority, Control};
 use config::model::Certificate;
 use std::{
     fs, io,
     path::{self, PathBuf},
-    process, slice,
+    slice,
     sync::{Arc, PoisonError},
     time::Duration,
 };
@@ -97,7 +97,7 @@ impl Local {
         let machine = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
         let authority = Authority::open(&folder, machine.trim(), now)?;
         if authority.is_new {
-            let how = match process::id() {
+            let how = match guard::number() {
                 1 => "install what this prints: docker exec NAME jetgate trust show",
                 _ => "run: sudo jetgate trust",
             };

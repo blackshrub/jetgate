@@ -32,7 +32,7 @@ fn start(memory: &str, lines: &str) -> (Origin, Server) {
 /// Gives every connection from now on little room for what waits for its client. Without this, the settings of the machine decide how much of
 /// an answer the kernel takes for a client who does not read. That can be some megabytes, and all of it has to get smaller first.
 fn leave_little_room(server: &Server) {
-    let number = server.number;
+    let number = server.serving();
     let own = |fd: libc::c_long| {
         assert!(fd >= 0, "{}", std::io::Error::last_os_error());
         // SAFETY: the kernel has just made it, and nobody else knows it.
@@ -230,7 +230,7 @@ fn whoever_takes_nothing_of_a_kept_page_cannot_fill_the_memory() {
     let server = Server::with(&format!("workers 1\ncache-store pages 64MB\n{site}"), &[]);
     leave_little_room(&server);
     let taken = || {
-        let text = std::fs::read_to_string(format!("/proc/{}/smaps_rollup", server.number)).unwrap();
+        let text = std::fs::read_to_string(format!("/proc/{}/smaps_rollup", server.serving())).unwrap();
         let line = text.lines().find_map(|line| line.strip_prefix("Anonymous:")).unwrap();
         line.split_whitespace().next().unwrap().parse::<u64>().unwrap() >> 10
     };

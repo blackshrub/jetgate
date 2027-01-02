@@ -27,6 +27,9 @@ pub const LONG_ENOUGH: Duration = Duration::from_secs(10);
 /// How long a server with a full waiting line holds up a command that has found another one.
 const MOMENT: Duration = Duration::from_secs(1);
 
+/// So many who may not give commands are sent away at a time.
+const STRANGERS: usize = 16;
+
 /// The longest line, which may name a page.
 const LONGEST: u64 = 100_000;
 
@@ -74,28 +77,42 @@ impl Control {
         self.0.as_raw_fd()
     }
 
-    /// The next command, if one is there from somebody who may give it.
+    /// The next one who may give commands. Anybody can knock here without a pause, so after some of those the caller looks at everything else
+    /// first.
+    pub fn visitor(&self) -> Option<UnixStream> {
+        for _ in 0..STRANGERS {
+            let (stream, _) = self.0.accept().ok()?;
+            if rights::other_end(&stream).is_ok_and(|who| who.uid == 0 || rights::is_own(who.uid)) {
+                return Some(stream);
+            }
+            // Nobody waits for somebody who does not listen.
+            let _ = stream.set_nonblocking(true);
+            let _ = (&stream).write_all(b"no\nThis server belongs to somebody else. Say it as that user, or with sudo.\n");
+        }
+        None
+    }
+
+    /// The next command, if one is there.
     pub fn next(&self) -> Option<Call> {
         loop {
-            let (stream, _) = self.0.accept().ok()?;
-            let word = || -> io::Result<String> {
-                stream.set_nonblocking(false)?;
-                stream.set_read_timeout(Some(PATIENCE))?;
-                stream.set_write_timeout(Some(PATIENCE))?;
-                let mut word = String::new();
-                BufReader::new(&stream).take(LONGEST).read_line(&mut word)?;
-                Ok(word.trim().to_owned())
-            };
-            if !rights::other_end(&stream).is_ok_and(|who| who.uid == 0 || rights::is_own(who.uid)) {
-                let _ = (&stream).write_all(b"no\nThis server belongs to somebody else. Say it as that user, or with sudo.\n");
-            } else if let Ok(word) = word() {
-                return Some(Call { word, stream });
+            if let Ok(call) = Call::of(self.visitor()?) {
+                return Some(call);
             }
         }
     }
 }
 
 impl Call {
+    /// Waits a moment for what somebody wants.
+    pub fn of(stream: UnixStream) -> io::Result<Self> {
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(PATIENCE))?;
+        stream.set_write_timeout(Some(PATIENCE))?;
+        let mut word = String::new();
+        BufReader::new(&stream).take(LONGEST).read_line(&mut word)?;
+        Ok(Self { word: word.trim().to_owned(), stream })
+    }
+
     /// The user who asks. Behind `sudo` it is the one who has logged in.
     pub fn who(&self) -> String {
         let mut peer = libc::ucred { pid: 0, uid: u32::MAX, gid: u32::MAX };

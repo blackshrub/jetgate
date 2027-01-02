@@ -11,7 +11,7 @@
 //! |                                      | `main`: whoever watches over the server looks at you now  |
 //!
 //! Until the new one is well, the old one can go on at once. After that, it only finishes what it has begun, and hears `reopen` and `stop`.
-use crate::{doors::Doors, server::Shared};
+use crate::{doors::Doors, guard, server::Shared};
 use std::{
     collections::BTreeMap,
     env,
@@ -29,8 +29,8 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    ptr,
-    time::Duration,
+    ptr, thread,
+    time::{Duration, Instant},
 };
 use tls::Seed;
 
@@ -38,6 +38,8 @@ use tls::Seed;
 pub const LANGUAGE: &str = "1";
 /// How long one may wait for the other while both are busy with nothing else.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// How long to try again if too many sockets of others are under way.
+const MOMENT: Duration = Duration::from_secs(1);
 /// So many sockets go into one message. The kernel takes 253 at most.
 pub const MANY: usize = 200;
 /// Room for the notes with them, in pieces of eight bytes, and for the text.
@@ -55,8 +57,6 @@ pub enum Task {
     TakeOver(Line),
     /// To be the server in the background. The one at the other end has been called and waits until it is ready.
     GoBehind(Line),
-    /// To stand where the first server stood, until the last one has ended.
-    StandIn,
 }
 
 /// Whether this process has been started to take the place of another one.
@@ -64,10 +64,14 @@ pub fn takes_over() -> bool {
     env::var(TASK).is_ok_and(|task| task == TAKE_OVER)
 }
 
-/// What this process is there for, if it is no usual start.
+/// Whether it is there to stand where the first server stood, until the last one has ended.
+pub fn stands_in() -> bool {
+    env::var(TASK).is_ok_and(|task| task == STAND_IN)
+}
+
+/// Whose place this process takes, if it is no usual start.
 pub fn task() -> Option<Task> {
     match env::var(TASK).ok()?.as_str() {
-        STAND_IN => Some(Task::StandIn),
         TAKE_OVER => Line::from_input().map(Task::TakeOver),
         GO_BEHIND => Line::from_input().map(Task::GoBehind),
         _ => None,
@@ -76,6 +80,12 @@ pub fn task() -> Option<Task> {
 
 /// One end of the way between two servers. What is said arrives in one piece.
 pub struct Line(OwnedFd);
+
+impl From<Line> for OwnedFd {
+    fn from(line: Line) -> Self {
+        line.0
+    }
+}
 
 pub struct Message {
     pub text: String,
@@ -98,15 +108,20 @@ impl Line {
     }
 
     fn pair() -> io::Result<(Self, Self)> {
+        let (one, other) = Self::lasting()?;
+        Ok((Self::new(one.0)?, Self::new(other.0)?))
+    }
+
+    /// Both ends of a line on which each side waits for as long as the other one takes.
+    pub fn lasting() -> io::Result<(Self, Self)> {
         let mut both = [0; 2];
         // SAFETY: there is room for two, and they belong to nobody else.
         unsafe {
             if libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, both.as_mut_ptr()) < 0 {
                 return Err(io::Error::last_os_error());
             }
-            // Own both ends before either timeout setting can fail.
-            let [one, other] = both.map(|fd| OwnedFd::from_raw_fd(fd));
-            Ok((Self::new(one)?, Self::new(other)?))
+            let [one, other] = both.map(|fd| Self(OwnedFd::from_raw_fd(fd)));
+            Ok((one, other))
         }
     }
 
@@ -152,13 +167,18 @@ impl Line {
         self.send(text, sockets, 0)
     }
 
+    /// The same if the other side has room for it.
+    pub fn give_now(&self, text: &str, sockets: &[RawFd]) -> io::Result<()> {
+        self.send(text, sockets, libc::MSG_DONTWAIT)
+    }
+
     fn send(&self, text: &str, sockets: &[RawFd], flags: i32) -> io::Result<()> {
         let mut place = libc::iovec { iov_base: text.as_ptr().cast_mut().cast(), iov_len: text.len() };
         let mut notes = [0_u64; NOTES];
         let length = size_of_val(sockets);
         assert!(length <= MANY * size_of::<RawFd>() && !text.is_empty(), "a message holds this much");
         // SAFETY: everything that the message points to lives until the call is over, and the notes have room for this many.
-        let result = unsafe {
+        let mut send = || unsafe {
             let mut message: libc::msghdr = mem::zeroed();
             (message.msg_iov, message.msg_iovlen) = (&raw mut place, 1);
             if !sockets.is_empty() {
@@ -169,9 +189,23 @@ impl Line {
                 (*note).cmsg_len = libc::CMSG_LEN(length as u32) as _;
                 ptr::copy_nonoverlapping(sockets.as_ptr().cast::<u8>(), libc::CMSG_DATA(note), length);
             }
-            libc::sendmsg(self.0.as_raw_fd(), &raw const message, flags | libc::MSG_NOSIGNAL)
+            if libc::sendmsg(self.0.as_raw_fd(), &raw const message, flags | libc::MSG_NOSIGNAL) < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
         };
-        if result < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+        // The kernel counts what is under way for all programs of this user, and refuses more than this one may have open. What others send
+        // has arrived in a moment.
+        let is_full = |result: &io::Result<()>| result.as_ref().is_err_and(|e| e.raw_os_error() == Some(libc::ETOOMANYREFS));
+        let until = Instant::now() + MOMENT;
+        loop {
+            let result = send();
+            if !is_full(&result) || Instant::now() >= until {
+                return result;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Waits for the next message. None if the other side is gone.
@@ -287,7 +321,7 @@ impl Gift {
         kept_log: Option<&Path>,
     ) -> io::Result<()> {
         let seed = tls::ticket_seed().ok_or(io::ErrorKind::Unsupported)?;
-        let (number, generation, time) = (std::process::id(), own.generation, seed.time);
+        let (number, generation, time) = (guard::number(), own.generation, seed.time);
         line.say(&format!("server {number} {generation} {} {time} {}", hex(&own.secret), hex(&seed.secret)))?;
         doors.give(line, generation)?;
         if knows_udp {
@@ -402,17 +436,26 @@ impl Program {
         Self { file: which(&path), path, args, folder }
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Whether somebody has put another one in its place since then.
     pub fn is_other(&self) -> bool {
         which(&self.path).is_some_and(|now| self.file != Some(now))
     }
 
-    /// The same call once more, for a task and with a line to this process.
-    fn again(&self, task: &str, line: Line) -> Command {
-        let mut command = Command::new(&self.path);
+    /// Calls it by the same name, with the same words behind it.
+    pub fn call(&self, command: &mut Command) {
         if let [name, args @ ..] = &self.args[..] {
             command.arg0(name).args(args);
         }
+    }
+
+    /// The same call once more, for a task and with a line to this process.
+    fn again(&self, task: &str, line: Line) -> Command {
+        let mut command = Command::new(&self.path);
+        self.call(&mut command);
         command.env(TASK, task).current_dir(&self.folder).stdin(Stdio::from(line.0));
         command
     }
@@ -450,7 +493,18 @@ impl Program {
 /// What a new server writes until it has taken over. A file in memory, so that it never waits for whoever reads it.
 pub struct Said(File);
 
+impl From<Said> for OwnedFd {
+    fn from(said: Said) -> Self {
+        said.0.into()
+    }
+}
+
 impl Said {
+    /// One that another process has made.
+    pub fn given(file: OwnedFd) -> Self {
+        Self(file.into())
+    }
+
     fn new() -> io::Result<Self> {
         // SAFETY: the name ends with a zero, and the descriptor belongs to nobody else.
         match unsafe { libc::memfd_create(c"jetgate".as_ptr(), libc::MFD_CLOEXEC) } {
@@ -476,6 +530,12 @@ pub fn original_errors() -> Option<File> {
 
 /// From now on, this process writes its messages where the server before it did.
 pub fn write_errors_to(place: &impl AsRawFd) {
+    write_errors_here(place);
+    guard::write_errors_to(place.as_raw_fd());
+}
+
+/// The same for this process alone.
+pub fn write_errors_here(place: &impl AsRawFd) {
     // SAFETY: the call takes no pointer.
     unsafe { libc::dup2(place.as_raw_fd(), libc::STDERR_FILENO) };
 }

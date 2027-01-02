@@ -31,6 +31,7 @@ mod exchange;
 mod faults;
 mod files;
 mod grpc;
+mod guard;
 mod guide;
 mod handover;
 mod http;
@@ -102,12 +103,19 @@ fn main() {
     memory::begin();
     faults::watch();
     rights::settle_names();
+    if handover::stands_in() {
+        keeper::stand_in();
+    }
+    let asked = commands::run();
+    if guard::is_wanted() {
+        guard::run();
+    }
+    guard::meet();
     match handover::task() {
-        Some(Task::StandIn) => keeper::stand_in(),
-        Some(Task::TakeOver(line)) => keeper::run(commands::run(), Some(line)),
-        Some(Task::GoBehind(caller)) => keeper::run(Start { caller: Some(caller), ..commands::run() }, None),
+        Some(Task::TakeOver(line)) => keeper::run(asked.start(), Some(line)),
+        Some(Task::GoBehind(caller)) => keeper::run(Start { caller: Some(caller), ..asked.start() }, None),
         None => {
-            let start = commands::run();
+            let start = asked.start();
             if start.is_daemon {
                 let why =
                     |e| fail(format_args!("the server cannot go to the background: {e}\nIt stays in the foreground with: daemon off;"));

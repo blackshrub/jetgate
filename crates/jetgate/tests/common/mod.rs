@@ -101,6 +101,7 @@ pub struct Application {
 
 impl Application {
     pub fn start() -> Self {
+        room_for_sockets();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         // Thousands may come at once, and the system would turn some of them away.
         // SAFETY: it is a listener already, and only gets a longer queue.
@@ -472,8 +473,20 @@ impl Server {
         self.process.id()
     }
 
+    /// The number of the process that serves the visitors.
+    pub fn serving(&self) -> u32 {
+        serving(self.number)
+    }
+
     pub fn signal(&self, signal: i32) {
         assert_eq!(unsafe { libc::kill(self.number as i32, signal) }, 0);
+    }
+
+    /// Has the process that serves visitors stand still, or go on.
+    pub fn hold(&self, is_held: bool) {
+        let signal = if is_held { libc::SIGSTOP } else { libc::SIGCONT };
+        // SAFETY: the call takes numbers only.
+        assert_eq!(unsafe { libc::kill(self.serving() as i32, signal) }, 0);
     }
 
     /// Waits until it has ended, and returns how, and how long that took.
@@ -526,7 +539,7 @@ impl Server {
     /// The resident anonymous memory of the running server in KiB. The per-CPU
     /// count in status can still be zero after the first request.
     pub fn memory(&self) -> u64 {
-        let pages = fs::read_to_string(format!("/proc/{}/smaps_rollup", self.number)).unwrap();
+        let pages = fs::read_to_string(format!("/proc/{}/smaps_rollup", self.serving())).unwrap();
         pages
             .lines()
             .find_map(|line| line.strip_prefix("Anonymous:")?.trim().strip_suffix(" kB")?.parse().ok())
@@ -543,6 +556,18 @@ impl Server {
         }
         false
     }
+}
+
+/// The process that serves visitors, for a server with this number. One that was started as root has given that to a process of its own.
+pub fn serving(number: u32) -> u32 {
+    let is_child = |child: &u32| {
+        let about = fs::read_to_string(format!("/proc/{child}/stat")).unwrap_or_default();
+        let parent = about.rsplit_once(") ").and_then(|(_, rest)| rest.split(' ').nth(1)?.parse().ok());
+        let given = fs::read(format!("/proc/{child}/environ")).unwrap_or_default();
+        parent == Some(number) && given.split(|&sign| sign == 0).any(|one| one.starts_with(b"JETGATE_GUARD="))
+    };
+    let all = fs::read_dir("/proc").unwrap().flatten().filter_map(|entry| entry.file_name().to_str()?.parse().ok());
+    all.into_iter().find(is_child).unwrap_or(number)
 }
 
 impl Drop for Server {

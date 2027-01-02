@@ -631,7 +631,7 @@ fn files_have_no_names_and_are_gone_with_their_visitors() {
     }
     // The sizes of the open files that lie in the folder.
     let open = || {
-        let all = fs::read_dir(format!("/proc/{}/fd", server.number)).unwrap();
+        let all = fs::read_dir(format!("/proc/{}/fd", server.serving())).unwrap();
         all.filter_map(|entry| {
             let fd = entry.unwrap().path();
             if !fs::read_link(&fd).ok()?.starts_with(&folder) {

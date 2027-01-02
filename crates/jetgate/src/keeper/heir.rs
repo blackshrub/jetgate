@@ -6,14 +6,14 @@ use super::{
 use crate::{
     application::health,
     certificates, containers,
-    control::{Call, Control},
-    depot, drive,
+    control::Call,
+    depot, drive, guard,
     handover::{self, Gift, LANGUAGE, Line, Message, Older, Said},
     issuers, mates, rules, say, systemd, why,
 };
 use config::report::count;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io, mem, ptr,
     time::{Duration, Instant},
 };
@@ -63,25 +63,38 @@ pub(super) struct Heir {
 }
 
 /// Has a process hear a signal that this one has got.
-pub(super) fn pass_on(number: i32, signal: i32) {
+pub fn pass_on(number: i32, signal: i32) {
     // SAFETY: the value is only a number for the one who gets it.
     unsafe { libc::sigqueue(number, signal, libc::sigval { sival_ptr: ptr::without_provenance_mut(PASSED_ON) }) };
 }
 
 /// Ends a process that this one has started, if it is not at its end already, and says how it has ended. None if it is not one of ours.
-fn end_of(number: u32) -> Option<i32> {
+pub fn end_of(number: u32) -> Option<i32> {
+    // Other numbers stand for whole groups of processes, or for all.
+    let number = i32::try_from(number).ok().filter(|&number| number > 1)?;
     let mut status = 0;
     // SAFETY: the status has room for what the kernel writes. Nobody else can have the number while we have not asked for the end.
     unsafe {
-        match libc::waitpid(number as i32, &raw mut status, libc::WNOHANG) {
+        match libc::waitpid(number, &raw mut status, libc::WNOHANG) {
             0 => {
-                libc::kill(number as i32, libc::SIGKILL);
-                (libc::waitpid(number as i32, &raw mut status, 0) > 0).then_some(status)
+                libc::kill(number, libc::SIGKILL);
+                (libc::waitpid(number, &raw mut status, 0) > 0).then_some(status)
             }
             1.. => Some(status),
             _ => None,
         }
     }
+}
+
+/// The same for the server that is to take over, whoever has started it.
+fn end_next(number: u32, is_leaving: bool) -> Option<i32> {
+    if guard::is_there() { guard::end_next(is_leaving) } else { end_of(number) }
+}
+
+/// What the next servers leave behind comes to this process.
+pub fn inherit_children() {
+    // SAFETY: the call takes no pointer.
+    unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
 }
 
 fn how(status: Option<i32>) -> String {
@@ -108,11 +121,11 @@ impl Keeper {
             return heir.calls.extend(call);
         }
         self.settle();
-        if !self.is_followed {
-            // SAFETY: the call takes no pointer. What the next servers leave behind comes to this process.
-            unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+        if !self.is_followed && !guard::is_there() {
+            inherit_children();
         }
-        match self.program.start() {
+        let next = if guard::is_there() { guard::start_next() } else { self.program.start().map_err(|e| e.to_string()) };
+        match next {
             Ok((line, number, said)) => {
                 self.heir = Some(Heir {
                     line,
@@ -218,6 +231,7 @@ impl Keeper {
                 calls.into_iter().for_each(|call| call.answer(&Ok(news.clone())));
                 // The one that was next until now may have ended before this came.
                 self.bury();
+                self.heir.iter().for_each(|heir| guard::follow(heir.number));
             }
             ("reopen", _) => _ = self.reopen(),
             ("pause" | "resume", _) => self.follow_pause(rest, word == "pause"),
@@ -246,6 +260,7 @@ impl Keeper {
         self.mates.iter().for_each(mates::Running::stop);
         // Commands and scripts find the new one from now on.
         (self.control, self.pid_file) = (None, None);
+        guard::close_control();
         // Whoever works on a file of a drive finds it locked there as well, with the first request.
         if words.contains(&"locks") {
             drive::tell_locks(|text| heir.line.say(text).is_ok());
@@ -296,10 +311,10 @@ impl Keeper {
                 self.finish();
             }
             // Whoever watches over the servers should see how the last one has ended.
-            self.status = end_of(heir.number).or(Some(UNKNOWN));
+            self.status = end_next(heir.number, why.is_none()).or(Some(UNKNOWN));
             return self.end(Some(SOON), true, "the server after it has ended");
         }
-        let how = how(end_of(heir.number));
+        let how = how(end_next(heir.number, why.is_none()));
         if heir.stage == Stage::Starting {
             let mut text = heir.said.take().map_or(String::new(), Said::read);
             if text.is_empty() && why.is_none() {
@@ -329,7 +344,7 @@ impl Keeper {
         self.rules = rules::start(&self.live, self.rules.take());
         self.containers = containers::start(&self.live, self.containers.take());
         self.mates = mates::start(&self.live, self.mates.take());
-        self.control = Control::open().ok();
+        self.control = super::open_control().ok().flatten();
         let trouble = self.write_number().err().map_or(String::new(), |why| why + "\n");
         let why = why.unwrap_or_else(|| format!("It has ended {how}, after {}.\n", count(time as usize, "second")));
         let text = format!("The new server has fallen over, and the one before goes on. {why}");
@@ -342,7 +357,7 @@ impl Keeper {
     pub(super) fn end_heir(&mut self) {
         if let Some(heir) = self.heir.take_if(|heir| heir.stage == Stage::Starting) {
             self.moving.take().iter().for_each(Moving::stop);
-            end_of(heir.number);
+            end_next(heir.number, false);
             let text = "The server ends right now, so no other one is started.\n".to_owned();
             heir.calls.into_iter().for_each(|call| call.answer(&Err(text.clone())));
         }
@@ -425,9 +440,8 @@ fn note(older: &mut Older, text: &str) {
 
 /// Stands where the first server stood, for whoever has started it: signals get to the server that runs now, and it ends when the last
 /// one has ended, in the same way.
-pub(super) fn stand_in(signals: &super::Signals) -> i32 {
-    // SAFETY: the call takes no pointer.
-    unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+pub(super) fn stand_in(signals: &super::Signals, mut unheard: VecDeque<super::Heard>, mut heirs: Vec<i32>) -> i32 {
+    inherit_children();
     let mut last = 0;
     let mut stopping = None;
     let mut told = BTreeSet::new();
@@ -440,21 +454,29 @@ pub(super) fn stand_in(signals: &super::Signals) -> i32 {
                 pid @ 1.. => {
                     last = status;
                     told.remove(&pid);
+                    heirs.retain(|&heir| heir != pid);
                 }
                 _ => return last,
             }
         }
+        // Without /proc, only those are found that were known before. A number that is no child may be anybody by now.
+        let here = || {
+            let known = heirs.iter().copied().filter(|&heir| guard::state(heir).is_some());
+            handover::children().into_iter().chain(known).collect::<BTreeSet<_>>()
+        };
         // A child already exiting may never read the stop signal. Once it has
         // exited, its children belong to us. Tell each new arrival once.
         if let Some(signal) = stopping {
-            for child in handover::children() {
+            for child in here() {
                 if told.insert(child) {
                     pass_on(child, signal);
                 }
             }
         }
-        signals.wait();
-        while let Some(heard) = signals.next() {
+        if unheard.is_empty() {
+            signals.wait();
+        }
+        while let Some(heard) = unheard.pop_front().or_else(|| signals.next()) {
             if heard.signal == libc::SIGCHLD || heard.is_for_all {
                 continue;
             }
@@ -462,7 +484,7 @@ pub(super) fn stand_in(signals: &super::Signals) -> i32 {
                 stopping = Some(heard.signal);
                 told.clear();
             } else {
-                handover::children().into_iter().for_each(|child| pass_on(child, heard.signal));
+                here().into_iter().for_each(|child| pass_on(child, heard.signal));
             }
         }
     }

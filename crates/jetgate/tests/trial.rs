@@ -97,7 +97,8 @@ fn nothing_but_the_rules_changes_by_itself() {
     // Somebody writes on the configuration when the time of the new rules comes. That it is not done yet harms nobody.
     server.write("example.org {\n  respond 404\n  half a li");
     fs::write(server.folder.join("state/rules/state"), "used 4.99.0\n").unwrap();
-    server.signal(libc::SIGURG);
+    // SAFETY: the call takes numbers only.
+    assert_eq!(unsafe { libc::kill(server.serving() as i32, libc::SIGURG) }, 0);
     let is_refused = || {
         thread::sleep(std::time::Duration::from_millis(20));
         server.get("/bytes/10?new-attack").0 == 403

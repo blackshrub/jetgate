@@ -613,7 +613,7 @@ fn helpers_are_not_bound_to_the_core_of_a_worker() {
     numbers(&server);
     let start = Instant::now();
     let all = loop {
-        let all = cores(server.number);
+        let all = cores(server.serving());
         if all.contains_key("numbers") && all.contains_key("smallest") || start.elapsed() > PATIENCE {
             break all;
         }

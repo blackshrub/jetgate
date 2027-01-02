@@ -16,6 +16,7 @@ use crate::{
     drive, epoll,
     exchange::purge,
     fail, faults,
+    guard::{self, News},
     handover::{self, Gift, Line, Older, Program},
     issuers, links, log, mates, memory, net, numbers, records,
     rights::Rights,
@@ -25,15 +26,16 @@ use crate::{
     setup::Live,
     spool, systemd, udp, why,
 };
-use changes::Files;
+use changes::{Changes, Files};
 use config::{
     model::Address,
     report::{Own, count},
 };
 use heir::{Heir, PASSED_ON, Stage, TRIAL};
+pub use heir::{end_of, inherit_children, pass_on};
 use pages::{Coming, Kept, Moving};
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     fmt::Write as _,
     fs::{self, File},
     io::{self, Read, Write as _},
@@ -73,22 +75,23 @@ const SIGNALS: [(i32, &str); 8] = [
 const SI_KERNEL: i32 = 0x80;
 
 /// Signals wait here until somebody asks for them.
-struct Signals(File);
+pub struct Signals(File);
 
 /// A signal that has come.
-struct Heard {
-    signal: i32,
+#[derive(Clone, Copy)]
+pub struct Heard {
+    pub signal: i32,
     /// Who has sent it, if that was a process.
-    sender: u32,
+    pub sender: u32,
     /// A server before this one has got it too.
-    is_passed_on: bool,
+    pub is_passed_on: bool,
     /// All processes in front of the same terminal get it without help.
-    is_for_all: bool,
+    pub is_for_all: bool,
 }
 
 impl Signals {
     /// It has to come before there are other threads, because those take over what this one has.
-    fn catch() -> io::Result<Self> {
+    pub fn catch() -> io::Result<Self> {
         // SAFETY: all zeros is a set, and it stays there until the calls are over. The descriptor belongs to nobody else.
         unsafe {
             let mut set = mem::zeroed();
@@ -102,7 +105,11 @@ impl Signals {
         }
     }
 
-    fn next(&self) -> Option<Heard> {
+    pub fn number(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+
+    pub fn next(&self) -> Option<Heard> {
         let mut said = [0; size_of::<libc::signalfd_siginfo>()];
         (&self.0).read_exact(&mut said).ok()?;
         // SAFETY: it is made of numbers, for which all bytes are valid.
@@ -140,10 +147,7 @@ struct Trial {
 
 struct Keeper {
     place: Place,
-    /// Writes down the configuration that went live last.
-    keeping: Option<thread::JoinHandle<Option<history::Number>>>,
-    /// The configuration in use. A backup of edits on disk may have a later number.
-    active_change: Option<history::Number>,
+    changes: Changes,
     program: Program,
     /// Where relative paths start.
     base: PathBuf,
@@ -207,6 +211,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     say::as_json(live.config.messages_json);
     memory::allow(live.config.memory);
     let signals = Signals::catch().unwrap_or_else(|e| fail(format_args!("the system does not hand over signals: {e}")));
+    guard::is_up();
     let workers = live.config.workers.unwrap_or_else(net::usual_workers).clamp(1, MOST_WORKERS);
     live.notes().for_each(|note| say::warning!("{note}"));
     careless::state(&certificates::state()).into_iter().for_each(|note| say::warning!("{note}"));
@@ -291,15 +296,16 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     let original_errors =
         if caller.is_some() { handover::original_errors() } else { gift.as_mut().and_then(|gift| gift.original_errors.take()) };
     shared.listen(doors.ears(workers));
-    let control = Control::open().map_err(|e| {
-        say::warning!("Commands like \"jetgate reload\" will not find this server: {e}. Signals do: kill -HUP {}", process::id());
+    let control = open_control().unwrap_or_else(|e| {
+        say::warning!("Commands like \"jetgate reload\" will not find this server: {e}. Signals do: kill -HUP {}", guard::number());
+        None
     });
     let now = Instant::now();
     let messages = messages.or_else(|| gift.as_mut().and_then(|gift| gift.kept_log.take()));
     let is_main = gift.is_none();
     // Only the first server has somebody who waits for it. If that is systemd, it can be told to look at another one, but the first process
     // of a container cannot leave, whoever watches over it.
-    let is_followed = !is_main || (systemd::is_there() && process::id() != 1);
+    let is_followed = !is_main || (systemd::is_there() && guard::number() != 1);
     let mut older = Vec::new();
     let mut trial = None;
     if let (Some(line), Some(gift)) = (line, gift) {
@@ -308,9 +314,8 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         trial = Some(Trial { from: gift.from, until: now + TRIAL });
     }
     let mut keeper = Keeper {
+        changes: Changes::new(place.clone()),
         place,
-        keeping: None,
-        active_change: None,
         program,
         base,
         live,
@@ -327,7 +332,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         mates,
         files,
         signals,
-        control: control.ok(),
+        control,
         pid_file: None,
         messages,
         is_daemon,
@@ -357,7 +362,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         }
         say::warning!("{why}");
     }
-    keeper.tell_older(&format!("now {}", process::id()));
+    keeper.tell_older(&format!("now {}", guard::number()));
     if let Some(folder) = &shown {
         say::info!("http://localhost:8080 shows the files in {folder}, to this machine only.");
         say::info!("For others, write this line into a file and start jetgate with that file: :8080 files \"{folder}\"");
@@ -369,7 +374,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         say::info!("listening on udp://{address}");
     }
     keeper.notify(&format!("READY=1\nSTATUS={}", keeper.about()));
-    keeper.remember(read, "start".to_owned());
+    keeper.changes.keep(read, "start".to_owned());
     if shown.is_none() {
         why::open(apps::file(why::STORE, &keeper.place.path));
     }
@@ -419,11 +424,21 @@ fn hire(workers: usize, rights: Option<&Rights>) -> Vec<mpsc::Sender<Job>> {
 /// Stands where the first server stood, until the last one after it has ended.
 pub fn stand_in() -> ! {
     let signals = Signals::catch().unwrap_or_else(|e| fail(format_args!("the system does not hand over signals: {e}")));
-    process::exit(answer(heir::stand_in(&signals)))
+    stand_in_with(&signals, VecDeque::new(), Vec::new())
+}
+
+/// `unheard` are the signals that have come before, and that no server has heard. `heirs` are the servers after this one that are known.
+pub fn stand_in_with(signals: &Signals, unheard: VecDeque<Heard>, heirs: Vec<i32>) -> ! {
+    process::exit(answer(heir::stand_in(signals, unheard, heirs)))
+}
+
+/// Where commands come in, if this process hears them itself.
+fn open_control() -> Result<Option<Control>, String> {
+    if guard::is_there() { guard::open_control().map(|()| None) } else { Control::open().map(Some).map_err(|e| e.to_string()) }
 }
 
 /// What a process says at its end if it has ended like this one.
-fn answer(status: i32) -> i32 {
+pub fn answer(status: i32) -> i32 {
     if libc::WIFSIGNALED(status) { 128 + libc::WTERMSIG(status) } else { libc::WEXITSTATUS(status) }
 }
 
@@ -489,7 +504,22 @@ impl Keeper {
     #[inline(never)]
     fn look(&mut self) {
         while let Some(heard) = self.signals.next() {
-            self.hear(&heard);
+            // Whoever wants something of a server with a guard says it to that one. Here it would count twice, except for what only says that
+            // there is something to look at.
+            if !guard::is_there() || matches!(heard.signal, libc::SIGCHLD | rules::NEWS) {
+                self.hear(&heard);
+            }
+        }
+        while let Some(news) = guard::news() {
+            match news {
+                News::Signal(heard) => self.hear(&heard),
+                // It came in the moment in which the next server took over, and that one would hear nothing of it.
+                News::Call(stream) if self.ending.as_ref().is_some_and(|ending| ending.is_leaving) => {
+                    let why = "Another server has just taken over. Type the same command again.\n".to_owned();
+                    Call::of(stream).into_iter().for_each(|call| call.answer(&Err(why.clone())));
+                }
+                News::Call(stream) => Call::of(stream).into_iter().for_each(|call| self.obey(call)),
+            }
         }
         self.hear_heir();
         // Those from before belong to the next server when it has taken over.
@@ -535,7 +565,7 @@ impl Keeper {
         let time = times.into_iter().flatten().min().map_or(-1, |time| time.as_millis() as i32 + 1);
         let ask = |descriptor: RawFd| libc::pollfd { fd: descriptor, events: libc::POLLIN, revents: 0 };
         let mut asked = vec![ask(self.signals.0.as_raw_fd())];
-        asked.extend(self.control.as_ref().map(|control| ask(control.number())));
+        asked.extend(self.control.as_ref().map(Control::number).or_else(guard::news_line).map(ask));
         asked.extend(self.heir_line().map(|line| ask(line.number())));
         if self.ending.as_ref().is_none_or(|ending| !ending.is_leaving) {
             asked.extend(self.older.iter().map(|older| ask(older.line.number())));
@@ -555,7 +585,11 @@ impl Keeper {
             if heir.stage == Stage::Starting {
                 heir.has_to_reopen |= signal == libc::SIGUSR1;
             } else if !heard.is_for_all {
-                heir::pass_on(heir.number as i32, signal);
+                if guard::is_there() {
+                    guard::pass_on(signal)
+                } else {
+                    pass_on(heir.number as i32, signal)
+                }
                 is_heard = matches!(signal, libc::SIGHUP | libc::SIGUSR1 | libc::SIGUSR2);
             }
         }
@@ -603,7 +637,7 @@ impl Keeper {
         let result = match &*word {
             control::WHO => Ok(self.place.path.display().to_string()),
             "reload" => self.reload(&who()),
-            "changes" => self.changes(),
+            "changes" => self.changes.list(),
             "reopen" => self.reopen(),
             "status" => Ok(self.status()),
             "certificates" => {
@@ -641,13 +675,13 @@ impl Keeper {
                     }
                     Ok(said)
                 }
-                Some(("changes", number)) => self.change_of(number),
+                Some(("changes", number)) => self.changes.one(number),
                 Some(("why", number)) if let Ok(number) = number.parse() => {
                     return call.into_iter().for_each(|call| why::answer(call, Some(number)));
                 }
-                Some(("allow", number)) => self.allow(number, &who()),
+                Some(("allow", number)) => self.changes.settled().allow(number, &who(), |who| self.reload(who)),
                 Some(("back", number)) => self.back(number, &who()),
-                Some(("back-try", number)) => self.back_try(number),
+                Some(("back-try", number)) => self.changes.back_try(number, (&self.live.config.secrets, &self.base)),
                 Some(("pause", address)) => self.pause(address, false),
                 Some(("pause-anyway", address)) => self.pause(address, true),
                 Some(("resume", address)) => self.resume(address),
@@ -693,6 +727,22 @@ impl Keeper {
         memory::trim();
         net::forget_code();
         result
+    }
+
+    /// Puts the files of a change back and takes them over.
+    fn back(&mut self, number: &str, who: &str) -> Result<String, String> {
+        let number = self.changes.number_of(number)?;
+        self.is_open_to_change()?;
+        let (secrets, base, was_refused) = (self.live.config.secrets.clone(), self.base.clone(), self.is_refused);
+        let result = self.changes.settled().back(number, who, guard::number(), (&secrets, &base), |who| self.reload(who));
+        result.map_err(|failed| {
+            if failed.is_undone {
+                self.is_refused = was_refused;
+                numbers::note_configuration(!was_refused);
+                self.notify(&format!("READY=1\nSTATUS={}", self.about()));
+            }
+            failed.why
+        })
     }
 
     /// Whether another configuration can be taken over now, or why not.
@@ -744,7 +794,7 @@ impl Keeper {
         if !is_heard {
             let _ = writeln!(said, "Some of the workers have not answered for a while. If that stays so, start the server again.");
         }
-        self.remember(files, who.to_owned());
+        self.changes.keep(files, who.to_owned());
         Ok(said)
     }
 
@@ -968,7 +1018,7 @@ impl Keeper {
         let mut out = format!(
             "jetgate {} runs as process {}, for {} now.\n\n",
             env!("CARGO_PKG_VERSION"),
-            process::id(),
+            guard::number(),
             how_long(self.since.elapsed())
         );
         let doors: Vec<String> = self
@@ -1035,7 +1085,7 @@ impl Keeper {
         let Some(path) = self.pid_file.take() else { return };
         // Another one may have started since then, or put something else there that keeps a reader waiting.
         let text = File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path).and_then(io::read_to_string);
-        if text.is_ok_and(|text| text.trim() == process::id().to_string()) {
+        if text.is_ok_and(|text| text.trim() == guard::number().to_string()) {
             let _ = fs::remove_file(path);
         }
     }
@@ -1115,7 +1165,7 @@ impl Keeper {
         for call in self.ending.iter_mut().flat_map(|ending| mem::take(&mut ending.calls)) {
             call.answer_at_the_end("The server has ended.\n");
         }
-        if self.heir.is_some() && !self.is_followed {
+        if self.heir.is_some() && !self.is_followed && !guard::is_there() {
             let e = handover::become_stand_in();
             say::warning!("This process cannot stand in for the server that has taken over: {e}. That one goes on.");
         }
@@ -1143,7 +1193,7 @@ fn write_number(path: &Path) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "it is not a file of its own"));
     }
     file.set_len(0)?;
-    writeln!(file, "{}", process::id())
+    writeln!(file, "{}", guard::number())
 }
 
 /// What to say about a file for the number of the process that cannot be written.

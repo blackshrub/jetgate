@@ -9,7 +9,7 @@ mod why;
 use crate::{
     USUAL, careless,
     control::{self, Server},
-    epoll, fail, guide,
+    epoll, fail, guard, guide,
     handover::{Line, Program},
     keeper,
     keeper::changes::{self, Files},
@@ -301,7 +301,7 @@ const VERSION: &str = concat!("jetgate ", env!("CARGO_PKG_VERSION"));
 
 /// What stands on the command line.
 #[derive(Default)]
-struct Asked {
+pub struct Asked {
     /// The name that the program was started with.
     name: String,
     /// Everything that is no option.
@@ -338,6 +338,7 @@ const NAMED: [&str; 13] =
     ["--all", "--json", "--once", "--wait", "--force", "--end", "--yes", "--try", "--from", "--method", "--header", "--help", "--version"];
 
 /// Where a configuration is, and what the command line says about it.
+#[derive(Clone)]
 pub struct Place {
     pub path: PathBuf,
     /// The folder behind `-p`.
@@ -377,7 +378,7 @@ pub struct Start {
 }
 
 /// Does what the command line asks for. Only a start comes back from here.
-pub fn run() -> Start {
+pub fn run() -> Asked {
     let mut asked = Asked::read(std::env::args_os());
     let given = [
         (asked.all, "--all"),
@@ -410,6 +411,11 @@ pub fn run() -> Start {
     if let Some(option) = given.next() {
         refuse(format_args!("A start does not take {option}. This belongs to {}.", who(option)));
     }
+    asked
+}
+
+/// Reads the configuration that the command line names.
+fn start(asked: &Asked) -> Start {
     let program = Program::of_this();
     let place = asked.place();
     changes::finish(&place.path);
@@ -419,7 +425,7 @@ pub fn run() -> Start {
         found.checked.sources.closed().iter().for_each(|text| eprintln!("{text}"));
         let files = Files::of(&found, &live.config.secrets);
         // systemd wants to hear from the process that it has started, and a container ends with its first one.
-        let is_watched = systemd::is_there() || process::id() == 1;
+        let is_watched = systemd::is_there() || guard::number() == 1;
         let is_daemon = ["nginx", "angie", "openresty"].contains(&&*asked.name) && !found.checked.is_in_front && !is_watched;
         // Whoever has written "daemon on" waits for a prompt that does not come.
         let stays = found.checked.notes.iter().find(|note| note.text == config::nginx::STAYS && !is_daemon && !is_watched);
@@ -454,6 +460,11 @@ fn tell(text: &str) -> bool {
 }
 
 impl Asked {
+    /// Makes a server of it, or says what is wrong and ends.
+    pub fn start(&self) -> Start {
+        start(self)
+    }
+
     fn read(args: impl Iterator<Item = OsString>) -> Self {
         let (mut asked, mut args) = (Self::default(), args.peekable());
         let name = args.next().unwrap_or_default();
