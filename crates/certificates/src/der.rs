@@ -337,7 +337,9 @@ mod tests {
             Command::new("openssl").args(arguments).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
         run.stdin.take()?.write_all(input).ok()?;
         let output = run.wait_with_output().ok()?;
-        Some(format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)))
+        let said = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        // Versions before 3.2 write `CN = name`, and later ones `CN=name`.
+        Some(said.replace("CN = ", "CN="))
     }
 
     fn names() -> Vec<String> {
@@ -375,7 +377,7 @@ mod tests {
         assert_eq!((read.names, read.authority), (vec!["example.com".to_string()], None));
         let Some(said) = openssl("x509 -inform DER -noout -text", &challenge) else { return };
         let digest: String = digest(&SHA256, b"token.thumb").as_ref()[..4].iter().map(|byte| format!("{byte:02X}:")).collect();
-        for part in ["DNS:example.com", "1.3.6.1.5.5.7.1.31: critical", "Not After : Jan  1 14:30:00 2027 GMT", "CN = jetgate"] {
+        for part in ["DNS:example.com", "1.3.6.1.5.5.7.1.31: critical", "Not After : Jan  1 14:30:00 2027 GMT", "CN=jetgate"] {
             assert!(said.contains(part), "{part} is missing in {said}");
         }
         let dump = openssl("asn1parse -inform DER", &challenge).unwrap();

@@ -231,7 +231,9 @@ mod tests {
     /// Whether it succeeded and what it said, or nothing on a machine without `openssl`.
     fn openssl(arguments: &str, folder: &Path) -> Option<(bool, String)> {
         let output = Command::new("openssl").args(arguments.split(' ')).current_dir(folder).output().ok()?;
-        Some((output.status.success(), String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned()))
+        // Versions before 3.2 write `CN = name`, and later ones `CN=name`.
+        let said = String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).replace("CN = ", "CN=");
+        Some((output.status.success(), said))
     }
 
     #[test]
@@ -257,7 +259,7 @@ mod tests {
         }
         let (_, root) = openssl("x509 -in root.pem -noout -text", &folder).unwrap();
         for part in [
-            "CN = jetgate on atlas",
+            "CN=jetgate on atlas",
             "CA:TRUE, pathlen:0",
             "Certificate Sign\n",
             "TLS Web Server Authentication",
@@ -280,7 +282,7 @@ mod tests {
         assert!(Root::read(&fs::read_to_string(folder.join("any.pem")).unwrap()).is_none());
         let (_, leaf) = openssl("x509 -in leaf.pem -noout -text", &folder).unwrap();
         for part in
-            ["Issuer: CN = jetgate on atlas", "DNS:nas.lan, IP Address:192.168.1.5", "TLS Web Server Authentication", "Digital Signature"]
+            ["Issuer: CN=jetgate on atlas", "DNS:nas.lan, IP Address:192.168.1.5", "TLS Web Server Authentication", "Digital Signature"]
         {
             assert!(leaf.contains(part), "{part} is missing in {leaf}");
         }
