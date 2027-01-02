@@ -1291,7 +1291,7 @@ mod tests {
     #[test]
     fn a_connection_with_something_in_it_is_not_used_again() {
         use crate::runtime::{all_heard, give_way, tests::in_both};
-        use std::{io::Write, os::fd::IntoRawFd, os::unix::net::UnixStream};
+        use std::{io::Write, net::Shutdown, os::fd::IntoRawFd, os::unix::net::UnixStream};
 
         /// A connection that is kept, and the application at its other end.
         async fn kept(member: &Rc<Member>) -> UnixStream {
@@ -1319,7 +1319,9 @@ mod tests {
             let mut late = kept(member).await;
             late.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
             let late = is_there();
-            drop(kept(member).await);
+            // A program that another test starts has a copy of this end for a moment, so to drop it would not be enough.
+            let closed = kept(member).await;
+            closed.shutdown(Shutdown::Both).unwrap();
             let closed = is_there();
             // A visitor's request and an answer too many come at the same time, in either order. The kernel tells both at once.
             let mut both = [false; 2];
