@@ -544,7 +544,7 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
     let own = ready.smaller.as_ref().filter(|own| own.fits_file(kind, plain.length));
     let offered = lying.iter().fold(own.map_or(Codings::NONE, |own| own.offered), |all, (coding, _)| all.with(*coding));
     let describe = |known: &Known, file: &File, status: u16, made: bool, head: &mut Vec<u8>| {
-        let led_with = known.led_with.as_deref().filter(|_| is_good(status)).unwrap_or_default();
+        let led_with = known.rare.led_with.as_deref().filter(|_| is_good(status)).unwrap_or_default();
         let is_free = |name: &[u8]| values(led_with, name).next().is_none();
         if status != 304 && is_free(b"content-type") {
             route::write_kind(known, status, "", head);

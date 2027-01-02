@@ -20,7 +20,7 @@ pub fn purge<'s>(known: &mut Known<'s>, purge: &'s Purge, next: Next<'s>) -> Nex
     let has_forms = known.area.settings.cache.has_forms;
     let mut keys: Vec<Vec<u8>> = Vec::new();
     for visitor in VISITORS {
-        known.stands_for = Some(visitor);
+        known.rare.own().stands_for = Some(visitor);
         let key = match (&known.area.settings.cache.key, app) {
             (_, Some(app)) if !is_many && !has_forms => key(known, app),
             (Some(text), _) => own_key(known, text, !is_many && !has_forms),
@@ -32,7 +32,9 @@ pub fn purge<'s>(known: &mut Known<'s>, purge: &'s Purge, next: Next<'s>) -> Nex
             keys.push(key);
         }
     }
-    known.stands_for = None;
+    if let Some(rare) = known.rare.there() {
+        rare.stands_for = None;
+    }
     let live: &Live = &known.setup.live;
     let own = known.setup.ready(known.area).cache.as_ref().map(|(number, _)| *number);
     let from_own = |key: &[u8], is_beginning| own.map_or(0, |store| everywhere(live, Some(store), key, is_beginning));

@@ -16,7 +16,7 @@ use crate::{
     pace::Pace,
     part::{Part, Pieces, Text},
     records,
-    reuse::Reused,
+    reuse::{Empty, Reused, Seldom},
     route::{self, Next},
     rules,
     runtime::{all_heard, give_way, here, sleep},
@@ -150,12 +150,9 @@ pub struct Plan<'s> {
     inspection: Option<(usize, Box<Inspection>)>,
     /// The rules of this block still have to judge its head, and that can take long. They take it for this.
     owes_head: Option<(&'s Settings, Purpose)>,
-    /// How the body that is held is packed.
-    packed: Packed,
     /// Where the record about it goes, if they find something.
     records: records::Target,
-    /// What memcached was asked for.
-    key: Vec<u8>,
+    rare: Seldom<RareInPlan>,
     /// What they have read of the body, if it was here in pieces already.
     read_back: Option<Vec<u8>>,
     /// The rules have refused it, so nobody asks them again.
@@ -180,19 +177,51 @@ pub struct Plan<'s> {
     counting: Option<Counting<'s>>,
 }
 
+/// What only some applications and bodies need.
+struct RareInPlan {
+    /// How the body that is held is packed.
+    packed: Packed,
+    /// What memcached was asked for.
+    key: Vec<u8>,
+}
+
+impl Empty for RareInPlan {
+    const EMPTY: Self = Self { packed: Packed { ways: Vec::new(), is_in_pieces: false, messages: None }, key: Vec::new() };
+
+    fn empty<'a>() -> &'a Self {
+        const { &Self::EMPTY }
+    }
+}
+
 /// The blocks whose limits judge a request. Most requests only get to one.
 struct Judges<'s> {
     first: &'s Settings,
     /// Those of the site around it.
     site: &'s Settings,
-    /// Those that it has got to by `try`, an index page, the page for an error or the word of an application.
-    later: Vec<&'s Settings>,
     /// Some limits of the last one may need to know who logs in, and nobody knows that yet.
     is_open: bool,
+    rare: Seldom<MoreJudges<'s>>,
+}
+
+/// What they need if the request gets to more than one, or a limit cannot count it at once.
+struct MoreJudges<'s> {
+    /// The blocks that it has got to by `try`, an index page, the page for an error or the word of an application.
+    later: Vec<&'s Settings>,
     /// The counters that have judged it, in a site where the visitor may get to another block once it is known who they are.
     counted: Vec<usize>,
     /// Those that count by a field of the form wait until the rules have read it.
     by_form: Vec<&'s Limit>,
+}
+
+impl Empty for MoreJudges<'_> {
+    const EMPTY: Self = Self { later: Vec::new(), counted: Vec::new(), by_form: Vec::new() };
+
+    fn empty<'a>() -> &'a Self
+    where
+        Self: 'a,
+    {
+        const { &<MoreJudges<'static> as Empty>::EMPTY }
+    }
 }
 
 impl Judges<'_> {
@@ -201,9 +230,9 @@ impl Judges<'_> {
     fn leave(&self, known: &Known, limit: &Limit) -> bool {
         let has = |block: &Settings| block.limits.iter().any(|other| other.counter == limit.counter);
         if known.site.asks_who {
-            return !self.counted.contains(&limit.counter) && (has(self.first) || !has(self.site));
+            return !self.rare.counted.contains(&limit.counter) && (has(self.first) || !has(self.site));
         }
-        let Some((_, before)) = self.later.split_last() else { return true };
+        let Some((_, before)) = self.rare.later.split_last() else { return true };
         let before = std::iter::once(self.first).chain(before.iter().copied());
         if known.area.settings.like_nginx {
             let is_about = |limit: &Limit| known.setup.live.counters[limit.counter].counts_connections();
@@ -246,9 +275,8 @@ impl<'s> Plan<'s> {
             number: 1,
             inspection: None,
             owes_head: None,
-            packed: Packed::default(),
             records: records::Target::default(),
-            key: Vec::new(),
+            rare: Seldom::EMPTY,
             read_back: None,
             is_judged: false,
             has_given_up: false,
@@ -258,14 +286,7 @@ impl<'s> Plan<'s> {
             asks_page: false,
             section: None,
             wait: Duration::ZERO,
-            judges: Judges {
-                first: &site.area.settings,
-                site: &site.area.settings,
-                later: Vec::new(),
-                is_open: false,
-                counted: Vec::new(),
-                by_form: Vec::new(),
-            },
+            judges: Judges { first: &site.area.settings, site: &site.area.settings, is_open: false, rare: Seldom::EMPTY },
             places: Vec::new(),
             counting: None,
         })
@@ -427,7 +448,7 @@ fn challenge(setup: &Setup, r: &http::Request) -> Option<Vec<u8>> {
 /// Refuses somebody who is over a limit.
 fn turn_away<'s>(plan: &mut Plan<'s>, limit: &Limit) -> Next<'s> {
     plan.known.is_over = true;
-    if plan.judges.later.is_empty() {
+    if plan.judges.rare.later.is_empty() {
         // Nothing has been tried yet, so it counts nowhere. Later, the answer says whether it has.
         plan.known.attempts.drain(..).for_each(|mut attempt| attempt.is_bad = false);
     }
@@ -518,7 +539,8 @@ fn hold_back<'s>(plan: &mut Plan<'s>, r: &http::Request, limits: Limits) -> Opti
 /// Has the limits of another block judge a request that has got there since. The size of its body is left to the first one: a path may allow
 /// more than the script that answers for it.
 fn limit_later<'s>(plan: &mut Plan<'s>, next: &Next) -> Option<Next<'s>> {
-    let passed = mem::take(&mut plan.known.passed).into_iter().map(|settings| (settings, false));
+    let passed = plan.known.rare.there().map(|rare| mem::take(&mut rare.passed)).unwrap_or_default();
+    let passed = passed.into_iter().map(|settings| (settings, false));
     let now = (plan.settings(), matches!(next, Next::Check(_)));
     passed.chain([now]).find_map(|(settings, is_open)| limit_in(plan, settings, is_open))
 }
@@ -526,12 +548,12 @@ fn limit_later<'s>(plan: &mut Plan<'s>, next: &Next) -> Option<Next<'s>> {
 /// Has the limits of one of these blocks judge a request. `is_open`: nobody knows yet who logs in there.
 fn limit_in<'s>(plan: &mut Plan<'s>, settings: &'s Settings, is_open: bool) -> Option<Next<'s>> {
     let judges = &mut plan.judges;
-    let is_new = !ptr::eq(settings, *judges.later.last().unwrap_or(&judges.first));
+    let is_new = !ptr::eq(settings, *judges.rare.later.last().unwrap_or(&judges.first));
     if settings.limits.is_empty() || !is_new && (is_open || !judges.is_open) || plan.known.is_beside || plan.known.is_purge() {
         return None;
     }
     if is_new {
-        judges.later.push(settings);
+        judges.rare.own().later.push(settings);
     }
     judges.is_open = is_open;
     limit(
@@ -564,7 +586,7 @@ fn limit<'s>(plan: &mut Plan<'s>, settings: &'s Settings, limits: Limits) -> Opt
             continue;
         }
         if text.values().any(|value| matches!(value, Value::Form(_))) {
-            plan.judges.by_form.push(limit);
+            plan.judges.rare.own().by_form.push(limit);
             continue;
         }
         let mut key = match limits {
@@ -580,7 +602,7 @@ fn limit<'s>(plan: &mut Plan<'s>, settings: &'s Settings, limits: Limits) -> Opt
             continue;
         }
         if plan.known.site.asks_who {
-            plan.judges.counted.push(limit.counter);
+            plan.judges.rare.own().counted.push(limit.counter);
         }
         if let Some(refusal) = count(plan, limit, &key) {
             return Some(refusal);
@@ -633,7 +655,8 @@ fn count<'s>(plan: &mut Plan<'s>, limit: &'s Limit, key: &[u8]) -> Option<Next<'
 /// counts, because nobody knows which one the application takes.
 fn limit_by_form<'s>(plan: &mut Plan<'s>) -> Option<Next<'s>> {
     plan.inspection.as_ref()?;
-    for limit in mem::take(&mut plan.judges.by_form) {
+    let limits = plan.judges.rare.there().map(|rare| mem::take(&mut rare.by_form)).unwrap_or_default();
+    for limit in limits {
         let text = &plan.known.setup.config().counters[limit.counter].key;
         let field = text.values().find_map(|value| if let Value::Form(name) = value { Some(&**name) } else { None }).unwrap_or_default();
         let sent = plan.inspection.iter().flat_map(|(_, t)| t.sent());
@@ -796,7 +819,7 @@ async fn second_elsewhere(
         let Some(r) = http::request_again(&known.head, &mut fields) else { return verdict };
         Shown::new(known, &known.area.settings, &r, purpose(known, || grpc::is_call(&r)), false, true)
     };
-    let (judge, packed, (body, is_read_back)) = (setup.live.judge(before), plan.packed.clone(), plan.lend());
+    let (judge, packed, (body, is_read_back)) = (setup.live.judge(before), plan.rare.packed.clone(), plan.lend());
     let mut t = setup.inspections.borrow_mut().pop().unwrap_or_default();
     let work = move |worker: &mut engine::Worker| {
         let firewall = judge.firewall();
@@ -867,7 +890,7 @@ fn go_by_head<'s>(
 
 /// Whether these rules have counted the request before. For a part of a page they look at it once more, to read what the part shows.
 fn is_counted(known: &Known, number: usize) -> bool {
-    known.within.is_some() && known.read_by.is_some_and(|(before, ..)| before == number)
+    known.rare.within.is_some() && known.read_by.is_some_and(|(before, ..)| before == number)
 }
 
 /// If names with underscores pass, an application may take them for those with hyphens. So the rules read them in both ways. Nothing: there
@@ -925,7 +948,7 @@ impl<'s> Plan<'s> {
         let (firewall, watch) = self.known.setup.firewall(before);
         let mut watch = watch.borrow_mut();
         if second == Verdict::Pass && is_whole {
-            second = judge_body(firewall, &mut watch, &mut t, self.seen(), &self.packed);
+            second = judge_body(firewall, &mut watch, &mut t, self.seen(), &self.rare.packed);
         }
         if second == Verdict::Pass {
             second = answer(&self.known, firewall, &mut watch, &mut t);
@@ -941,7 +964,7 @@ impl<'s> Plan<'s> {
 
     /// Whether it takes long to read the body, or to unpack it.
     fn is_long(&self) -> bool {
-        self.seen().len() > AT_ONCE || self.packed.is_packed()
+        self.seen().len() > AT_ONCE || self.rare.packed.is_packed()
     }
 
     /// Shows the head of the request to the rules before, if there are some and the new ones refuse it.
@@ -998,7 +1021,7 @@ impl<'s> Plan<'s> {
         let (known, settings) = (&self.known, self.settings());
         let Some(rules) = settings.rules else { return false };
         // A part of a page shows what its own application says. The rules have read the request of the visitor, and not that.
-        let is_open = known.within.is_some() && self.inspection.is_none() && known.setup.ready(known.area).reads_answers;
+        let is_open = known.rare.within.is_some() && self.inspection.is_none() && known.setup.ready(known.area).reads_answers;
         // What passes as a page passes as anything else. Those that only watch have let everything pass.
         let is_read = !is_open
             && known.read_by.is_some_and(|(number, purpose, watch)| {
@@ -1501,12 +1524,12 @@ impl<'s> Plan<'s> {
 
     /// The limits that have counted a request that is only tried, or will do so if it ends badly. Nobody else is in their counters.
     pub fn counted_by(&self) -> impl Iterator<Item = &'s Limit> {
-        let (judges, mut seen) = (std::iter::once(self.judges.first).chain(self.judges.later.iter().copied()), Vec::new());
+        let (judges, mut seen) = (std::iter::once(self.judges.first).chain(self.judges.rare.later.iter().copied()), Vec::new());
         judges.flat_map(|block| &block.limits).filter(move |limit| {
             let is_new = !seen.contains(&limit.counter);
             seen.push(limit.counter);
             let is_waiting = || {
-                self.judges.by_form.iter().any(|other| other.counter == limit.counter)
+                self.judges.rare.by_form.iter().any(|other| other.counter == limit.counter)
                     || self.known.attempts.iter().any(|attempt| attempt.limit.counter == limit.counter)
             };
             is_new && (is_waiting() || self.known.setup.live.counters[limit.counter].has_counted())
@@ -1540,7 +1563,7 @@ pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Re
         // Few requests have a body, and the others should not carry the memory for it.
         result = Reused::beside(|| inspect_body(client, &mut plan)).await;
     }
-    if result.is_ok() && !plan.judges.by_form.is_empty() && !plan.is_judged {
+    if result.is_ok() && !plan.judges.rare.by_form.is_empty() && !plan.is_judged {
         match Reused::beside(|| go_by_form(client, &mut plan)).await {
             Ok(Some(refusal)) => plan.next = refusal,
             Ok(None) => {}
@@ -1586,7 +1609,7 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
         if let Some(refusal) = give_up(plan) {
             next = refusal;
         }
-        if !ptr::eq(plan.settings(), plan.judges.first) || plan.judges.is_open || !plan.known.passed.is_empty() {
+        if !ptr::eq(plan.settings(), plan.judges.first) || plan.judges.is_open || !plan.known.rare.passed.is_empty() {
             next = Reused::beside(|| wait_in_line(client, plan, next)).await?;
         }
         let is_open = matches!(next, Next::Ask(_) | Next::Check(_) | Next::Wait(_));
@@ -1597,7 +1620,7 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
         if !plan.is_withheld(&next) && plan.is_unread(&next) {
             next = Reused::beside(|| judge_here(client, plan, next)).await?;
         }
-        if !plan.judges.by_form.is_empty()
+        if !plan.judges.rare.by_form.is_empty()
             && !plan.is_judged
             && let Some(refusal) = Reused::beside(|| go_by_form(client, plan)).await?
         {
@@ -1835,7 +1858,7 @@ async fn send_file(client: &mut Client<'_>, known: &mut Known<'_>, mut head: Tex
     match client {
         Client::One(client) => client.send_file(head, file.on_disk()?, range).await,
         Client::Many(client) => client.send_file(head, file.on_disk()?, range).await,
-        Client::Aside(aside) if known.within.is_some() => match includes::all_of(&Whole::File(file), includes::LONGEST_PART).await? {
+        Client::Aside(aside) if known.rare.within.is_some() => match includes::all_of(&Whole::File(file), includes::LONGEST_PART).await? {
             Some(text) => aside.answer(head, &text),
             None => Err(ErrorKind::OutOfMemory.into()),
         },
@@ -1852,7 +1875,7 @@ pub(crate) fn is_good(status: u16) -> bool {
 /// get this, or that a cache on the way does not see which method it has gone by.
 fn mark_private(known: &Known, lines: &mut Vec<u8>) {
     let says = |is_it: fn(&[u8]) -> bool| http::values(lines, b"cache-control").any(is_it);
-    if known.may_do_more() && !says(|how| how.eq_ignore_ascii_case(b"private")) || known.signed_in.is_some() && !says(|_| true) {
+    if known.may_do_more() && !says(|how| how.eq_ignore_ascii_case(b"private")) || known.rare.signed_in.is_some() && !says(|_| true) {
         write_field(b"cache-control", b"private", lines);
     }
 }
@@ -1888,7 +1911,7 @@ pub(crate) fn site_lines(known: &Known, good: bool, is_own: bool, sending: bool,
     let setup = known.setup;
     let ready = setup.ready(known.area);
     // Another application has led here with headers of its own. They stand unless this answer or a line of the site says the same.
-    if let Some(led_with) = known.led_with.as_ref().filter(|_| good) {
+    if let Some(led_with) = known.rare.led_with.as_ref().filter(|_| good) {
         let dropped = if is_own { &ready.dropped_for_own } else { &ready.dropped };
         for name in WITH_A_FILE {
             let is_free = http::values(head, name).next().is_none();
@@ -1902,7 +1925,7 @@ pub(crate) fn site_lines(known: &Known, good: bool, is_own: bool, sending: bool,
         head.extend_from_slice(&known.extra);
         setup.write_date(head);
     }
-    if !is_own || known.led_with.is_some() {
+    if !is_own || known.rare.led_with.is_some() {
         mark_private(known, head);
     }
     head.extend_from_slice(&known.cookies);
@@ -2081,10 +2104,10 @@ async fn judge(plan: &mut Plan<'_>, number: usize, mut t: Box<Inspection>) -> Op
     let setup = plan.known.setup;
     let (firewall, watch) = setup.firewall(number);
     if !(plan.is_long() && t.wants_request_body() || firewall.is_slow(2)) {
-        let verdict = judge_body(firewall, &mut watch.borrow_mut(), &mut t, plan.seen(), &plan.packed);
+        let verdict = judge_body(firewall, &mut watch.borrow_mut(), &mut t, plan.seen(), &plan.rare.packed);
         return Some((verdict, t));
     }
-    let (judge, packed, (body, is_read_back)) = (setup.live.judge(number), plan.packed.clone(), plan.lend());
+    let (judge, packed, (body, is_read_back)) = (setup.live.judge(number), plan.rare.packed.clone(), plan.lend());
     let work = move |worker: &mut engine::Worker| (judge_body(judge.firewall(), worker, &mut t, &body, &packed), t, body);
     let (verdict, t, body) = elsewhere(plan.known.client.ip(), work).await?;
     plan.take_back(body, is_read_back);
@@ -2256,7 +2279,10 @@ async fn inspect_body(client: &mut Client<'_>, plan: &mut Plan<'_>) -> io::Resul
             (plan.is_spent, plan.known.read_by, plan.next) = (true, None, refusal);
             return Ok(());
         }
-        plan.packed = Packed::of(&plan.known);
+        let packed = Packed::of(&plan.known);
+        if packed.is_packed() {
+            plan.rare.own().packed = packed;
+        }
     }
     let Some((number, t)) = plan.inspection.take() else { return Ok(()) };
     let Some((verdict, t)) = judge(plan, number, t).await else {
@@ -2670,7 +2696,7 @@ fn go_on_with<'s>(
         plan.known.extra.clear();
         let mut lines = Vec::new();
         // Where one leads to the next, what the first has given to a single visitor stays so.
-        let before = plan.known.led_with.take().unwrap_or_default();
+        let before = plan.known.rare.there().and_then(|rare| rare.led_with.take()).unwrap_or_default();
         http::values(&before, b"cache-control")
             .filter(|how| is_for_one(how))
             .for_each(|how| write_field(b"cache-control", how, &mut lines));
@@ -2681,7 +2707,7 @@ fn go_on_with<'s>(
                 write_field(name, value, &mut lines);
             }
         }
-        plan.known.led_with = Some(lines);
+        plan.known.rare.own().led_with = Some(lines);
         return Read::Stop(Next::Inside(to.to_vec()), is_whole);
     }
     if is_replaced(&mut plan.known, r) {
@@ -3276,7 +3302,7 @@ fn outgoing(plan: &mut Plan<'_>, app: &App, whole: bool) -> Result<Part, u16> {
             if let Some(key) = &fcgi.key {
                 let mut text = Vec::new();
                 plan.known.fill(key, &mut text);
-                plan.key = memcached::key(&text).ok_or(404u16)?;
+                plan.rare.own().key = memcached::key(&text).ok_or(404u16)?;
             }
             plan.number = script::number(fcgi.keeps);
             script::request(plan, app, fcgi, whole).map(Part::from)

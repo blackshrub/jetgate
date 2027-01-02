@@ -800,6 +800,8 @@ Version 1.0.0 contains the problems listed here, [version 1.0.1](#101) corrects 
 
 ### Reliability and HTTP
 
+- A request that [waits for its application](docs/running.md#memory-limit) takes less memory than in version 1.0.1. What only some sites need, such as
+  the state of a sign-in, is now stored only for the requests that use it.
 - A [worker](docs/running.md#user-and-permissions) can now collect the result of a program that it started even if the main thread
   hears of its exit first. A missing result could turn an approved request into a 403.
 

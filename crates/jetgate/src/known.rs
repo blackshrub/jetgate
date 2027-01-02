@@ -8,6 +8,7 @@ use crate::{
     limits::Attempt,
     links::Rule,
     part::Text as Bytes,
+    reuse::{Empty, Seldom},
     runtime::here,
     secure::Secure,
     setup::Setup,
@@ -254,17 +255,72 @@ pub struct Place {
     is_reread: bool,
 }
 
+/// What a request has only in some sites.
+pub struct Rare<'s> {
+    /// The cases of the site at the paths that it has got to since, if they differ from the first one.
+    pub site_cases: Vec<usize>,
+    /// Blocks whose rules are asked as well before there is an answer, and the block that answers then.
+    pub rules: Vec<&'s Area>,
+    pub behind: Option<&'s Area>,
+    /// What that one has found.
+    pub at_hand: Option<AtHand<'s>>,
+    /// The settings of those that had nothing against it. Their limits count as well.
+    pub passed: Vec<&'s Settings>,
+    /// The spelling that is judged now, if the server has added the slash at its end.
+    pub added: Option<Vec<u8>>,
+    /// The rules that have judged this visitor already.
+    pub judged: Doors,
+    /// Those of the block that has failed, once the request gets the page for the error.
+    pub failed: Doors,
+    /// Who has signed in at the provider of `login with`.
+    pub signed_in: Option<::signin::Session>,
+    /// What an application said about a file or another answer that it has led to. Only good answers get these lines.
+    pub led_with: Option<Vec<u8>>,
+    /// It asks for a part of a page.
+    pub within: Option<Within>,
+    /// The method of a visitor who wants a page out of the cache, and whether they come over TLS.
+    pub stands_for: Option<(&'static [u8], bool)>,
+    /// What services have said about it, in a site with steps that ask who the visitor is.
+    told: Vec<(usize, Slot)>,
+}
+
+impl Empty for Rare<'_> {
+    const EMPTY: Self = Self {
+        site_cases: Vec::new(),
+        rules: Vec::new(),
+        behind: None,
+        at_hand: None,
+        passed: Vec::new(),
+        added: None,
+        judged: [None; 5],
+        failed: [None; 5],
+        signed_in: None,
+        led_with: None,
+        within: None,
+        stands_for: None,
+        told: Vec::new(),
+    };
+
+    fn empty<'a>() -> &'a Self
+    where
+        Self: 'a,
+    {
+        const { &<Rare<'static> as Empty>::EMPTY }
+    }
+}
+
 pub struct Known<'s> {
     pub setup: &'s Rc<Setup>,
     pub visitor: &'s Visitor,
     pub site: &'s Site,
     pub area: &'s Area,
+    pub rare: Seldom<Rare<'s>>,
     /// Which case of the block holds, by the conditions that were met so far.
     pub case: usize,
     /// The same for the site, whose conditions count in all its blocks.
     pub site_case: usize,
     /// A response selected by a step, waiting for the access checks.
-    pub pending: Option<crate::route::Pending<'s>>,
+    pub pending: Option<Box<crate::route::Pending<'s>>>,
     /// Whom `client` was believed from, as a number of `Ready`.
     pub trust: usize,
     /// The head as it came, with the empty line at its end, and where its lines are.
@@ -305,23 +361,12 @@ pub struct Known<'s> {
     pub is_inside: bool,
     /// The path has changed since the conditions of the site were looked at.
     pub is_elsewhere: bool,
-    /// The cases of the site at the paths that it has got to since, if they differ from the first one.
-    pub site_cases: Vec<usize>,
-    /// Blocks whose rules are asked as well before there is an answer, and the block that answers then.
-    pub rules: Vec<&'s Area>,
-    pub behind: Option<&'s Area>,
-    /// What that one has found.
-    pub at_hand: Option<AtHand<'s>>,
-    /// The settings of those that had nothing against it. Their limits count as well.
-    pub passed: Vec<&'s Settings>,
     /// For the limits that count only bad ends.
     pub attempts: Vec<Attempt<'s>>,
     /// The rules for the script have been looked for, although something follows its name in the path.
     pub is_known_script: bool,
     /// The rules for other spellings of the path have been looked for.
     pub is_reread: bool,
-    /// The spelling that is judged now, if the server has added the slash at its end.
-    pub added: Option<Vec<u8>>,
     /// The paths from which the configuration has sent the request on, if a program may go by one of them in another way than the rules.
     pub left: Vec<Vec<u8>>,
     /// The answer is the page for an error, and this is its status.
@@ -329,11 +374,7 @@ pub struct Known<'s> {
     /// The configuration names this page, so nothing in its path comes from the visitor.
     pub is_fixed_page: bool,
     pub page_status: Option<u16>,
-    /// The rules that have judged this visitor already.
-    pub judged: Doors,
-    /// Those of the block that has failed, once the request gets the page for the error.
-    pub failed: Doors,
-    /// Whether the page does without those, and whether it does without one that has judged nobody yet.
+    /// Whether the page for an error does without the rules of the block that has failed, and whether it does without one that has judged nobody yet.
     pub is_lenient: bool,
     pub is_let_in: bool,
     /// They are over a limit, so no password is checked any more.
@@ -349,8 +390,6 @@ pub struct Known<'s> {
     /// The same for names that only a table knows, which is asked while a text is written.
     by_maps: RefCell<Vec<(usize, Slot)>>,
     pub user: Vec<u8>,
-    /// Who has signed in at the provider of `login with`.
-    pub signed_in: Option<::signin::Session>,
     id: Cell<u128>,
     /// When it began, in thousandths of a second.
     pub began: u64,
@@ -363,8 +402,6 @@ pub struct Known<'s> {
     pub answer_lines: Vec<u8>,
     /// Header lines that belong to the answer, whoever gives it.
     pub extra: Vec<u8>,
-    /// What an application said about a file or another answer that it has led to. Only good answers get these lines.
-    pub led_with: Option<Vec<u8>>,
     pub reply: Reply,
     /// It is a request of the server's own that goes out beside that of a visitor, who has been let in already or is asked about.
     pub is_beside: bool,
@@ -374,8 +411,6 @@ pub struct Known<'s> {
     pub read_by: Option<(usize, Purpose, bool)>,
     /// They have refused it. No application gets it any more, not even for the page about that.
     pub is_refused: bool,
-    /// It asks for a part of a page.
-    pub within: Option<Within>,
     /// Who has to say first whether it may pass, and who has said so already.
     pub question: Option<&'s Ask>,
     pub agreed: Option<&'s Ask>,
@@ -385,8 +420,6 @@ pub struct Known<'s> {
     pub place: Vec<u8>,
     /// It wants a page out of the cache, and may do so.
     pub purge: Option<&'s Purge>,
-    /// The method of a visitor who wants that page, and whether they come over TLS.
-    pub stands_for: Option<(&'static [u8], bool)>,
     /// Who gets a copy of it, and whether they have it already.
     pub copies: &'s [CopyTo],
     pub is_copied: bool,
@@ -406,8 +439,6 @@ pub struct Known<'s> {
     pub why: Option<Box<Why>>,
     /// Where it has set out, in a site with steps that ask who the visitor is.
     start: Option<Box<again::Start<'s>>>,
-    /// What services have said about it, in such a site.
-    told: Vec<(usize, Slot)>,
 }
 
 /// With these a visitor asks for a part, or only for something that is new.
@@ -639,14 +670,14 @@ impl<'s> Known<'s> {
             id: self.id(),
             slots: self.slots.clone(),
             user: self.user.clone(),
-            signed_in: self.signed_in.clone(),
+            signed_in: self.rare.signed_in.clone(),
             path: self.path.clone(),
             query: self.query.clone(),
             is_rewritten: self.is_rewritten,
             is_final: self.is_final,
             read_by: self.read_by,
             is_refused: self.is_refused,
-            told: self.told.clone(),
+            told: self.rare.told.clone(),
         }
     }
 
@@ -657,7 +688,10 @@ impl<'s> Known<'s> {
         (self.client, self.began, self.slots, self.user) = (from.client, from.began, from.slots, from.user);
         (self.path, self.query, self.is_rewritten, self.is_final) = (from.path, from.query, from.is_rewritten, from.is_final);
         (self.read_by, self.is_refused) = (from.read_by, from.is_refused);
-        (self.signed_in, self.told) = (from.signed_in, from.told);
+        if (&from.signed_in, &from.told) != (&self.rare.signed_in, &self.rare.told) {
+            let rare = self.rare.own();
+            (rare.signed_in, rare.told) = (from.signed_in, from.told);
+        }
         self.slots.iter_mut().flatten().for_each(|slot| slot.is_told = false);
         self.id.set(from.id);
     }
@@ -680,6 +714,7 @@ impl<'s> Known<'s> {
             visitor,
             site,
             area: &site.area,
+            rare: Seldom::EMPTY,
             case: 0,
             site_case: 0,
             pending: None,
@@ -705,21 +740,13 @@ impl<'s> Known<'s> {
             block: "",
             is_inside: false,
             is_elsewhere: false,
-            site_cases: Vec::new(),
-            rules: Vec::new(),
-            behind: None,
-            at_hand: None,
-            passed: Vec::new(),
             attempts: Vec::new(),
             is_known_script: false,
             is_reread: false,
-            added: None,
             left: Vec::new(),
             is_page: false,
             is_fixed_page: false,
             page_status: None,
-            judged: Doors::default(),
-            failed: Doors::default(),
             is_lenient: false,
             is_let_in: false,
             is_over: false,
@@ -730,7 +757,6 @@ impl<'s> Known<'s> {
             by_maps: RefCell::default(),
             slots: if setup.config().slots.is_empty() { Vec::new() } else { vec![None; setup.config().slots.len()] },
             user: Vec::new(),
-            signed_in: None,
             id: Cell::new(0),
             began: here().now(),
             body: 0,
@@ -739,19 +765,16 @@ impl<'s> Known<'s> {
             sent_head: 0,
             answer_lines: Vec::new(),
             extra: Vec::new(),
-            led_with: None,
             reply: Reply::default(),
             is_beside: false,
             is_copy: false,
             read_by: None,
             is_refused: false,
-            within: None,
             question: None,
             agreed: None,
             cookies: Vec::new(),
             place: Vec::new(),
             purge: None,
-            stands_for: None,
             copies: &[],
             is_copied: false,
             cache: "",
@@ -763,7 +786,6 @@ impl<'s> Known<'s> {
             depth: Cell::new(0),
             why: None,
             start: None,
-            told: Vec::new(),
         }
     }
 
@@ -789,7 +811,7 @@ impl<'s> Known<'s> {
     /// have to get the same answer. What belongs to the connection, such as a certificate, stands in `visitor.secure`.
     pub fn is_secure(&self) -> bool {
         let is_so = || self.front_tls.unwrap_or(self.visitor.secure.is_some());
-        self.stands_for.map_or_else(is_so, |(_, is_secure)| is_secure)
+        self.rare.stands_for.map_or_else(is_so, |(_, is_secure)| is_secure)
     }
 
     /// The answer begins, so its status is known, unless the rules still refuse what follows.
@@ -910,6 +932,13 @@ impl<'s> Known<'s> {
         }
     }
 
+    /// Notes which spelling is judged now, if the server has added the slash at its end.
+    pub fn set_added(&mut self, path: Option<Vec<u8>>) {
+        if path.is_some() || self.rare.added.is_some() {
+            self.rare.own().added = path;
+        }
+    }
+
     /// Goes on with another path. Without a query of its own, the old one stays.
     pub fn go_to(&mut self, path: Vec<u8>, query: Option<Vec<u8>>) {
         self.path = Some(path);
@@ -991,7 +1020,7 @@ impl<'s> Known<'s> {
 
     /// The method that the conditions go by.
     fn judged_method(&self) -> &[u8] {
-        match (self.named_methods.get().and_then(|names| names.first()), self.stands_for) {
+        match (self.named_methods.get().and_then(|names| names.first()), self.rare.stands_for) {
             (Some(name), _) if self.is_named => name,
             (_, Some((method, _))) => method,
             _ => self.method(),
@@ -1049,7 +1078,7 @@ impl<'s> Known<'s> {
     /// Does something as if no line and no pattern had given a value to a name yet. What they have given counts again afterwards.
     pub fn afresh<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
         let mut nothing = vec![None; self.slots.len()];
-        self.told.iter().for_each(|(slot, said)| nothing[*slot] = Some(said.clone()));
+        self.rare.told.iter().for_each(|(slot, said)| nothing[*slot] = Some(said.clone()));
         let before = (mem::replace(&mut self.slots, nothing), self.groups.take(), self.by_maps.take());
         let result = work(self);
         self.slots = before.0;
@@ -1115,7 +1144,7 @@ impl<'s> Known<'s> {
 
     /// Whether a pattern fits a value only because of the slash that the server has added to the path.
     pub fn is_about_added(&self, pattern: &Pattern, value: &[u8]) -> bool {
-        self.added.as_ref().is_some_and(|path| value.ends_with(path) && is_about_slash(pattern, value))
+        self.rare.added.as_ref().is_some_and(|path| value.ends_with(path) && is_about_slash(pattern, value))
     }
 
     /// Whether a pattern fits. If it does, what it has found can be filled in from now on. `is_path`: the value is that of the path.
@@ -1778,7 +1807,7 @@ impl<'s> Known<'s> {
             Value::Answer(name) => return join(values(&self.answer_lines, name.as_bytes()), between(name), out),
             Value::AppHeader(name) => return join(values(&self.reply.lines, name.as_bytes()), between(name), out),
             Value::Login(name) => {
-                if let Some(session) = &self.signed_in {
+                if let Some(session) = &self.rare.signed_in {
                     signin::write(session, name, out);
                 }
                 return;
@@ -1931,6 +1960,23 @@ fn seconds(thousandths: u64, out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each request that waits for its application holds this much. What only some sites need belongs into `Rare`.
+    #[test]
+    fn a_request_stays_small() {
+        assert!(size_of::<Known>() <= 1136, "{}", size_of::<Known>());
+        assert!(size_of::<crate::exchange::Plan>() <= 1664, "{}", size_of::<crate::exchange::Plan>());
+    }
+
+    #[test]
+    fn what_is_rare_gets_memory_when_it_is_written() {
+        let mut rare: Seldom<Rare> = Seldom::EMPTY;
+        assert!(rare.added.is_none() && rare.rules.is_empty() && rare.there().is_none());
+        rare.own().added = Some(b"/a/".to_vec());
+        assert_eq!(rare.added.as_deref(), Some(&b"/a/"[..]));
+        assert!(rare.there().is_some_and(|rare| rare.added.take().is_some()));
+        assert!(rare.added.is_none() && rare.there().is_some());
+    }
 
     #[test]
     fn cleans_paths() {

@@ -136,7 +136,7 @@ pub fn request(plan: &Plan<'_>, app: &App, fcgi: &Fcgi, whole: bool) -> Result<B
         Dialect::Scgi => Params::scgi(length.unwrap_or_default(), &mut out),
         // It is asked for a page, and told nothing else.
         Dialect::Memcached => {
-            for piece in [&b"get "[..], &plan.key, b"\r\n"] {
+            for piece in [&b"get "[..], &plan.rare.key, b"\r\n"] {
                 out.extend_from_slice(piece);
             }
             return Ok(out);
@@ -283,7 +283,7 @@ impl Records {
     pub fn new(plan: &Plan<'_>, fcgi: &Fcgi) -> Self {
         let page = (fcgi.dialect == Dialect::Memcached).then(|| {
             let kind = crate::route::kind_of(plan.settings(), plan.known.path());
-            memcached::Reader::new(plan.key.clone(), kind, fcgi.gzip)
+            memcached::Reader::new(plan.rare.key.clone(), kind, fcgi.gzip)
         });
         Self {
             page,

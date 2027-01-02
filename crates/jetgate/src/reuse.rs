@@ -114,3 +114,39 @@ impl<T: ?Sized> Drop for Reused<T> {
         }
     }
 }
+
+/// What has nothing in it at first.
+pub trait Empty: Sized + Unpin {
+    const EMPTY: Self;
+
+    /// The same for everybody who only reads.
+    fn empty<'a>() -> &'a Self
+    where
+        Self: 'a;
+}
+
+/// What most requests never need. It gets memory when somebody writes to it for the first time, and is read as empty until then. So the others are
+/// smaller while they wait.
+pub struct Seldom<T>(Option<Reused<T>>);
+
+impl<T: Empty> Seldom<T> {
+    pub const EMPTY: Self = Self(None);
+
+    /// For whoever puts something in.
+    pub fn own(&mut self) -> &mut T {
+        self.0.get_or_insert_with(|| Reused::beside(|| T::EMPTY))
+    }
+
+    /// For whoever takes something out or clears it: without memory there is nothing to do.
+    pub fn there(&mut self) -> Option<&mut T> {
+        self.0.as_deref_mut()
+    }
+}
+
+impl<T: Empty> Deref for Seldom<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.0.as_deref().unwrap_or_else(T::empty)
+    }
+}

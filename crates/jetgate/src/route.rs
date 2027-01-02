@@ -102,7 +102,7 @@ impl<'s> Pending<'s> {
         if known.area.settings.like_nginx {
             return Some(self.answer(known));
         }
-        known.pending = Some(self);
+        known.pending = Some(Box::new(self));
         allowed(known)
     }
 }
@@ -167,7 +167,7 @@ fn past_the_site<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
 /// Has a request go its way again as soon as nobody has anything to ask the visitor any more, if steps on it have to know who that is. Returns
 /// nothing if the block that is found now has to answer.
 fn settle<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
-    let is_open = known.question.is_some() || known.behind.is_some() || !known.rules.is_empty();
+    let is_open = known.question.is_some() || known.rare.behind.is_some() || !known.rare.rules.is_empty();
     if is_open || !known.is_unsettled() {
         return None;
     }
@@ -333,8 +333,8 @@ fn look_again<'s>(known: &mut Known<'s>, look: Look) -> Option<Pending<'s>> {
         Ok(case) => case,
         Err(refused) => return Some(refused),
     };
-    if case != known.site_case && !known.site.area.settings.like_nginx && !known.site_cases.contains(&case) {
-        known.site_cases.push(case);
+    if case != known.site_case && !known.site.area.settings.like_nginx && !known.rare.site_cases.contains(&case) {
+        known.rare.own().site_cases.push(case);
     }
     None
 }
@@ -353,7 +353,7 @@ fn case_here<'s>(known: &mut Known<'s>, look: Look) -> Result<usize, Pending<'s>
 /// Goes through the conditions of a block to find out which ones are met at the path where the request is now.
 fn judge<'s>(known: &mut Known<'s>, block: &'s Area, steps: &'s [Step], look: Look) -> Result<(), Pending<'s>> {
     // The configuration itself names some pages for errors, and those who are asked about a request.
-    let is_ours = known.is_fixed_page || known.is_beside && known.within.is_none();
+    let is_ours = known.is_fixed_page || known.is_beside && known.rare.within.is_none();
     match in_order(known, block, steps, &mut false, if is_ours { Look::Rules } else { look }) {
         Turn::Done(refused) => Err(refused),
         _ => Ok(()),
@@ -373,7 +373,7 @@ fn judge_at<'s>(known: &mut Known<'s>, path: Vec<u8>, called: Option<Led<'s>>) -
         && respond.status >= 400
     {
         // Whoever may not come in there does not get this answer either.
-        known.pending = Some(Pending::Respond(respond));
+        known.pending = Some(Box::new(Pending::Respond(respond)));
         return Some(allowed(known).unwrap_or_else(|| answer(known)));
     }
     be_in(known, area, case);
@@ -446,7 +446,7 @@ fn reread<'s>(known: &mut Known<'s>, answer: &'s Answer, is_file: bool) -> Optio
         return None;
     }
     // The configuration itself names some pages for errors, and those who are asked about a request.
-    let is_ours = known.is_fixed_page && known.block.is_empty() || known.is_beside && known.within.is_none();
+    let is_ours = known.is_fixed_page && known.block.is_empty() || known.is_beside && known.rare.within.is_none();
     if is_ours && known.left.is_empty() {
         return None;
     }
@@ -482,16 +482,16 @@ fn reread<'s>(known: &mut Known<'s>, answer: &'s Answer, is_file: bool) -> Optio
         let changed = changed.iter().map(|(path, from)| (&path[..], Some(*from)));
         for (other, from) in paths.iter().map(|path| (&path[..], None)).chain(changed) {
             let refused = judge_spelling(known, readings, other, from, &judged, usual);
-            known.added = None;
+            known.set_added(None);
             if refused.is_some() {
                 return refused;
             }
         }
     }
-    if known.rules.is_empty() && !known.is_unsettled() {
+    if known.rare.rules.is_empty() && !known.is_unsettled() {
         return None;
     }
-    known.at_hand = Some(AtHand::Answer(answer));
+    known.rare.own().at_hand = Some(AtHand::Answer(answer));
     Some(self::answer(known))
 }
 
@@ -553,9 +553,9 @@ fn judge_spelling<'s>(
         ];
         for (path, from, _) in ways.into_iter().filter(|(.., is_meant)| *is_meant) {
             let led = Led { block, patterns: patterns.clone() };
-            known.added = None;
+            known.set_added(None);
             let usual = from.map(|from| rules_at(known, from.to_vec(), Some(led.clone()))).or(usual);
-            known.added = is_added.then(|| path.to_vec());
+            known.set_added(is_added.then(|| path.to_vec()));
             if let Some(usual) = usual {
                 let is_same = match (usual, rules_at(known, path.to_vec(), Some(led.clone()))) {
                     (Some(one), Some(other)) => one.settings.asks_like(&other.settings) && one.settings.limits == other.settings.limits,
@@ -591,17 +591,18 @@ fn note_rules<'s>(known: &mut Known<'s>, area: &'s Area) {
         let (one, other) = (&area.settings, &other.settings);
         Arc::ptr_eq(one, other) || one.asks_like(other) && one.limits == other.limits
     };
-    if !known.rules.iter().chain([&known.area]).any(is_same) {
-        known.rules.push(area);
+    if !known.rare.rules.iter().chain([&known.area]).any(is_same) {
+        known.rare.own().rules.push(area);
     }
 }
 
 /// The same for a block as it is in the cases that the site has at the paths on the way.
 fn note_site<'s>(known: &mut Known<'s>, block: &'s Area) {
-    for case in mem::take(&mut known.site_cases) {
+    let cases = known.rare.there().map(|rare| mem::take(&mut rare.site_cases));
+    for case in cases.unwrap_or_default() {
         let own = known.case - known.site_case;
         note_rules(known, block.in_case(own + case));
-        known.site_cases.push(case);
+        known.rare.own().site_cases.push(case);
     }
 }
 
@@ -611,7 +612,7 @@ fn found_there<'s>(known: &mut Known<'s>, found: AtHand<'s>) -> Next<'s> {
     if let Some(refused) = judge_at(known, known.path().to_vec(), None) {
         return refused;
     }
-    known.at_hand = Some(found);
+    known.rare.own().at_hand = Some(found);
     answer(known)
 }
 
@@ -796,15 +797,15 @@ pub fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
     }
     known.question = None;
     // A page shows no more than its visitor may open. nginx does not look at that again for the parts of a page.
-    if known.is_beside && (known.within.is_none() || settings.like_nginx) {
+    if known.is_beside && (known.rare.within.is_none() || settings.like_nginx) {
         return settle(known);
     }
     // The page for an error does without the rules that have judged this visitor already. nginx asks again for every page.
     let (doors, mut is_open, mut is_shared) = (doors(settings), [false; 5], [false; 5]);
     if known.is_page && !settings.like_nginx {
-        let is_judged = |n: usize| known.judged[n] == doors[n];
+        let is_judged = |n: usize| known.rare.judged[n] == doors[n];
         let there = || (0..5).filter(|&n| doors[n].is_some());
-        there().for_each(|n| is_shared[n] = known.failed[n] == doors[n]);
+        there().for_each(|n| is_shared[n] = known.rare.failed[n] == doors[n]);
         there().for_each(|n| is_open[n] = is_judged(n) || known.is_lenient && is_shared[n]);
         if settings.any && !there().all(|n| is_open[n]) {
             // One of them is enough, so each one may still let the visitor in.
@@ -814,7 +815,7 @@ pub fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
     }
     let asks = |door: Door| !is_open[door as usize];
     if settings.signed.as_ref().is_some_and(|rule| !rule.lets_pass) && asks(Door::Signature) {
-        known.judged[Door::Signature as usize] = doors[Door::Signature as usize];
+        known.rare.own().judged[Door::Signature as usize] = doors[Door::Signature as usize];
         match known.signed() {
             b"1" => {}
             b"0" => {
@@ -875,7 +876,7 @@ pub fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
     if let Some(login) = login.filter(|_| !is_enough) {
         let outcome = login::known(known, login);
         if outcome.is_some() {
-            known.judged[Door::Password as usize] = doors[Door::Password as usize];
+            known.rare.own().judged[Door::Password as usize] = doors[Door::Password as usize];
         }
         match outcome {
             // The page for that is no way to try more passwords than the limit allows.
@@ -896,7 +897,7 @@ pub fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
         }
     }
     if has_token && !is_enough {
-        known.judged[Door::Token as usize] = doors[Door::Token as usize];
+        known.rare.own().judged[Door::Token as usize] = doors[Door::Token as usize];
         match known.token().and_then(|token| token.refusal(known)) {
             None => is_enough = settings.any,
             // Whoever is asked next may still let them in.
@@ -916,10 +917,10 @@ pub fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
         }
     }
     if let Some(rule) = sign_in.filter(|_| !is_enough) {
-        known.judged[Door::SignIn as usize] = doors[Door::SignIn as usize];
+        known.rare.own().judged[Door::SignIn as usize] = doors[Door::SignIn as usize];
         match signin::session(known, rule) {
             Some(session) => {
-                if known.signed_in.replace(session).is_none() {
+                if known.rare.own().signed_in.replace(session).is_none() {
                     write_field(b"cache-control", b"private", &mut known.extra);
                 }
                 is_enough = settings.any;
@@ -958,7 +959,7 @@ fn speaks(known: &Known, is_shared: bool) -> bool {
 /// Whether the page for an error asks the same as the block that has failed.
 pub fn asks_the_same(known: &Known) -> bool {
     let settings = &known.area.settings;
-    known.is_page && !settings.like_nginx && known.failed[Door::Word as usize] == settings.lines.ask
+    known.is_page && !settings.like_nginx && known.rare.failed[Door::Word as usize] == settings.lines.ask
 }
 
 /// Has the browser ask for a name and a password.
@@ -1074,20 +1075,20 @@ fn is_kept(known: &Known) -> bool {
 fn found<'s>(known: &mut Known<'s>) -> Next<'s> {
     known.copies = &[];
     if let Some(ask) = known.question.take() {
-        known.judged[Door::Word as usize] = known.area.settings.lines.ask;
+        known.rare.own().judged[Door::Word as usize] = known.area.settings.lines.ask;
         return Next::Ask(ask);
     }
     // Then those whose rules count as well are asked, one after the other.
     let here = known.area;
-    if known.behind.is_some() {
-        known.passed.push(&here.settings);
+    if known.rare.behind.is_some() {
+        known.rare.own().passed.push(&here.settings);
     }
-    if let Some(next) = known.rules.pop() {
-        known.behind.get_or_insert(here);
+    if let Some(next) = known.rare.there().and_then(|rare| rare.rules.pop()) {
+        known.rare.own().behind.get_or_insert(here);
         be_in(known, next, known.case);
         return come_in(known);
     }
-    if let Some(area) = known.behind.take() {
+    if let Some(area) = known.rare.there().and_then(|rare| rare.behind.take()) {
         be_in(known, area, known.case);
     }
     // All of them have said who the visitor is, so steps may have to be done that ask for it.
@@ -1103,7 +1104,7 @@ fn found<'s>(known: &mut Known<'s>) -> Next<'s> {
     if is_passed_on {
         known.copies = &area.settings.copies;
     }
-    match known.at_hand.take() {
+    match known.rare.there().and_then(|rare| rare.at_hand.take()) {
         Some(AtHand::File(file)) => return Next::File(file),
         Some(AtHand::Answer(answer)) => return by(known, answer),
         None => {}
@@ -1168,7 +1169,7 @@ fn found<'s>(known: &mut Known<'s>) -> Next<'s> {
 
 /// What a program does with a folder that is open as a drive.
 fn by_drive<'s>(known: &mut Known<'s>, area: &'s Area) -> Option<Next<'s>> {
-    let is_visitor = !known.is_beside && !known.is_copied && !known.is_page && known.within.is_none();
+    let is_visitor = !known.is_beside && !known.is_copied && !known.is_page && known.rare.within.is_none();
     let drive = area.settings.drive.as_ref().filter(|_| is_visitor && area.answer == Answer::Files)?;
     let method = dav::method(known.method())?;
     if method != dav::Method::Options && !drive.takes(known.method()) {
@@ -1249,7 +1250,8 @@ fn in_its_block<'s>(known: &mut Known<'s>, script: &[u8]) -> Option<Next<'s>> {
         if mem::replace(&mut known.is_known_script, true) {
             return None;
         }
-        return judge_at(known, script.to_vec(), None).or_else(|| (!known.rules.is_empty() || known.is_unsettled()).then(|| answer(known)));
+        return judge_at(known, script.to_vec(), None)
+            .or_else(|| (!known.rare.rules.is_empty() || known.is_unsettled()).then(|| answer(known)));
     }
     known.turns += 1;
     if known.turns >= TURNS {
@@ -1443,9 +1445,12 @@ pub fn page<'s>(known: &mut Known<'s>, status: u16) -> Option<Next<'s>> {
         return None;
     }
     // What was still to be asked is settled.
-    (known.pending, known.behind, known.at_hand) = (None, None, None);
-    known.rules.clear();
-    known.site_cases.clear();
+    known.pending = None;
+    if let Some(rare) = known.rare.there() {
+        (rare.behind, rare.at_hand) = (None, None);
+        rare.rules.clear();
+        rare.site_cases.clear();
+    }
     (known.is_page, known.status) = (true, status);
     if known.is_beside {
         // Only the number counts.
@@ -1492,7 +1497,10 @@ pub fn page<'s>(known: &mut Known<'s>, status: u16) -> Option<Next<'s>> {
         known.go_to(path.clone(), own_query.clone().or_else(|| no_query.clone()));
         set_out(known)
     };
-    known.failed = doors(settings);
+    let doors = doors(settings);
+    if doors != known.rare.failed {
+        known.rare.own().failed = doors;
+    }
     // Whoever was refused gets the page without being judged for that path again.
     if known.is_reread {
         known.left.clear();
@@ -1501,7 +1509,7 @@ pub fn page<'s>(known: &mut Known<'s>, status: u16) -> Option<Next<'s>> {
     }
     // Some errors come before anybody was asked for anything. Everybody gets a text or a file for them that the line itself names, but nothing
     // that depends on what they have sent: for that the rules count.
-    known.is_lenient = known.failed.iter().zip(&known.judged).any(|(door, judged)| door.is_some() && door != judged);
+    known.is_lenient = known.rare.failed.iter().zip(&known.rare.judged).any(|(door, judged)| door.is_some() && door != judged);
     let next = walk(known);
     let is_harmless = match &next {
         Next::Say(..) | Next::Move(..) | Next::Refuse(_) | Next::Drop => true,

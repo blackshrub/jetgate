@@ -67,7 +67,7 @@ pub async fn send(client: &mut Client<'_>, known: &mut Known<'_>, text: &[u8], m
     }
     // Nobody knows how long it gets, and what the visitor wanted of it has been decided.
     (sender.range, sender.at) = (0..u64::MAX, 0);
-    let within = match known.within.clone() {
+    let within = match known.rare.within.clone() {
         Some(within) => {
             // The complete response is here. Leave room for the parts it asks for.
             within.parts.finish(here().current());
@@ -446,7 +446,8 @@ fn begin<'s>(asked: &mut Known<'s>, head: &[u8], from: Carried, within: Within, 
     let Some(r) = http::request_again(head, &mut fields) else { return Next::Refuse(431) };
     asked.read(&r);
     asked.carry_on(from);
-    (asked.gets, asked.within) = (true, Some(within));
+    asked.gets = true;
+    asked.rare.own().within = Some(within);
     route::inside(asked, target)
 }
 

@@ -64,7 +64,7 @@ struct Who {
 impl Who {
     fn of(known: &Known) -> Self {
         let claims = known.token.borrow().as_ref().and_then(|token| token.claims().cloned());
-        Self { user: known.user.clone(), session: known.signed_in.clone(), claims }
+        Self { user: known.user.clone(), session: known.rare.signed_in.clone(), claims }
     }
 
     fn is_nobody(&self) -> bool {
@@ -74,7 +74,7 @@ impl Who {
     fn is_of(&self, known: &Known) -> bool {
         let token = known.token.borrow();
         let claims = token.as_ref().and_then(|token| token.claims());
-        self.user == known.user && self.session == known.signed_in && self.claims.as_ref() == claims
+        self.user == known.user && self.session == known.rare.signed_in && self.claims.as_ref() == claims
     }
 }
 
@@ -117,7 +117,7 @@ impl<'s> Known<'s> {
             turns: self.turns,
             moves: self.moves,
             site_case: self.site_case,
-            site_cases: self.site_cases.clone(),
+            site_cases: self.rare.site_cases.clone(),
             slots: self.slots.clone(),
             groups: self.groups.borrow().clone(),
             by_maps: self.by_maps.borrow().clone(),
@@ -189,12 +189,17 @@ impl<'s> Known<'s> {
         (self.is_rewritten, self.is_final, self.is_led, self.is_let_in) =
             (start.is_rewritten, start.is_final, start.is_led, start.is_let_in);
         (self.turns, self.moves, self.site_case) = (start.turns, start.moves, start.site_case);
-        self.site_cases.clone_from(&start.site_cases);
         self.slots.clone_from(&start.slots);
         (self.groups, self.by_maps) = (start.groups.clone().into(), start.by_maps.clone().into());
-        self.rules.clear();
-        self.passed.clear();
-        (self.behind, self.at_hand, self.pending, self.purge) = (None, None, None, None);
+        if let Some(rare) = self.rare.there() {
+            rare.rules.clear();
+            rare.passed.clear();
+            (rare.behind, rare.at_hand) = (None, None);
+        }
+        if self.rare.site_cases != start.site_cases {
+            self.rare.own().site_cases.clone_from(&start.site_cases);
+        }
+        (self.pending, self.purge) = (None, None);
         (self.question, self.agreed) = (None, None);
         (self.block, self.is_known_script, self.is_reread) = ("", false, false);
         let aim = start.aim.clone();
@@ -256,8 +261,9 @@ impl<'s> Known<'s> {
     pub(super) fn keep_said(&mut self, slot: usize) {
         let Some(said) = self.slots.get(slot).and_then(Option::as_ref).filter(|_| self.site.asks_who) else { return };
         let said = Slot { is_told: true, ..said.clone() };
-        self.told.retain(|(known, _)| *known != slot);
-        self.told.push((slot, said.clone()));
+        let told = &mut self.rare.own().told;
+        told.retain(|(known, _)| *known != slot);
+        told.push((slot, said.clone()));
         if let Some(place) = self.start.as_mut().and_then(|start| start.slots.get_mut(slot)) {
             *place = Some(said);
         }
