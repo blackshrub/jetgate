@@ -26,9 +26,8 @@ meant in version 1.0.0.
 
 ### Security
 
-These corrections are in the source code now and in the packages from version 2.0.0 on. Version 1.0.0 does not contain them. If you use one of
-the features named here, [build jetgate from source](docs/install.md#build-from-source) or apply what the
-[advisory](https://github.com/blackshrub/jetgate/security/advisories) for it recommends for version 1.0.0.
+Version 1.0.0 contains the problems listed here, [version 1.0.1](#101) corrects them. If you use 1.0.0, [update](docs/install.md#updates) to
+1.0.1. Each [advisory](https://github.com/blackshrub/jetgate/security/advisories) says who is affected and what helps until the update.
 
 - **Rules of your own that take long:** this concerns rule files with `@inspectFile`, Lua, a regular expression with look-around or a
   backreference, or one that contains a value of the request (`@rx %{ARGS.find}`). A single small request could keep all other visitors of a
@@ -1071,6 +1070,11 @@ the features named here, [build jetgate from source](docs/install.md#build-from-
   files that the server has written as root. Without them, the cache of the last stop was lost.
 - The [sticky sessions example](docs/applications.md#sticky-sessions) now names the server to pause. The
   [includes example](docs/applications.md#includes) requests the cart from the application and shows a message if it is unavailable.
+
+## 1.0.1
+
+Released on 2 January 2027. It contains the corrections listed under [Security](#security) above and some of the new functions. The
+[changelog of version 1.0.1](https://github.com/blackshrub/jetgate/blob/v1.0.1/CHANGELOG.md#101) lists them all.
 
 ## 1.0.0
 

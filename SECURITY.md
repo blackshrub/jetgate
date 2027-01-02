@@ -16,7 +16,8 @@ Tell us if you would like credit in the advisory.
 | --- | --- |
 | Latest 2.x release | Yes |
 | Previous 2.x release | For six months after the next release |
-| 1.0.0 | In version 2.0.0 |
+| Latest 1.x release | Yes |
+| Previous 1.x release | For six months after the next release |
 | 0.0.x | No |
 
 For a confirmed vulnerability that someone can exploit remotely, we aim to release a fix within seven days.

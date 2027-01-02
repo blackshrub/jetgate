@@ -84,7 +84,8 @@ Only the OWASP rules have a rule 901120, so version 2 keeps them in use, and `je
 | --- | --- |
 | The latest 2.x | Bug fixes and security fixes |
 | The 2.x before it | Security fixes for six months after its successor appeared |
-| 1.0.0 | Its fixes are in version 2.0.0 |
+| The latest 1.x | Bug fixes and security fixes |
+| The 1.x before it | Security fixes for six months after its successor appeared |
 | 0.0.x | None. These were builds before the first stable version. |
 
 A security fix is published for all users at the same time, together with an advisory. jetgate has no edition that receives it earlier.
