@@ -987,18 +987,18 @@ fn many_harmless_values_are_not_slow() {
         (verdict, rules)
     };
     let many = "a=a fine union&a=a good select&".repeat(45_000);
-    // Where others want the processor too, one try may take longer, so the fastest of five counts. A form of eight times the size takes about
-    // eight times as long, and 64 times as long if every value were compared with all others.
-    let mut fastest = |body: &str| {
-        let tries = (0..5).map(|_| {
-            let begin = Instant::now();
-            assert_eq!(ask(body).0, Verdict::Pass);
-            begin.elapsed()
-        });
-        tries.min().unwrap()
+    // A form of the same size in which no rule finds anything needs as much memory. So whatever else the machine does slows down both, and the
+    // fastest of three tries counts, in turns. Harmless values take 2 times as long, and 14 times while other programs fill the memory bus. If
+    // every value were compared with all others, they would take more than 500 times as long.
+    let plain = many.replace("fine union", "file onion").replace("good select", "goof silent");
+    let mut time = |body: &str| {
+        let begin = Instant::now();
+        assert_eq!(ask(body).0, Verdict::Pass);
+        begin.elapsed()
     };
-    let (short, long) = (fastest(&many[..many.len() / 8]), fastest(&many));
-    assert!(long < short * 24, "{short:?} for an eighth, {long:?} for the whole form");
+    let tries = [(); 3].map(|()| (time(&plain), time(&many)));
+    let (least, most) = (tries.iter().map(|one| one.0).min().unwrap(), tries.iter().map(|one| one.1).min().unwrap());
+    assert!(most < least * 60, "{least:?} without harmless values, {most:?} with them");
     // A value is harmless for the rule that was named and for no other one, and only in the request that has it.
     for (body, rule) in [("a=a fine union&a=union", 3), ("a=a fine select", 4), ("a=a good union", 3), ("a=select&a=a good select", 4)] {
         assert_eq!(ask(body), (Verdict::Deny(403), vec![rule]), "{body}");
