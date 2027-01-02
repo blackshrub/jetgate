@@ -262,6 +262,8 @@ fn a_certificate_of_a_visitor_lets_nobody_in_after_its_end() {
         while second() <= end {
             thread::sleep(Duration::from_millis(50));
         }
+        // The server takes the time from a clock of the kernel that can be a few milliseconds behind.
+        thread::sleep(Duration::from_millis(50));
         // The visitor has a ticket from before, which does not help.
         let mut late = visit(&server, "other.test", &own);
         let sent = late.get_mut().write_all(b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n");
