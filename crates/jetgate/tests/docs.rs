@@ -236,14 +236,23 @@ fn every_command_exists() {
         for line in lines {
             // Whatever follows the name of the program is a command, an option, or the path of a configuration.
             let line = line.split(" #").next().unwrap();
-            let mut words = line.split_whitespace().skip_while(|word| !word.ends_with("jetgate") || word.contains("://"));
-            let Some(word) = words.nth(1) else { continue };
-            // A sentence about the project, a path, or what a shell puts together.
+            let mut words = line.split_whitespace().skip_while(|word| matches!(*word, "$" | "sudo"));
+            let Some(mut program) = words.next() else { continue };
+            // In "docker exec jetgate jetgate apps" the first name belongs to the container.
+            if program == "docker" {
+                if words.find(|word| *word != "compose") != Some("exec") {
+                    continue;
+                }
+                let Some(command) = words.nth(1) else { continue };
+                program = command;
+            }
+            if program != "jetgate" && !program.ends_with("/jetgate") {
+                continue;
+            }
+            let Some(word) = words.next() else { continue };
+            // Check the first argument even when an option or another command comes later.
             let is_path = word.contains(['/', '.', '$', '"', '\\', '&', ')', '%', '=']);
-            assert!(
-                is_path || line.contains("systemctl") || line.contains(" -") || knows(word),
-                "{page}: jetgate has no command \"{word}\": {line}"
-            );
+            assert!(is_path || word.starts_with('-') || knows(word), "{page}: jetgate has no command \"{word}\": {line}");
         }
     }
 }
