@@ -369,6 +369,8 @@ and nothing on the server changes.
 | New since 1.0.0 | [Everything in the source code that comes with version 2.0.0](CHANGELOG.md#changes-since-100): moving single sites with `jetgate switch`, profiles for 35 applications such as n8n, Grafana and Immich, certificates through the DNS, sites from Docker labels, `jetgate top`, and reasons for each refusal with `jetgate why` |
 | Internal tests | The official suites of the OWASP Core Rule Set and of ModSecurity, all 147 HTTP/2 checks of [h2spec](https://github.com/summerwind/h2spec), and more than 1,500 tests of its own |
 | Security testing | [Test methods and results](docs/security-testing.md) |
+| Threat model | [Who communicates with jetgate, which attacks the design expects, and what remains](docs/architecture.md) |
+| Responsibility | [Who decides, who has access, and how secrets are kept](GOVERNANCE.md) |
 | Independent audit | No independent audit to date |
 | Compatibility | [What stays the same within a major version](docs/compatibility.md), how to update from version 1, and which versions receive fixes |
 | Known limits | [What jetgate does not do](docs/limits.md), and what to use instead |

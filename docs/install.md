@@ -212,6 +212,9 @@ gpg --verify SHA256SUMS.asc SHA256SUMS && sha256sum --check --ignore-missing SHA
 not certified. This is normal for a key that you have not signed yourself. If the fingerprint differs, do not use the files and
 [report it](../SECURITY.md#reporting-a-vulnerability).
 
+The file `jetgate-VERSION-parts.json` of each release lists all libraries in jetgate with their versions, in the format CycloneDX. Programs that
+search for known vulnerabilities can read it.
+
 The program runs without installation: `./jetgate /var/www/shop` shows the files of a folder on `http://localhost:8080`.
 [Operation with systemd](running.md#operation-with-systemd) describes the service.
 

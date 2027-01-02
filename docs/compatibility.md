@@ -84,7 +84,7 @@ Only the OWASP rules have a rule 901120, so version 2 keeps them in use, and `je
 | --- | --- |
 | The latest 2.x | Bug fixes and security fixes |
 | The 2.x before it | Security fixes for six months after its successor appeared |
-| The latest 1.x | Bug fixes and security fixes |
+| The latest 1.x | Security fixes for twelve months after version 2.0.0 |
 | The 1.x before it | Security fixes for six months after its successor appeared |
 | 0.0.x | None. These were builds before the first stable version. |
 

@@ -104,6 +104,8 @@ Integration tests and examples compile separately.
 
 - **Keep each pull request focused.** We can review two small changes sooner than one large one.
 - **Include a regression test.** For a bug fix, use the request or configuration that triggered the bug. The test should fail without your fix.
+- **Tests for new functions.** A new function, a new directive and a change of behavior come with tests for the usual case, for its limits and
+  for input that is wrong. Without them we cannot merge a larger change.
 - **Update the documentation in the same pull request.** The test suite checks every configuration example in `docs`.
 - **Error messages that help.** A message names the file and the line, states in everyday words what is wrong, and says what to write
   instead. `WRITE=1 cargo test -p config --test mistakes` updates the list of messages. The difference in
@@ -125,6 +127,18 @@ handle the case. In the server, each `unsafe` block needs a `SAFETY` comment tha
 If you change a dependency, also run `cargo deny check bans licenses sources` with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny).
 [`deny.toml`](deny.toml) lists the accepted licenses, and refuses two versions of one library and every source other than crates.io.
 
+## Dependencies
+
+- **Choice:** a library needs a reason that a few lines of our own could not meet, a license on the list in `deny.toml`, and maintainers who
+  answer. We read what it does with input from outside.
+- **Source:** only crates.io. `Cargo.lock` fixes the version and the checksum of each library, and a build with `--locked` accepts no other.
+- **Updates:** [Renovate](renovate.json) proposes new versions once they are seven days old, so that a manipulated version can be noticed
+  first. An update that closes a vulnerability does not wait.
+- **Known vulnerabilities:** `cargo audit` compares all libraries with the list of RustSec. The [security policy](SECURITY.md#findings-of-our-own-checks)
+  says how soon a finding has to be closed.
+
+## Review and merge
+
 GitHub runs no automatic checks for this project. A maintainer reads your change and runs the whole set of tests before merging it, together
 with the official test suites of the OWASP Core Rule Set and of ModSecurity.
 [Running the tests](docs/firewall.md#running-the-tests) explains how to run these suites yourself.
@@ -140,8 +154,11 @@ irrevocable, nonexclusive, royalty-free right to use, reproduce, modify, distrib
 part of jetgate and its derivatives, including under a [separate commercial license](COMM-LICENSE.txt). This includes a patent license for
 claims you control that are necessarily infringed by your contribution alone or in combination with the project as submitted.
 
-Please include this statement in the pull request so the maintainer can record your consent before merging.
+Two lines record your consent. Please include this statement in the pull request:
 
 > I have the right to submit this work and agree to the jetgate contribution terms.
+
+Add a line `Signed-off-by` with your name to every commit as well. `git commit -s` writes it. With it you confirm the
+[Developer Certificate of Origin](https://developercertificate.org/) for this commit.
 
 Questions, bug reports and benchmark results do not require this statement.

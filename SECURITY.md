@@ -7,8 +7,17 @@ or email [security@jetgate.io](mailto:security@jetgate.io). Keep the details out
 
 Include the affected version or commit, the relevant configuration and the steps or request that reproduce the problem.
 
-Only you and the maintainers can see the report. We will let you know when we confirm the problem and when a fix is available.
-Tell us if you would like credit in the advisory.
+Only you and the maintainers can see the report. Tell us if you would like credit in the advisory.
+
+| Step | Time |
+| --- | --- |
+| First answer to your report | Within three days |
+| We confirm the problem, or explain why it is none | Within ten days |
+| Fix for a vulnerability that someone can exploit remotely | We aim for seven days after the confirmation |
+| Fix for any other vulnerability | We aim for 90 days after the confirmation |
+| Publication | Together with the fix, as an [advisory](https://github.com/blackshrub/jetgate/security/advisories) with a CVE number |
+
+We agree with you on the date of the publication. If you plan to publish without a fix, please give us 90 days from your report.
 
 ## Supported versions
 
@@ -16,12 +25,28 @@ Tell us if you would like credit in the advisory.
 | --- | --- |
 | Latest 2.x release | Yes |
 | Previous 2.x release | For six months after the next release |
-| Latest 1.x release | Yes |
+| Latest 1.x release | For twelve months after version 2.0.0 |
 | Previous 1.x release | For six months after the next release |
 | 0.0.x | No |
 
-For a confirmed vulnerability that someone can exploit remotely, we aim to release a fix within seven days.
-Everyone gets the fix at the same time. See [Versions and compatibility](docs/compatibility.md) for what can change in an update.
+Everyone gets a fix at the same time. See [Versions and compatibility](docs/compatibility.md) for what can change in an update.
+
+## Findings of our own checks
+
+These limits apply to findings in the code of jetgate and in the libraries that it uses. An
+[overview of the checks](docs/security-testing.md#source-code) shows the tools.
+
+| Finding | Deadline |
+| --- | --- |
+| Critical or high (CVSS 7.0 or more) | Seven days |
+| Medium (CVSS 4.0 to 6.9) | 30 days |
+| Low | With the next minor version |
+| A library with a license that is not on the list in [`deny.toml`](deny.toml), or known to be malicious | It does not reach `main`. |
+
+- No release appears while a finding above "Low" is open in the version to be released.
+- A finding that does not affect jetgate is recorded with the reason: for libraries in `deny.toml`, for places in the code in
+  [`checks/read.txt`](checks/read.txt), and for CodeQL beside the finding on GitHub.
+- The maintainer decides about the severity. [Governance](GOVERNANCE.md) names the person.
 
 ## Keys of the packages
 

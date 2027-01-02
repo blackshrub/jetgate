@@ -1061,6 +1061,10 @@ Version 1.0.0 contains the problems listed here, [version 1.0.1](#101) corrects 
 
 ### Documentation
 
+- A [threat model](docs/architecture.md) shows who communicates with jetgate, which attacks the design expects, and what remains.
+- [Governance](GOVERNANCE.md) says who decides, who has access, how others can get it, and how secrets are kept.
+- The [security policy](SECURITY.md) names deadlines for the first answer, for a fix and for the findings of our own checks. Version 1 receives
+  security fixes for twelve months after version 2.0.0.
 - The [first site guide](docs/install.md#first-site-by-hand) and the packaged configuration now give the OpenRC command to reload
   jetgate on Alpine. The [troubleshooting guide](docs/help.md) and the form for reporting a problem now show where the package
   writes its messages on Alpine.
