@@ -4,7 +4,7 @@ use super::{
     sections::{Ask, Who},
     word,
 };
-use plain::named;
+use plain::named::From;
 use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
@@ -163,7 +163,7 @@ impl<'a> Sites<'a> {
             return self.no(login.at, text, "Write it beside AuthType, such as: AuthUserFile /etc/apache2/users");
         };
         let file = self.file_of(line)?;
-        if !self.named(line, || named::is_file(&file)) {
+        if !self.whose(line).is_file(&file) {
             let (at, text) = (line.at(), format!("there is no file {}", file.display()));
             let fix = format!("Make it with: htpasswd -c {} alice", file.display());
             // Lines of a file `.htaccess` go by the rules for such files.
@@ -201,7 +201,7 @@ impl<'a> Sites<'a> {
             return self.no(at, text, "Write it beside AuthUserFile, such as: AuthGroupFile /etc/apache2/groups");
         };
         let file = self.file_of(line)?;
-        let text = match self.named(line, || named::read_to_string(&file)) {
+        let text = match self.whose(line).read_to_string(&file) {
             // A line goes on after a backslash at its end.
             Ok(text) => text.replace("\\\n", ""),
             Err(error) => {
@@ -218,9 +218,9 @@ impl<'a> Sites<'a> {
         Some(names)
     }
 
-    /// Does something with the file that this line names. It may be a line of a site, and not one of the server.
-    fn named<T>(&self, line: &Line, what: impl FnOnce() -> T) -> T {
-        if self.sources.access.contains(&line.at().file) { named::of_site(what) } else { what() }
+    /// Who has written this line, and the name of a file in it.
+    pub(super) fn whose(&self, line: &Line) -> From {
+        if self.sources.access.contains(&line.at().file) { From::Site } else { From::Server }
     }
 
     /// The whole path of a file, or nothing after a problem. Many sections may go by the same line, and it is said once.

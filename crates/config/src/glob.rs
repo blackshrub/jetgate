@@ -1,19 +1,41 @@
 //! Finds files by names with stars in them.
-use plain::named;
+use plain::named::{self, From};
 use std::{
+    io::{Error, ErrorKind},
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     str::Chars,
 };
 
+/// A folder that is there and cannot be listed.
+pub struct Broken {
+    pub folder: PathBuf,
+    pub why: Error,
+    /// A star has led to it, and it is in the hands of somebody else than root and whoever has the folder with the star.
+    pub is_of_other: bool,
+}
+
+impl Broken {
+    /// So many parts of the path were written by whoever wrote the pattern.
+    fn new(folder: PathBuf, why: Error, written: usize) -> Self {
+        let is_found = |path: &&Path| path.components().count() > written;
+        let base = folder.ancestors().find(|path| !is_found(path)).and_then(|path| Some(named::metadata(path).ok()?.uid()));
+        let mut found = folder.ancestors().take_while(is_found).filter_map(|path| From::Server.symlink_metadata(path).ok());
+        let is_of_other = found.any(|about| about.uid() != 0 && Some(about.uid()) != base);
+        Self { folder, why, is_of_other }
+    }
+}
+
 /// All files whose names fit, in the order of their names. A star stands for any part of a name, a question mark for one letter.
-pub fn find(base: &Path, pattern: &str) -> Vec<PathBuf> {
-    let mut found = paths(base, pattern);
+pub fn find(base: &Path, pattern: &str) -> (Vec<PathBuf>, Vec<Broken>) {
+    let (mut found, broken) = paths(base, pattern);
     found.retain(|path| named::is_file(path));
-    found
+    (found, broken)
 }
 
 /// Expand the wildcards before checking what each path points to. Apache accepts folders too.
-pub(super) fn paths(base: &Path, pattern: &str) -> Vec<PathBuf> {
+pub(super) fn paths(base: &Path, pattern: &str) -> (Vec<PathBuf>, Vec<Broken>) {
+    let (mut broken, mut written) = (Vec::new(), None);
     let mut found = vec![if pattern.starts_with('/') { PathBuf::from("/") } else { base.to_owned() }];
     for part in Path::new(pattern).components() {
         let part = match part {
@@ -27,15 +49,21 @@ pub(super) fn paths(base: &Path, pattern: &str) -> Vec<PathBuf> {
         }
         let mut next = Vec::new();
         for folder in found {
+            let written = *written.get_or_insert_with(|| folder.components().count());
             let is_wanted = |path: &PathBuf| path.file_name().is_some_and(|name| fits(&part, &name.to_string_lossy()));
-            let mut paths = named::list(&folder).unwrap_or_default();
+            let mut paths = named::list(&folder).unwrap_or_else(|why| {
+                if !matches!(why.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) {
+                    broken.push(Broken::new(folder, why, written));
+                }
+                Vec::new()
+            });
             paths.retain(is_wanted);
             paths.sort_by(|one, other| one.file_name().cmp(&other.file_name()));
             next.extend(paths);
         }
         found = next;
     }
-    found
+    (found, broken)
 }
 
 /// Whether something new at this path is what the pattern finds, or a folder with the content of `source` brings that along.
@@ -43,7 +71,7 @@ pub(super) fn paths(base: &Path, pattern: &str) -> Vec<PathBuf> {
 pub fn would_find(pattern: &Path, path: &Path, source: Option<&Path>) -> bool {
     let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return false };
     let (name, parts) = (name.to_string_lossy(), pattern.components().collect::<Vec<_>>());
-    let find = |base: &Path, parts: &[Component]| paths(base, &parts.iter().collect::<PathBuf>().to_string_lossy());
+    let find = |base: &Path, parts: &[Component]| paths(base, &parts.iter().collect::<PathBuf>().to_string_lossy()).0;
     (1..parts.len()).any(|at| {
         let rest = &parts[at + 1..];
         fits(&parts[at].as_os_str().to_string_lossy(), &name)
@@ -150,6 +178,6 @@ mod tests {
             let source = source.map(|source| here.join(source));
             assert_eq!(would_find(&here.join(pattern), &here.join(path), source.as_deref()), expected, "{pattern} {path} {source:?}");
         }
-        assert_eq!(find(Path::new(env!("CARGO_MANIFEST_DIR")), "s*c/li?.rs"), [Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs")]);
+        assert_eq!(find(Path::new(env!("CARGO_MANIFEST_DIR")), "s*c/li?.rs").0, [Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs")]);
     }
 }

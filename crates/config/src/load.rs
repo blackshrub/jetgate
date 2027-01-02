@@ -9,7 +9,7 @@ use crate::{
     value::{Piece, Text, Value},
     words::{self, ELSEWHERE, Place, examples, most},
 };
-use plain::named;
+use plain::named::{self, From};
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
@@ -5561,7 +5561,7 @@ pub fn include(sources: &mut crate::tree::Sources, lines: Vec<Line>, base: &Path
             return Err(Problem::new(line.at(), "these files include each other without end", fix));
         }
         for word in &line.words[1..] {
-            let found = sources.find(base, &word.text);
+            let found = sources.find(word.at, base, &word.text);
             if found.is_empty() && !word.text.contains('*') {
                 return Err(no_file(base, word));
             }
@@ -5588,7 +5588,12 @@ pub(crate) fn no_file(base: &Path, word: &Word) -> Problem {
 }
 
 pub(crate) fn cannot_read(at: At, path: &Path, why: String) -> Problem {
-    let fix = if named::exists(path) {
+    cannot_read_of(From::Server, at, path, why)
+}
+
+/// The same for a file that the server or a site has named.
+pub(crate) fn cannot_read_of(from: From, at: At, path: &Path, why: String) -> Problem {
+    let fix = if from.exists(path) {
         format!("Let the server read it: sudo chmod a+r {}", path.display())
     } else {
         "Write the path of a file that is there.".to_owned()
@@ -5608,6 +5613,17 @@ mod tests {
         assert_eq!(config.countries, [Path::new("a.mmdb"), Path::new("b.mmdb")]);
         let places: Vec<_> = config.places.iter().map(|(at, value)| (at.line, at.column, at.length, value.to_string())).collect();
         assert_eq!(places, [(4, 13, 13, "{client.city}".to_owned()), (5, 22, 16, "{client.country}".to_owned())]);
+    }
+
+    #[test]
+    fn looks_for_an_unreadable_file_in_the_name_of_who_named_it() {
+        let paths = ["/nowhere/of-the-server", "/nowhere/of-a-site"].map(Path::new);
+        named::note();
+        let _ = cannot_read(At::default(), paths[0], String::new());
+        let _ = cannot_read_of(From::Site, At::default(), paths[1], String::new());
+        let noted = named::noted();
+        let whose = |path| noted.iter().filter(|(found, ..)| found == path).map(|(_, from, _)| *from).collect::<Vec<_>>();
+        assert_eq!(paths.map(whose), [[From::Server], [From::Site]]);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 //! What the tests of several languages have in common.
+#![allow(dead_code, reason = "not every test needs all of it")]
 use config::report::Checked;
 use std::{
     env,

@@ -185,7 +185,7 @@ fn key(file: &Path) -> Result<[u8; 32], String> {
 fn own_key() -> Result<[u8; 32], String> {
     let folder = state();
     let file = folder.join("sessions.key");
-    if !file.exists() {
+    if !named::exists(&file) {
         make(&folder, &file).map_err(|why| format!("The key of the sessions cannot be written to {}: {why}.", file.display()))?;
     }
     key(&file)

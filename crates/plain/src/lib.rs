@@ -6,7 +6,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 pub mod named;
 
-use named::Wish;
+use named::{From, Wish};
 use std::{
     fs::File,
     io::{Error, ErrorKind, Read, Result},
@@ -40,7 +40,7 @@ pub fn read_from(file: &File, megabytes: u64) -> Result<Vec<u8>> {
 
 /// Opens a file that the configuration names, and reads it.
 pub fn read(path: &Path, megabytes: u64) -> Result<Vec<u8>> {
-    read_from(&named::tried(path, Wish::Read, || open(path), plain)?, megabytes)
+    read_from(&named::tried(path, From::Server, Wish::Read, || open(path), plain)?, megabytes)
 }
 
 #[cfg(test)]

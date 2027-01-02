@@ -429,21 +429,22 @@ fn answer(status: i32) -> i32 {
 
 /// What keeps the workers from files that visitors want, and from making their own.
 pub fn complain(rights: Option<&Rights>, live: &Live, base: &Path) -> Vec<String> {
-    let mut all = rights.map_or(Vec::new(), |rights| rights.complain(&live.folders(base)));
-    if live.depots.iter().any(Option::is_some) {
-        let check = || live.depots.iter().flatten().filter_map(|depot| depot.complain()).collect::<Vec<_>>();
-        all.extend(rights.map_or_else(check, |rights| rights.with(check).unwrap_or_default()));
-    }
-    if live.needs_files() {
-        let check = || spool::check(&live.temporary);
-        all.extend(rights.map_or_else(check, |rights| rights.with(check).flatten()));
-    }
-    let folders = live.record_folders(base);
-    if !folders.is_empty() {
-        let check = || folders.iter().filter_map(|folder| records::check(folder)).collect::<Vec<_>>();
-        all.extend(rights.map_or_else(check, |rights| rights.with(check).unwrap_or_default()));
-    }
-    all
+    let look = || {
+        let mut all: Vec<_> = live.depots.iter().flatten().filter_map(|depot| depot.complain()).collect();
+        all.extend(live.needs_files().then(|| spool::check(&live.temporary)).flatten());
+        all.extend(live.record_folders(base).iter().filter_map(|folder| records::check(folder)));
+        all
+    };
+    let Some(rights) = rights else { return look() };
+    let checks = [rights.complain(&live.folders(base)), rights.with(look)];
+    let unknown = checks.iter().any(Option::is_none).then(|| {
+        format!(
+            "It is not known whether the user {} can use all folders of this configuration, because a check could not run. {}",
+            rights.name,
+            crew::MORE_THREADS
+        )
+    });
+    checks.into_iter().flatten().flatten().chain(unknown).collect()
 }
 
 /// How a door is called.

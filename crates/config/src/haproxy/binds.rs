@@ -6,7 +6,10 @@ use crate::{
     tree::{Line, Word},
 };
 use plain::named;
-use std::path::{Path, PathBuf};
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 /// Words of a line "bind" that have no value behind them.
 const ALONE: &str = " accept-proxy allow-0rtt defer-accept force-sslv3 force-tlsv10 force-tlsv11 force-tlsv12 force-tlsv13 \
@@ -163,7 +166,17 @@ impl<'a> Sites<'a> {
     /// One file, or every file of a folder.
     fn certificates(&mut self, file: &Word) -> Vec<Certificate> {
         let path = self.based("crt-base", &file.text);
-        let Ok(mut paths) = named::list(&path) else { return vec![Certificate::new(file, &path)] };
+        let mut paths = match named::list(&path) {
+            Ok(paths) => paths,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::PermissionDenied) => {
+                return vec![Certificate::new(file, &path)];
+            }
+            Err(e) => {
+                let text = format!("cannot list the certificates in {}: {e}", path.display());
+                self.wrong(file.at, text, "See what is wrong with the folder, for example with: ls -la");
+                return Vec::new();
+            }
+        };
         let is_other = |path: &Path| {
             let is_hidden = path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.'));
             is_hidden || path.extension().is_some_and(|end| ["issuer", "key", "ocsp", "sctl"].iter().any(|other| end == *other))

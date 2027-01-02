@@ -35,6 +35,9 @@ The main file, `/etc/jetgate/jetgate.conf`, contains server-wide settings. Its `
 for example `/etc/jetgate/sites/example.com.conf`. Relative paths start in the folder containing the file with that line. An asterisk
 (`*`) matches any part of a name. A question mark matches one character, so `sites/?.conf` matches `sites/é.conf`.
 `[a-c]` matches `a`, `b` or `c`. Put a dash first or last to include it, as in `[a-c-]`. Use `[!a-c]` to exclude a range.
+If the disk fails while jetgate lists such a folder, the check reports an error and the running configuration stays in use. A folder that
+jetgate may not open is named in the check and skipped. So is a broken one that an asterisk has found, if
+jetgate can see that it belongs to another user.
 
 Run these commands after each change.
 

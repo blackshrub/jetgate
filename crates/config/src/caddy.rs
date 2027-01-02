@@ -347,7 +347,7 @@ impl Reader<'_> {
             }
             return self.file(&path, name.at);
         }
-        let files = self.sources.find(&folder, &name.text);
+        let files = self.sources.find(name.at, &folder, &name.text);
         if files.is_empty() {
             self.said.notes.push(Problem::note(name.at, format!("no file matches {}, so nothing is imported here", name.text)));
         }

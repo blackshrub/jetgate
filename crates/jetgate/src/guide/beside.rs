@@ -469,7 +469,7 @@ fn whole(path: &Path, folders: &mut BTreeSet<PathBuf>) -> String {
             if let Some(folder) = base.join(pattern).parent().filter(|folder| folder.is_dir()) {
                 folders.insert(folder.to_path_buf());
             }
-            open.extend(glob::find(&base, pattern).into_iter().filter(|path| path.is_file()));
+            open.extend(glob::find(&base, pattern).0.into_iter().filter(|path| path.is_file()));
         }
         // What is only linked from here lies in another folder.
         if let Some(folder) = fs::canonicalize(&path).ok().and_then(|path| path.parent().map(Path::to_path_buf)) {
@@ -601,7 +601,7 @@ impl Copy<'_> {
         match words.first().map(String::as_str) {
             Some("include") if words.len() == 2 => {
                 self.out.push('\n');
-                for path in glob::find(self.base, &words[1]).into_iter().filter(|path| path.is_file()) {
+                for path in glob::find(self.base, &words[1]).0.into_iter().filter(|path| path.is_file()) {
                     self.file(&path, depth + 1)?;
                 }
             }

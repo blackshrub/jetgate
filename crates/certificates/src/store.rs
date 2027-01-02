@@ -64,6 +64,7 @@ fn make_folder(folder: &Path) -> io::Result<()> {
 }
 
 /// Writes the files next to the old ones first, so whatever happens, one whole set is always there.
+#[allow(clippy::disallowed_methods, reason = "it writes, and into its own folder")]
 pub fn write(folder: &Path, files: &[(&str, String)]) -> Result<(), String> {
     let write = || {
         make_folder(folder)?;
@@ -131,6 +132,7 @@ pub fn save(folder: &Path, entry: &str, issued: &Issued) -> Result<(), String> {
 }
 
 /// Other programs that need the certificate of a name, such as a mail server, find it at a place that stays the same.
+#[allow(clippy::disallowed_methods, reason = "the link is one of its own")]
 pub fn link(folder: &Path, entry: &str, names: &[String]) -> io::Result<()> {
     let (live, target) = (folder.join("live"), Path::new("..").join(entry));
     make_folder(&live)?;

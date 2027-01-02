@@ -3,7 +3,7 @@
 //! and the system gives a child the rights of the one that has made it.
 use crate::{net, rights::Rights};
 use std::{
-    io, mem,
+    io,
     sync::{Arc, Mutex, OnceLock, PoisonError, mpsc},
     thread,
 };
@@ -20,7 +20,8 @@ struct Order {
 }
 
 /// What to do if the system starts no thread.
-pub const MORE_THREADS: &str = "If the service has a limit for threads, allow more, for example with TasksMax=infinity";
+pub const MORE_THREADS: &str = "If the service has a limit for threads or processes, allow more, for example with TasksMax=infinity and \
+                                LimitNPROC=infinity";
 
 /// Whose rights they are, and where it takes orders.
 static CREW: OnceLock<(Rights, mpsc::Sender<Order>)> = OnceLock::new();
@@ -88,45 +89,67 @@ fn begin(work: &Held) {
     work.into_iter().for_each(|work| work());
 }
 
-/// Something that somebody waits for. The parts go in this order, so nothing of the work is left when the other end hears that it is over.
-struct Asked<F, T> {
-    what: F,
-    say: mpsc::Sender<T>,
+/// Something that somebody waits for, and what comes out of it. Both stay with the one that waits.
+struct Place<F, T> {
+    what: Mutex<Option<F>>,
+    result: Mutex<Option<T>>,
 }
 
-impl<T, F: FnOnce() -> T> Asked<F, T> {
+impl<T, F: FnOnce() -> T> Place<F, T> {
+    /// # Safety
+    /// A place of this kind has to be there until this is over.
+    unsafe fn work(at: *const ()) {
+        // SAFETY: as above.
+        let place = unsafe { &*at.cast::<Self>() };
+        let what = place.what.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let result = what.map(|what| what());
+        *place.result.lock().unwrap_or_else(PoisonError::into_inner) = result;
+    }
+}
+
+/// Where such a place is, for the other thread. An address and a function promise nothing about how long the place will be there, so nothing
+/// of it may still be in use when the channel closes. That is the last thing that happens.
+struct Asked {
+    at: *const (),
+    work: unsafe fn(*const ()),
+    _is_over: mpsc::Sender<()>,
+}
+
+// SAFETY: what is done and what comes out of it may both go to another thread, and the one that waits touches neither until it is over.
+unsafe impl Send for Asked {}
+
+impl Asked {
     fn answer(self) {
-        let Self { what, say } = self;
-        let _ = say.send(what());
+        // SAFETY: whoever has made this waits until the channel closes, and it is open as long as this is here.
+        unsafe { (self.work)(self.at) }
     }
 }
 
 /// The end that waits. However this thread leaves, it does not before the other one is done.
-struct Answer<T>(mpsc::Receiver<T>);
+struct Until(mpsc::Receiver<()>);
 
-impl<T> Drop for Answer<T> {
+impl Drop for Until {
     fn drop(&mut self) {
         while self.0.recv().is_ok() {}
     }
 }
 
 /// Does this as somebody with these rights, and waits for it. Nothing comes back if that is not possible, or if it has failed.
-pub fn with<T: Send>(rights: &Rights, what: impl FnOnce() -> T + Send) -> Option<T> {
-    let (say, hear) = mpsc::channel();
-    let (asked, hear) = (Asked { what, say }, Answer(hear));
-    let work: Box<dyn FnOnce() + Send + '_> = Box::new(move || asked.answer());
-    // SAFETY: nothing that it borrows may end before it does. The channel closes only when the work is over or dropped, whatever becomes of
-    // the thread, and until then this one waits here, also if it has to leave before its time.
-    let work = unsafe { mem::transmute::<Box<dyn FnOnce() + Send + '_>, Work>(work) };
-    let _ = start(Some(rights), "asked", work);
-    hear.0.recv().ok()
+pub fn with<T: Send, F: FnOnce() -> T + Send>(rights: &Rights, what: F) -> Option<T> {
+    let place = Place { what: Mutex::new(Some(what)), result: Mutex::new(None) };
+    let (is_over, hear) = mpsc::channel();
+    let until = Until(hear);
+    let asked = Asked { at: (&raw const place).cast(), work: Place::<F, T>::work, _is_over: is_over };
+    let _ = start(Some(rights), "asked", move || asked.answer());
+    drop(until);
+    place.result.into_inner().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use config::model::Config;
-    use std::{fs, thread::ThreadId};
+    use std::{collections::BTreeSet, fs, thread::ThreadId};
 
     /// Who the kernel says that this thread is: the real, the effective, the saved user and the one for files, the groups, and what it may do and what not.
     fn who() -> (ThreadId, Vec<String>) {
@@ -152,6 +175,7 @@ mod tests {
         let held = kept.clone();
         assert_eq!(with(&rights, || with(&daemon, move || drop(held))), Some(None));
         assert_eq!(Arc::strong_count(&kept), 1, "nothing of it is left");
+        assert_eq!(with(&rights, || daemon.complain(&BTreeSet::new())), Some(None), "nobody has looked");
         let (one, other) = (with(&rights, who).unwrap(), with(&rights, who).unwrap());
         assert!(one.0 != other.0 && one.1 == alone && other.1 == alone, "{one:?} {other:?}");
         // What it does may use what is here, and its end is heard whatever comes.

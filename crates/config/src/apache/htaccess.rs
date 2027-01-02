@@ -3,7 +3,7 @@ use super::sites::usual;
 use super::{Reader, parse, sites};
 use crate::pattern::Pattern;
 use crate::tree::{At, Line, Problem, Word};
-use plain::named::{self, Kind};
+use plain::named::{From, Kind};
 use std::{
     collections::HashSet,
     io::ErrorKind::{NotADirectory, NotFound},
@@ -263,7 +263,7 @@ impl Reader<'_> {
             for folder in above.into_iter().rev() {
                 self.access_file(folder, &names, &rules, &mut seen, &mut out)?;
             }
-            let Ok(real) = named::canonicalize(on_disk(start)) else { continue };
+            let Ok(real) = From::Site.canonicalize(on_disk(start)) else { continue };
             // Each folder comes with the links that led to it.
             let mut open = vec![(start.to_owned(), Vec::<PathBuf>::new())];
             let (mut count, mut rounds) = (0, Vec::new());
@@ -281,7 +281,7 @@ impl Reader<'_> {
                     out.push(left_out(at, text, fix));
                     break;
                 }
-                let entries = match named::entries(on_disk(&folder)) {
+                let entries = match From::Site.entries(on_disk(&folder)) {
                     Ok(entries) => entries,
                     Err(why) if matches!(why.kind(), NotFound | NotADirectory) => continue,
                     Err(why) => {
@@ -297,7 +297,7 @@ impl Reader<'_> {
                 for (kind, name) in entries {
                     let path = format!("{folder}/{}", name.to_string_lossy());
                     let there = on_disk(&folder).join(&name);
-                    if kind != Kind::Folder && !(kind == Kind::Link && named::is_dir(&there)) {
+                    if kind != Kind::Folder && !(kind == Kind::Link && From::Site.is_dir(&there)) {
                         continue;
                     }
                     if name.to_str().is_none() {
@@ -308,8 +308,8 @@ impl Reader<'_> {
                     }
                     let mut links = links.clone();
                     if kind == Kind::Link {
-                        let to = named::canonicalize(&there).unwrap_or_default();
-                        let is_around = || named::canonicalize(on_disk(&folder)).is_ok_and(|here| here.starts_with(&to));
+                        let to = From::Site.canonicalize(&there).unwrap_or_default();
+                        let is_around = || From::Site.canonicalize(on_disk(&folder)).is_ok_and(|here| here.starts_with(&to));
                         if links.contains(&to) || to.starts_with(&real) && is_around() {
                             rounds.push((path, to));
                             continue;
@@ -327,7 +327,7 @@ impl Reader<'_> {
                 continue;
             }
             let files = out.iter().filter(|line| line.name() == FILE).map(|line| on_disk(&line.words[1].text));
-            let files: Vec<_> = files.filter_map(|folder| Some((folder.to_owned(), named::canonicalize(folder).ok()?))).collect();
+            let files: Vec<_> = files.filter_map(|folder| Some((folder.to_owned(), From::Site.canonicalize(folder).ok()?))).collect();
             for (path, to) in rounds {
                 // The file of a folder around the link holds behind it anyway.
                 if files.iter().any(|(folder, real)| real.starts_with(&to) && !Path::new(&path).starts_with(folder)) {
@@ -366,12 +366,14 @@ impl Reader<'_> {
             return Ok(());
         }
         let mut paths = names.iter().map(|name| PathBuf::from(format!("{folder}/{name}")));
-        let Some(path) = paths.find(|path| named::is_file(path)) else { return Ok(()) };
+        let Some(path) = paths.find(|path| From::Site.is_file(path)) else { return Ok(()) };
         // Two sites may share a folder, and one message is enough.
         let known = self.sources.paths().position(|known| known == path);
         let file = match known {
             Some(file) => file as u32,
-            None => self.sources.read(&path).map_err(|why| crate::load::cannot_read(At::default(), &path, why))?,
+            None => {
+                self.sources.read_of(&path, From::Site).map_err(|why| crate::load::cannot_read_of(From::Site, At::default(), &path, why))?
+            }
         };
         self.sources.access.insert(file);
         let sifted = allowed.sift(parse(self.sources, file)?);

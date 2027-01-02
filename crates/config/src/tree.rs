@@ -1,11 +1,15 @@
 //! The form of a configuration before anybody knows what it means: lines of words, and blocks of lines. Files of other servers are
 //! turned into the same form, so there is one place where a line gets its meaning.
-use crate::{glob, secret};
-use plain::named;
+use crate::{
+    glob::{self, Broken},
+    secret,
+};
+use plain::named::{self, From};
 use std::{
     cell::RefCell,
     collections::{BTreeSet, HashMap, HashSet},
     fmt::{self, Write},
+    io::ErrorKind,
     iter,
     path::{Path, PathBuf},
 };
@@ -102,6 +106,8 @@ pub struct Sources {
     left_out: RefCell<Vec<Problem>>,
     /// Where files were looked for. One that comes there later is read the next time.
     sought: RefCell<BTreeSet<PathBuf>>,
+    /// The folders that cannot be listed.
+    broken: RefCell<Vec<Problem>>,
     /// The files `.htaccess` among these files.
     pub(crate) access: HashSet<u32>,
     /// What nobody gets because a file about it cannot be used.
@@ -155,7 +161,11 @@ impl Problem {
 
 impl Sources {
     pub fn read(&mut self, path: &Path) -> Result<u32, String> {
-        let text = named::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        self.read_of(path, From::Server)
+    }
+
+    pub(crate) fn read_of(&mut self, path: &Path, from: From) -> Result<u32, String> {
+        let text = from.read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         Ok(self.add(path, String::from_utf8_lossy(&text).into_owned()))
     }
 
@@ -188,9 +198,36 @@ impl Sources {
     }
 
     /// The files that a line names, perhaps with stars.
-    pub fn find(&self, base: &Path, pattern: &str) -> Vec<PathBuf> {
+    pub fn find(&self, at: At, base: &Path, pattern: &str) -> Vec<PathBuf> {
         self.seek(base, pattern);
-        glob::find(base, pattern)
+        let (found, broken) = glob::find(base, pattern);
+        self.cannot_list(at, broken);
+        found
+    }
+
+    /// Files may be missing that nobody knows of, and then something would be open that a line in one of them closes.
+    pub(crate) fn cannot_list(&self, at: At, broken: Vec<Broken>) {
+        for Broken { folder, why, is_of_other } in broken {
+            let text = format!("cannot list the files in {}: {why}", folder.display());
+            // This says nothing about the folder, and the next time it may be there.
+            let is_short = named::has_too_many(&why) || why.kind() == ErrorKind::OutOfMemory;
+            if named::is_closed(&why) || (is_of_other && !is_short) {
+                // Patterns like /home/*/sites/*.conf go through the folders of many people. None of them keeps the others from starting.
+                self.left_out.borrow_mut().push(Problem::note(at, text));
+                continue;
+            }
+            let fix = if named::has_too_many(&why) {
+                "Allow more open files, with LimitNOFILE in the service or with fs.file-max for the whole machine".to_owned()
+            } else {
+                format!("See what is wrong with it: ls -la {}", folder.display())
+            };
+            self.broken.borrow_mut().push(Problem::new(at, text, Fix::Do(fix)));
+        }
+    }
+
+    /// What there is to say about folders that cannot be listed, once.
+    pub(crate) fn broken(&self) -> Vec<Problem> {
+        self.broken.take()
     }
 
     pub fn seek(&self, base: &Path, pattern: &str) {

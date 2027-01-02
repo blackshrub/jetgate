@@ -1,7 +1,7 @@
 //! PHP behind Apache: which files are scripts, who runs them, and which folders keep them closed.
 use super::{Line, Sites, Word, htaccess, is_in, make, paths::block, word};
 use crate::pattern::Pattern;
-use plain::named;
+use plain::named::From;
 
 /// What is a script, also with more of a path behind it.
 const SCRIPTS: &str = r"(php|phtml|phar)(/|$)";
@@ -298,7 +298,7 @@ impl<'a> Sites<'a> {
 
     /// Nobody gets the source of a script where nothing runs it.
     pub(super) fn no_source(&mut self, from: &Line, folder: Option<&str>, top: &[Line], lines: &mut Vec<Line>) {
-        let is_there = folder.is_some_and(|folder| named::is_file(&std::path::Path::new(folder).join("index.php")));
+        let is_there = folder.is_some_and(|folder| From::Site.is_file(&std::path::Path::new(folder).join("index.php")));
         if (is_there || is_said(lines) || !has(lines, "index") && is_said(top)) && close(from, lines, false) && self.is_new("no source") {
             let text = "nothing runs PHP in some folders here, so jetgate refuses the scripts in them with status 403 and never sends their source";
             self.note(from.at(), text);

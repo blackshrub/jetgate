@@ -1,7 +1,9 @@
 //! Reads whatever configuration somebody has, and tells them how it is.
 use crate::{
     allowed::{self, Allowed},
-    apache, caddy, containers, haproxy, load,
+    apache, caddy, containers,
+    glob::Broken,
+    haproxy, load,
     model::{Answer, App, Area, BuiltIn, Config, Dialect, Messages, Site, Speaks, Step, To},
     nginx, secret,
     tree::{self, At, Fix, Line, Problem, Sources},
@@ -218,8 +220,11 @@ fn is_nginx(text: &str) -> bool {
     !own && semicolons > others && !(text.contains('{') && tree::has_block(text))
 }
 
-fn files_of(folder: &Path) -> Vec<PathBuf> {
-    let mut files = named::list(folder).unwrap_or_default();
+fn files_of(sources: &Sources, folder: &Path) -> Vec<PathBuf> {
+    let mut files = named::list(folder).unwrap_or_else(|why| {
+        sources.cannot_list(At::default(), vec![Broken { folder: folder.to_owned(), why, is_of_other: false }]);
+        Vec::new()
+    });
     files.retain(|file| named::is_file(file) && file.extension().is_some_and(|end| end == "conf"));
     if files.is_empty() {
         let main = folder.join(nginx::IN_PREFIX);
@@ -258,11 +263,13 @@ pub fn check_with(path: &Path, given: &str) -> Checked {
 pub(crate) fn check_without(path: &Path, given: &str, without: &[At]) -> Checked {
     let mut new = Checked::nothing();
     let start = if named::is_dir(path) { first_file(path) } else { path.to_path_buf() };
-    let files = if named::is_dir(&start) { files_of(&start) } else { vec![start.clone()] };
+    let files = if named::is_dir(&start) { files_of(&new.sources, &start) } else { vec![start.clone()] };
     if named::is_dir(&start) {
         new.sources.seek(&start, "*.conf");
     }
     if files.is_empty() {
+        new.notes.extend(new.sources.left_out());
+        new.problems.extend(new.sources.broken());
         let text = format!("there is no file with the ending .conf in {}", path.display());
         new.problems.push(Problem::new(Default::default(), text, Fix::Do("Write the path of a file or of another folder.".to_owned())));
         return new;
@@ -325,6 +332,8 @@ pub(crate) fn check_without(path: &Path, given: &str, without: &[At]) -> Checked
             }
         }
     }
+    new.notes.extend(new.sources.left_out());
+    new.problems.extend(new.sources.broken());
     let folder = if named::is_dir(path) { path } else { path.parent().unwrap_or(Path::new(".")) };
     new.begin_with(given, folder);
     let allowed = allowed::read(&mut new.sources, folder);

@@ -286,7 +286,7 @@ pub fn read(sources: &mut Sources, path: &Path) -> Result<Vec<Line>, Problem> {
     let main = mains.iter().map(|name| path.join(name)).find(|path| named::is_file(path));
     let files = match main {
         Some(main) => vec![main],
-        None if named::is_dir(path) => sources.find(path, "*.conf"),
+        None if named::is_dir(path) => sources.find(At::default(), path, "*.conf"),
         None => vec![path.to_owned()],
     };
     let mut all = Vec::new();
@@ -357,7 +357,7 @@ pub(crate) fn include(sources: &mut Sources, lines: Vec<Line>, base: &Path, dept
         }
         let pattern = word.text.find(['*', '?', '[']);
         let folder = pattern.and_then(|start| word.text[..start].rsplit_once('/')).map(|(folder, _)| folder);
-        let mut found = sources.find(base, &word.text);
+        let mut found = sources.find(word.at, base, &word.text);
         let mut rest = word.text.trim_start_matches('/');
         // A copy of the folder may lie somewhere else than its paths say. If the folder is there, it has no such files, and that is all.
         let is_elsewhere = word.text.starts_with('/') && !folder.is_some_and(|folder| named::is_dir(Path::new(folder)));
@@ -368,7 +368,7 @@ pub(crate) fn include(sources: &mut Sources, lines: Vec<Line>, base: &Path, dept
                 break;
             }
             rest = shorter;
-            found = sources.find(base, rest);
+            found = sources.find(word.at, base, rest);
         }
         let name = word.text.rsplit('/').next().unwrap_or("");
         if found.is_empty() && pattern.is_none() && !STANDARD.contains(&name) {

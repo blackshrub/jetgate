@@ -2,7 +2,7 @@
 //! thought about them, so a site does not wait for them. What is different without them is said once.
 use super::{Sites, is_in, last, values};
 use crate::tree::Line;
-use plain::named;
+use plain::named::From;
 use std::path::Path;
 
 /// How the lists of folders look.
@@ -134,8 +134,7 @@ impl<'a> Sites<'a> {
             }
             "scriptalias" => {
                 let Some(folder) = line.words.get(2) else { return false };
-                let is_empty =
-                    named::list(Path::new(&folder.text)).map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |all| all.is_empty());
+                let is_empty = From::Server.is_empty(Path::new(&folder.text)).unwrap_or_else(|e| e.kind() == std::io::ErrorKind::NotFound);
                 if !is_empty {
                     return false;
                 }

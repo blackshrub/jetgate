@@ -963,6 +963,9 @@ Version 1.0.0 contains the problems listed here, [version 1.0.1](#101) corrects 
   that does not run its workers as root could not write it, and clients could get another application server after the next start.
 - If the limit of open files is too small for the number of workers, the message at the start says which line of the
   [service](docs/running.md#operation-with-systemd) to change.
+- If a folder in an [`include` with a pattern](docs/configuration.md#files-and-folders) cannot be listed because its disk fails, the
+  check reports it. Before, its files were missing without a message. A folder that jetgate may not open, or a broken one of another
+  user, is named and skipped.
 - An exact [Caddy](docs/switching.md#caddy) `handle_path` ending in a slash serves the folder without redirecting to a double slash.
   An exact folder handler tries the files in `try_files` before the index.
 - Imports from [HAProxy](docs/switching.md#haproxy) expand `[*]` into separate arguments and recognise a section immediately

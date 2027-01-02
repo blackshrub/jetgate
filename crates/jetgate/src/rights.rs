@@ -216,10 +216,11 @@ impl Rights {
         crew::with(self, what)
     }
 
-    /// Finds the folders that keep the workers from these, and says what they are called and how to change that.
-    pub fn complain(&self, folders: &BTreeSet<PathBuf>) -> Vec<String> {
+    /// Finds the folders that keep the workers from these, and says what they are called and how to change that. Nothing comes back if
+    /// nobody could look.
+    pub fn complain(&self, folders: &BTreeSet<PathBuf>) -> Option<Vec<String>> {
         let all = || folders.iter().filter_map(|folder| Some((folder.clone(), closed(folder)?))).collect();
-        let found: Vec<_> = self.with(all).unwrap_or_default();
+        let found: Vec<_> = self.with(all)?;
         let say = |(folder, part): &(PathBuf, PathBuf)| {
             // The home of somebody holds more than a site.
             let is_home = part.starts_with("/root") || part.parent().is_some_and(|above| above == Path::new("/home"));
@@ -231,7 +232,7 @@ impl Rights {
                 self.name
             )
         };
-        found.iter().map(say).collect()
+        Some(found.iter().map(say).collect())
     }
 
     /// This folder belongs to that user from now on, and nothing that somebody has put in its place meanwhile.
@@ -402,7 +403,7 @@ mod tests {
         fs::create_dir_all(closed.join("own/www")).unwrap();
         fs::set_permissions(&closed, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let folders = BTreeSet::from([closed.join("own/www"), "/".into(), "/not/there".into()]);
-        let said = nobody.complain(&folders);
+        let said = nobody.complain(&folders).unwrap();
         assert!(said.len() == 1 && said[0].ends_with(&format!("chmod o+x {}", closed.display())), "{said:?}");
         fs::remove_dir_all(closed).unwrap();
     }

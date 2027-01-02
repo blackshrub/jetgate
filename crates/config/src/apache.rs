@@ -225,12 +225,14 @@ impl Reader<'_> {
         self.take(lines, depth, out)
     }
 
-    fn find(&self, name: &str) -> Vec<PathBuf> {
+    fn find(&self, at: At, name: &str) -> Vec<PathBuf> {
         let mut rest = name;
         loop {
             let all = |base: &PathBuf| {
                 self.sources.seek(base, rest);
-                glob::paths(base, rest).into_iter().filter(|path| named::is_file(path) || named::is_dir(path)).collect::<Vec<_>>()
+                let (found, broken) = glob::paths(base, rest);
+                self.sources.cannot_list(at, broken);
+                found.into_iter().filter(|path| named::is_file(path) || named::is_dir(path)).collect::<Vec<_>>()
             };
             let found = self.bases.iter().map(all).find(|found| !found.is_empty()).unwrap_or_default();
             match rest.trim_start_matches('/').split_once('/') {
@@ -310,7 +312,7 @@ impl Reader<'_> {
                         let fix = Fix::Do("Name one file or folder on each line, for example Include sites/*.conf".to_owned());
                         return Err(Problem::new(line.at(), "this line needs one path", fix));
                     }
-                    let found = self.find(&first.text);
+                    let found = self.find(first.at, &first.text);
                     if found.is_empty() && line.name() == "include" {
                         if first.text.contains(['*', '?', '[']) {
                             let text = format!("no file or folder matches {}", first.text);

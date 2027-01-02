@@ -17,4 +17,7 @@ disallowed-methods = [
     { path = "std::path::Path::metadata", reason = "use plain::named" },
     { path = "std::path::Path::symlink_metadata", reason = "use plain::named" },
     { path = "std::path::Path::read_dir", reason = "use plain::named" },
+    { path = "std::fs::OpenOptions::open", reason = "use plain::named" },
+    { path = "std::fs::read_link", reason = "use plain::named" },
+    { path = "plain::open", reason = "use plain::named" },
 ]

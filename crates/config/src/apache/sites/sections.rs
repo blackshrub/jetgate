@@ -14,7 +14,7 @@ use super::{
     usual, word,
 };
 use crate::apache::htaccess;
-use plain::named;
+use plain::named::From;
 use std::{
     cell::Cell,
     net::{Ipv4Addr, Ipv6Addr},
@@ -414,8 +414,8 @@ fn is_app(lines: &[Line]) -> bool {
 fn has_link(from: &str, to: &str, word: &str) -> bool {
     let steps = Path::new(to).ancestors().take_while(|step| *step != Path::new(if from.is_empty() { "/" } else { from }));
     steps
-        .filter_map(|step| Some((step, named::symlink_metadata(step).ok().filter(std::fs::Metadata::is_symlink)?)))
-        .any(|(step, link)| word == "off" || named::metadata(step).map_or(true, |file| file.uid() != link.uid()))
+        .filter_map(|step| Some((step, From::Site.symlink_metadata(step).ok().filter(std::fs::Metadata::is_symlink)?)))
+        .any(|(step, link)| word == "off" || From::Site.metadata(step).map_or(true, |file| file.uid() != link.uid()))
 }
 
 /// A pattern for the name of a file, as a pattern for its address.
@@ -768,7 +768,7 @@ impl<'a> Sites<'a> {
             let folder = if is_folder && !is_pattern { usual::clean(&about.text) } else { String::new() };
             let folder = folder.trim_end_matches('/');
             // Apache takes the name of a file as well.
-            let is_wild = is_wild || !folder.is_empty() && named::is_file(Path::new(folder));
+            let is_wild = is_wild || !folder.is_empty() && self.whose(line).is_file(Path::new(folder));
             if is_folder && is_wild && self.is_apart(folder) {
                 self.nowhere(line);
                 continue;
@@ -1177,7 +1177,8 @@ impl<'a> Sites<'a> {
                         })
                         .collect();
                     // The name may also be that of a file, and the file may come later.
-                    let may_be_file = (section.new.is_some() || section.old.is_some()) && !named::is_dir(Path::new(folder));
+                    let may_be_file =
+                        (section.new.is_some() || section.old.is_some()) && !self.whose(section.line).is_dir(Path::new(folder));
                     found.iter().for_each(|url| add(&mut nodes, url, Some(folder.clone()), may_be_file));
                 }
                 Place::Address(url) if url.len() > 1 => {
