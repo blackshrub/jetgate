@@ -376,14 +376,18 @@ struct Shaken {
     found: handshake::Found,
 }
 
-/// A handshake as in HTTP/3: only the messages, without records.
 fn shake(sites: &Arc<dyn QuicSites>, name: &str, config: &ClientConfig) -> Result<Shaken, handshake::Alert> {
+    shake_at(1_000_000, sites, name, config)
+}
+
+/// A handshake as in HTTP/3, at this second: only the messages, without records.
+fn shake_at(now: u64, sites: &Arc<dyn QuicSites>, name: &str, config: &ClientConfig) -> Result<Shaken, handshake::Alert> {
     use rustls::quic::{ClientConnection, KeyChange, Space, Version};
     let mut config = config.clone();
     config.enable_sni = name != "-";
     let to = ServerName::try_from(if name == "-" { "nobody.example" } else { name }.to_owned()).unwrap();
     let mut client = ClientConnection::new(Arc::new(config), Version::V1, to, Vec::new()).unwrap();
-    let mut server = Server::new(sites.clone(), Some(Box::default()), 1_000_000);
+    let mut server = Server::new(sites.clone(), Some(Box::default()), now);
     let mut level = Level::Initial;
     // Two rounds are enough, and the third brings the ticket.
     for _ in 0..3 {
@@ -479,6 +483,16 @@ fn a_visitor_with_http3_resumes_too() {
     Link::new(&Arc::new(both.clone()), "a.example", &tls).run().unwrap();
     both.alpn_protocols = vec![b"h3".to_vec()];
     assert_eq!(shake(&tls.quic(), "a.example", &both).unwrap().kind, HandshakeKind::Full);
+}
+
+#[test]
+fn a_ticket_for_http3_is_good_for_twelve_hours() {
+    let (usual, sites) = (client(&[], None, &["h3"]), server(vec![site(&[], certificate("P-256"), Rules::default())]).quic());
+    let hours = 12 * 60 * 60;
+    // Each visit brings a new ticket, which counts from then on.
+    for (now, expected) in [(0, HandshakeKind::Full), (hours - 1, HandshakeKind::Resumed), (2 * hours - 1, HandshakeKind::Full)] {
+        assert_eq!(shake_at(now, &sites, "example.com", &usual).unwrap().kind, expected, "{now}");
+    }
 }
 
 #[test]
