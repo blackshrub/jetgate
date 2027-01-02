@@ -1,6 +1,6 @@
 //! `jetgate top`: whether all is well, and what each site does at this moment.
 mod common;
-use common::{Application, Server, ask, has, nobody};
+use common::{Application, PATIENCE, Server, ask, has, nobody};
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -14,7 +14,7 @@ use std::{
     ptr,
     sync::atomic::{AtomicBool, Ordering::Relaxed},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const RULES: &str = "SecRuleEngine On\nSecRule ARGS:bad \"@streq hidden-word\" \"id:17,phase:1,deny,status:403,msg:'A bad word'\"\n";
@@ -47,6 +47,12 @@ fn it_says_whether_all_is_well() {
         application.address
     );
     let server = Server::with(&config, &[("rules.conf", RULES)]);
+    // The store of the refusals opens after the start, and a busy disk may take seconds for it.
+    let start = Instant::now();
+    while !Command::new(env!("CARGO_BIN_EXE_jetgate")).arg("why").arg(&server.folder).output().unwrap().status.success() {
+        assert!(start.elapsed() < PATIENCE, "the store of the refusals does not open");
+        thread::sleep(Duration::from_millis(5));
+    }
 
     let (_, said) = shown(&server, &["/", "/?bad=hidden-word"], "--once");
     has(
