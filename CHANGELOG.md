@@ -401,6 +401,8 @@ Version 1.0.0 contains the problems listed here, [version 1.0.1](#101) corrects 
 
 - [`jetgate -V`](docs/install.md#build-from-source) now names the commit of a release build so you can compare it with
   the commit in a security advisory. In a Git checkout it adds `with changes` for edits to tracked files.
+  A tracked file name outside UTF-8 no longer hides the [commit](docs/install.md#build-from-source).
+  Moving a file back into place clears `with changes` again even when the file keeps its original date.
   A source archive keeps its original commit.
 - Editing a tracked file such as the README and restoring it now updates the label on each rebuild.
   A parent directory named `release` no longer makes test builds track the commit.

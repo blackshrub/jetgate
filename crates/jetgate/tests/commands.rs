@@ -1,4 +1,7 @@
 //! Checks what the command line says, where it says it, and how it ends.
+#[allow(dead_code, reason = "only the test of the build script runs here")]
+#[path = "../build.rs"]
+mod build;
 mod common;
 
 use common::{Application, Server, authority::signed_between, has, parts};
@@ -11,6 +14,23 @@ use std::{
     process::{self, Command, Output, Stdio},
     sync::atomic::{AtomicU32, Ordering},
 };
+
+#[test]
+fn cargo_watches_just_the_file_even_when_its_name_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let folder = Folder::with(&[]);
+    let watch = |name: &[u8]| {
+        let file = folder.0.join(std::ffi::OsStr::from_bytes(name));
+        fs::write(&file, name).unwrap();
+        let link = build::tracked(&folder.0, 0, file.as_os_str().as_bytes()).unwrap();
+        assert_eq!(fs::read(&link).unwrap(), name);
+        link
+    };
+    let first = watch(b"\xf1");
+    assert_eq!(watch(b"\xf1"), first);
+    assert_eq!(watch(b"one\ntwo"), first);
+}
 
 const GOOD: &str = "http://example.org {\n    rules off\n    respond 200 hello\n}\n";
 

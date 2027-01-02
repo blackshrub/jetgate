@@ -238,6 +238,10 @@ cargo build --locked --release -p jetgate
 The `Source` line of `jetgate -V` names the commit of a release build. Compare it with the commit in a security advisory.
 In a Git checkout, `with changes` means that Git reported changes to tracked files at build time. For example, if you edit
 the README, build, restore it and build again, the second build drops `with changes`. Untracked files do not count.
+Moving a file away and back also clears `with changes` when the tree is clean. While a tracked file is missing,
+Cargo rechecks the label on every build until you restore the file or stage the deletion.
+If a tracked name contains a line break, ends in whitespace or uses an encoding other than UTF-8, Cargo watches the file
+through a link in its build folder. If it cannot make that link, it watches the enclosing folder. This can cause extra builds.
 
 Cargo uses modification times to decide what to rebuild. If you only changed an execute bit, run
 `touch crates/jetgate/COMMIT` before building to refresh the label. If you restored source files with their old timestamps,
