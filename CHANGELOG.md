@@ -521,6 +521,10 @@ Version 1.0.0 contains the problems listed here, [version 1.0.1](#101) corrects 
   jetgate now finds `conf/nginx.conf` even when there are no configuration files at the top level.
 - An [nginx folder](docs/switching.md#directives-of-nginx) can start with a file that describes an exporter,
   a certificate issuer or a health check. Its sites now load in either file order.
+- [Moving sites](docs/switching.md#change-over) from two installations of the same program now keeps both sets of shared settings.
+  A second nginx installation could lose its groups of applications or replace those of the first one.
+  You can use a folder for one move and its main file for the next. A file outside the active configuration
+  can no longer keep out a setting such as `dns`.
 - A jetgate site called `mgmt` or `otel_exporter` can start with an exact path, a quoted path or a pattern.
   An [nginx condition](docs/switching.md#directives-of-nginx)
   still reads as nginx when its brace is on a line of its own. When an [Apache main file](docs/switching.md#apache)

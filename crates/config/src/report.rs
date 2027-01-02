@@ -102,6 +102,20 @@ const GIVEN: &str = "-g";
 /// How many different problems and sites fit on a screen.
 const SHOWN: usize = 12;
 
+/// The file that identifies an installation. A folder of several independent files keeps its own name.
+pub fn main_file(path: &Path) -> PathBuf {
+    if !named::is_dir(path) {
+        return path.to_owned();
+    }
+    let start = first_file(path);
+    if start == path
+        && let [only] = files_of(&Sources::default(), path).as_slice()
+    {
+        return only.clone();
+    }
+    start
+}
+
 /// The file that a folder begins with.
 pub(crate) fn first_file(path: &Path) -> PathBuf {
     let names = ["jetgate.conf", "nginx.conf", "angie.conf"];

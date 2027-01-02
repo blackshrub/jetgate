@@ -608,12 +608,38 @@ fn proved_by_dns(sites: &[(&Source, &One)]) -> BTreeMap<String, String> {
     found
 }
 
-/// Whether our own files have this line, apart from the one that is written now.
-fn is_said(word: &str, but: &Path) -> bool {
-    let sites = fs::read_dir(Path::new(USUAL).join("sites")).into_iter().flatten().flatten().map(|entry| entry.path());
-    let files = sites.chain([Path::new(USUAL).join("jetgate.conf")]).filter(|path| path != but);
-    let has = |text: String| text.lines().any(|line| line.strip_prefix(word).is_some_and(|rest| rest.starts_with(' ')));
-    files.filter_map(|path| fs::read_to_string(path).ok()).any(has)
+/// A setting for the whole server stays in the file that supplies it, even if we are writing that file again.
+fn shared_settings(main: &Path, shared: &Path, prefix: &str, incoming: &[tree::Line]) -> Vec<tree::Line> {
+    let global = |line: &tree::Line| matches!(line.name(), "user" | "dns" | "docker");
+    if !shared.exists() && !incoming.iter().any(global) {
+        return incoming.to_vec();
+    }
+    let active = config::report::check(main);
+    let mut written = Vec::new();
+    for line in active.lines.iter().filter(|line| global(line)) {
+        let from = active.sources.path(line.at().file);
+        if from == shared || matches!((from.canonicalize(), shared.canonicalize()), (Ok(a), Ok(b)) if a == b) {
+            let mut kept = line.clone();
+            // The generated heading goes back at the top, once.
+            if kept.remarks.first().is_some_and(|text| text.starts_with(prefix.trim_start_matches("# "))) {
+                kept.remarks.remove(0);
+            }
+            written.push(kept);
+        }
+    }
+    written.extend(incoming.iter().filter(|line| !global(line) || !active.lines.iter().any(|old| old.name() == line.name())).cloned());
+    written
+}
+
+/// A folder and the file that starts its configuration describe the same installation.
+/// Names like "container shop" keep their meaning.
+fn shared_place(place: &str) -> PathBuf {
+    let path = Path::new(place);
+    if !path.is_absolute() {
+        return path.to_owned();
+    }
+    let main = config::report::main_file(path);
+    main.canonicalize().unwrap_or(main)
 }
 
 /// A glob reads files by name. Two blocks of the same site can straddle another site with a matching pattern.
@@ -648,24 +674,61 @@ fn site_files(piece: &config::apart::Piece) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Two installations of the same program can have different groups of applications.
+/// Look for the earlier file of this source even when somebody has taken out a file before it.
+fn shared_file(folder: &Path, source: &Source, prefix: &str, place: &Path) -> io::Result<PathBuf> {
+    let program = source.name.to_lowercase().replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+    let stem = format!("shared-{program}");
+    let mut used = BTreeSet::new();
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let file = entry.file_name();
+        let Some(end) = file.to_str().and_then(|s| s.strip_suffix(".conf")?.strip_prefix(&stem)) else { continue };
+        if !end.is_empty() && !end.strip_prefix('-').is_some_and(|n| n.parse::<usize>().is_ok()) {
+            continue;
+        }
+        let path = entry.path();
+        let text = fs::read_to_string(&path)?;
+        if text.lines().next().and_then(|line| line.strip_prefix(prefix)).is_some_and(|from| shared_place(from) == place) {
+            return Ok(path);
+        }
+        used.insert(path);
+    }
+    let mut path = folder.join(format!("{stem}.conf"));
+    let mut number = 2;
+    while used.contains(&path) {
+        path = folder.join(format!("{stem}-{number}.conf"));
+        number += 1;
+    }
+    Ok(path)
+}
+
 /// Writes a file for each site, and one for what several of them use.
 fn write(sites: &[(&Source, &One)], changes: &mut Changes) -> Result<Vec<PathBuf>, String> {
     changes.main(true)?;
     let folder = Path::new(USUAL).join("sites");
     let mut files = Vec::new();
+    let mut written = BTreeSet::new();
     for (source, site) in sites {
         let Some(piece) = &site.piece else { continue };
-        let shared = folder.join(format!("shared-{}.conf", source.name.to_lowercase().replace(|c: char| !c.is_ascii_alphanumeric(), "-")));
-        // Two servers may both say who they are. Only one can.
-        let lines: Vec<_> = source
-            .shared
-            .iter()
-            .filter(|line| !matches!(line.name(), "user" | "dns" | "docker") || !is_said(line.name(), &shared))
-            .collect();
-        if !lines.is_empty() && !files.contains(&shared) {
-            let text = with_files(source, tree::write(&lines.into_iter().cloned().collect::<Vec<_>>()), changes)?;
-            changes.write(&shared, &format!("# What several sites of {} use, from {}\n{text}", source.name, source.place()))?;
-            files.push(shared);
+        let prefix = format!("# What several sites of {} use, from ", source.name);
+        let place = shared_place(&source.place());
+        let heading = format!("{prefix}{}\n", place.display());
+        if !source.shared.is_empty() && !written.contains(&heading) {
+            let shared = shared_file(&folder, source, &prefix, &place).map_err(|why| {
+                format!(
+                    "Cannot find the settings of {} in {}: {why}. Check the files there before moving these sites.",
+                    source.place(),
+                    folder.display()
+                )
+            })?;
+            let lines = shared_settings(Path::new(USUAL), &shared, &prefix, &source.shared);
+            if !lines.is_empty() {
+                let text = with_files(source, tree::write(&lines), changes)?;
+                changes.write(&shared, &format!("{heading}{text}"))?;
+                files.push(shared);
+            }
+            written.insert(heading);
         }
         for (file, text) in site_files(piece) {
             let file = folder.join(file);
@@ -1213,6 +1276,63 @@ mod tests {
     fn a_move_sees_the_final_status_over_tls() {
         let response = b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n";
         assert_eq!(asked(true, response).0, Some(503));
+    }
+
+    #[test]
+    fn only_the_files_in_the_configuration_can_supply_dns() {
+        let folder = std::env::temp_dir().join(format!("jetgate-switch-dns-{}", std::process::id()));
+        let sites = folder.join("sites");
+        fs::create_dir_all(&sites).unwrap();
+        let main = folder.join("jetgate.conf");
+        let new = sites.join("shared-nginx.conf");
+        let old = sites.join("old.conf.bak");
+        fs::write(&main, "include sites/*.conf\n").unwrap();
+        fs::write(&old, "dns 192.0.2.1\n").unwrap();
+        let prefix = "# What several sites of nginx use, from ";
+        let incoming = config::report::check_text("sample", "dns 192.0.2.2\n".to_owned(), "").lines;
+        let text = || tree::write(&shared_settings(&main, &new, prefix, &incoming));
+        assert_eq!(text(), "dns 192.0.2.2\n");
+        fs::write(&new, format!("{prefix}/etc/nginx\n# Local resolver\ndns 192.0.2.3\n")).unwrap();
+        assert_eq!(text(), "# Local resolver\ndns 192.0.2.3\n");
+        fs::write(&main, "include sites/old.conf.bak\n").unwrap();
+        assert!(text().is_empty());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn two_installations_keep_their_own_shared_settings() {
+        let folder = std::env::temp_dir().join(format!("jetgate-switch-shared-{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let nginx = source("nginx");
+        let prefix = "# What several sites of nginx use, from ";
+        let path = |from: &str| shared_file(&folder, &nginx, prefix, &shared_place(from)).unwrap();
+        let west = "/west/nginx.conf";
+        let east = "/east/nginx.conf";
+        let first = folder.join("shared-nginx.conf");
+        let second = folder.join("shared-nginx-2.conf");
+        assert_eq!(path(west), first);
+        fs::write(&first, format!("{prefix}{west}\nworkers 2\n")).unwrap();
+        assert_eq!(path(east), second);
+        fs::write(&second, format!("{prefix}{east}\nworkers 4\n")).unwrap();
+        assert_eq!(path(west), first);
+        fs::remove_file(&first).unwrap();
+        assert_eq!(path(east), second);
+        fs::write(&first, "workers 1\n").unwrap();
+        assert_eq!(path(west), folder.join("shared-nginx-3.conf"));
+        let main = folder.join("nginx.conf");
+        fs::write(&main, "events {}\n").unwrap();
+        fs::write(&first, format!("{prefix}{}\nworkers 2\n", folder.display())).unwrap();
+        assert_eq!(path(main.to_str().unwrap()), first);
+        fs::write(&first, format!("{prefix}{}\nworkers 2\n", main.display())).unwrap();
+        assert_eq!(path(folder.to_str().unwrap()), first);
+        let linked = folder.join("linked.conf");
+        std::os::unix::fs::symlink(&main, &linked).unwrap();
+        assert_eq!(path(linked.to_str().unwrap()), first);
+        let nested = folder.join("other");
+        fs::create_dir_all(nested.join("conf")).unwrap();
+        std::os::unix::fs::symlink(&main, nested.join("conf/nginx.conf")).unwrap();
+        assert_eq!(path(nested.to_str().unwrap()), first);
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

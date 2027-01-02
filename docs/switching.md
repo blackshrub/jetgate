@@ -131,6 +131,14 @@ It skips interim responses such as 103 Early Hints. If a site stops answering or
 seconds and then reverses the move if the difference persists. Raw TCP, TLS and UDP services and local sockets receive no page request.
 
 - **The files of the other servers stay as they are.** jetgate writes a file for each site to `/etc/jetgate/sites`.
+  Each installation keeps its shared settings in a separate file. For example, two nginx installations can have
+  `shared-nginx.conf` and `shared-nginx-2.conf`. If they define different groups with the same name, the check stops
+  the move. Give one group a different name and update the sites that use it before trying again.
+  A folder and its main file count as the same installation. For example, you can move one site from `/etc/nginx`
+  and the next from `/etc/nginx/nginx.conf`. A link to the same main file counts too.
+  A setting such as `dns` already in use takes precedence. If you edit `dns` in `sites/shared-nginx.conf`,
+  moving another site from that installation keeps your choice. A backup such as `sites/old.conf.bak` only
+  counts if the configuration loads it.
   It saves the list needed by `jetgate switch back` before it stops any service. A failed move restores the previous list.
 - **You can stop a move at any time.** After Ctrl+C, jetgate starts the previous servers again and only then ends. If you lose the SSH
   connection in the middle, the move goes on to its end. Later, `jetgate status` shows whether jetgate has the sites.
