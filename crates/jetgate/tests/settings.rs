@@ -2132,11 +2132,10 @@ fn a_configuration_of_apache_refuses_attacks_when_it_says_so() {
 #[test]
 fn a_file_of_haproxy_limits_its_visitors() {
     let (shop, api) = (Application::start(), Application::start());
-    let held = TcpListener::bind("127.0.0.7:0").unwrap();
-    let port = held.local_addr().unwrap().port();
+    // Each server has an address of its own: with io_uring, the kernel may keep the one of a server that was killed for seconds.
     let start = |lines: &str| {
         let backends = format!("backend shop\nserver a {}\nbackend api\nserver a {}\n", shop.address, api.address);
-        Server::with(&format!("defaults\nmode http\nfrontend web\nbind 127.0.0.6:{port}\n{lines}{backends}"), &[])
+        Server::with(&format!("defaults\nmode http\nfrontend web\nbind {}\n{lines}{backends}", free()), &[])
     };
     let server = start(
         "stick-table type ip size 100k expire 2h store http_req_rate(1h)\n\
@@ -2178,16 +2177,15 @@ fn a_file_of_haproxy_limits_its_visitors() {
 #[test]
 fn haproxy_compares_the_path_and_host_as_received() {
     let shop = Origin::new(|head, _, stream| reply(stream, 200, "", head.as_bytes()));
-    let held = TcpListener::bind("127.0.0.7:0").unwrap();
-    let port = held.local_addr().unwrap().port();
     let lines = format!(
-        "defaults\nmode http\nfrontend web\nbind 127.0.0.6:{port}\nmonitor-uri /health\n\
+        "defaults\nmode http\nfrontend web\nbind {at}\nmonitor-uri /health\n\
          http-request set-header X-Path %[path]\n\
          http-request return status 204 if {{ path /shop/item }}\n\
          http-request return status 201 if {{ hdr(host) -i SHOP.test }}\n\
          http-request return status 202 if {{ hdr(host) Exact.test }}\n\
          default_backend shop\nbackend shop\nserver a {}\n",
-        shop.address
+        shop.address,
+        at = free(),
     );
     let server = Server::with(&lines, &[]);
     for (path, host, status, sent) in [
@@ -2215,14 +2213,13 @@ fn haproxy_compares_the_path_and_host_as_received() {
 
 #[test]
 fn haproxy_redirects_keep_the_authority_and_only_drop_the_query() {
-    let held = TcpListener::bind("127.0.0.7:0").unwrap();
-    let port = held.local_addr().unwrap().port();
     let lines = format!(
-        "defaults\nmode http\nfrontend web\nbind 127.0.0.6:{port}\n\
+        "defaults\nmode http\nfrontend web\nbind {at}\n\
          http-request redirect scheme https if {{ path_beg /item }}\n\
          http-request redirect prefix /new drop-query if {{ path_beg /shop }}\n\
          http-request redirect location /go%[path] if {{ path_beg /offer }}\n\
-         http-request redirect prefix / drop-query\n"
+         http-request redirect prefix / drop-query\n",
+        at = free(),
     );
     let server = Server::with(&lines, &[]);
     for (at, to) in [
@@ -2241,11 +2238,8 @@ fn haproxy_redirects_keep_the_authority_and_only_drop_the_query() {
 #[test]
 fn a_file_of_haproxy_decides_in_its_order() {
     let (shop, api) = (Application::start(), Application::start());
-    // Such a file cannot leave its port open, so one is held at an address that no server has.
-    let held = TcpListener::bind("127.0.0.7:0").unwrap();
-    let port = held.local_addr().unwrap().port();
     let lines = format!(
-        "defaults\nmode http\nfrontend web\nbind 127.0.0.6:{port}\n\
+        "defaults\nmode http\nfrontend web\nbind {at}\n\
          http-request deny deny_status 404 if {{ path_beg /private }}\nhttp-request deny if {{ path_beg /private/x }}\n\
          http-request redirect location /new if {{ path_beg /old }}\nhttp-request deny if {{ path_beg /old/a }}\n\
          http-request set-header X-First %[path]\nhttp-request replace-path ^/v1/(.*)$ /\\1 if {{ path_beg /v1/ }}\n\
@@ -2255,7 +2249,9 @@ fn a_file_of_haproxy_decides_in_its_order() {
          backend api\nhttp-request replace-path /api(/)?(.*) /\\2\nserver a {}\n\
          http-response set-header X-Front 0\nhttp-response set-header X-Api \"a b\"\n\
          backend shop\nserver a {}\nhttp-response set-header X-Shop 1\n",
-        api.address, shop.address
+        api.address,
+        shop.address,
+        at = free(),
     );
     let server = Server::with(&lines, &[]);
     has(&ask(&server, "/private/x", ""), &["HTTP/1.1 404 "]);
@@ -2277,17 +2273,16 @@ fn a_file_of_haproxy_decides_in_its_order() {
 fn names_of_haproxy_open_only_what_they_opened_there() {
     let shop = Application::start();
     let start = |front: &str, back: &str| {
-        let held = TcpListener::bind("127.0.0.7:0").unwrap();
-        let port = held.local_addr().unwrap().port();
         let lines = format!(
             "defaults\nmode http\nuserlist team\ngroup boss users alice\nuser alice password {hash}\n\
-             user bob insecure-password \"open sesame\"\nfrontend web\nbind 127.0.0.6:{port}\n{front}default_backend shop\n\
+             user bob insecure-password \"open sesame\"\nfrontend web\nbind {at}\n{front}default_backend shop\n\
              backend shop\n{back}server a {to}\nbackend closed\nhttp-request auth unless {{ http_auth(team) }}\nserver a {to}\n\
              backend api\nhttp-request replace-path /admin/api/(.*) /\\1\nserver a {to}\n",
             hash = "$6$h2cSalt9$uQqqzyuU92AmSuUt5HHAHabHyK2mje/IxG9hTwaYVJRhdD3YhL2sAAlbPY6M00fsCu592BHvLx7FHnwYxpSxH.",
-            to = shop.address
+            to = shop.address,
+            at = free(),
         );
-        (Server::with(&lines, &[]), held)
+        Server::with(&lines, &[])
     };
     // alice:geheim, alice:wrong and "bob:open sesame"
     let [alice, wrong, bob] =
@@ -2299,7 +2294,7 @@ fn names_of_haproxy_open_only_what_they_opened_there() {
     };
 
     // For some paths, and only for one group. The path counts that the visitor sent.
-    let (server, _held) = start(
+    let server = start(
         "acl known http_auth_group(team) boss\nhttp-request redirect location /new if { path_beg /admin/old }\n\
          http-request auth realm Office if { path_beg /admin } !known\nhttp-request deny if { path_beg /hidden }\n\
          http-request redirect location /new if { path_beg /admin/late }\n\
@@ -2320,13 +2315,13 @@ fn names_of_haproxy_open_only_what_they_opened_there() {
 
     // A backend asks only for its own requests, also if it is the usual one.
     let front = "use_backend closed if { path_beg /closed }\nuse_backend api if { path_beg /admin/api/ }\n";
-    let (server, _held) = start(front, "");
+    let server = start(front, "");
     has(&is(&server, "/closed/a", "", "401"), &["realm=\"closed\""]);
     is(&server, "/closed/a", &bob, "200");
     is(&server, "/other", "", "200");
     is(&server, "/admin/api/a", "", "200");
     let front = format!("http-request redirect location /new if {{ path_beg /old }}\n{front}");
-    let (server, _held) = start(&front, "http-request auth unless { http_auth_group(team) boss }\n");
+    let server = start(&front, "http-request auth unless { http_auth_group(team) boss }\n");
     is(&server, "/old", "", "302");
     is(&server, "/other", "", "401");
     is(&server, "/other", &bob, "401");
@@ -2339,7 +2334,7 @@ fn names_of_haproxy_open_only_what_they_opened_there() {
         "http-request redirect location /new if {{ path_beg /old }}\nhttp-request auth unless {{ http_auth(team) }}\n\
                  http-request redirect location /new if {{ path_beg /late }}\n{front}"
     );
-    let (server, _held) = start(&front.replace("use_backend closed if { path_beg /closed }\n", ""), "");
+    let server = start(&front.replace("use_backend closed if { path_beg /closed }\n", ""), "");
     is(&server, "/old", "", "302");
     is(&server, "/late", "", "401");
     is(&server, "/late", &wrong, "401");
@@ -2349,7 +2344,7 @@ fn names_of_haproxy_open_only_what_they_opened_there() {
     is(&server, "/admin/api/b", &alice, "200");
     assert!(shop.saw("GET /b "));
     let front = "http-request auth if { path_beg /admin } !{ http_auth(team) }\nuse_backend api if { path_beg /admin/api/ }\n";
-    let (server, _held) = start(front, "");
+    let server = start(front, "");
     is(&server, "/admin/api/a", "", "401");
     is(&server, "/admin/api/c", &alice, "200");
     assert!(shop.saw("GET /c "));
