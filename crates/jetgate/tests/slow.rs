@@ -185,18 +185,24 @@ fn without_a_folder_it_goes_on_as_the_visitor_wants() {
         format!("temporary-files {folder}\nexample.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}")
     };
     let server = Server::with(&config("nowhere"), &[]);
-    for path in ["/two/length", "/two/chunks"] {
-        let stream = visitor(&server, path, "");
-        notes.wait_until_stuck(path);
-        assert!(!notes.has(&format!("{path} is done")), "{path}");
-        assert!(rest(stream) == body(LARGE).repeat(2), "{path}");
-    }
-    // At its start and with each visitor.
-    for part in ["", " (GET example.org/"] {
-        let line = format!(
-            "for a slow visitor: No such file or directory (os error 2). Applications wait instead. Another folder: temporary-files FOLDER{part}"
-        );
-        assert!(server.logged(&line), "somebody has to know");
+    let says = |part: &str| {
+        let why = "No such file or directory (os error 2). Applications wait instead. Another folder: temporary-files FOLDER";
+        server.log.lock().unwrap().contains(&format!("for a slow visitor: {why}{part}"))
+    };
+    assert!(says(""), "somebody has to know at the start");
+    for round in 1.. {
+        for kind in ["length", "chunks"] {
+            let path = &format!("/two/{kind}?{round}");
+            let stream = visitor(&server, path, "");
+            notes.wait_until_stuck(path);
+            assert!(!notes.has(&format!("{path} is done")), "{path}");
+            assert!(rest(stream) == body(LARGE).repeat(2), "{path}");
+        }
+        // An application that is late looks stuck too, and then the server had nothing to keep.
+        if says(" (GET example.org/") {
+            break;
+        }
+        assert!(round < 10, "somebody has to know with each visitor");
     }
 }
 
