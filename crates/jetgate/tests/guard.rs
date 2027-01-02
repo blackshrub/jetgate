@@ -96,7 +96,8 @@ fn somebody_who_sets_the_variable_by_hand_hears_why_nothing_starts() {
 
 /// The name behind which the server hears commands.
 fn door(server: &Server) -> String {
-    let all = fs::read_to_string("/proc/net/unix").unwrap();
+    // Other programs may call theirs as they like.
+    let all = String::from_utf8_lossy(&fs::read("/proc/net/unix").unwrap()).into_owned();
     let is_ours = |name: &&str| name.starts_with("@jetgate/") && name.split('/').nth(1) == Some(&server.number.to_string());
     all.split_whitespace().find(is_ours).expect("the place for commands")[1..].to_owned()
 }
