@@ -19,6 +19,9 @@ struct Order {
     made: mpsc::Sender<io::Result<()>>,
 }
 
+/// What to do if the system starts no thread.
+pub const MORE_THREADS: &str = "If the service has a limit for threads, allow more, for example with TasksMax=infinity";
+
 /// Whose rights they are, and where it takes orders.
 static CREW: OnceLock<(Rights, mpsc::Sender<Order>)> = OnceLock::new();
 
@@ -55,7 +58,10 @@ pub fn start(rights: Option<&Rights>, name: &str, work: impl FnOnce() + Send + '
             Err(_) => io::Error::other("the thread that starts others has ended"),
         };
         // A limit for processes counts for the crew, and not for root. As long as this thread is root, it can do it itself.
-        return alone(rights, name, work).map_err(|e| io::Error::new(why.kind(), format!("{why}, and without it: {e}")));
+        return alone(rights, name, work).map_err(|e| {
+            let also = if e.raw_os_error() == why.raw_os_error() { String::new() } else { format!(", and as root: {e}") };
+            io::Error::new(why.kind(), format!("{why}{also}"))
+        });
     }
     alone(rights, name, work)
 }

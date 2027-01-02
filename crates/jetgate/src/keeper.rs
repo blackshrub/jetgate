@@ -12,7 +12,7 @@ use crate::{
     containers,
     control::{self, Call, Control},
     crew, depot,
-    doors::{Door, Doors},
+    doors::{Door, Doors, MORE_FILES},
     drive, epoll,
     exchange::purge,
     fail, faults,
@@ -217,13 +217,8 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     let rights = if shown.is_some() { None } else { Rights::find(&live.config).unwrap_or_else(|why| fail(why)) };
     if let Some(rights) = &rights {
         firewall::inspect::prepare_with(crate::rights::prepare);
-        crew::stay(rights).unwrap_or_else(|e| {
-            fail(format_args!(
-                "no thread can start as the user {}: {e}\nIf the service has a limit for threads, allow more, for example with \
-                 TasksMax=infinity",
-                rights.name
-            ))
-        });
+        crew::stay(rights)
+            .unwrap_or_else(|e| fail(format_args!("no thread can start as the user {}: {e}\n{}", rights.name, crew::MORE_THREADS)));
     }
     let staff = hire(workers, rights.as_ref());
     complain(rights.as_ref(), &live, &base).iter().for_each(|text| say::warning!("{text}"));
@@ -250,6 +245,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     // Used until the process ends.
     let shared: &Shared = match Shared::new(workers, secret, gift.as_ref().map_or(0, |gift| gift.generation)) {
         Ok(shared) => Box::leak(Box::new(shared)),
+        Err(e) if e.raw_os_error() == Some(libc::EMFILE) => fail(format_args!("the workers cannot be reached: {e}\n{MORE_FILES}")),
         Err(e) => fail(format_args!("the workers cannot be reached: {e}")),
     };
     apps::remember(&place.path, &live.config);
@@ -402,10 +398,7 @@ fn hire(workers: usize, rights: Option<&Rights>) -> Vec<mpsc::Sender<Job>> {
             core.into_iter().for_each(net::stay_on);
             match faults::only(|| server::run(number, rights.as_ref(), is_there, &job)) {
                 Some(Ok(())) => {}
-                Some(Err(e)) if e.raw_os_error() == Some(libc::EMFILE) => fail(format_args!(
-                    "{workers} workers need more open files than this service may have: {e}\nAllow more, for example with \
-                     LimitNOFILE=1048576, or say how many workers it should be, for example: workers 2"
-                )),
+                Some(Err(e)) if e.raw_os_error() == Some(libc::EMFILE) => fail(format_args!("a worker cannot start: {e}\n{MORE_FILES}")),
                 Some(Err(e)) => fail(format_args!("a worker cannot go on: {e}")),
                 None => fail("a worker cannot go on after this fault"),
             }

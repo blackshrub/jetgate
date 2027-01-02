@@ -248,6 +248,11 @@ fn every_server_of_a_cluster_knows_the_visitors() {
     // Without the line its own key counts again.
     assert!(servers[0].change(&alone[0]).0);
     assert_eq!(visit(&servers[0], "/", &old), (first.0, None));
+    // One that has never had a key of its own makes it then, and keeps it.
+    assert!(servers[1].change(&alone[1]).0);
+    let own = cookie_of(&servers[1], "second");
+    assert!(own_key(&servers[1]).exists() && servers[1].restart().0);
+    assert_eq!(visit(&servers[1], "/", &own), ("second".to_owned(), None));
 }
 
 #[test]

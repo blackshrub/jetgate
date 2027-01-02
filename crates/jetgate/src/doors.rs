@@ -472,6 +472,10 @@ pub fn is_unknown(error: &io::Error) -> bool {
     matches!(error.kind(), ErrorKind::AddrNotAvailable | ErrorKind::Unsupported) || error.raw_os_error() == Some(libc::EAFNOSUPPORT)
 }
 
+/// What to do if this process may not open any more files.
+pub const MORE_FILES: &str = "The service needs more open files than it may have. Allow more, for example with LimitNOFILE=1048576, or say how \
+                              many workers it should be, for example: workers 2";
+
 /// What to do about an address that cannot be opened.
 pub fn advice(error: &io::Error, port: u16) -> String {
     match error.kind() {
@@ -485,6 +489,7 @@ pub fn advice(error: &io::Error, port: u16) -> String {
         ErrorKind::PermissionDenied if port > 0 && port < 1024 => {
             "Ports below 1024 need more rights. Start jetgate as root, or allow it once with:\nsudo setcap cap_net_bind_service=+ep \"$(command -v jetgate)\"".to_owned()
         }
+        _ if error.raw_os_error() == Some(libc::EMFILE) => MORE_FILES.to_owned(),
         ErrorKind::AddrNotAvailable => "This machine does not have this address. See which ones it has with: ip -brief address".to_owned(),
         ErrorKind::NotFound => "The folder does not exist. Make it first, or write another path in the configuration.".to_owned(),
         ErrorKind::PermissionDenied => "The user that jetgate runs as may not write in this folder.".to_owned(),

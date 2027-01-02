@@ -1198,3 +1198,33 @@ fn starts_with_small_limits() {
     }
     fs::remove_dir_all(base).unwrap();
 }
+
+/// Whatever it is that no longer fits, the message names the line to change.
+#[test]
+fn says_which_limit_is_too_small() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("limit-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let config = folder.join("jetgate.conf");
+    fs::write(&config, "workers 80\n127.0.0.1:0 {\nrules off\nrespond 200 here\n}\n").unwrap();
+    for without_ring in [None, Some(("JETGATE_WITHOUT_IO_URING", "1"))] {
+        let starts = (40..).step_by(20).find(|limit| {
+            let mut server = Command::new("prlimit");
+            server.arg(format!("--nofile={limit}:{limit}")).arg(env!("CARGO_BIN_EXE_jetgate")).arg(&config);
+            server.env("JETGATE_STATE", folder.join("state")).envs(without_ring).stderr(Stdio::piped());
+            let mut server = server.spawn().unwrap();
+            let mut said = String::new();
+            for line in BufReader::new(server.stderr.take().unwrap()).lines().map_while(Result::ok) {
+                said += &format!("{line}\n");
+                if line.contains("listening on") {
+                    // SAFETY: the process has not been waited for, so the number is still its own.
+                    unsafe { libc::kill(server.id() as i32, libc::SIGKILL) };
+                }
+            }
+            let has_started = server.wait().unwrap().code().is_none();
+            assert!(has_started || said.contains("LimitNOFILE="), "{limit}: {said}");
+            has_started
+        });
+        assert!(starts > Some(80), "{starts:?}");
+    }
+    fs::remove_dir_all(folder).unwrap();
+}

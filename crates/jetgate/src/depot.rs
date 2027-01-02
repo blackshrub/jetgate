@@ -229,8 +229,9 @@ impl Depot {
             Err(e) => {
                 self.inner.is_gone.store(true, Release);
                 say::warning!(
-                    "the cache-store \"{}\" keeps its pages in memory only, because its thread cannot start: {e}",
-                    self.inner.name
+                    "the cache-store \"{}\" keeps its pages in memory only, because its thread cannot start: {e}\n{}",
+                    self.inner.name,
+                    crew::MORE_THREADS
                 )
             }
         }
