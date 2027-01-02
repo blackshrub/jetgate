@@ -170,10 +170,13 @@ impl Notes {
     }
 
     /// Waits until an application has begun to send this, and gets rid of no more of it.
+    #[track_caller]
     pub fn wait_until_stuck(&self, path: &str) {
+        let start = Instant::now();
         let count = || self.0.lock().unwrap().iter().filter(|line| line.strip_prefix("a part of ") == Some(path)).count();
         let mut known = 0;
         while known == 0 || count() != known {
+            assert!(start.elapsed() < super::PATIENCE, "still waiting for {path} to stall after {known} parts");
             known = count();
             thread::sleep(Duration::from_millis(700));
         }

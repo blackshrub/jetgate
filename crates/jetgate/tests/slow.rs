@@ -25,10 +25,13 @@ fn visitor(server: &Server, target: &str, more: &str) -> TcpStream {
     stream
 }
 
+#[track_caller]
 fn rest(mut stream: impl Read) -> Vec<u8> {
     let mut answer = Vec::new();
     stream.read_to_end(&mut answer).unwrap();
-    parts(&answer).1
+    let (status, body) = parts(&answer);
+    assert_eq!(status, 200);
+    body
 }
 
 /// Time enough for the server to notice that nobody reads.
